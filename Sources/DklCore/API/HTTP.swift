@@ -1,0 +1,239 @@
+// HTTP/1.1 for the Docker Engine API, on a unix socket: requests with a body by Content-Length or
+// chunked; responses whole, chunked (streams: pull progress, logs, events, wait) or hijacked
+// (attach, exec: the connection becomes the container's raw stdin and stdout).
+import Darwin
+import Foundation
+
+struct Request {
+    var method = "", path = "", rawPath = ""
+    var query: [String: [String]] = [:]
+    var headers: [String: String] = [:]  // names lowercased
+    var body = Data()
+
+    func q(_ k: String) -> String? { query[k]?.last }
+    func flag(_ k: String) -> Bool { ["1", "true", "True", "yes"].contains(q(k) ?? "") }
+    func int(_ k: String) -> Int? { q(k).flatMap { Int($0) } }
+    var json: [String: Any] { (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:] }
+    // filters={"label":["a=b"]} or the old {"label":{"a=b":true}}
+    var filters: [String: [String]] {
+        guard let s = q("filters"), let j = try? JSONSerialization.jsonObject(with: Data(s.utf8)) as? [String: Any] else { return [:] }
+        var out: [String: [String]] = [:]
+        for (k, v) in j {
+            if let l = v as? [String] { out[k] = l } else if let m = v as? [String: Any] { out[k] = Array(m.keys) }
+        }
+        return out
+    }
+}
+
+struct APIError: Error {
+    let status: Int
+    let message: String
+    init(_ status: Int, _ message: String) {
+        self.status = status
+        self.message = message
+    }
+}
+
+final class Conn: @unchecked Sendable {
+    let fd: Int32
+    private var buf = [UInt8]()
+    private var pos = 0
+    private let wlock = NSLock()  // a stream's writers: the reader threads of stdout and stderr, say
+    var closed = false
+    static let maxBody = 8 << 30  // a build context or an archive
+    // streams (attach, logs -f, events) write through a queue of their own, never under API.lock: a
+    // client that stops reading holds up only itself, and is dropped once 8 MB wait for it
+    private let queue = DispatchQueue(label: "dkl.conn")
+    private var pending = 0
+    private let plock = NSLock()
+    @discardableResult
+    func send(_ d: Data) -> Bool {
+        plock.lock()
+        if closed || pending + d.count > 8 << 20 {
+            plock.unlock()
+            if !closed {
+                closed = true
+                shutdown(fd, SHUT_RDWR)
+            }
+            return false
+        }
+        pending += d.count
+        plock.unlock()
+        queue.async {
+            self.write(d)
+            self.plock.lock()
+            self.pending -= d.count
+            self.plock.unlock()
+        }
+        return true
+    }
+    func sendChunk(_ d: Data) -> Bool { d.isEmpty ? !closed : send(Data(String(d.count, radix: 16).utf8) + Data("\r\n".utf8) + d + Data("\r\n".utf8)) }
+    func sendChunkJSON(_ obj: Any) -> Bool { sendChunk(((try? JSONSerialization.data(withJSONObject: obj, options: [.withoutEscapingSlashes])) ?? Data()) + Data("\n".utf8)) }
+    func drain() { queue.sync {} }  // what was sent, written
+
+    init(_ fd: Int32) {
+        self.fd = fd
+        var on: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+    }
+    deinit { close(fd) }
+
+    private func fill() -> Bool {
+        if pos > 0 && pos == buf.count {
+            buf.removeAll(keepingCapacity: true)
+            pos = 0
+        }
+        var tmp = [UInt8](repeating: 0, count: 65536)
+        let n = read(fd, &tmp, tmp.count)
+        if n <= 0 { return false }
+        buf += tmp[0..<n]
+        return true
+    }
+    // what is already read past the request (a hijacked stream's first bytes), handed over once
+    func takeBuffered() -> [UInt8] {
+        let r = Array(buf[pos...])
+        buf.removeAll()
+        pos = 0
+        return r
+    }
+    func readLine() -> String? {
+        while true {
+            if let i = buf[pos...].firstIndex(of: 10) {
+                var line = buf[pos..<i]
+                if line.last == 13 { line = line.dropLast() }
+                pos = i + 1
+                return String(decoding: line, as: UTF8.self)
+            }
+            if buf.count - pos > 1 << 20 || !fill() { return nil }
+        }
+    }
+    func readExact(_ n: Int) -> Data? {
+        guard n >= 0 else { return nil }
+        while buf.count - pos < n { if !fill() { return nil } }
+        let d = Data(buf[pos..<(pos + n)])
+        pos += n
+        return d
+    }
+
+    func readRequest() -> Request? {
+        guard let line = readLine(), !line.isEmpty else { return nil }
+        let parts = line.split(separator: " ")
+        guard parts.count >= 2 else { return nil }
+        var r = Request()
+        r.method = String(parts[0])
+        r.rawPath = String(parts[1])
+        let pq = r.rawPath.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
+        guard r.rawPath.hasPrefix("/"), let first = pq.first else { return nil }
+        var path = String(first).removingPercentEncoding ?? String(first)
+        // /v1.52/containers/json: the version the client speaks; one API serves them all
+        if path.hasPrefix("/v"), let slash = path.dropFirst().firstIndex(of: "/"), path[path.index(path.startIndex, offsetBy: 2)..<slash].allSatisfy({ $0.isNumber || $0 == "." }) {
+            path = String(path[slash...])
+        }
+        r.path = path
+        if pq.count > 1 {
+            for kv in pq[1].split(separator: "&") {
+                let p = kv.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).map {
+                    String($0).replacingOccurrences(of: "+", with: " ").removingPercentEncoding ?? String($0)
+                }
+                guard let k = p.first, !k.isEmpty else { continue }
+                r.query[k, default: []].append(p.count > 1 ? p[1] : "")
+            }
+        }
+        while let h = readLine(), !h.isEmpty {
+            guard let c = h.firstIndex(of: ":") else { continue }
+            r.headers[h[..<c].lowercased()] = h[h.index(after: c)...].trimmingCharacters(in: .whitespaces)
+        }
+        if r.headers["transfer-encoding"]?.lowercased().contains("chunked") == true {
+            while let sz = readLine(), let n = Int(sz.split(separator: ";").first ?? "", radix: 16), n >= 0, r.body.count + n <= Conn.maxBody {
+                if n == 0 {
+                    while let t = readLine(), !t.isEmpty {}
+                    break
+                }
+                guard let d = readExact(n) else { return nil }
+                r.body += d
+                _ = readLine()
+            }
+        } else if let l = Int(r.headers["content-length"] ?? ""), l > 0 {
+            guard l <= Conn.maxBody else { return nil }
+            guard let d = readExact(l) else { return nil }
+            r.body = d
+        }
+        return r
+    }
+
+    @discardableResult
+    func write(_ d: Data) -> Bool {
+        wlock.lock()
+        defer { wlock.unlock() }
+        if closed { return false }
+        let ok = d.withUnsafeBytes { b -> Bool in
+            var off = 0
+            while off < b.count {
+                let n = Darwin.write(fd, b.baseAddress! + off, b.count - off)
+                if n < 0 && errno == EINTR { continue }
+                if n <= 0 { return false }
+                off += n
+            }
+            return true
+        }
+        if !ok { closed = true }
+        return ok
+    }
+
+    static func reason(_ s: Int) -> String {
+        [
+            101: "UPGRADED", 200: "OK", 201: "Created", 204: "No Content", 304: "Not Modified", 400: "Bad Request", 404: "Not Found", 409: "Conflict", 500: "Internal Server Error",
+            501: "Not Implemented",
+        ][s] ?? "Status"
+    }
+    static let commonHeaders = "Api-Version: \(API.version)\r\nDocker-Experimental: false\r\nOstype: linux\r\nServer: dockless\r\n"
+
+    func respond(_ status: Int, _ body: Data = Data(), type: String = "application/json", headers: [String: String] = [:]) {
+        var h = "HTTP/1.1 \(status) \(Conn.reason(status))\r\n" + Conn.commonHeaders
+        for (k, v) in headers { h += "\(k): \(v)\r\n" }
+        if status != 204 && status != 304 { h += "Content-Type: \(type)\r\nContent-Length: \(body.count)\r\n" }
+        h += "\r\n"
+        write(Data(h.utf8) + body)
+    }
+    func json(_ status: Int, _ obj: Any) {
+        let d = (try? JSONSerialization.data(withJSONObject: obj, options: [.withoutEscapingSlashes])) ?? Data("{}".utf8)
+        respond(status, d + Data("\n".utf8))
+    }
+    func error(_ e: APIError) { json(e.status, ["message": e.message]) }
+
+    // a streamed response: chunks as they come
+    func startChunked(_ status: Int = 200, type: String = "application/json", headers: [String: String] = [:]) {
+        var h = "HTTP/1.1 \(status) \(Conn.reason(status))\r\n" + Conn.commonHeaders + "Content-Type: \(type)\r\nTransfer-Encoding: chunked\r\n"
+        for (k, v) in headers { h += "\(k): \(v)\r\n" }
+        write(Data((h + "\r\n").utf8))
+    }
+    @discardableResult
+    func chunk(_ d: Data) -> Bool {
+        if d.isEmpty { return !closed }
+        return write(Data(String(d.count, radix: 16).utf8) + Data("\r\n".utf8) + d + Data("\r\n".utf8))
+    }
+    @discardableResult
+    func chunkJSON(_ obj: Any) -> Bool {
+        let d = (try? JSONSerialization.data(withJSONObject: obj, options: [.withoutEscapingSlashes])) ?? Data()
+        return chunk(d + Data("\n".utf8))
+    }
+    func endChunked() { write(Data("0\r\n\r\n".utf8)) }
+
+    // attach and exec start: the connection is the stream from here on (101 when the client asked to
+    // upgrade, else 200 as older clients expect)
+    func hijack(_ req: Request, multiplexed: Bool) {
+        let type = multiplexed ? "application/vnd.docker.multiplexed-stream" : "application/vnd.docker.raw-stream"
+        if req.headers["upgrade"] != nil {
+            write(Data("HTTP/1.1 101 UPGRADED\r\nContent-Type: \(type)\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n".utf8))
+        } else {
+            write(Data("HTTP/1.1 200 OK\r\nContent-Type: \(type)\r\n\r\n".utf8))
+        }
+    }
+    // the 8-byte header a multiplexed stream puts before each frame: stream (1 stdout, 2 stderr), size
+    static func frame(_ stream: UInt8, _ d: Data) -> Data {
+        var h = Data([stream, 0, 0, 0, 0, 0, 0, 0])
+        let n = UInt32(d.count).bigEndian
+        withUnsafeBytes(of: n) { h.replaceSubrange(4..<8, with: $0) }
+        return h + d
+    }
+}

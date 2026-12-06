@@ -1,0 +1,522 @@
+// A container's monitor (`dkl __monitor SPEC`): what keeps a container going without a server. It
+// starts the engine, writes its output to the container's log and its state to a file, applies the
+// restart policy, runs the healthcheck, and on a unix socket of its own takes what the server asks:
+// attach (output out, input in), signals, stop, kill, pause, resize, and a stream of its events. The
+// server reads the files and comes and goes; the monitor stays while the container runs, and ends
+// with it. An exec has a monitor too, for one run.
+import Darwin
+import Foundation
+
+struct MonitorSpec: Codable {
+    var args: [String]  // the engine's, after `run`
+    var env: [String]
+    var cwd: String
+    var tty = false
+    var stdin = false  // the container is given input (OpenStdin; an exec's AttachStdin)
+    var stdinOnce = false  // its input ends with the first attached client's
+    var rows: Int?
+    var cols: Int?
+    var log: String
+    var state: String
+    var socket: String
+    var restart = "no"
+    var maxRetry = 0
+    var stopSignal = 15
+    var stopTimeout = 10
+    var tmpfs: [String] = []  // directories made empty before each run
+    var probe: Probe?
+    var removeOnExit: [String] = []  // AutoRemove: what goes when it has ended
+    var exec = false
+    var rootfs = ""  // a container's: what its processes leave behind is stopped when it ends
+    var waitAttach = 0  // clients that attached before the start: the engine waits for them
+    var exitFile = ""  // the last exit code, kept where an AutoRemove does not take it
+
+    struct Probe: Codable {
+        var args: [String]
+        var env: [String]
+        var cwd: String
+        var interval = 30.0, timeout = 30.0, startPeriod = 0.0, startInterval = 5.0
+        var retries = 3
+    }
+}
+
+struct MonitorState: Codable {
+    var state = "created"  // running, restarting, exited
+    var monitor: Int32 = 0
+    var pid: Int32 = 0  // the engine's
+    var probe: Int32 = 0  // a running health probe's engine
+    var exitCode = 0
+    var startedAt = 0.0
+    var finishedAt = 0.0
+    var restartCount = 0
+    var paused = false
+    var generation = 0
+    var cpu: UInt64 = 0  // ns: health probes that ended (stats counts them)
+    var health: Health?
+    struct Health: Codable {
+        var status = "starting"
+        var failingStreak = 0
+        var log: [Entry] = []
+        struct Entry: Codable {
+            var start: String, end: String, exitCode: Int, output: String
+        }
+    }
+
+    static func read(_ path: String) -> MonitorState? {
+        FileManager.default.contents(atPath: path).flatMap { try? JSONDecoder().decode(MonitorState.self, from: $0) }
+    }
+}
+
+final class Monitor: @unchecked Sendable {
+    let spec: MonitorSpec
+    var st = MonitorState()
+    let cond = NSCondition()
+    var child: API.Child?
+    var stopping = false
+    var attached: [(conn: Conn, out: Bool, err: Bool)] = []
+    var attaches = 0  // attach connections made, for waitAttach
+    var watchers: [Conn] = []
+    var stdinClosed = false
+    var finished = false  // no run will come any more
+
+    init(_ spec: MonitorSpec) { self.spec = spec }
+
+    // ---- the entry: runs until the container has ended for good; its last exit code
+    static func main(_ specPath: String) -> Int32 {
+        guard let d = FileManager.default.contents(atPath: specPath), let spec = try? JSONDecoder().decode(MonitorSpec.self, from: d) else {
+            warn("dkl: \(specPath): no monitor spec")
+            return 125
+        }
+        signal(SIGPIPE, SIG_IGN)
+        return Monitor(spec).run()
+    }
+
+    func save() {
+        if let d = try? JSONEncoder().encode(st) { try? d.write(to: URL(fileURLWithPath: spec.state), options: .atomic) }
+    }
+    // cond held
+    func tell(_ line: String) { watchers.removeAll { !$0.send(Data((line + "\n").utf8)) } }
+
+    func run() -> Int32 {
+        st = MonitorState.read(spec.state) ?? MonitorState()
+        st.monitor = getpid()
+        st.paused = false
+        let listener = listen()
+        var mine = stat()
+        let bound = stat(spec.socket, &mine) == 0
+        defer {
+            if listener >= 0 { close(listener) }
+            // the socket file, if it is still this monitor's (a restart's next monitor may have one there)
+            var now = stat()
+            if bound && stat(spec.socket, &now) == 0 && now.st_ino == mine.st_ino && now.st_dev == mine.st_dev { unlink(spec.socket) }
+        }
+        // attaches made before the start: their clients are waiting for the first output
+        cond.lock()
+        let until = Date().addingTimeInterval(10)
+        while attaches < spec.waitAttach && cond.wait(until: until) {}
+        cond.unlock()
+        var code: Int32 = 0
+        var ranFor = 0.0
+        while true {
+            cond.lock()
+            if stopping {
+                cond.unlock()
+                break
+            }
+            for d in spec.tmpfs {
+                Store.rmrf(d)
+                Store.mkdirs(d)
+                chmod(d, 0o1777)
+            }
+            let ch: API.Child
+            do {
+                ch = try API.spawn(
+                    API.Launch(args: spec.args, env: spec.env, cwd: spec.cwd), tty: spec.tty, stdin: spec.stdin, size: spec.rows.map { ($0, spec.cols ?? 80) },
+                    control: !spec.exec)
+            } catch {
+                appendErr("\(error)")
+                st.state = "exited"
+                st.exitCode = 127
+                save()
+                tell("die 127")
+                cond.broadcast()
+                cond.unlock()
+                code = 127
+                break
+            }
+            child = ch
+            stdinClosed = false
+            st.state = "running"
+            st.pid = ch.pid
+            st.generation += 1
+            st.startedAt = Date().timeIntervalSince1970
+            st.exitCode = 0
+            if spec.probe != nil { st.health = MonitorState.Health() }
+            save()
+            tell("start")
+            cond.broadcast()
+            let gen = st.generation
+            cond.unlock()
+            let g = DispatchGroup()
+            for o in ch.out {
+                g.enter()
+                Thread.detachNewThread {
+                    self.pump(o.fd, o.stream, close: !self.spec.tty)
+                    g.leave()
+                }
+            }
+            if spec.probe != nil { Thread.detachNewThread { self.healthLoop(gen) } }
+            var status: Int32 = 0
+            while waitpid(ch.pid, &status, 0) < 0 && errno == EINTR {}
+            g.wait()
+            if !spec.exec && !spec.rootfs.isEmpty { Run.stopContainerProcesses(spec.rootfs) }  // what the container left (its execs' engines)
+            code = (status & 0x7f) == 0 ? (status >> 8) & 0xff : 128 + (status & 0x7f)
+            cond.lock()
+            if let s = child?.stdin, s >= 0 { close(s) }  // (StdinOnce may have closed it already)
+            if ch.control >= 0 { close(ch.control) }
+            child = nil
+            ranFor = Date().timeIntervalSince1970 - st.startedAt
+            st.state = "exited"
+            st.pid = 0
+            st.paused = false
+            st.exitCode = Int(code)
+            st.finishedAt = Date().timeIntervalSince1970
+            let again =
+                !stopping
+                && (spec.restart == "always" || spec.restart == "unless-stopped"
+                    || (spec.restart == "on-failure" && code != 0 && (spec.maxRetry == 0 || st.restartCount < spec.maxRetry)))
+            if again {
+                if ranFor >= 10 { st.restartCount = 0 }
+                st.state = "restarting"
+                st.restartCount += 1
+            }
+            save()
+            tell("die \(code)")
+            // attached clients end with the run (after the state: an exec's client reads its exit code next)
+            for a in attached {
+                a.conn.drain()
+                shutdown(a.conn.fd, SHUT_RDWR)
+            }
+            attached.removeAll()
+            cond.broadcast()
+            if !again {
+                cond.unlock()
+                break
+            }
+            let delay = min(60.0, 0.1 * pow(2.0, Double(st.restartCount - 1)))
+            let wake = Date().addingTimeInterval(delay)
+            while !stopping && cond.wait(until: wake) {}
+            if stopping {
+                st.state = "exited"
+                save()
+            }
+            cond.unlock()
+        }
+        if !spec.exitFile.isEmpty { try? "\(code)\n".write(toFile: spec.exitFile, atomically: true, encoding: .utf8) }
+        cond.lock()
+        finished = true
+        cond.broadcast()
+        cond.unlock()
+        if !spec.removeOnExit.isEmpty { for p in spec.removeOnExit { Store.rmrf(p) } }
+        cond.lock()
+        for w in watchers {
+            w.drain()
+            shutdown(w.fd, SHUT_RDWR)
+        }
+        cond.unlock()
+        return code
+    }
+
+    func appendErr(_ s: String) { API.appendLog(spec.log, 2, Data("dkl: \(s)\n".utf8)) }
+
+    // output: into the log, and to the attached
+    func pump(_ fd: Int32, _ stream: UInt8, close owns: Bool) {
+        var buf = [UInt8](repeating: 0, count: 32768)
+        while true {
+            let n = read(fd, &buf, buf.count)
+            if n < 0 && errno == EINTR { continue }
+            if n <= 0 { break }
+            let d = Data(buf[0..<n])
+            cond.lock()
+            API.appendLog(spec.log, stream, d)
+            attached.removeAll { a in
+                if (stream == 1 && !a.out) || (stream == 2 && !a.err) { return a.conn.closed }
+                return !a.conn.send(Conn.frame(stream, d))
+            }
+            cond.unlock()
+        }
+        if owns { close(fd) }
+    }
+
+    // ---- the socket: one command a connection
+    func listen() -> Int32 {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return -1 }
+        var a = sockaddr_un()
+        a.sun_family = sa_family_t(AF_UNIX)
+        guard spec.socket.utf8.count < MemoryLayout.size(ofValue: a.sun_path) else { return -1 }
+        withUnsafeMutableBytes(of: &a.sun_path) { b in for (i, c) in spec.socket.utf8.enumerated() { b[i] = c } }
+        unlink(spec.socket)
+        let old = umask(0o077)
+        let ok = withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } } == 0
+        umask(old)
+        guard ok, Darwin.listen(fd, 16) == 0 else {
+            close(fd)
+            return -1
+        }
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+        Thread.detachNewThread {
+            while true {
+                let c = accept(fd, nil, nil)
+                if c < 0 {
+                    if errno == EINTR { continue }
+                    return
+                }
+                _ = fcntl(c, F_SETFD, FD_CLOEXEC)
+                let conn = Conn(c)
+                Thread.detachNewThread { self.serve(conn) }
+            }
+        }
+        return fd
+    }
+
+    func reply(_ conn: Conn, _ s: String) {
+        conn.write(Data((s + "\n").utf8))
+    }
+
+    func serve(_ conn: Conn) {
+        guard let line = conn.readLine() else { return }
+        let w = line.split(separator: " ").map(String.init)
+        switch w.first ?? "" {
+        case "attach":  // attach OUT ERR IN LOGS STREAM: the log first (LOGS), then frames until the run ends (STREAM); input in
+            let out = w.count > 1 && w[1] == "1"
+            let err = w.count > 2 && w[2] == "1"
+            let input = w.count > 3 && w[3] == "1"
+            let stream = w.count <= 5 || w[5] == "1"
+            cond.lock()
+            if w.count > 4 && w[4] == "1" {
+                for r in API.readLog(spec.log) where r.stream == 1 ? out : err { conn.send(Conn.frame(r.stream, r.data)) }
+            }
+            let live = stream && (child != nil || st.generation == 0 || attaches < spec.waitAttach)
+            if live { attached.append((conn, out, err)) }
+            attaches += 1
+            cond.broadcast()
+            cond.unlock()
+            if !live {
+                conn.drain()
+                return
+            }
+            if input { feed(conn) }
+            // the run's end shuts the connection; until then it is held open
+            var b = [UInt8](repeating: 0, count: 64)
+            while !input && read(conn.fd, &b, b.count) > 0 {}
+            if input {
+                cond.lock()
+                while attached.contains(where: { $0.conn === conn }) && !conn.closed { cond.wait(until: Date().addingTimeInterval(1)) }
+                cond.unlock()
+            }
+        case "signal":
+            cond.lock()
+            if let n = Int(w.count > 1 ? w[1] : ""), let ch = child {
+                if n == 9 {
+                    stopping = true
+                    if st.paused { pause(false) }
+                    kill(-ch.pid, SIGKILL)
+                } else if ch.control >= 0 {
+                    let s = "\(n)\n"
+                    _ = s.withCString { write(ch.control, $0, strlen($0)) }
+                }
+            }
+            cond.unlock()
+            reply(conn, "ok")
+        case "stop":  // stop SIGNAL TIMEOUT: no restart from here; SIGKILL after the timeout
+            let sig = Int(w.count > 1 ? w[1] : "") ?? spec.stopSignal
+            let t = Double(w.count > 2 ? w[2] : "") ?? Double(spec.stopTimeout)
+            cond.lock()
+            stopping = true
+            cond.broadcast()
+            if let ch = child {
+                let gen = st.generation
+                if st.paused { pause(false) }
+                if sig == 9 || ch.control < 0 {
+                    kill(-ch.pid, SIGKILL)
+                } else {
+                    let s = "\(sig)\n"
+                    _ = s.withCString { write(ch.control, $0, strlen($0)) }
+                }
+                let deadline = Date().addingTimeInterval(t)
+                while st.state == "running" && st.generation == gen && cond.wait(until: deadline) {}
+                if st.state == "running" && st.generation == gen {
+                    kill(-ch.pid, SIGKILL)
+                    while st.state == "running" && st.generation == gen { cond.wait() }
+                }
+            }
+            // and no run comes any more (a restart's backoff ended too): a start may follow at once
+            let done = Date().addingTimeInterval(10)
+            while !finished && cond.wait(until: done) {}
+            cond.unlock()
+            reply(conn, "ok")
+        case "pause":
+            cond.lock()
+            if child != nil { pause(w.count > 1 && w[1] == "1") }
+            cond.unlock()
+            reply(conn, "ok")
+        case "resize":
+            cond.lock()
+            if spec.tty, let ch = child, ch.stdin >= 0, w.count > 2, let h = Int(w[1]), let wd = Int(w[2]) {
+                var ws = winsize(ws_row: API.dim(h), ws_col: API.dim(wd), ws_xpixel: 0, ws_ypixel: 0)
+                _ = ioctl(ch.stdin, TIOCSWINSZ, &ws)
+            }
+            cond.unlock()
+            reply(conn, "ok")
+        case "events":
+            cond.lock()
+            watchers.append(conn)
+            cond.unlock()
+            var b = [UInt8](repeating: 0, count: 64)
+            while read(conn.fd, &b, b.count) > 0 {}
+            cond.lock()
+            watchers.removeAll { $0 === conn }
+            cond.unlock()
+        default: reply(conn, "unknown")
+        }
+    }
+
+    // cond held
+    func pause(_ on: Bool) {
+        guard let ch = child else { return }
+        let sig = on ? SIGSTOP : SIGCONT
+        kill(-ch.pid, sig)
+        if st.probe > 0 { kill(-st.probe, sig) }
+        st.paused = on
+        save()
+        tell(on ? "pause" : "unpause")
+    }
+
+    // what the client writes, to the container's input; its end closes the input when stdinOnce
+    func feed(_ conn: Conn) {
+        // the engine's input once it runs (input may come before: an attach made before the start)
+        func fd() -> Int32 {
+            cond.lock()
+            defer { cond.unlock() }
+            while child == nil && !finished { cond.wait(until: Date().addingTimeInterval(1)) }
+            return stdinClosed ? -1 : child?.stdin ?? -1
+        }
+        let first = conn.takeBuffered()
+        var buf = first
+        while true {
+            if !buf.isEmpty {
+                let f = fd()
+                if f < 0 { break }
+                let ok = buf.withUnsafeBytes { p -> Bool in
+                    var off = 0
+                    while off < p.count {
+                        let n = Darwin.write(f, p.baseAddress! + off, p.count - off)
+                        if n <= 0 { return false }
+                        off += n
+                    }
+                    return true
+                }
+                if !ok { break }
+            }
+            var b = [UInt8](repeating: 0, count: 32768)
+            let n = read(conn.fd, &b, b.count)
+            if n < 0 && errno == EINTR { continue }
+            if n <= 0 { break }
+            buf = Array(b[0..<n])
+        }
+        _ = fd()  // (a client that sent nothing still waits for the engine before its end closes the input)
+        cond.lock()
+        if spec.stdinOnce && !spec.tty, let ch = child, ch.stdin >= 0, !stdinClosed {
+            close(ch.stdin)
+            stdinClosed = true
+            child?.stdin = -1
+        }
+        cond.unlock()
+    }
+
+    // ---- the healthcheck: the probe as an engine on the container, its result in the state
+    func healthLoop(_ gen: Int) {
+        guard let p = spec.probe else { return }
+        let began = Date()
+        var first = true
+        while true {
+            cond.lock()
+            let inStart = Date().timeIntervalSince(began) < p.startPeriod
+            let pause = first ? min(1, p.startInterval) : (inStart ? p.startInterval : p.interval)
+            first = false
+            let deadline = Date().addingTimeInterval(pause)
+            while st.generation == gen && st.state == "running" && cond.wait(until: deadline) {}
+            guard st.generation == gen && st.state == "running" else {
+                cond.unlock()
+                return
+            }
+            if st.paused {
+                cond.unlock()
+                continue
+            }
+            // started under the lock: a pause either comes first or sees it
+            let ch = try? API.spawn(API.Launch(args: p.args, env: p.env, cwd: p.cwd), tty: false, stdin: false)
+            st.probe = ch?.pid ?? 0
+            cond.unlock()
+            let start = Date()
+            var code = -1
+            let out = OutBox()
+            if let ch {
+                let g = DispatchGroup()
+                let olock = NSLock()
+                for o in ch.out {
+                    g.enter()
+                    Thread.detachNewThread {
+                        var b = [UInt8](repeating: 0, count: 4096)
+                        while true {
+                            let n = read(o.fd, &b, b.count)
+                            if n <= 0 { break }
+                            olock.lock()
+                            if out.d.count < 4096 { out.d += b[0..<n] }
+                            olock.unlock()
+                        }
+                        close(o.fd)
+                        g.leave()
+                    }
+                }
+                let killer = DispatchWorkItem { kill(-ch.pid, SIGKILL) }
+                DispatchQueue.global().asyncAfter(deadline: .now() + p.timeout, execute: killer)
+                var s: Int32 = 0
+                var ru = rusage()
+                while wait4(ch.pid, &s, 0, &ru) < 0 && errno == EINTR {}
+                killer.cancel()
+                g.wait()
+                code = (s & 0x7f) == 0 ? Int((s >> 8) & 0xff) : -1
+                cond.lock()
+                st.probe = 0
+                st.cpu += API.cpuNS(ru)
+                cond.unlock()
+            }
+            cond.lock()
+            guard st.generation == gen && st.state == "running", var h = st.health else {
+                cond.unlock()
+                return
+            }
+            if st.paused {
+                cond.unlock()
+                continue
+            }
+            h.log.append(.init(start: API.iso(start), end: API.now(), exitCode: code, output: String(decoding: out.d, as: UTF8.self)))
+            h.log = Array(h.log.suffix(5))
+            let before = h.status
+            if code == 0 {
+                h.failingStreak = 0
+                h.status = "healthy"
+            } else if !inStart || before == "healthy" {
+                h.failingStreak += 1
+                if h.failingStreak >= p.retries { h.status = "unhealthy" }
+            }
+            st.health = h
+            save()
+            if h.status != before { tell("health \(h.status)") }
+            cond.broadcast()
+            cond.unlock()
+        }
+    }
+}

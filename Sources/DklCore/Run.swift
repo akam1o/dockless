@@ -1,0 +1,199 @@
+// Running the engine: this program again, as `dkl run [options] ROOTFS PATH ARGS` (libdockless's
+// dkl_main), spawned rather than forked (a pull leaves URLSession's threads behind, and a fork must
+// not inherit their locks); and what a container's start needs from its root (its user, its working
+// directory, its volumes).
+import Darwin
+import Foundation
+
+public enum Run {
+    // posix_spawn file actions handing env to the child as fd 3 (the read end of a pipe); returns the
+    // write end, for the parent to fill once the child runs
+    static func envPipe(_ env: [String], _ fa: inout posix_spawn_file_actions_t?) throws -> Int32? {
+        if env.isEmpty { return nil }
+        var p: [Int32] = [0, 0]
+        guard pipe(&p) == 0 else { throw Failure("pipe: \(String(cString: strerror(errno)))") }
+        _ = fcntl(p[1], F_SETFD, FD_CLOEXEC)
+        // the read end above 3 first: were it 3 already, the dup2 would do nothing and the close undo it
+        let r = fcntl(p[0], F_DUPFD_CLOEXEC, 10)
+        close(p[0])
+        guard r >= 0 else {
+            close(p[1])
+            throw Failure("dup: \(String(cString: strerror(errno)))")
+        }
+        posix_spawn_file_actions_adddup2(&fa, r, 3)
+        envReadEnds.append(r)
+        return p[1]
+    }
+    nonisolated(unsafe) static var envReadEnds: [Int32] = []
+    static func envSend(_ env: [String], to w: Int32?) {
+        guard let w else { return }
+        for r in envReadEnds { close(r) }
+        envReadEnds.removeAll()
+        let data = Data(env.joined(separator: "\0").utf8)
+        data.withUnsafeBytes { b in
+            var off = 0
+            while off < b.count {
+                let n = write(w, b.baseAddress! + off, b.count - off)
+                if n <= 0 { break }
+                off += n
+            }
+        }
+        close(w)
+    }
+
+    // "name", "uid", "name:group" or "uid:gid" against the container's /etc/passwd and /etc/group
+    static func lookupUser(_ rootfs: String, _ spec: String) -> (uid: Int, gid: Int, home: String?) {
+        let parts = spec.split(separator: ":", maxSplits: 1).map(String.init)
+        let user = parts.first ?? ""
+        let group = parts.count > 1 ? parts[1] : ""
+        var uid = 0
+        var gid = 0
+        var home: String?
+        var found = false
+        for line in ((try? String(contentsOfFile: "\(rootfs)/etc/passwd", encoding: .utf8)) ?? "").split(separator: "\n") {
+            let f = line.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+            guard f.count > 2 else { continue }
+            if f[0] == user || f[2] == user {
+                uid = Int(f[2]) ?? 0
+                gid = f.count > 3 ? Int(f[3]) ?? 0 : 0
+                if f.count > 5 { home = f[5] }
+                found = true
+                break
+            }
+        }
+        if !found, let n = Int(user) { uid = n }
+        if !group.isEmpty {
+            if let n = Int(group) {
+                gid = n
+            } else {
+                for line in ((try? String(contentsOfFile: "\(rootfs)/etc/group", encoding: .utf8)) ?? "").split(separator: "\n") {
+                    let f = line.split(separator: ":", omittingEmptySubsequences: false)
+                    if f.count > 2 && f[0] == group {
+                        gid = Int(f[2]) ?? 0
+                        break
+                    }
+                }
+            }
+        }
+        return (uid, gid, home)
+    }
+
+    // Every process of a container is a dkl process whose arguments name the container's root: when the
+    // main process ends, the rest (daemons that detached from it, say) are stopped, as Docker does.
+    static func argsMention(_ pid: pid_t, _ needle: String) -> Bool {
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 1 << 16
+        var buf = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, 3, &buf, &size, nil, 0) == 0 else { return false }
+        let n = Array(needle.utf8)
+        guard size >= n.count + 4 else { return false }
+        for k in 4...(size - n.count) where buf[k] == n[0] && Array(buf[k..<(k + n.count)]) == n { return true }
+        return false
+    }
+    static func stopContainerProcesses(_ rootfs: String) {
+        for round in 0..<3 {
+            var pids = [pid_t](repeating: 0, count: 8192)
+            let n = Int(proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size)))
+            var left = 0
+            for pid in pids.prefix(max(0, n)) where pid > 1 && pid != getpid() {
+                var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+                guard proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { continue }
+                guard (String(decoding: path.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self) as NSString).lastPathComponent == "dkl", argsMention(pid, rootfs)
+                else { continue }
+                kill(pid, round > 0 ? SIGKILL : SIGTERM)
+                left += 1
+            }
+            if left == 0 { return }
+            usleep(round > 0 ? 100_000 : 500_000)
+        }
+    }
+
+    // this program, which is also the engine; unit tests stand a script in for it
+    nonisolated(unsafe) static var selfOverride: String?
+    static var selfPath: String {
+        if let o = selfOverride { return o }
+        var buf = [CChar](repeating: 0, count: 4096)
+        var size = UInt32(buf.count)
+        if _NSGetExecutablePath(&buf, &size) == 0, let r = realpath(buf, nil) {
+            defer { free(r) }
+            return String(cString: r)
+        }
+        return CommandLine.arguments[0]
+    }
+
+    // this program with args, in dir; its exit status the way a shell reports it
+    // this program with args, in dir; env goes as `--env-fd 3` (the option is put first), never on the
+    // command line, where every process listing would show the values for the container's whole life
+    // stdin: false gives the child /dev/null; tty: the terminal is the child's (its settings put back after)
+    static func spawnSelf(_ args: [String], env: [String] = [], in dir: String?, ignoreSignals: Bool = false, stdin: Bool = true, tty: Bool = false) throws -> Int32 {
+        var fa: posix_spawn_file_actions_t? = nil
+        posix_spawn_file_actions_init(&fa)
+        defer { posix_spawn_file_actions_destroy(&fa) }
+        if let dir { posix_spawn_file_actions_addchdir(&fa, dir) }
+        if !stdin { posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0) }
+        var saved = termios()
+        let restore = tty && tcgetattr(0, &saved) == 0
+        defer { if restore { tcsetattr(0, TCSANOW, &saved) } }  // whatever the container left it in, even if dkl was killed
+        let w = try envPipe(env, &fa)
+        var full = args
+        if w != nil, let cmd = full.first { full = [cmd, "--env-fd", "3"] + full.dropFirst() }
+        let path = selfPath
+        let argv = ([path] + full).map { strdup($0) } + [nil]
+        defer { argv.forEach { free($0) } }
+        var pid: pid_t = 0
+        let r = posix_spawn(&pid, path, &fa, nil, argv, environ)
+        if r != 0 {
+            if let w {
+                close(w)
+                for e in envReadEnds { close(e) }
+                envReadEnds.removeAll()
+            }
+            throw Failure("cannot start dkl: \(String(cString: strerror(r)))")
+        }
+        envSend(env, to: w)
+        if ignoreSignals {  // the container's main process: signals for dkl go to it, and its end ends the container
+            signal(SIGINT, SIG_IGN)
+            signal(SIGTERM, SIG_IGN)
+            signal(SIGQUIT, SIG_IGN)
+            if tty { signal(SIGTSTP, SIG_IGN) }  // ^Z is for the container's foreground job
+        }
+        var st: Int32 = 0
+        while waitpid(pid, &st, 0) < 0 && errno == EINTR {}
+        return (st & 0x7f) == 0 ? (st >> 8) & 0xff : 128 + (st & 0x7f)
+    }
+
+    // the working directory, inside the container: made component by component, refusing ".." and any
+    // symlink on the way, so an image cannot have it created outside the root; its host path
+    static func workdir(_ rootfs: String, _ wd: String) throws -> String {
+        var hostwd = rootfs
+        for comp in wd.split(separator: "/") where comp != "." {
+            if comp == ".." { throw Failure("working directory \(wd) leaves the container") }
+            hostwd += "/" + comp
+            var st = stat()
+            if lstat(hostwd, &st) != 0 {
+                mkdir(hostwd, 0o755)
+            } else if (st.st_mode & S_IFMT) != S_IFDIR {
+                throw Failure("working directory \(wd) is not a plain directory")
+            }
+        }
+        return hostwd
+    }
+
+    // a -v source: a path (relative to startwd, or ~), or a named volume under ~/.dockless/volumes that
+    // starts as a copy of what the image has at guest
+    static func volumeSource(_ src: String, guest: String, rootfs: String, startwd: String) throws -> String {
+        if src.hasPrefix("/") || src.hasPrefix(".") || src.hasPrefix("~") {
+            return src.hasPrefix("~") ? NSHomeDirectory() + src.dropFirst() : src.hasPrefix(".") ? "\(startwd)/\(src)" : src
+        }
+        guard !src.contains("/"), !src.isEmpty else { throw Failure("a volume name is one path component") }
+        Store.mkdirs("\(Store.home)/volumes")
+        let host = "\(Store.home)/volumes/\(src)"
+        if mkdir(host, 0o755) == 0 {  // new: what the image has there
+            var ls = stat()
+            if let from = Store.beneath(rootfs, String(guest.drop(while: { $0 == "/" }))), lstat(from, &ls) == 0, (ls.st_mode & S_IFMT) == S_IFDIR {  // not a link to one
+                Store.run("/bin/cp", ["-c", "-R", "-p", "\(from)/.", "\(host)/"], quiet: true)
+            }
+        }
+        return host
+    }
+}

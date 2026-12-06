@@ -1,29 +1,51 @@
 // dkl: the dockless command line. The engine (libdockless, C) runs a container; this decides which.
 import CDockless
+import DklCore
 import Foundation
 
 let version = "0.1.0-dev"
-
-func warn(_ s: String) { FileHandle.standardError.write(Data((s + "\n").utf8)) }
 
 func usage(_ code: Int32) -> Int32 {
     warn(
         """
         dkl \(version): Linux arm64 containers on macOS, each in a VM with no kernel: dkl is their kernel
 
+        Docker's own tools (docker, docker compose, devcontainers, Testcontainers) run containers on dkl
+        through the Docker Engine API it serves:
+
+          dkl service install          dkl serve, started by launchd when a client connects to
+                                       ~/.dockless/docker.sock, ended when idle (uninstall, status)
+          dkl serve [--socket PATH] [--idle SECONDS]
+                                       the server in the foreground
           dkl run [-t] [options] ROOTFS_DIR PATH [ARGS...]
-                                       a program of a Linux root filesystem, as its container's first process
+                                       the engine, on a root directory (what each container runs)
           dkl version
         """)
     return code
 }
 
+// a command's failure: its message, and the status Docker gives that kind of failure
+func command(_ failStatus: Int32, _ body: () throws -> Int32) -> Int32 {
+    do {
+        return try body()
+    } catch {
+        warn("dkl: \(error)")
+        return failStatus
+    }
+}
+
 func dispatch(_ args: [String]) -> Int32 {
     guard args.count >= 2 else { return usage(2) }
+    let rest = Array(args.dropFirst(2))
     switch args[1] {
     case "run":  // the engine's entry: a container's first process, an exec
         var cargs = args.map { strdup($0) } + [nil]
         return dkl_main(Int32(args.count), &cargs)
+    case "serve": return command(1) { try Serve.main(rest) }
+    case "service": return command(1) { try Service.main(rest) }
+    case "__monitor":  // a container's monitor, started by the server (API/Monitor.swift)
+        guard rest.count == 1 else { return usage(2) }
+        return Serve.monitor(rest[0])
     case "version", "--version":
         print("dkl \(version)")
         return 0
