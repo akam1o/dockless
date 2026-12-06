@@ -17,4 +17,13 @@
 #include <sys/ucontext.h>
 #include <mach/mach.h>
 #include <pthread.h>
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#include <sandbox.h>
+#pragma clang diagnostic pop
 extern char **environ;
+
+extern int sandbox_check(pid_t pid, const char *operation, int type, ...);  // libsystem_sandbox
+
+// shared between this module's files
+void enter_sandbox(const char *root, const char *self);

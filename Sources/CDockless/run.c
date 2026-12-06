@@ -1,4 +1,4 @@
-// Process setup: the container's root, identities and network, then the VM.
+// Process setup: the container's root, identities, network and sandbox, then the VM.
 #include "run.h"
 
 static void crash(int sig, siginfo_t *si, void *uc);
@@ -21,7 +21,8 @@ int dkl_exec(const dkl_options *o, const char *path, char *const argv[]) {
   char self[1024], selfreal[1024], rootbuf[1024];
   uint32_t sz = sizeof self;
   _NSGetExecutablePath(self, &sz);
-  // paths a parent dkl passed down are canonical already: taken as they are where realpath fails
+  // inside the sandbox (a re-executed dkl) the directories above the root cannot be read, so the
+  // paths a parent passed down, already canonical, are taken as they are
   if (!realpath(self, selfreal)) strlcpy(selfreal, self, sizeof selfreal);
   if (!realpath(o->root, rootbuf)) {
     if (o->root[0] != '/' || strstr(o->root, "/../") || strstr(o->root, "/./")) return -2;
@@ -73,7 +74,8 @@ int dkl_exec(const dkl_options *o, const char *path, char *const argv[]) {
   char cwd[4096];
   if (!getcwd(cwd, sizeof cwd) || strncmp(cwd, rootbuf, strlen(rootbuf))) chdir(rootbuf);
   if (o->tty && dkl_tty_open()) { fprintf(stderr, "dkl: -t: the input device is not a TTY\n"); exit(125); }
-  sys_prepare_resolv();
+  if (sandbox_check(getpid(), NULL, 0) != 1) sys_prepare_resolv();
+  enter_sandbox(rootbuf, selfreal);
 
   static char *defenv[8];
   static char term[256], lang[128];

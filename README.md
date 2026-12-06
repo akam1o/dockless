@@ -23,6 +23,12 @@ through dkl; but dkl acts for it with your user's rights:
 - The guest's memory is a VM's: guest code cannot touch dkl's memory or the Mac's, and every system
   call is a Linux one dkl answers. The large part of dkl that does so — paths, files, sockets — is
   the attack surface, not a kernel.
+- So every dkl process also enters a Seatbelt profile before any guest code runs: files only within
+  the container's root, its bind mounts (read-only ones read-only), its virtual network directory
+  and a private scratch directory (plus the system libraries, read-only); exec only of dkl itself;
+  listening only on loopback (Seatbelt lets a bind to 0.0.0.0 through but refuses connections
+  arriving from other interfaces); outgoing connections allowed. A profile that cannot be entered,
+  or would be cut short, stops dkl rather than running unconfined.
 - Paths are resolved inside the container root in user space, and the host call that then uses one
   refuses a symlink anywhere in it, so a guest thread that swaps a directory for a link in between
   gets an error, not the Mac's file. Fd numbers, address ranges and buffer spans a call carries are

@@ -1,0 +1,113 @@
+// Seatbelt around the whole process: the host side that acts for the guest (files, sockets) is kept
+// to the container's files, loopback listening and outgoing connections, and re-executing dkl.
+#include "run.h"
+
+static void sandbox_fail(const char *why);
+static void sbpl_quote(char *out, size_t n, const char *s);
+static void nofirmlink(const char *path, char *out, size_t n);
+
+// Seatbelt around the whole process: the host side that acts for the guest (files, sockets) is kept
+// to the container's files, loopback listening and outgoing connections, and re-executing dkl.
+// A rule cut short would allow more than it names (a subpath of a prefix): any truncation stops dkl.
+static void sandbox_fail(const char *why) { fprintf(stderr, "dkl: sandbox: %s\n", why); exit(125); }
+static void sbpl_quote(char *out, size_t n, const char *s) {
+  size_t k = 0;
+  out[k++] = '"';
+  for (; *s; s++) { if (k + 4 >= n) sandbox_fail("path too long for a rule"); if (*s == '"' || *s == '\\') out[k++] = '\\'; out[k++] = *s; }
+  out[k++] = '"';
+  out[k] = 0;
+}
+
+// the same path without firmlinks (/Users is /System/Volumes/Data/Users underneath): the sandbox
+// may check either spelling, so rules carry both
+static void nofirmlink(const char *path, char *out, size_t n) {
+  int fd = open(path, O_RDONLY | O_NOFOLLOW);
+  char p[PATH_MAX];
+  if (fd >= 0 && fcntl(fd, F_GETPATH_NOFIRMLINK, p) == 0) strlcpy(out, p, n);
+  else strlcpy(out, path, n);
+  if (fd >= 0) close(fd);
+}
+
+void enter_sandbox(const char *root, const char *self) {
+  if (getenv("DKL_NO_SANDBOX")) return;
+  if (sandbox_check(getpid(), NULL, 0) == 1) return;  // a re-executed dkl keeps its parent's
+  char qroot[2100], qself[2100], qpriv[2100], qnet[2100], prof[65536], alt[PATH_MAX], qroot2[2100], qself2[2100];
+  sbpl_quote(qroot, sizeof qroot, root);
+  sbpl_quote(qself, sizeof qself, self);
+  nofirmlink(root, alt, sizeof alt); sbpl_quote(qroot2, sizeof qroot2, alt);
+  nofirmlink(self, alt, sizeof alt); sbpl_quote(qself2, sizeof qself2, alt);
+  // the sandbox matches resolved paths: /var/folders is /private/var/folders
+  char rpriv[PATH_MAX], rnet[PATH_MAX];
+  const char *priv = sys_private_dir();
+  if (!priv || !realpath(priv, rpriv)) strlcpy(rpriv, "/nonexistent", sizeof rpriv);
+  sbpl_quote(qpriv, sizeof qpriv, rpriv);
+  const char *net = sys_net_dir();
+  if (!net || !net[0] || !realpath(net, rnet)) strlcpy(rnet, "/nonexistent", sizeof rnet);
+  sbpl_quote(qnet, sizeof qnet, rnet);
+  int pn = snprintf(prof, sizeof prof,
+           "(version 1)(deny default)"
+           "(allow process-fork)(allow process-exec (literal %s) (literal %s))(allow signal (target same-sandbox))"
+           "(allow file-map-executable (literal %s) (literal %s) (subpath \"/usr/lib\") (subpath \"/System\"))"
+           "(allow sysctl-read)(allow dynamic-code-generation)(allow ipc-posix-shm*)(allow ipc-sysv*)"
+           "(allow mach-lookup (global-name \"com.apple.FSEvents\"))"
+           "(allow file-read* (subpath \"/usr/lib\") (subpath \"/System/Library\") (subpath \"/System/Cryptexes\")"
+           "  (subpath \"/private/var/db/dyld\") (literal \"/\") (literal %s) (literal %s))"
+           "(allow file-read* file-write* (subpath %s) (subpath %s) (subpath %s) (subpath %s) (subpath \"/dev/fd\")"
+           "  (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/random\") (literal \"/dev/urandom\") (literal \"/dev/tty\"))"
+           "(allow file-ioctl (literal \"/dev/tty\") (subpath \"/dev/fd\"))"
+           "(allow network-outbound)"
+           "(allow network-bind (local ip \"localhost:*\"))(allow network-inbound (local ip \"localhost:*\"))"
+           "(allow network* (local unix-socket (subpath %s)) (remote unix-socket (subpath %s)))",
+           qself, qself2, qself, qself2, qself, qself2, qroot, qroot2, qpriv, qnet, qroot, qroot);
+  if (pn < 0 || pn >= (int)sizeof prof) sandbox_fail("profile too long");
+  // the files dkl's own stdin, stdout and stderr were opened on (a shell's redirections, often outside
+  // the container): already open, but fstat on them still asks the sandbox
+  for (int k = 0; k < sys_mount_count(); k++) {  // bind mounts: their sources
+    int ro;
+    const char *h = sys_mount_host(k, &ro);
+    char q[2100], q2[2100], alt2[PATH_MAX], rule[4400];
+    sbpl_quote(q, sizeof q, h);
+    nofirmlink(h, alt2, sizeof alt2); sbpl_quote(q2, sizeof q2, alt2);
+    if (snprintf(rule, sizeof rule, "(allow %s (subpath %s) (subpath %s))", ro ? "file-read*" : "file-read* file-write*", q, q2) >= (int)sizeof rule) sandbox_fail("rule too long");
+    if (strlcat(prof, rule, sizeof prof) >= sizeof prof) sandbox_fail("profile too long");
+    if (!ro) {  // a server keeps its socket in its data directory (mysqld in /var/lib/mysql)
+      snprintf(rule, sizeof rule, "(allow network* (local unix-socket (subpath %s)) (remote unix-socket (subpath %s)))", q, q);
+      if (strlcat(prof, rule, sizeof prof) >= sizeof prof) sandbox_fail("profile too long");
+    }
+  }
+  if (dkl_tty_path()) {  // -t: the terminal dkl was started in
+    char q[2100], rule[2300];
+    sbpl_quote(q, sizeof q, dkl_tty_path());
+    snprintf(rule, sizeof rule, "(allow file-read* file-write* file-ioctl (literal %s))", q);
+    if (strlcat(prof, rule, sizeof prof) >= sizeof prof) sandbox_fail("profile too long");
+  }
+  for (int fd = 0; fd < 3; fd++) {
+    char path[PATH_MAX], q[2100], rule[2300];
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || fcntl(fd, F_GETPATH, path) < 0) continue;
+    sbpl_quote(q, sizeof q, path);
+    snprintf(rule, sizeof rule, "(allow file-read* file-write* (literal %s))", q);
+    if (strlcat(prof, rule, sizeof prof) >= sizeof prof) sandbox_fail("profile too long");
+  }
+  if (getenv("DKL_SANDBOX_EXTRA") && strlcat(prof, getenv("DKL_SANDBOX_EXTRA"), sizeof prof) >= sizeof prof) sandbox_fail("profile too long");  // for working out rules
+  char *err = NULL;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+  if (sandbox_init(prof, 0, &err)) {  // (an already sandboxed dkl returned above)
+    fprintf(stderr, "dkl: sandbox not entered: %s\n", err ? err : "?");
+    exit(125);
+  }
+  if (getenv("DKL_SANDBOX_SELFTEST")) {  // what host code acting for a guest could still do
+    char p[1024];
+    snprintf(p, sizeof p, "%s/.zshrc", getenv("HOME") ? getenv("HOME") : "/");
+    int fd = open(p, O_RDONLY);
+    fprintf(stderr, "[dkl] selftest: open %s from host code: %s\n", p, fd >= 0 ? "ALLOWED" : strerror(errno));
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = {.sin_len = sizeof a, .sin_family = AF_INET, .sin_port = htons(47123)};
+    fprintf(stderr, "[dkl] selftest: bind 0.0.0.0 from host code: %s\n", bind(s, (void *)&a, sizeof a) ? strerror(errno) : "ALLOWED");
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); close(s); s = socket(AF_INET, SOCK_STREAM, 0);
+    fprintf(stderr, "[dkl] selftest: bind 127.0.0.1 from host code: %s\n", bind(s, (void *)&a, sizeof a) ? strerror(errno) : "allowed");
+    close(s);
+  }
+#pragma clang diagnostic pop
+}

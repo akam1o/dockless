@@ -58,3 +58,5 @@ make clean                     # bin, .build and .test-data
 - `kill -INFO` on dkl lists the container's processes and threads and what each is waiting in.
 - `DKL_API_LOG=1` (or a file's path) logs every API request; a launchd-started server writes to
   `~/.dockless/serve.log`. A container's monitor keeps its state in `~/.dockless/c/ID/state.json`.
+- `DKL_NO_SANDBOX=1` runs without the Seatbelt profile; `DKL_SANDBOX_SELFTEST=1` shows what host
+  code is refused; `DKL_SANDBOX_EXTRA` appends rules while working them out.
