@@ -1,8 +1,8 @@
 # Building dockless
 
 dkl builds on Apple Silicon Macs with macOS 26 or later and Xcode's Swift 6 toolchain. SwiftPM
-builds it (`Package.swift`: the engine `CDockless` in C, the server, its monitors and pulls `DklCore`
-in Swift, a thin `dkl`); the Makefile signs the result and stages it in `bin/`. The
+builds it (`Package.swift`: the engine `CDockless` in C, the server, its monitors, pulls and builds
+`DklCore` in Swift, a thin `dkl`); the Makefile signs the result and stages it in `bin/`. The
 integration tests also need [zig](https://ziglang.org) (`brew install zig`), which builds their
 Linux programs.
 
@@ -21,13 +21,13 @@ are no dependencies beyond the SDK.
 ## Test
 
 ```sh
-make test           # unit tests, no VM: the server (Tests/DklCoreTests), the engine (Tests/CDocklessTests)
+make test           # unit tests, no VM: the server and builds (Tests/DklCoreTests), the engine (Tests/CDocklessTests)
 make integration    # Tests/IntegrationTests: bin/dkl on Linux programs
 make verify         # all of the above
 make coverage       # the unit tests' coverage, per file
 ```
 
-Unit tests run the API server and its monitors (in threads) in process, on a store of their
+Unit tests run the API server, its monitors (in threads) and builds in process, on a store of their
 own (a temporary directory) and a stand-in for the engine (`Tests/DklCoreTests/TestSupport.swift`):
 a script that runs a container's command on the Mac in its root, so no VM is needed. Coverage is the
 unit tests' alone.

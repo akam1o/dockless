@@ -1,5 +1,5 @@
-// The API's networks, volumes, images and archives (docker cp, Testcontainers' copies into a
-// container).
+// The API's networks, volumes, images, builds (the classic /build: a tar of the context, built by
+// `dkl build`) and archives (docker cp, Testcontainers' copies into a container).
 import Darwin
 import Foundation
 
@@ -178,6 +178,73 @@ extension API {
             conn.json(200, refs.map { ["Untagged": $0] } + [["Deleted": "sha256:\(id)"]])
         default: throw APIError(404, "page not found: \(m) \(r.path)")
         }
+        return true
+    }
+
+    // ---- POST /build: the context as a tar, built by `dkl build` (its output streamed as Docker's)
+    static func build(_ r: Request, _ conn: Conn) throws -> Bool {
+        let ctx = "\(Store.home)/tmp/build-\(newID().prefix(12))"
+        Store.mkdirs(ctx)
+        defer { Store.rmrf(ctx) }
+        let tarFile = "\(ctx).tar"
+        try r.body.write(to: URL(fileURLWithPath: tarFile))
+        defer { unlink(tarFile) }
+        // bsdtar refuses absolute names, .. and extracting through links: the context stays in ctx
+        guard Store.run("/usr/bin/tar", ["-xf", tarFile, "-C", ctx], quiet: true) == 0 else { throw APIError(400, "the build context is not a tar archive") }
+        var args = ["build"]
+        let tags = r.query["t"] ?? []
+        for t in tags where !t.isEmpty { args += ["-t", t] }
+        if let f = r.q("dockerfile"), !f.isEmpty { args += ["-f", "\(ctx)/\(f)"] }
+        if let t = r.q("target"), !t.isEmpty { args += ["--target", t] }
+        if r.flag("nocache") { args.append("--no-cache") }
+        if let ba = r.q("buildargs"), let j = try? JSONSerialization.jsonObject(with: Data(ba.utf8)) as? [String: Any] {
+            for (k, v) in j where !(v is NSNull) { args += ["--build-arg", "\(k)=\(v)"] }
+        }
+        if let pl = r.q("platform"), !pl.isEmpty { args += ["--platform", pl] }
+        args.append(ctx)
+        conn.startChunked()
+        var p: [Int32] = [0, 0]
+        pipe(&p)
+        var fa: posix_spawn_file_actions_t? = nil
+        posix_spawn_file_actions_init(&fa)
+        defer { posix_spawn_file_actions_destroy(&fa) }
+        posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0)
+        posix_spawn_file_actions_adddup2(&fa, p[1], 1)
+        posix_spawn_file_actions_adddup2(&fa, p[1], 2)
+        posix_spawn_file_actions_addclose(&fa, p[0])
+        let path = Run.selfPath
+        let argv = ([path] + args).map { strdup($0) } + [nil]
+        defer { argv.forEach { free($0) } }
+        var pid: pid_t = 0
+        let rc = posix_spawn(&pid, path, &fa, nil, argv, environ)
+        close(p[1])
+        var last = ""
+        if rc == 0 {
+            var buf = [UInt8](repeating: 0, count: 8192)
+            var pending = Data()
+            while true {
+                let n = read(p[0], &buf, buf.count)
+                if n <= 0 { break }
+                pending += buf[0..<n]
+                while let nl = pending.firstIndex(of: 10) {
+                    let line = String(decoding: pending[..<nl], as: UTF8.self)
+                    pending = pending[(nl + 1)...]
+                    if !line.isEmpty { last = line }
+                    conn.chunkJSON(["stream": line + "\n"])
+                }
+            }
+        }
+        close(p[0])
+        var st: Int32 = 0
+        if rc == 0 { while waitpid(pid, &st, 0) < 0 && errno == EINTR {} }
+        if rc != 0 || st != 0 {
+            conn.chunkJSON(["errorDetail": ["message": last.isEmpty ? "build failed" : last], "error": last.isEmpty ? "build failed" : last])
+        } else if let id = imageID(tags.first(where: { !$0.isEmpty }) ?? last.trimmingCharacters(in: .whitespaces)) {
+            conn.chunkJSON(["aux": ["ID": "sha256:\(id)"]])
+            conn.chunkJSON(["stream": "Successfully built \(id.prefix(12))\n"])
+            for t in tags where !t.isEmpty { conn.chunkJSON(["stream": "Successfully tagged \(familiar(t))\n"]) }
+        }
+        conn.endChunked()
         return true
     }
 

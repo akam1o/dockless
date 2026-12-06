@@ -478,6 +478,18 @@ enum Wire {
         remove("unit-cp")
     }
 
+    @Test func buildsGoToDklBuild() throws {
+        // the stand-in engine is not dkl build: the failure comes back in Docker's form
+        let ctx = TestEnv.dir("ctx")
+        try "FROM scratch\n".write(toFile: "\(ctx)/Dockerfile", atomically: true, encoding: .utf8)
+        _ = Store.lines("/usr/bin/tar", ["-cf", "\(ctx).tar", "-C", ctx, "."])
+        let r = Wire.call(
+            "POST", "/build?t=unit/built:1&buildargs=\(Wire.q(#"{"A":"1"}"#))&target=t&nocache=1&dockerfile=Dockerfile",
+            raw: try Data(contentsOf: URL(fileURLWithPath: "\(ctx).tar")))
+        #expect(r.status == 200 && r.text.contains("errorDetail") && r.text.contains("not run"))
+        #expect(Wire.call("POST", "/build", raw: Data("not a tar".utf8)).status == 400)
+    }
+
     @Test func events() {
         let until = Int(Date().timeIntervalSince1970) + 2
         let watcher = Thread.detached { Wire.call("GET", "/events?until=\(until)&filters=\(Wire.q(#"{"type":["network"],"event":["create"]}"#))", stay: true) }

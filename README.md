@@ -86,16 +86,25 @@ docker build -t app .
 
 What the API has: containers, execs (`-it` too), logs (`-f`, `--tail`, timestamps), wait, attach,
 stop and kill (any of Linux's signals, real-time ones too), pause, stats (CPU and memory), restart
-policies, healthchecks, published ports, networks, volumes, `docker cp`, images (pull, tag, remove)
-and events (while a server runs). Tried with the docker CLI 29.10, docker
-compose 5.8 (healthchecks, `depends_on`, `exec -T`, `down -v`) and Testcontainers for Go
+policies, healthchecks, published ports, networks, volumes, `docker cp`, images (pull, tag, remove),
+the classic `/build` and events (while a server runs). Tried with the docker CLI 29.10, docker
+compose 5.8 (healthchecks, `depends_on`, builds, `exec -T`, `down -v`) and Testcontainers for Go
 (its Ryuk reaper reaches the server through the mounted socket).
+
+Builds take Dockerfiles as BuildKit reads them: stages, `ARG` scoping (`TARGETARCH` and friends),
+heredocs, `COPY --from`/`--chown`/`--chmod`/`--parents`/`--exclude`, `.dockerignore` with `!` and
+`**`, `ADD` of local archives and of URLs (`--checksum`), `HEALTHCHECK`, `ONBUILD`, and `RUN
+--mount` with `type=cache` (kept between builds), `type=bind`, `type=secret` (from `docker build
+--secret`; never in the image or the cache) and `type=tmpfs`. Each step's result is an APFS clone
+kept in a cache keyed by the steps before it and, for copies, the files' contents. Clients that
+want BuildKit itself (`docker buildx`, compose's bake) are given the classic builder:
+`DOCKER_BUILDKIT=0` and `COMPOSE_BAKE=false` say so where a client does not fall back on its own.
 
 ## Build and test
 
 ```sh
 make               # bin/dkl (debug), signed with the hypervisor entitlement; make release for speed
-make test          # unit tests (the server, pulls, the engine without a VM)
+make test          # unit tests (the server, builds, pulls, the engine without a VM)
 make integration   # dkl on Linux programs, and Docker's own CLI and compose on dkl serve; needs zig
 ```
 
@@ -133,11 +142,11 @@ debugging.
 - **The server** (`Sources/DklCore/API`, Swift, behind a thin `Sources/dkl`): `dkl serve` answers
   the Docker Engine API and keeps no container going itself. Each container has a monitor, dkl in a
   session of its own (`Monitor.swift`): it starts the engine (`dkl run [options] ROOTFS PATH`, the
-  engine's own entry), writes its output to the container's log and
+  engine's own entry, which a build's RUN uses too), writes its output to the container's log and
   its state to a file, applies the restart policy, runs the healthcheck, and on a socket of its own
   takes attach, signals (passed to the guest's first process through the engine's control fd), stop,
   pause and resize. A server reads the files and asks the monitors, so it can end, and be started
-  again, while containers run. The store and pulls are there too.
+  again, while containers run. The store, pulls and builds are there too.
 
 ## What it cannot do
 
@@ -161,6 +170,6 @@ Not yet:
   and in memory) is its process's alone and agrees with nothing until then. Two threads reading or
   writing through one shared file offset at the same moment can have a write reach the mapping at
   the other's offset.
-- In the API: builds (`docker build`); network and block I/O numbers in stats; networks keep names apart,
-  not addresses (a container that knows another's address reaches it); events only while a server
-  runs.
+- In the API: BuildKit itself (`docker buildx`, compose's bake); network and block I/O numbers in
+  stats; networks keep names apart, not addresses (a container that knows another's address
+  reaches it); events only while a server runs.

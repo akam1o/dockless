@@ -19,6 +19,9 @@ func usage(_ code: Int32) -> Int32 {
                                        the server in the foreground
           dkl run [-t] [options] ROOTFS_DIR PATH [ARGS...]
                                        the engine, on a root directory (what each container runs)
+          dkl build [-t TAG] [-f Dockerfile] [--build-arg K=V]... [--secret id=ID,src=PATH|env=VAR]...
+                    [--target STAGE] [--no-cache] CONTEXT
+                                       the builder docker build uses
           dkl version
         """)
     return code
@@ -38,9 +41,10 @@ func dispatch(_ args: [String]) -> Int32 {
     guard args.count >= 2 else { return usage(2) }
     let rest = Array(args.dropFirst(2))
     switch args[1] {
-    case "run":  // the engine's entry: a container's first process, an exec
+    case "run":  // the engine's entry: a container's first process, an exec, a build's RUN
         var cargs = args.map { strdup($0) } + [nil]
         return dkl_main(Int32(args.count), &cargs)
+    case "build": return command(1) { try Build.main(rest) }
     case "serve": return command(1) { try Serve.main(rest) }
     case "service": return command(1) { try Service.main(rest) }
     case "__monitor":  // a container's monitor, started by the server (API/Monitor.swift)

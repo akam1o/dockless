@@ -1,0 +1,174 @@
+// dkl build end to end on the stand-in engine (TestSupport.swift): RUN steps run on the Mac in the
+// stage's root, so the Dockerfiles here keep to relative paths in what they run.
+import Darwin
+import Foundation
+import Testing
+
+@testable import DklCore
+
+@Suite(.serialized) struct BuilderTests {
+    init() { TestEnv.image("unit/build-base:1", files: ["base.txt": "base\n"], config: ["Env": ["PATH=/usr/bin:/bin"], "WorkingDir": "/", "Labels": ["base": "1"]]) }
+
+    // a context directory with these files; a Dockerfile among them
+    func context(_ files: [String: String]) -> String {
+        let d = TestEnv.dir("ctx")
+        for (rel, text) in files {
+            Store.mkdirs(("\(d)/\(rel)" as NSString).deletingLastPathComponent)
+            try! text.write(toFile: "\(d)/\(rel)", atomically: true, encoding: .utf8)
+        }
+        return d
+    }
+    func build(_ args: [String]) throws -> Int32 {
+        _ = TestEnv.home
+        return try Build.main(args)
+    }
+    func image(_ tag: String) -> (root: String, config: [String: Any]) {
+        let dir = Store.imageDir(tag) ?? "/nonexistent"
+        let cfg = API.load("\(dir)/config.json")?["config"] as? [String: Any] ?? [:]
+        return ("\(dir)/rootfs", cfg)
+    }
+    func read(_ p: String) -> String? { try? String(contentsOfFile: p, encoding: .utf8) }
+
+    @Test func instructionsCopiesAndCache() throws {
+        let ctx = context([
+            "Dockerfile": """
+            # syntax=docker/dockerfile:1
+            ARG BASE=unit/build-base:1
+            FROM $BASE AS first
+            ARG WHO=nobody
+            ENV GREETING="hello" OTHER=x
+            LABEL l1="a b" l2=c
+            WORKDIR /app
+            RUN echo "$GREETING $WHO" > greeting && pwd > where
+            RUN ["sh", "-c", "echo exec-form > exec"]
+            COPY a.txt ./
+            COPY --chmod=755 dir/ sub/
+            COPY *.md docs/
+            ADD bundle.tar unpacked/
+            COPY <<EOF inline.txt
+            inline $WHO
+            EOF
+            RUN <<EOF
+            echo from-heredoc > heredoc
+            EOF
+            USER app
+            EXPOSE 8080/tcp 9090
+            VOLUME /data
+            STOPSIGNAL SIGINT
+            HEALTHCHECK --interval=5s --retries=4 CMD test -f greeting
+            SHELL ["/bin/sh", "-c"]
+            ENTRYPOINT ["/bin/echo"]
+            CMD ["done"]
+
+            FROM unit/build-base:1
+            COPY --from=first /app/greeting /copied
+            ONBUILD RUN echo triggered > onbuild
+
+            """,
+            "a.txt": "A\n", "dir/x.txt": "X\n", "one.md": "1", "two.md": "2", "skip.md": "s", ".dockerignore": "skip.md\n",
+        ])
+        _ = Store.lines("/usr/bin/tar", ["-cf", "\(ctx)/bundle.tar", "-C", ctx, "a.txt"])
+        #expect(try build(["-t", "unit/built:1", "--target", "first", "--build-arg", "WHO=tester", ctx]) == 0)
+        let (root, cfg) = image("unit/built:1")
+        #expect(read("\(root)/app/greeting") == "hello tester\n" && read("\(root)/app/where")?.hasSuffix("/app\n") == true)
+        #expect(read("\(root)/app/exec") == "exec-form\n" && read("\(root)/app/heredoc") == "from-heredoc\n" && read("\(root)/app/inline.txt") == "inline tester\n")
+        #expect(read("\(root)/app/a.txt") == "A\n" && read("\(root)/app/sub/x.txt") == "X\n" && read("\(root)/app/unpacked/a.txt") == "A\n")
+        #expect(read("\(root)/app/docs/one.md") == "1" && read("\(root)/app/docs/skip.md") == nil)
+        var st = stat()
+        #expect(lstat("\(root)/app/sub/x.txt", &st) == 0 && st.st_mode & 0o777 == 0o755)
+        #expect(cfg["User"] as? String == "app" && cfg["WorkingDir"] as? String == "/app" && cfg["StopSignal"] as? String == "SIGINT")
+        #expect(cfg["Entrypoint"] as? [String] == ["/bin/echo"] && cfg["Cmd"] as? [String] == ["done"])
+        #expect((cfg["Labels"] as? [String: String])?["l1"] == "a b" && (cfg["Labels"] as? [String: String])?["base"] == "1")
+        #expect((cfg["ExposedPorts"] as? [String: Any])?.keys.sorted() == ["8080/tcp", "9090/tcp"] && (cfg["Volumes"] as? [String: Any])?["/data"] != nil)
+        let hc = cfg["Healthcheck"] as? [String: Any]
+        #expect(hc?["Test"] as? [String] == ["CMD-SHELL", "test -f greeting"] && hc?["Retries"] as? Int == 4 && hc?["Interval"] as? Int == 5_000_000_000)
+        #expect((cfg["Env"] as? [String])?.contains("GREETING=hello") == true)
+
+        // the same again: every step from the cache (a RUN that would fail now is never run)
+        let first = Store.imageDir("unit/built:1")
+        #expect(try build(["-t", "unit/built:1", "--target", "first", "--build-arg", "WHO=tester", ctx]) == 0)
+        #expect(Store.imageDir("unit/built:1") == first)
+        // the whole file: the last stage, a COPY --from the first, an ONBUILD kept for children
+        #expect(try build(["-t", "unit/built:2", "--build-arg", "WHO=tester", "--no-cache", ctx]) == 0)
+        let (root2, cfg2) = image("unit/built:2")
+        #expect(read("\(root2)/copied") == "hello tester\n" && cfg2["OnBuild"] as? [String] == ["RUN echo triggered > onbuild"])
+        // a child of it runs the trigger right after its FROM
+        let child = context(["Dockerfile": "FROM unit/built:2\nRUN test -f onbuild && echo ok > child\n"])
+        #expect(try build(["-t", "unit/built:3", child]) == 0)
+        #expect(read("\(image("unit/built:3").root)/child") == "ok\n" && image("unit/built:3").config["OnBuild"] == nil)
+    }
+
+    @Test func mountsAndSecrets() throws {
+        let secret = "\(TestEnv.dir("secret"))/token"
+        try "s3cret".write(toFile: secret, atomically: true, encoding: .utf8)
+        let ctx = context([
+            "Dockerfile": """
+            FROM unit/build-base:1
+            RUN --mount=type=cache,target=/cache,id=unit-cache --mount=type=tmpfs,target=/scratch --mount=type=secret,id=tok,env=TOKEN \\
+                echo "len ${#TOKEN}" > secretlen
+            RUN --mount=type=bind,source=.,target=/ctx --network=none true
+
+            """
+        ])
+        #expect(try build(["-t", "unit/mounts:1", "--secret", "id=tok,src=\(secret)", ctx]) == 0)
+        let root = image("unit/mounts:1").root
+        #expect(read("\(root)/secretlen") == "len 6\n")
+        #expect(!FileManager.default.fileExists(atPath: "\(root)/cache") && !FileManager.default.fileExists(atPath: "\(root)/scratch"))  // mount points do not stay
+        #expect(!FileManager.default.fileExists(atPath: "\(root)/run/secrets"))
+        // a required secret not given, an ssh mount: refused
+        let missing = context(["Dockerfile": "FROM unit/build-base:1\nRUN --mount=type=secret,id=nope,required=true true\n"])
+        #expect(throws: (any Error).self) { try build([missing]) }
+        let ssh = context(["Dockerfile": "FROM unit/build-base:1\nRUN --mount=type=ssh true\n"])
+        #expect(throws: (any Error).self) { try build([ssh]) }
+    }
+
+    @Test func failuresAndOptions() throws {
+        let failing = context(["Dockerfile": "FROM unit/build-base:1\nRUN exit 7\n"])
+        #expect(throws: (any Error).self) { try build(["-t", "unit/fail:1", failing]) }
+        #expect(Store.imageDir("unit/fail:1") == nil)
+        let amd = context(["Dockerfile": "FROM --platform=linux/amd64 unit/build-base:1\n"])
+        #expect(throws: (any Error).self) { try build([amd]) }
+        let named = context(["Containerfile.alt": "FROM unit/build-base:1\nRUN touch alt\n"])
+        #expect(try build(["-f", "\(named)/Containerfile.alt", "-t", "unit/alt:1", named]) == 0)
+        #expect(FileManager.default.fileExists(atPath: "\(image("unit/alt:1").root)/alt"))
+        #expect(throws: (any Error).self) { try build(["--bogus", named]) }
+        #expect(throws: (any Error).self) { try build(["-t"]) }
+        let url = context(["Dockerfile": "FROM unit/build-base:1\nADD git@github.com:o/r.git /src\n"])
+        #expect(throws: (any Error).self) { try build([url]) }
+        let scratch = context(["Dockerfile": "FROM scratch\nCOPY f /f\n", "f": "in scratch"])
+        #expect(try build(["-t", "unit/scratch:1", scratch]) == 0)
+        #expect(read("\(image("unit/scratch:1").root)/f") == "in scratch")
+    }
+
+    @Test func addFromAURL() throws {
+        // a one-request HTTP server on loopback
+        let s = socket(AF_INET, SOCK_STREAM, 0)
+        var a = sockaddr_in()
+        a.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        a.sin_family = sa_family_t(AF_INET)
+        a.sin_addr.s_addr = inet_addr("127.0.0.1")
+        var l = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(s, $0, l) } }
+        _ = withUnsafeMutablePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(s, $0, &l) } }
+        listen(s, 4)
+        let port = Int(UInt16(bigEndian: a.sin_port))
+        Thread.detachNewThread {
+            for _ in 0..<4 {
+                let c = accept(s, nil, nil)
+                if c < 0 { return }
+                var b = [UInt8](repeating: 0, count: 4096)
+                _ = Darwin.read(c, &b, b.count)
+                let r = "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nfetched"
+                _ = r.withCString { write(c, $0, strlen($0)) }
+                close(c)
+            }
+        }
+        defer { close(s) }
+        let sum = Store.sha256(Data("fetched".utf8))
+        let ctx = context(["Dockerfile": "FROM unit/build-base:1\nADD --checksum=sha256:\(sum) http://127.0.0.1:\(port)/file.txt /dl/\n"])
+        #expect(try build(["-t", "unit/url:1", ctx]) == 0)
+        #expect(read("\(image("unit/url:1").root)/dl/file.txt") == "fetched")
+        let bad = context(["Dockerfile": "FROM unit/build-base:1\nADD --checksum=sha256:\(String(repeating: "0", count: 64)) http://127.0.0.1:\(port)/f /f\n"])
+        #expect(throws: (any Error).self) { try build([bad]) }
+    }
+}
