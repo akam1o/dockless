@@ -1,0 +1,197 @@
+// dkl running Linux programs in a VM: processes, signals, the virtual network, mounts, the guest
+// boundary and the system calls with tests of their own (Guest/*.c). Serialized: the network tests
+// share addresses and ports.
+import Foundation
+import Testing
+
+@Suite(.serialized) struct ContainerTests {
+    typealias F = Fixture
+
+    @Test func staticBinary() throws {
+        #expect(try F.dkl(["/tmp/dkl-tests/hello"]).stdout == "hello from linux\n")
+    }
+
+    @Test func dynamicBusybox() throws {
+        #expect(try F.dkl(["/bin/busybox", "echo", "hi"]).stdout == "hi\n")
+    }
+
+    @Test func shellPipesForkExec() throws {
+        let r = try F.dkl(["/bin/sh", "-c", "a=$((6*7)); n=$(for i in 1 2 3; do echo $i; done | wc -l); cd /etc; echo $a $n $(pwd)"])
+        #expect(F.words(r.stdout) == "42 3 /etc")
+    }
+
+    @Test func exitStatus() throws {
+        #expect(try F.dkl(["/bin/sh", "-c", "exit 7"]).status == 7)
+    }
+
+    // children that run code their parent already ran, a few times over
+    @Test func manyForksWithPipes() throws {
+        for _ in 0..<5 {
+            let r = try F.dkl(["/bin/sh", "-c", "for i in 1 2 3 4 5 6 7 8; do echo $i | wc -c >/dev/null; x=$(echo a | cat); done"])
+            #expect(r.status == 0)
+            #expect(!r.stderr.contains("host signal"))
+        }
+    }
+
+    @Test func signalsAndConversions() throws {
+        let r = try F.dkl(["/tmp/dkl-tests/signals"])
+        #expect(
+            r.stdout == """
+                siginfo handler hits=1 pc_nonzero=1 fp_ok=1
+                blocked SIGTERM survived
+                SIGTERM pending=1
+                unblocked with SIG_IGN, alive
+                alarm + siglongjmp ok
+                recv MSG_DONTWAIT -> -1 errno=11 (want -1/11)
+                /dev/null major=3 minor=2
+
+                """)
+        #expect(r.status == 3)
+    }
+
+    @Test func fixedAddressExecutable() throws {
+        #expect(try F.dkl(["/tmp/dkl-tests/nopie"]).stdout == "add mul 55 hello from a fixed address sum=6 counter=400000 main=low\nhello\n")
+    }
+
+    // two servers on one port, reached by name from a third container; a container's localhost is its own
+    @Test func virtualNetwork() throws {
+        let net = "\(F.data)/net"
+        try? FileManager.default.removeItem(atPath: net)
+        try FileManager.default.createDirectory(atPath: net, withIntermediateDirectories: true)
+        try "127.0.0.1 localhost\n10.89.0.2 a\n10.89.0.3 b\n10.89.0.4 c\n".write(toFile: "\(net)/hosts", atomically: true, encoding: .utf8)
+        try F.ready.get()
+        var servers: [Process] = []
+        defer { for s in servers { s.terminate() } }
+        for (ip, word) in [("10.89.0.2", "from-a"), ("10.89.0.3", "from-b")] {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: F.binary)
+            p.arguments = ["run", "--net", net, "--ip", ip, F.root, "/bin/sh", "-c", "echo \(word) | nc -l -p 5000"]
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            try p.run()
+            servers.append(p)
+        }
+        for _ in 0..<50 {
+            if FileManager.default.fileExists(atPath: "\(net)/ports/tcp-10.89.0.2-5000") && FileManager.default.fileExists(atPath: "\(net)/ports/tcp-10.89.0.3-5000") { break }
+            usleep(100_000)
+        }
+        let a = try F.dkl(["/bin/sh", "-c", "nc a 5000 </dev/null"], options: ["--net", net, "--ip", "10.89.0.4"])
+        let b = try F.dkl(["/bin/sh", "-c", "nc b 5000 </dev/null"], options: ["--net", net, "--ip", "10.89.0.4"])
+        #expect(F.words(a.stdout + " " + b.stdout) == "from-a from-b")
+        let own = try F.dkl(["/bin/sh", "-c", "nc 127.0.0.1 5000 </dev/null || echo refused"], options: ["--net", net, "--ip", "10.89.0.4"])
+        #expect(F.words(own.stdout) == "refused")
+    }
+
+    // --hosts: another file of the network directory is the container's /etc/hosts (compose gives each
+    // container its own); a path is refused
+    @Test func hostsFile() throws {
+        let net = "\(F.data)/net-hosts"
+        try? FileManager.default.removeItem(atPath: net)
+        try FileManager.default.createDirectory(atPath: net, withIntermediateDirectories: true)
+        try "127.0.0.1 localhost\n".write(toFile: "\(net)/hosts", atomically: true, encoding: .utf8)
+        try "10.89.0.3 only-c\n".write(toFile: "\(net)/hosts.c", atomically: true, encoding: .utf8)
+        try F.ready.get()
+        let r = try F.dkl(["/bin/cat", "/etc/hosts"], options: ["--net", net, "--ip", "10.89.0.4", "--hosts", "hosts.c"])
+        #expect(F.words(r.stdout) == "10.89.0.3 only-c")
+        let bad = try F.dkl(["/bin/true"], options: ["--net", net, "--ip", "10.89.0.4", "--hosts", "../hosts"])
+        #expect(bad.status == 2)
+    }
+
+    // a directory written through, a single file read-only, and leaving a mount by ..
+    @Test func bindMounts() throws {
+        let m = "\(F.data)/mount"
+        try? FileManager.default.removeItem(atPath: m)
+        try FileManager.default.createDirectory(atPath: "\(m)/dir", withIntermediateDirectories: true)
+        try "from-mac\n".write(toFile: "\(m)/dir/in", atomically: true, encoding: .utf8)
+        try "conf\n".write(toFile: "\(m)/one.conf", atomically: true, encoding: .utf8)
+        try "".write(toFile: "\(m)/dir/out", atomically: true, encoding: .utf8)
+        let r = try F.dkl(
+            ["/bin/sh", "-c", "cat /data/in; echo from-guest > /data/out; cat /etc/one.conf; (echo x > /etc/one.conf) 2>/dev/null || echo refused; cd /data/.. && pwd"],
+            options: ["-v", "\(m)/dir:/data", "-v", "\(m)/one.conf:/etc/one.conf:ro"])
+        #expect(F.words(r.stdout) == "from-mac conf refused /")
+        #expect(try String(contentsOfFile: "\(m)/dir/out", encoding: .utf8) == "from-guest\n")
+    }
+
+    @Test func guestBoundary() throws {
+        let r = try F.dkl(["/tmp/dkl-tests/boundary"])
+        #expect(
+            F.words(r.stdout)
+                == "fdhigh dupneg dup3big munmap mmapwrap mprotect affinity nowhere slots procdotdot filebase procname nofollowdir mkdirroot readlinkroot pair rights ppoll pollnval pollnull fifotrunc"
+        )
+    }
+
+    @Test func waitid() throws {
+        #expect(
+            try F.dkl(["/tmp/dkl-tests/waitid"]).stdout
+                == "nowait=0 pid_ok=1 code=1 status=7 again=0 pid_ok=1 nohang=0 pid=0 killed=0 code=1 sig=15 group=-1,0 own=1 none=-1 errno_ok=1\n")
+    }
+
+    @Test func timerfdMemfdAndFriends() throws {
+        #expect(
+            try F.dkl(["/tmp/dkl-tests/calls"]).stdout
+                == "timer=1,1,1 idle=-1 memfd=memfd,W,memfd,fresh trunc=1,0 copy=4,emfd,5 prio=0,5 overlap=-1 advise=0 sync=0\n")
+    }
+
+    @Test func mremapAndEmptyPaths() throws {
+        #expect(try F.dkl(["/tmp/dkl-tests/mremap"]).stdout == "move=1 inplace=1,1 across=1 shrink=1 none=1 realloc=1 empty=1\n")
+    }
+
+    // SIGTERM to dkl (docker stop, compose down) reaches the container's first process, which decides
+    @Test func hostSigtermReachesTheGuest() throws {
+        try F.ready.get()
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: F.binary)
+        p.arguments = ["run", F.root, "/bin/sh", "-c", "trap 'echo got-term; exit 0' TERM; echo ready; while :; do sleep 0.1; done"]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        try p.run()
+        let h = out.fileHandleForReading
+        var seen = Data()
+        while !String(decoding: seen, as: UTF8.self).contains("ready") {
+            let d = h.availableData
+            if d.isEmpty { break }
+            seen += d
+        }
+        p.terminate()
+        seen += h.readDataToEndOfFile()
+        p.waitUntilExit()
+        #expect(F.words(String(decoding: seen, as: UTF8.self)) == "ready got-term")
+        #expect(p.terminationStatus == 0)
+    }
+
+    @Test func vcpusComeBackFromSleepers() throws {
+        let r = try F.dkl(["/tmp/dkl-tests/vcpus"], timeout: 60)
+        #expect(F.words(r.stdout) == "spinners done sleepers done")
+        #expect(r.status == 0)
+    }
+
+    // -t: the terminal is the container's, with job control, its name, its size and its signals
+    @Test func interactiveShell() throws {
+        let r = try F.dklTerminal(
+            ["/bin/sh"], options: ["-t"],
+            [
+                .expect("# "), .send("tty\r"), .expect("/dev/pts/0"),
+                .send("sleep 30\r"), .pause(0.5), .send("\u{1A}"), .expect("Stopped"), .send("fg\r"), .expect("sleep 30"), .pause(0.5), .send("\u{03}"),
+                .send("echo st=$?\r"), .expect("st=130"),
+                .send("cat &\r"), .pause(0.5), .send("\r"), .expect("Stopped (tty input)"), .send("kill -9 %1\r"), .send("\r"), .expect("Killed"),
+                .resize(rows: 40, cols: 100), .send("stty size\r"), .expect("40 100"),
+                .send("stty -echo; read x; stty echo; echo got-$x\r"), .pause(0.5), .send("secret\r"), .expect("got-secret"),
+                .send("exit 4\r"),
+            ])
+        #expect(!r.stdout.replacingOccurrences(of: "got-secret", with: "").contains("secret\r"))  // typed while echo was off
+        #expect(r.status == 4)
+    }
+
+    // without -t the guest sees no terminal, as on Docker's pipes, even when dkl runs in one
+    @Test func noTerminalWithoutT() throws {
+        let r = try F.dklTerminal(["/bin/sh", "-c", "tty; [ -t 0 ] || echo pipes; (: > /dev/tty) 2>/dev/null || echo no-dev-tty"], [.expect("no-dev-tty")])
+        #expect(r.stdout.contains("not a tty") && r.stdout.contains("pipes"))
+    }
+
+    @Test func signalsWakeEveryHostWait() throws {
+        let r = try F.dkl(["/tmp/dkl-tests/wakeups"], timeout: 30)
+        #expect(F.words(r.stdout) == "pselect=-1,1 eventfd=-1,1 fifo=-1,1 pause=-1,1")
+        #expect(r.status == 0)
+    }
+}

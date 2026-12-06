@@ -1,0 +1,354 @@
+// Signals (frames, masks, delivery between exceptions) and interval/POSIX timers on dispatch timers.
+#include "vm.h"
+
+static int default_ignored(int sig);
+static int sfd_wants(proc_t *p, int sig);
+static void vtimer_fire(void *arg);
+
+static int default_ignored(int sig) { return sig == 17 || sig == 18 || sig == 23 || sig == 28; }
+
+static uint64_t pending_now(vtask_t *t) { return (t->pending | t->proc->pending) & ~(t->blocked & ~UNBLOCKABLE); }
+// what interrupts a task's wait: a signal it can take, or its process being stopped while the task
+// still runs (the bit of signal 64 stands for that; deliver() looks at the signals themselves)
+uint64_t deliverable(vtask_t *t) { return pending_now(t) | (t->proc->stopped && !t->in_stop ? SIGBIT(64) : 0); }
+
+void wake_waiters(void) {
+  pthread_cond_broadcast(&proc_cond);
+  for (int b = 0; b < FBUCKETS; b++) { pthread_mutex_lock(&fq[b].lock); for (fwaiter_t *w = fq[b].head; w; w = w->next) pthread_cond_signal(&w->cond); pthread_mutex_unlock(&fq[b].lock); }
+}
+
+// A SIGEMT interrupts the host call a task waits in (it returns EINTR), but one that lands before the
+// task enters its call is lost, and host waits differ too much (pselect's poll, an eventfd's loop, a
+// FIFO's open) to close that window at each. So while a signal stays undelivered (or the task is to
+// die) it is sent again: one chain per task, every 2 ms, then less often, ending once the task has
+// taken it. The task is looked up by tid and serial each time: by then it may be gone, and its tid
+// another's.
+static void rekick(int tid, uint64_t serial, int round) {
+  pthread_mutex_lock(&proc_lock);
+  vtask_t *t = NULL;
+  for (int i = 0; i < MAXPROC && !t; i++)
+    if (procs[i]) for (vtask_t *o = procs[i]->tasks; o; o = o->next) if (o->tid == tid && o->serial == serial) { t = o; break; }
+  int again = t && t->host && (t->dead || deliverable(t));
+  if (again) {
+    if (t->has_vcpu) hv_vcpus_exit(&t->vcpu, 1);  // (back in the guest: the exit delivers it)
+    pthread_kill(t->host, SIGEMT);
+  }
+  else if (t) __atomic_store_n(&t->rekicking, 0, __ATOMIC_SEQ_CST);
+  pthread_mutex_unlock(&proc_lock);
+  if (again) {
+    int64_t ms = round < 10 ? 2 : round < 30 ? 20 : 100;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, ms * 1000000), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ rekick(tid, serial, round + 1); });
+  }
+}
+// proc_lock held; the signal (or dead) is already set
+void kick(vtask_t *t) {
+  if (t->host && !pthread_equal(t->host, pthread_self())) {
+    if (t->has_vcpu) hv_vcpus_exit(&t->vcpu, 1);
+    pthread_kill(t->host, SIGEMT);  // a host system call returns EINTR
+    if (!__atomic_exchange_n(&t->rekicking, 1, __ATOMIC_SEQ_CST)) {
+      int tid = t->tid;
+      uint64_t serial = t->serial;
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * 1000000), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ rekick(tid, serial, 0); });
+    }
+  }
+}
+
+// a process group none of whose members has a parent in another group of the same session: a stop
+// from the terminal would leave it stopped with nobody to continue it, so Linux drops those (proc_lock held)
+int pgrp_orphaned(int pgid) {
+  for (int i = 0; i < MAXPROC; i++) {
+    proc_t *q = procs[i];
+    if (q && !q->zombie && q->pgid == pgid && q->parent && !q->parent->zombie && q->parent->pgid != pgid && q->parent->sid == q->sid) return 0;
+  }
+  return 1;
+}
+// the parent hears of a stop or a continue by SIGCHLD, unless it asked not to (SA_NOCLDSTOP)
+static void tell_parent(proc_t *p) {
+  if (p->parent && !p->parent->zombie && !(p->parent->act[17].flags & 1)) signal_proc_locked(p->parent, 17);
+  pthread_cond_broadcast(&proc_cond);
+}
+// a SIGCONT continues a stopped process however it is handled, and drops pending stops; a stop drops a
+// pending SIGCONT (proc_lock held)
+static void job_control(proc_t *p, int sig) {
+  if (sig == 18) {
+    p->pending &= ~STOPSIGS;
+    for (vtask_t *t = p->tasks; t; t = t->next) t->pending &= ~STOPSIGS;
+    if (p->stopped) { p->stopped = 0; p->wait_event = 2; tell_parent(p); }
+  } else if (STOPSIGS & SIGBIT(sig)) {
+    p->pending &= ~SIGBIT(18);
+    for (vtask_t *t = p->tasks; t; t = t->next) t->pending &= ~SIGBIT(18);
+  }
+}
+// the task's process is stopped: wait until it is continued, killed or ended; 1 when the task is to end
+int stop_wait(vtask_t *t) {
+  pthread_mutex_lock(&proc_lock);
+  proc_t *p = t->proc;
+  if (!p->stopped || t->dead) { int d = t->dead; pthread_mutex_unlock(&proc_lock); return d; }
+  t->in_stop = 1;
+  pthread_mutex_unlock(&proc_lock);
+  if (t->has_vcpu) to_el1(t);  // park saves the EL0 state from ELR/SPSR: a task back from a wait is at EL0 itself
+  park(t);
+  pthread_mutex_lock(&proc_lock);
+  while (p->stopped && !t->dead && !((t->pending | p->pending) & SIGBIT(9))) pthread_cond_wait(&proc_cond, &proc_lock);
+  t->in_stop = 0;
+  int d = t->dead;
+  pthread_mutex_unlock(&proc_lock);
+  unpark(t);
+  return d;
+}
+
+// proc_lock held
+static int sfd_wants(proc_t *p, int sig) {
+  int hit = 0;
+  for (int i = 0; i < MAXSFD; i++)
+    if (vsfds[i].used && vsfds[i].p == p && (vsfds[i].mask & SIGBIT(sig))) { char b = 1; if (write(vsfds[i].wfd, &b, 1)) {} hit = 1; }
+  return hit;
+}
+int dropped(proc_t *p, int sig) {
+  uint64_t h = p->act[sig].handler;
+  return h == 1 || (h == 0 && default_ignored(sig));
+}
+void signal_task_locked(vtask_t *t, int sig) {
+  job_control(t->proc, sig);
+  if (!sfd_wants(t->proc, sig) && dropped(t->proc, sig)) return;
+  t->pending |= SIGBIT(sig);
+  kick(t);
+  wake_waiters();
+}
+void signal_proc_locked(proc_t *p, int sig) {
+  if (p->zombie) return;
+  job_control(p, sig);
+  if (!sfd_wants(p, sig) && dropped(p, sig)) return;
+  p->pending |= SIGBIT(sig);
+  for (vtask_t *t = p->tasks; t; t = t->next) if (!(t->blocked & SIGBIT(sig)) || sig == 9) { kick(t); break; }
+  wake_waiters();
+}
+
+void kick_noop(int sig) { (void)sig; }
+
+// What dkl itself is sent to end it (docker stop's SIGTERM, compose down, ^C without -t) goes to the
+// container's first process, as Docker passes it on: the guest decides, and dkl ends when it does
+// (SIGKILL still ends dkl at once). With -t, ^C and ^\ are the terminal's (vm/tty.c).
+void host_signals(int tty) {
+  static const int hs[6] = {SIGTERM, SIGHUP, SIGUSR1, SIGUSR2, SIGINT, SIGQUIT}, ls[6] = {15, 1, 10, 12, 2, 3};
+  static dispatch_source_t src[6];
+  for (int k = 0; k < 6; k++) {
+    if (tty && (hs[k] == SIGINT || hs[k] == SIGQUIT)) continue;
+    signal(hs[k], SIG_IGN);  // the source still sees it
+    src[k] = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, hs[k], 0, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0));
+    int l = ls[k];
+    dispatch_source_set_event_handler(src[k], ^{
+      pthread_mutex_lock(&proc_lock);
+      if (init_proc && !init_proc->zombie) signal_proc_locked(init_proc, l);
+      pthread_mutex_unlock(&proc_lock);
+    });
+    dispatch_resume(src[k]);
+  }
+}
+
+// The control fd a server gives the engine (`run --control-fd N`): a Linux signal number per line,
+// for the container's first process. It carries any of Linux's 64 signals, the real-time ones too,
+// which no Mac signal could. Its end (the server gone) changes nothing.
+int dkl_control_fd = -1;
+void control_signal(int sig) {
+  if (sig < 1 || sig > 64) return;
+  pthread_mutex_lock(&proc_lock);
+  if (init_proc && !init_proc->zombie) signal_proc_locked(init_proc, sig);
+  pthread_mutex_unlock(&proc_lock);
+}
+void host_control(void) {
+  int fd = dkl_control_fd;
+  if (fd < 0) return;
+  fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+  fcntl(fd, F_SETFD, FD_CLOEXEC);  // not a guest's: dkl's own exec (a guest exec) must not keep it
+  static char line[32];
+  static size_t n;
+  dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0));
+  dispatch_source_set_event_handler(src, ^{
+    char b[256];
+    ssize_t k = read(fd, b, sizeof b);
+    if (k <= 0) {
+      if (k == 0 || (errno != EAGAIN && errno != EINTR)) dispatch_source_cancel(src);
+      return;
+    }
+    for (ssize_t i = 0; i < k; i++) {
+      if (b[i] == '\n') { line[n] = 0; control_signal(atoi(line)); n = 0; }
+      else if (n + 1 < sizeof line) line[n++] = b[i];
+    }
+  });
+  dispatch_source_set_cancel_handler(src, ^{ close(fd); });
+  dispatch_resume(src);
+}
+
+// the vCPU stopped at EL0 (an asynchronous exit): park it at EL1 so ELR/SPSR describe where EL0 resumes
+void to_el1(vtask_t *t) {
+  uint64_t cpsr;
+  hv_vcpu_get_reg(t->vcpu, HV_REG_CPSR, &cpsr);
+  if (cpsr & 0xF) return;
+  uint64_t pc;
+  hv_vcpu_get_reg(t->vcpu, HV_REG_PC, &pc);
+  hv_vcpu_set_sys_reg(t->vcpu, HV_SYS_REG_ELR_EL1, pc);
+  hv_vcpu_set_sys_reg(t->vcpu, HV_SYS_REG_SPSR_EL1, cpsr);
+  hv_vcpu_set_reg(t->vcpu, HV_REG_CPSR, 0x3c5);
+  hv_vcpu_set_reg(t->vcpu, HV_REG_PC, KERNEL_VA + ERET_STUB);
+}
+_Static_assert(__builtin_offsetof(struct sigframe, fault) - 128 == 176, "mcontext offset");
+_Static_assert(__builtin_offsetof(struct sigframe, fp) % 16 == 0, "fpsimd alignment");
+
+// run a pending signal's handler (or its default action) before the task goes back to EL0;
+// 1 when the process ends, 2 when it has just stopped (the caller waits, then looks again)
+int deliver(vtask_t *t, int restart) {
+  pthread_mutex_lock(&proc_lock);
+  proc_t *p = t->proc;
+  uint64_t d = pending_now(t);
+  if (!d) { pthread_mutex_unlock(&proc_lock); return 0; }
+  int sig = __builtin_ctzll(d) + 1;
+  if (t->pending & SIGBIT(sig)) t->pending &= ~SIGBIT(sig); else p->pending &= ~SIGBIT(sig);
+  uint64_t handler = p->act[sig].handler, flags = p->act[sig].flags, restorer = p->act[sig].restorer, amask = p->act[sig].mask;
+  if (handler == 1 || (handler == 0 && default_ignored(sig))) { pthread_mutex_unlock(&proc_lock); return 0; }
+  if (handler == 0 && (STOPSIGS & SIGBIT(sig))) {  // default: the process stops (not init, nor an orphaned group by a terminal's stop)
+    if (p != init_proc && (sig == 19 || !pgrp_orphaned(p->pgid))) {
+      p->stopped = 1; p->stop_sig = sig; p->wait_event = 1;
+      for (vtask_t *o = p->tasks; o; o = o->next) if (o != t) kick(o);
+      tell_parent(p);
+    }
+    pthread_mutex_unlock(&proc_lock);
+    return p->stopped ? 2 : 0;
+  }
+  if (handler == 0) {  // default: the process ends
+    p->exiting = 1;
+    proc_exit_locked(p, sig);
+    pthread_mutex_unlock(&proc_lock);
+    return 1;
+  }
+  uint64_t old = t->in_suspend ? t->suspend_mask : t->blocked;
+  t->in_suspend = 0;
+  t->blocked = old | amask | ((flags & 0x40000000) ? 0 : SIGBIT(sig));  // SA_NODEFER
+  if (flags & 0x80000000) p->act[sig].handler = 0;                      // SA_RESETHAND
+  pthread_mutex_unlock(&proc_lock);
+  to_el1(t);
+  regs_t r;
+  regs_get(t->vcpu, &r);
+  if (restart && (flags & 0x10000000)) { r.pc -= 4; r.x[0] = t->orig_x0; }  // SA_RESTART: the call runs again
+  uint64_t base = r.sp;
+  if ((flags & 0x08000000) && t->alt_size && !(r.sp > t->alt_sp && r.sp <= t->alt_sp + t->alt_size)) base = t->alt_sp + t->alt_size;
+  uint64_t sp = (base - sizeof(struct sigframe)) & ~15ull;
+  for (uint64_t va = PG_TRUNC(sp); va < sp + sizeof(struct sigframe); va += PG)
+    if (fault_in(t->mm, va, 1)) {
+      pthread_mutex_lock(&proc_lock); p->exiting = 1; proc_exit_locked(p, 11); pthread_mutex_unlock(&proc_lock);
+      return 1;
+    }
+  struct sigframe *f = (struct sigframe *)WA(t->mm, sp);
+  memset(f, 0, sizeof *f);
+  *(int32_t *)f->siginfo = sig;
+  if (t->fault_sig == sig) {  // si_code, si_addr
+    *(int32_t *)(f->siginfo + 8) = t->fault_code;
+    *(uint64_t *)(f->siginfo + 16) = t->fault_addr;
+    f->fault = t->fault_addr;
+    t->fault_sig = 0;
+  }
+  pthread_mutex_lock(&proc_lock);
+  if (p->sigtimer[sig].timer) {  // SI_TIMER: si_tid, si_overrun, si_value
+    *(int32_t *)(f->siginfo + 8) = -2;
+    *(int32_t *)(f->siginfo + 16) = p->sigtimer[sig].timer - 1;
+    *(uint64_t *)(f->siginfo + 24) = p->sigtimer[sig].value;
+    p->sigtimer[sig].timer = 0;
+  }
+  pthread_mutex_unlock(&proc_lock);
+  memcpy(f->regs, r.x, sizeof f->regs);
+  f->sp = r.sp; f->pc = r.pc; f->pstate = r.pstate;
+  f->fp.magic = 0x46508001; f->fp.size = sizeof f->fp; f->fp.fpsr = (uint32_t)r.fpsr; f->fp.fpcr = (uint32_t)r.fpcr;
+  memcpy(f->fp.v, r.q, sizeof f->fp.v);
+  f->uc_sigmask[0] = old;
+  f->ss_sp = t->alt_sp; f->ss_size = t->alt_size;
+  hv_vcpu_set_reg(t->vcpu, HV_REG_X0, sig);
+  hv_vcpu_set_reg(t->vcpu, HV_REG_X1, sp);
+  hv_vcpu_set_reg(t->vcpu, HV_REG_X2, sp + 128);
+  hv_vcpu_set_reg(t->vcpu, HV_REG_X30, (flags & 0x04000000) ? restorer : TRAMP_VA);
+  hv_vcpu_set_sys_reg(t->vcpu, HV_SYS_REG_SP_EL0, sp);
+  hv_vcpu_set_sys_reg(t->vcpu, HV_SYS_REG_ELR_EL1, handler);
+  hv_vcpu_set_sys_reg(t->vcpu, HV_SYS_REG_SPSR_EL1, r.pstate & ~0xFull);
+  return 0;
+}
+
+void do_sigreturn(vtask_t *t) {
+  uint64_t sp;
+  hv_vcpu_get_sys_reg(t->vcpu, HV_SYS_REG_SP_EL0, &sp);
+  struct sigframe *f = (struct sigframe *)WA(t->mm, sp);
+  if (fault_in(t->mm, sp, 0) || fault_in(t->mm, sp + sizeof *f - 1, 0)) return;
+  for (int k = 0; k < 31; k++) hv_vcpu_set_reg(t->vcpu, HV_REG_X0 + k, f->regs[k]);
+  hv_vcpu_set_sys_reg(t->vcpu, HV_SYS_REG_SP_EL0, f->sp);
+  hv_vcpu_set_sys_reg(t->vcpu, HV_SYS_REG_ELR_EL1, f->pc);
+  hv_vcpu_set_sys_reg(t->vcpu, HV_SYS_REG_SPSR_EL1, f->pstate & 0xF0000000ull);
+  if (f->fp.magic == 0x46508001) {
+    hv_vcpu_set_reg(t->vcpu, HV_REG_FPSR, f->fp.fpsr);
+    hv_vcpu_set_reg(t->vcpu, HV_REG_FPCR, f->fp.fpcr);
+    for (int k = 0; k < 32; k++) { hv_simd_fp_uchar16_t v; memcpy(&v, f->fp.v[k], 16); hv_vcpu_set_simd_fp_reg(t->vcpu, HV_SIMD_FP_REG_Q0 + k, v); }
+  }
+  pthread_mutex_lock(&proc_lock);
+  t->blocked = f->uc_sigmask[0] & ~UNBLOCKABLE;
+  pthread_mutex_unlock(&proc_lock);
+}
+
+vtimer_t vtimers[MAXVTIMERS];
+uint64_t mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ull + t.tv_nsec; }
+
+static void vtimer_fire(void *arg) {
+  vtimer_t *v = arg;
+  pthread_mutex_lock(&proc_lock);
+  if (v->used && !v->p->zombie && v->notify != 1) {  // not SIGEV_NONE
+    v->expires_ns = v->interval_ns ? mono_ns() + v->interval_ns : 0;
+    v->p->sigtimer[v->signo].timer = (int)(v - vtimers) + 1;
+    v->p->sigtimer[v->signo].value = v->value;
+    vtask_t *target = NULL;
+    if (v->notify == 4) for (vtask_t *t = v->p->tasks; t; t = t->next) if (t->tid == v->tid) target = t;  // SIGEV_THREAD_ID
+    if (target) signal_task_locked(target, v->signo); else signal_proc_locked(v->p, v->signo);
+  }
+  pthread_mutex_unlock(&proc_lock);
+}
+
+int vtimer_new(proc_t *p, int notify, int signo, int tid, uint64_t value) {  // proc_lock held
+  int i;
+  for (i = 0; i < MAXVTIMERS && vtimers[i].used; i++) {}
+  if (i == MAXVTIMERS) return -11;
+  vtimer_t *v = &vtimers[i];
+  memset(v, 0, sizeof *v);
+  v->used = 1; v->p = p; v->notify = notify; v->signo = signo; v->tid = tid; v->value = value;
+  v->src = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0));
+  dispatch_set_context(v->src, v);
+  dispatch_source_set_event_handler_f(v->src, vtimer_fire);
+  dispatch_resume(v->src);
+  return i;
+}
+void vtimer_free(int i) {  // proc_lock held
+  if (i < 0 || i >= MAXVTIMERS || !vtimers[i].used) return;
+  vtimers[i].used = 0;
+  dispatch_source_cancel(vtimers[i].src);
+  dispatch_release(vtimers[i].src);
+}
+// arm (value 0: disarm); the old setting in *old_iv, *old_left
+void vtimer_set(int i, uint64_t value_ns, uint64_t interval_ns, uint64_t *old_iv, uint64_t *old_left) {
+  vtimer_t *v = &vtimers[i];
+  uint64_t now = mono_ns();
+  if (old_iv) *old_iv = v->interval_ns;
+  if (old_left) *old_left = v->expires_ns > now ? v->expires_ns - now : 0;
+  v->interval_ns = interval_ns;
+  v->expires_ns = value_ns ? now + value_ns : 0;
+  if (!value_ns) dispatch_source_set_timer(v->src, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+  else dispatch_source_set_timer(v->src, dispatch_time(DISPATCH_TIME_NOW, (int64_t)value_ns), interval_ns ? interval_ns : DISPATCH_TIME_FOREVER, 1000000);
+}
+
+int64_t do_setitimer(proc_t *p, int which, const int64_t *nv, int64_t *ov) {
+  if (which < 0 || which > 2) return -EINVAL;
+  static const int sigs[3] = {14, 26, 27};  // SIGALRM, SIGVTALRM, SIGPROF
+  pthread_mutex_lock(&proc_lock);
+  if (!p->itimer[which]) { int i = vtimer_new(p, 0, sigs[which], 0, 0); if (i < 0) { pthread_mutex_unlock(&proc_lock); return i; } p->itimer[which] = i + 1; }
+  int i = p->itimer[which] - 1;
+  uint64_t oiv = 0, oleft = 0;
+  if (nv) vtimer_set(i, nv[2] * 1000000000ull + nv[3] * 1000, nv[0] * 1000000000ull + nv[1] * 1000, &oiv, &oleft);
+  else { uint64_t now = mono_ns(); oiv = vtimers[i].interval_ns; oleft = vtimers[i].expires_ns > now ? vtimers[i].expires_ns - now : 0; }
+  pthread_mutex_unlock(&proc_lock);
+  if (ov) { ov[0] = oiv / 1000000000; ov[1] = oiv % 1000000000 / 1000; ov[2] = oleft / 1000000000; ov[3] = oleft % 1000000000 / 1000; if (oleft && !ov[2] && !ov[3]) ov[3] = 1; }
+  return 0;
+}
+

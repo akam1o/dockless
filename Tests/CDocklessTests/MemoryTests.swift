@@ -1,0 +1,400 @@
+// Address spaces without a VM (vm/memory.c, vm/mm.c, vm/elf.c): areas, page tables, the host window,
+// copy-on-write fork, shared objects, and programs loaded with their initial stack.
+import CDockless
+import Foundation
+import Testing
+
+private let rw: Int32 = 3
+private let anonPrivate: Int32 = 0x22
+private let anonShared: Int32 = 0x21
+
+/// a byte of guest memory, faulted in first as the guest's access would be
+private func poke(_ m: OpaquePointer, _ va: UInt64, _ v: UInt8) {
+    #expect(fault_in(m, va, 1) == 0)
+    UnsafeMutableRawPointer(bitPattern: UInt(win_va(m, va, 0)))!.storeBytes(of: v, as: UInt8.self)
+}
+
+private func peek<T>(_ m: OpaquePointer, _ va: UInt64, as: T.Type = UInt8.self) -> T {
+    #expect(fault_in(m, va, 0) == 0)
+    return UnsafeRawPointer(bitPattern: UInt(win_va(m, va, 0)))!.load(as: T.self)
+}
+
+private func guestString(_ m: OpaquePointer, _ va: UInt64) -> String {
+    String(cString: UnsafeRawPointer(bitPattern: UInt(win_va(m, va, 0)))!.assumingMemoryBound(to: CChar.self))
+}
+
+private struct Area: Equatable {
+    var start: UInt64 = 0
+    var end: UInt64 = 0
+    var prot: Int32 = 0
+    var flags: Int32 = 0
+}
+
+private func area(_ m: OpaquePointer, _ va: UInt64) -> Area? {
+    var a = Area()
+    var off: UInt64 = 0
+    return dkl_test_vma(m, va, &a.start, &a.end, &a.prot, &a.flags, &off) == 1 ? a : nil
+}
+
+private struct Pte {
+    var refs: UInt32 = 0
+    var valid: Int32 = 0
+    var writable: Int32 = 0
+    var cow: Int32 = 0
+}
+
+private func pte(_ m: OpaquePointer, _ va: UInt64) -> Pte? {
+    var p = Pte()
+    return dkl_test_pte(m, va, &p.refs, &p.valid, &p.writable, &p.cow) == 1 ? p : nil
+}
+
+private func munmap(_ m: OpaquePointer, _ a: UInt64, _ len: UInt64) {
+    writeback(m, a, a + len)
+    vma_cut(m, a, a + len)
+    unmap_range(m, a, a + len)
+}
+
+/// a minimal arm64 ELF: one PT_LOAD of the whole file (and some bss), maybe a PT_INTERP
+private func elf(type: UInt16, vaddr: UInt64, entry: UInt64, interp: String? = nil, machine: UInt16 = 183) -> Data {
+    var d = Data(count: 0x200)
+    func put<T: FixedWidthInteger>(_ v: T, _ at: Int) { withUnsafeBytes(of: v.littleEndian) { d.replaceSubrange(at..<at + MemoryLayout<T>.size, with: $0) } }
+    d.replaceSubrange(0..<7, with: [0x7f, 0x45, 0x4c, 0x46, 2, 1, 1])
+    let nph: UInt16 = interp == nil ? 1 : 2
+    put(type, 16)
+    put(machine, 18)
+    put(UInt32(1), 20)
+    put(entry, 24)
+    put(UInt64(64), 32)  // e_phoff
+    put(UInt16(64), 52)  // e_ehsize
+    put(UInt16(56), 54)  // e_phentsize
+    put(nph, 56)
+    var ph = 64
+    if let interp {
+        let at = 64 + 56 * 2
+        d.replaceSubrange(at..<at + interp.utf8.count, with: Array(interp.utf8))
+        put(UInt32(3), ph)  // PT_INTERP
+        put(UInt64(at), ph + 8)
+        put(UInt64(interp.utf8.count + 1), ph + 32)
+        ph += 56
+    }
+    put(UInt32(1), ph)  // PT_LOAD
+    put(UInt32(5), ph + 4)  // R X
+    put(vaddr, ph + 16)
+    put(UInt64(0x200), ph + 32)  // p_filesz
+    put(UInt64(0x3000), ph + 40)  // p_memsz
+    put(UInt64(0x1000), ph + 48)
+    return d
+}
+
+/// what setup_process left on the stack: argc, argv, envp and the auxiliary vector
+private struct InitialStack {
+    var argv: [String] = []
+    var envp: [String] = []
+    var aux: [UInt64: UInt64] = [:]
+
+    init(_ m: OpaquePointer, _ sp: UInt64) {
+        var p = sp
+        let argc = peek(m, p, as: UInt64.self)
+        p += 8
+        for _ in 0..<argc {
+            argv.append(guestString(m, peek(m, p, as: UInt64.self)))
+            p += 8
+        }
+        p += 8
+        while case let e = peek(m, p, as: UInt64.self), e != 0 {
+            envp.append(guestString(m, e))
+            p += 8
+        }
+        p += 8
+        while case let k = peek(m, p, as: UInt64.self), k != 0 {
+            aux[k] = peek(m, p + 8, as: UInt64.self)
+            p += 16
+        }
+    }
+}
+
+extension Engine {
+    @Suite struct MemoryTests {
+        init() { dkl_test_vm_memory() }
+
+        @Test func anonymousMemoryThroughTheWindow() {
+            let m = mm_new()!
+            defer { mm_put(m) }
+            let a = UInt64(bitPattern: vm_mmap(m, 0, 3 * 4096, rw, anonPrivate, -1, 0))
+            #expect(a != 0 && a % 4096 == 0 && a < 0xFFFF_8000_0000)
+            #expect(area(m, a + 4096) == Area(start: a, end: a + 3 * 4096, prot: rw, flags: MAP_PRIVATE))
+            #expect(pte(m, a) == nil)  // nothing until touched
+            poke(m, a + 5, 0xAB)
+            #expect(peek(m, a + 5) == 0xAB)
+            #expect(peek(m, a + 4096 + 7) == 0)  // the chunk's other pages: zero
+            let p = pte(m, a)
+            #expect(p?.refs == 1 && p?.valid == 1 && p?.writable == 1 && p?.cow == 0)
+            #expect(dkl_test_gx(m, a + 5) == win_va(m, a + 5, 0))
+            #expect(win_guest(m, win_va(m, a + 5, 0)) == a + 5)
+            #expect(win_guest(m, 0) == UInt64.max)
+            #expect(dkl_test_gx(nil, 1234) == 1234)  // no address space: the identity
+            let nowhere = dkl_test_gx(m, 0x7000_0000)
+            #expect(nowhere != 0 && win_guest(m, nowhere) == UInt64.max)  // past the window: the host says EFAULT
+            #expect(fault_in(m, 0x1000, 0) == -14)
+            #expect(user_ok(m, a, 100) == 0)
+            #expect(user_ok(m, 0, 1) == -14)
+            #expect(user_ok(m, 0x1000, 1) == -14)
+        }
+
+        @Test func mmapArguments() {
+            let m = mm_new()!
+            defer { mm_put(m) }
+            #expect(vm_mmap(m, 0, 0, rw, anonPrivate, -1, 0) == -22)
+            #expect(vm_mmap(m, 0, 4096, rw, anonPrivate, -1, 100) == -22)
+            #expect(vm_mmap(m, 0, 1 << 48, rw, anonPrivate, -1, 0) == -12)
+            #expect(vm_mmap(m, 0x1001, 4096, rw, anonPrivate | 0x10, -1, 0) == -22)  // MAP_FIXED, unaligned
+            #expect(vm_mmap(m, 0x1000_0000, 4096, rw, anonPrivate, -1, 0) == 0x1000_0000)  // a free hint is taken
+            let again = vm_mmap(m, 0x1000_0000, 4096, rw, anonPrivate, -1, 0)
+            #expect(again > 0 && again != 0x1000_0000)  // a taken one is not
+            #expect(vm_mmap(m, 0x1000_0000, 8192, 1, anonPrivate | 0x10, -1, 0) == 0x1000_0000)  // MAP_FIXED replaces
+            #expect(area(m, 0x1000_0000)?.prot == 1)
+            #expect(vm_mmap(m, 0, 4096, rw, 0x02, 9999, 0) == -9)  // a file mapping of no file
+            #expect(va_range_ok(0, 4096) == 1)
+            #expect(va_range_ok(1 << 48, 1) == 0)
+            #expect(va_range_ok(UInt64.max - 10, 100) == 0)
+            let top = vma_gap(m, 4096)
+            #expect(top > 0 && top < 0xFFFF_8000_0000)
+            #expect(vma_gap(m, 1 << 47) == 0 || vma_gap(m, 1 << 47) < top)
+        }
+
+        @Test func protectionSplitsAndMerges() {
+            let m = mm_new()!
+            defer { mm_put(m) }
+            let a = UInt64(bitPattern: vm_mmap(m, 0, 3 * 4096, rw, anonPrivate, -1, 0))
+            for k in 0..<3 { poke(m, a + UInt64(k) * 4096, UInt8(k + 1)) }
+            let n = dkl_test_vma_count(m)
+            #expect(vm_mprotect(m, a + 4096, 4096, 1) == 0)
+            #expect(dkl_test_vma_count(m) == n + 2)
+            #expect(area(m, a + 4096) == Area(start: a + 4096, end: a + 8192, prot: 1, flags: MAP_PRIVATE))
+            #expect(pte(m, a + 4096)?.writable == 0)
+            #expect(fault_in(m, a + 4096, 1) == -14)
+            #expect(peek(m, a + 4096) == 2)
+            #expect(vm_mprotect(m, a + 4096, 4096, 0) == 0)  // PROT_NONE: the page keeps its contents
+            #expect(pte(m, a + 4096)?.valid == 0)
+            #expect(fault_in(m, a + 4096, 0) == -14)
+            #expect(vm_mprotect(m, a, 3 * 4096, rw) == 0)
+            #expect(dkl_test_vma_count(m) == n)  // one area again
+            #expect(peek(m, a + 4096) == 2)
+            #expect(vm_mprotect(m, a + 1, 4096, 1) == -22)
+            #expect(vm_mprotect(m, a, 4 * 4096, 1) == -12)  // past the area
+            munmap(m, a + 4096, 4096)
+            #expect(dkl_test_vma_count(m) == n + 1)
+            #expect(fault_in(m, a + 4096, 0) == -14)
+            #expect(peek(m, a + 8192) == 3)
+        }
+
+        @Test func madviseDontneedZeroes() {
+            let m = mm_new()!
+            defer { mm_put(m) }
+            let a = UInt64(bitPattern: vm_mmap(m, 0, 2 * 4096, rw, anonPrivate, -1, 0))
+            poke(m, a, 9)
+            poke(m, a + 4096, 9)
+            #expect(vm_madvise(m, a, 4096, 0) == 0)  // MADV_NORMAL: nothing
+            #expect(peek(m, a) == 9)
+            #expect(vm_madvise(m, a, 4096, 4) == 0)  // MADV_DONTNEED
+            #expect(peek(m, a) == 0)
+            #expect(peek(m, a + 4096) == 9)
+            #expect(vm_madvise(m, a + 1, 4096, 4) == 0)  // unaligned: ignored
+        }
+
+        @Test func mremapShrinksGrowsAndMoves() {
+            let m = mm_new()!
+            defer { mm_put(m) }
+            let a = UInt64(bitPattern: vm_mmap(m, 0x2000_0000, 2 * 4096, rw, anonPrivate, -1, 0))
+            poke(m, a, 0x5A)
+            #expect(vm_mremap(m, a, 8192, 4096, 0, 0) == Int64(a))
+            #expect(area(m, a)?.end == a + 4096)
+            #expect(vm_mremap(m, a, 4096, 4 * 4096, 0, 0) == Int64(a))  // grown in place
+            #expect(fault_in(m, a + 3 * 4096, 1) == 0)
+            _ = vm_mmap(m, a + 4 * 4096, 4096, rw, anonPrivate | 0x10, -1, 0)  // something right after
+            #expect(vm_mremap(m, a, 4 * 4096, 8 * 4096, 0, 0) == -12)  // no room, may not move
+            let moved = UInt64(bitPattern: vm_mremap(m, a, 4 * 4096, 8 * 4096, 1, 0))  // MREMAP_MAYMOVE
+            #expect(moved != a && moved % 4096 == 0)
+            #expect(peek(m, moved) == 0x5A)
+            #expect(area(m, a) == nil)
+            #expect(vm_mremap(m, moved, 4096, 4096, 2, 0x3000_0000) == -22)  // FIXED without MAYMOVE
+            let fixed = vm_mremap(m, moved, 8 * 4096, 8 * 4096, 3, 0x3000_0000)
+            #expect(fixed == 0x3000_0000)
+            #expect(peek(m, 0x3000_0000) == 0x5A)
+            #expect(vm_mremap(m, 0x3000_0001, 4096, 4096, 0, 0) == -22)
+            #expect(vm_mremap(m, 0x5000_0000, 4096, 8192, 1, 0) == -14)  // nothing there
+            let s = UInt64(bitPattern: vm_mmap(m, 0, 16384, rw, anonShared, -1, 0))
+            #expect(vm_mremap(m, s, 16384, 32768, 1, 0) == -12)  // shared: not moved
+            // a protected mapping moves with its protection
+            let ro = UInt64(bitPattern: vm_mmap(m, 0x4000_0000, 4096, 1, anonPrivate, -1, 0))
+            _ = vm_mmap(m, ro + 4096, 4096, rw, anonPrivate | 0x10, -1, 0)
+            #expect(fault_in(m, ro, 0) == 0)
+            let rmoved = UInt64(bitPattern: vm_mremap(m, ro, 4096, 8192, 1, 0))
+            #expect(area(m, rmoved)?.prot == 1)
+        }
+
+        @Test func forkCopiesOnWrite() {
+            let m = mm_new()!
+            defer { mm_put(m) }
+            let a = UInt64(bitPattern: vm_mmap(m, 0, 4096, rw, anonPrivate, -1, 0))
+            let s = UInt64(bitPattern: vm_mmap(m, 0, 16384, rw, anonShared, -1, 0))
+            poke(m, a, 0x41)
+            poke(m, s, 0x53)
+            let c = mm_fork(m)!
+            #expect(pte(m, a)?.cow == 1 && pte(m, a)?.writable == 0 && pte(m, a)?.refs == 2)
+            #expect(pte(c, a)?.cow == 1)
+            #expect(pte(c, s)?.cow == 0)  // shared memory stays shared
+            #expect(peek(c, a) == 0x41)
+            poke(c, a, 0x42)  // the child's copy
+            #expect(pte(c, a)?.refs == 1 && pte(m, a)?.refs == 1)
+            #expect(peek(m, a) == 0x41)
+            poke(m, a, 0x43)  // the parent takes its chunk back
+            #expect(peek(c, a) == 0x42)
+            poke(c, s, 0x54)
+            #expect(peek(m, s) == 0x54)
+            // a page first touched after the fork is still shared
+            poke(c, s + 4096, 0x55)
+            #expect(peek(m, s + 4096) == 0x55)
+            mm_put(c)
+            #expect(peek(m, s) == 0x54)
+        }
+
+        @Test func fileMappings() throws {
+            let b = Box()
+            var bytes = [UInt8](repeating: 0, count: 3 * 16384 + 100)
+            for i in 0..<bytes.count { bytes[i] = UInt8(truncatingIfNeeded: i / 4096 + 1) }
+            let path = b.host("/data")
+            FileManager.default.createFile(atPath: path, contents: Data(bytes))
+            let fd = open(path, O_RDWR)
+            defer { close(fd) }
+            let m = mm_new()!
+            defer { mm_put(m) }
+            // private: the file's bytes, then zeros past its end
+            let p = UInt64(bitPattern: vm_mmap(m, 0, 4 * 16384, 1, 2, fd, 0))
+            #expect(peek(m, p) == 1)
+            #expect(pte(m, p + 16384) != nil)  // read ahead with the first fault
+            #expect(peek(m, p + 3 * 4096 + 1) == 4)
+            #expect(peek(m, p + 3 * 16384 + 99) == bytes[3 * 16384 + 99])
+            #expect(peek(m, p + 3 * 16384 + 100) == 0)
+            let off = UInt64(bitPattern: vm_mmap(m, 0, 4096, 1, 2, fd, 8192))
+            #expect(peek(m, off) == 3)
+            // shared: one object, written back to the file
+            let s1 = UInt64(bitPattern: vm_mmap(m, 0, 16384, rw, 1, fd, 0))
+            let m2 = mm_new()!
+            defer { mm_put(m2) }
+            let s2 = UInt64(bitPattern: vm_mmap(m2, 0, 16384, rw, 1, fd, 0))
+            poke(m, s1 + 10, 0xEE)
+            #expect(peek(m2, s2 + 10) == 0xEE)  // the same pages
+            writeback(m, s1, s1 + 16384)
+            var c: UInt8 = 0
+            pread(fd, &c, 1, 10)
+            #expect(c == 0xEE)
+            // shared at an offset that is no chunk's: the area keeps the file itself
+            let s3 = UInt64(bitPattern: vm_mmap(m, 0, 4096, rw, 1, fd, 4096))
+            poke(m, s3, 0xDD)
+            writeback(m, s3, s3 + 4096)
+            pread(fd, &c, 1, 4096)
+            #expect(c == 0xDD)
+        }
+
+        @Test func programsAreLoadedWithTheirStack() throws {
+            let b = Box()
+            b.dir("/bin")
+            b.dir("/lib")
+            try elf(type: 2, vaddr: 0x40_0000, entry: 0x40_0100).write(to: URL(fileURLWithPath: b.host("/bin/app")))
+            chmod(b.host("/bin/app"), 0o755)
+            let m = mm_new()!
+            defer { mm_put(m) }
+            var argv = cArgs(["app", "x"])
+            var envp = cArgs(["A=1"])
+            defer { (argv + envp).forEach { free($0) } }
+            var entry: UInt64 = 0
+            var sp: UInt64 = 0
+            #expect(setup_process(m, "/bin/app", &argv, &envp, &entry, &sp) == 0)
+            #expect(entry == 0x40_0100)
+            #expect(sp % 16 == 0)
+            let st = InitialStack(m, sp)
+            #expect(st.argv == ["app", "x"])
+            #expect(st.envp == ["A=1"])
+            #expect(st.aux[9] == 0x40_0100)  // AT_ENTRY
+            #expect(st.aux[6] == 4096)  // AT_PAGESZ
+            #expect(st.aux[5] == 1)  // AT_PHNUM
+            #expect(st.aux[3] == 0x40_0040)  // AT_PHDR: in the loaded segment
+            #expect(st.aux[7] == 0)  // AT_BASE: no interpreter
+            #expect(guestString(m, st.aux[31] ?? 0) == "/bin/app")  // AT_EXECFN
+            #expect(guestString(m, st.aux[15] ?? 0) == "aarch64")  // AT_PLATFORM
+            #expect(area(m, 0x40_0000)?.prot == 5)
+            #expect(peek(m, 0x40_0000, as: UInt32.self) == 0x464c_457f)  // the file's bytes
+            #expect(peek(m, 0x40_0000 + 0x2000) == 0)  // bss
+            // the break starts a megabyte past the image
+            var base: UInt64 = 0
+            var cur: UInt64 = 0
+            dkl_test_mm_brk(m, &base, &cur)
+            #expect(base == 0x40_3000 + 0x10_0000 && cur == base)
+            #expect(vm_brk(m, base + 10000) == Int64(base + 10000))
+            poke(m, base + 9999, 1)
+            #expect(vm_brk(m, base - 1) == Int64(base + 10000))  // below the start: unchanged
+            #expect(vm_brk(m, base) == Int64(base))
+            #expect(fault_in(m, base + 4096, 0) == -14)
+            _ = vm_mmap(m, base + 8192, 4096, rw, anonPrivate | 0x10, -1, 0)
+            #expect(vm_brk(m, base + 16384) == Int64(base))  // a mapping in the way
+        }
+
+        @Test func anInterpreterRunsFirst() throws {
+            let b = Box()
+            b.dir("/bin")
+            b.dir("/lib")
+            try elf(type: 3, vaddr: 0, entry: 0x100).write(to: URL(fileURLWithPath: b.host("/lib/ld.so")))
+            try elf(type: 3, vaddr: 0, entry: 0x180, interp: "/lib/ld.so").write(to: URL(fileURLWithPath: b.host("/bin/pie")))
+            chmod(b.host("/bin/pie"), 0o755)
+            let m = mm_new()!
+            defer { mm_put(m) }
+            var argv = cArgs(["pie"])
+            var envp = cArgs([])
+            defer { (argv + envp).forEach { free($0) } }
+            var entry: UInt64 = 0
+            var sp: UInt64 = 0
+            #expect(setup_process(m, "/bin/pie", &argv, &envp, &entry, &sp) == 0)
+            let st = InitialStack(m, sp)
+            #expect(st.aux[9] == 0xAAAA_AAAA_0000 + 0x180)  // the program's entry, at its base
+            let ldBase = st.aux[7] ?? 0
+            #expect(ldBase != 0 && entry == ldBase + 0x100)  // the interpreter's is where it starts
+            #expect(st.aux[5] == 2)
+        }
+
+        @Test func scriptsRunTheirInterpreter() throws {
+            let b = Box()
+            b.dir("/bin")
+            try elf(type: 2, vaddr: 0x40_0000, entry: 0x40_0100).write(to: URL(fileURLWithPath: b.host("/bin/sh")))
+            chmod(b.host("/bin/sh"), 0o755)
+            b.file("/bin/script", "#!  /bin/sh   -e\necho\n", mode: 0o755)
+            b.file("/bin/loop1", "#!/bin/loop2\n", mode: 0o755)
+            b.file("/bin/loop2", "#!/bin/loop1\n", mode: 0o755)
+            b.file("/bin/text", "hello there\n", mode: 0o755)
+            b.file("/bin/plain", "#!/bin/sh\n", mode: 0o644)
+            try elf(type: 2, vaddr: 0x40_0000, entry: 0x40_0100, machine: 62).write(to: URL(fileURLWithPath: b.host("/bin/x86")))
+            chmod(b.host("/bin/x86"), 0o755)
+            var argv = cArgs(["script", "arg"])
+            var envp = cArgs([])
+            defer { (argv + envp).forEach { free($0) } }
+            func load(_ path: String, env: inout [UnsafeMutablePointer<CChar>?]) -> (Int32, [String]) {
+                let m = mm_new()!
+                defer { mm_put(m) }
+                var entry: UInt64 = 0
+                var sp: UInt64 = 0
+                let r = setup_process(m, path, &argv, &env, &entry, &sp)
+                return (r, r == 0 ? InitialStack(m, sp).argv : [])
+            }
+            #expect(load("/bin/script", env: &envp) == (0, ["/bin/sh", "-e", "/bin/script", "arg"]))
+            #expect(load("/bin/loop1", env: &envp).0 == -40)  // ELOOP
+            #expect(load("/bin/text", env: &envp).0 == -8)  // ENOEXEC
+            #expect(load("/bin/x86", env: &envp).0 == -8)
+            #expect(load("/bin/plain", env: &envp).0 == -13)  // EACCES
+            #expect(load("/bin", env: &envp).0 == -13)
+            #expect(load("/bin/none", env: &envp).0 == -2)
+            var big = cArgs([String(repeating: "x", count: 3 << 20)])
+            defer { big.forEach { free($0) } }
+            #expect(load("/bin/sh", env: &big).0 == -7)  // E2BIG
+        }
+    }
+}

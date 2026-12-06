@@ -1,0 +1,59 @@
+// dkl internals: Linux arm64 containers on macOS, in a Hypervisor.framework VM with dkl as their kernel.
+#pragma once
+#include <stdint.h>
+#include <pthread.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+// What sys/ sees of a system call: the caller's registers (x[8] is the number, x[0] gets the result).
+typedef struct ctx {
+  uint64_t x[31];
+  uint64_t sp, pc, nzcv, tpidr;
+  uint64_t last_stub;
+  uint64_t tid;
+  uint64_t sigmask, pending;
+  pthread_t host;
+} ctx_t;
+
+extern int dkl_debug;
+#define DBG(...) do { if (dkl_debug) { fprintf(stderr, "[dkl %d] ", getpid()); fprintf(stderr, __VA_ARGS__); } } while (0)
+#define DIE(...) do { fprintf(stderr, "[dkl] fatal: " __VA_ARGS__); fputc('\n', stderr); abort(); } while (0)
+
+// A guest address space is mirrored at a host window (vm/memory.c), 1 GB region by region: gx() turns a guest
+// address of the process the current thread serves into the host address of the same byte.
+extern __thread const char *dkl_cwd;  // the current process's working directory (host path)
+uint64_t vm_gx(uint64_t a);
+extern __thread struct pollfd *sys_pollfds;  // vm/: a ppoll's host copy
+static inline uint64_t gx(uint64_t a) { return a ? vm_gx(a) : 0; }
+
+// vm/tty.c: the caller's terminal as the container's (-t), opened before the sandbox
+int dkl_tty_open(void);
+const char *dkl_tty_path(void);
+
+extern int dkl_control_fd;  // vm/signal.c: a server's control fd (--control-fd), or -1
+
+// sys/
+void sys_init(const char *root, const char *self);
+int sys_resolve(const char *guest, char *out, int follow);
+void sys_path_cache(int on);  // remember symlink-free directories: for roots only dkl changes
+void sys_set_ids(const char *spec);
+const char *sys_private_dir(void);
+void sys_set_private_dir(const char *d);  // per-user scratch directory, made before sandboxing
+const char *sys_net_dir(void);
+int sys_net_hosts(const char *name);  // --hosts: which file of the network directory is /etc/hosts
+void sys_prepare_resolv(void);  // "ruid:euid:suid:rgid:egid:sgid"
+void sys_dispatch(ctx_t *c);
+int64_t sys_close(int fd);  // close and forget what sys/ kept for the fd
+struct dkl_ids { uint32_t r_uid, e_uid, s_uid, r_gid, e_gid, s_gid; };
+extern __thread struct dkl_ids *dkl_ids_cur;  // a VM process's identities while its task runs
+struct dkl_ids *sys_ids(void);  // the container's starting identities
+int sys_lerr(int e);  // a Darwin errno as Linux numbers it
+void sys_host_to_guest(const char *host, char *out, size_t n);
+int sys_mount(const char *host, const char *guest, int ro);  // before sys_init's root is used: bind mounts
+int sys_mount_count(void);
+const char *sys_mount_host(int i, int *ro);
+void sys_set_hostname(const char *h);
+void sys_hostname(char *out, size_t n);
+void sys_net_config(const char *dir, const char *ip, char **publish, int n);

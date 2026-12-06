@@ -1,0 +1,446 @@
+// The hooks vm/ gives this layer, its setup, and sys_dispatch: every call vm/ passes on.
+#include "sys.h"
+
+int (*dkl_proc_hook)(const char *guest, char *out, int follow, const char *dir);  // vm/procfs.c: a VM's processes
+int (*dkl_fd_hook)(int fd);  // vm/: the host fd behind a guest fd number
+int (*dkl_adopt_hook)(const int *h, int n, int *g);  // vm/: host fds made inside a call become the process's, all or none
+__thread struct pollfd *sys_pollfds;  // set by vm/ around a ppoll
+int adopt(const int *h, int n, int *g) { if (dkl_adopt_hook) return dkl_adopt_hook(h, n, g); memcpy(g, h, n * sizeof *g); return 0; }
+int host_fd(int fd) { return dkl_fd_hook ? dkl_fd_hook(fd) : fd; }
+const char *sys_proc_dir(void) { return proc_dir_ready() ? proc_dir : NULL; }
+
+void sys_init(const char *r, const char *self) {
+  strlcpy(root, r, sizeof root);
+  rootlen = strlen(root);
+  while (rootlen > 1 && root[rootlen - 1] == '/') root[--rootlen] = 0;
+  strlcpy(self_exe, self, sizeof self_exe);
+  if (dc_wanted) dc_setup();
+}
+
+void sys_dispatch(ctx_t *c) {
+  uint64_t *x = c->x;
+  int64_t r = -38;
+  char p1[4096], p2[4096];
+  int nr = (int)x[8];
+  DBG("sys %d (%llx, %llx, %llx, %llx, %llx) pc=%llx lr=%llx\n", nr, x[0], x[1], x[2], x[3], x[4], c->pc, x[30]);
+#define A0 x[0]
+#define A1 x[1]
+#define A2 x[2]
+#define A3 x[3]
+#define A4 x[4]
+#define A5 x[5]
+#define PTR(v) ((void *)gx(v))
+  switch (nr) {
+    case 59: { int fds[2]; r = R(pipe(fds)); if (!r) { if (A1 & 02000000) { fcntl(fds[0], F_SETFD, FD_CLOEXEC); fcntl(fds[1], F_SETFD, FD_CLOEXEC); }
+        if (A1 & 04000) { fcntl(fds[0], F_SETFL, O_NONBLOCK); fcntl(fds[1], F_SETFL, O_NONBLOCK); }
+        int g[2];
+        if ((r = adopt(fds, 2, g))) break;  // (adopt closes both on failure)
+        ((int *)PTR(A0))[0] = g[0]; ((int *)PTR(A0))[1] = g[1]; } break; }
+    case 199: { int sv[2]; r = R(socketpair((int)A0, (int)A1 & 0xf, (int)A2, sv));
+      if (!r) { for (int k = 0; k < 2; k++) { if (A1 & 02000000) fcntl(sv[k], F_SETFD, FD_CLOEXEC); if (A1 & 04000) fcntl(sv[k], F_SETFL, O_NONBLOCK);
+          int one = 1; setsockopt(sv[k], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); }
+        int g[2];
+        if ((r = adopt(sv, 2, g))) break;
+        ((int *)PTR(A3))[0] = g[0]; ((int *)PTR(A3))[1] = g[1]; }
+      break; }
+    case 25: { // fcntl
+      int fd = (int)A0, cmd = (int)A1;
+      switch (cmd) {
+        case 0: r = R(fcntl(fd, F_DUPFD, (int)A2)); break;
+        case 1030: r = R(fcntl(fd, F_DUPFD_CLOEXEC, (int)A2)); break;
+        case 1: r = R(fcntl(fd, F_GETFD)); break;
+        case 8: r = R(fcntl(fd, F_SETOWN, (int)A2)); break;   // F_SETOWN
+        case 9: r = R(fcntl(fd, F_GETOWN)); break;            // F_GETOWN
+        case 2: r = R(fcntl(fd, F_SETFD, (int)A2)); break;
+        case 3: r = fcntl(fd, F_GETFL); r = r < 0 ? R(-1) : oflags_d2l((int)r); break;
+        case 4: r = R(fcntl(fd, F_SETFL, oflags_l2d((int)A2) & (O_APPEND | O_NONBLOCK))); break;
+        case 5: case 6: case 7: case 36: case 37: case 38: {  // record locks; open-file-description ones as POSIX ones
+          // Linux: short type, short whence, off_t start, off_t len, pid_t pid; types RD 0, WR 1, UN 2
+          uint8_t *g = PTR(A2);
+          struct flock fl = {0};
+          int lt = *(int16_t *)g;
+          fl.l_type = lt == 0 ? F_RDLCK : lt == 1 ? F_WRLCK : F_UNLCK;
+          fl.l_whence = *(int16_t *)(g + 2);
+          fl.l_start = *(int64_t *)(g + 8);
+          fl.l_len = *(int64_t *)(g + 16);
+          int dc = (cmd == 5 || cmd == 36) ? F_GETLK : (cmd == 6 || cmd == 37) ? F_SETLK : F_SETLKW;
+          r = R(fcntl(fd, dc, &fl));
+          if (!r && dc == F_GETLK) {
+            *(int16_t *)g = fl.l_type == F_RDLCK ? 0 : fl.l_type == F_WRLCK ? 1 : 2;
+            *(int16_t *)(g + 2) = fl.l_whence; *(int64_t *)(g + 8) = fl.l_start; *(int64_t *)(g + 16) = fl.l_len;
+            *(int32_t *)(g + 24) = cmd == 36 ? -1 : fl.l_pid;
+          }
+          break;
+        }
+        default: r = -22;
+      }
+      break;
+    }
+    case 29: r = do_ioctl((int)A0, A1, A2); break;
+    case 33: {  // mknodat: FIFOs and regular files; devices are not the container's to make
+      unsigned mode = (unsigned)A2, type = mode & 0170000;
+      if (type && type != 0010000 && type != 0100000) { r = -1; break; }  // EPERM
+      if ((r = at_path_w((int)A0, PTR(A1), p1, 0))) break;
+      const char *b; int d = parent_fd(p1, &b);
+      if (d < 0) { r = top_exists(p1) ? -17 : R(-1); break; }
+      if (type == 0010000) r = R(mkfifoat(d, b, mode & 07777));
+      else { int f = openat(d, b, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, mode & 07777); r = f < 0 ? R(-1) : (close(f), 0); }
+      close(d);
+      if (!r) owned_by_creator(p1, -1);
+      break;
+    }
+    case 34: if (!(r = at_path_w((int)A0, PTR(A1), p1, 0)) && !(r = R(mkdir_nfa(p1, (mode_t)A2)))) owned_by_creator(p1, -1); break;
+    case 35: if (!(r = at_path_w((int)A0, PTR(A1), p1, 0))) r = R(unlinkat(AT_FDCWD, p1, ((A2 & 0x200) ? AT_REMOVEDIR : 0) | NFA));
+      if (!r && (A2 & 0x200)) sys_dc_invalidate();  // a directory gone: its name may be a symlink next (after, never before)
+      break;
+    case 36: if (!(r = at_path_w((int)A1, PTR(A2), p1, 0)) && !(r = R(symlink_nfa(PTR(A0), p1)))) owned_by_creator(p1, -1); break;
+    case 37: if (!(r = at_path((int)A0, PTR(A1), p1, 0)) && !(r = at_path_w((int)A2, PTR(A3), p2, 0))) r = R(linkat(AT_FDCWD, p1, AT_FDCWD, p2, NFA)); break;
+    case 38: case 276: {
+      unsigned fl = nr == 276 ? (unsigned)A4 : 0;
+      if (fl & ~3u) { r = -22; break; }
+      if ((r = at_path_w((int)A0, PTR(A1), p1, 0)) || (r = at_path_w((int)A2, PTR(A3), p2, 0))) break;
+      r = R(renameatx_np(AT_FDCWD, p1, AT_FDCWD, p2, (fl ? ((fl & 1) ? RENAME_EXCL : RENAME_SWAP) : 0) | RENAME_NOFOLLOW_ANY));
+      if (!r) sys_dc_invalidate();  // a directory may have moved off its name
+      break;
+    }
+    case 32: r = R(flock((int)A0, (int)A1)); break;
+    case 43: case 44: { struct statfs sf; int rr;
+      if (nr == 43) { if ((r = sys_resolve(PTR(A0), p1, 1))) break; rr = statfs(p1, &sf); } else rr = fstatfs((int)A0, &sf);
+      if (rr < 0) { r = R(-1); break; }
+      uint64_t *o = PTR(A1); memset(o, 0, 120);
+      o[0] = 0xEF53; o[1] = sf.f_bsize; o[2] = sf.f_blocks; o[3] = sf.f_bfree; o[4] = sf.f_bavail; o[5] = sf.f_files; o[6] = sf.f_ffree;
+      o[8] = 255; o[9] = sf.f_bsize; r = 0; break; }
+    case 45: if (!(r = sys_resolve(PTR(A0), p1, 1))) r = R(truncate_nfa(p1, (off_t)A1)); break;
+    case 46: r = R(ftruncate((int)A0, A1)); break;
+    case 48: case 439: {  // faccessat: X_OK from the mode bits (the sandbox treats an X_OK probe as an exec)
+      if ((r = at_path((int)A0, PTR(A1), p1, 1))) break;
+      int mode = (int)A2;
+      if (mode & 1) { struct stat xs; if (fstatat(AT_FDCWD, p1, &xs, NFA) < 0) { r = R(-1); break; } if (!S_ISDIR(xs.st_mode) && !(xs.st_mode & 0111)) { r = -13; break; } }
+      r = R(faccessat(AT_FDCWD, p1, mode & ~1, NFA));
+      break;
+    }
+    case 52: r = fd_read_only((int)A0) ? -30 : R(set_mode(NULL, (int)A0, (mode_t)A1)); break;
+    case 53: if (!(r = at_path_w((int)A0, PTR(A1), p1, 1))) r = R(set_mode(p1, -1, (mode_t)A2)); break;
+    case 54: { // fchownat: recorded, not applied
+      const char *gp = PTR(A1);
+      if (!gp[0] && (A4 & 0x1000)) { r = fd_read_only((int)A0) ? -30 : R(set_owner(NULL, (int)A0, (int32_t)A2, (int32_t)A3)); break; }
+      if (!(r = at_path_w((int)A0, gp, p1, !(A4 & 0x100)))) r = R(set_owner(p1, -1, (int32_t)A2, (int32_t)A3));
+      break;
+    }
+    case 55: r = fd_read_only((int)A0) ? -30 : R(set_owner(NULL, (int)A0, (int32_t)A1, (int32_t)A2)); break;
+    case 56: { // openat
+      DBG("open %s\n", (char *)PTR(A1));
+      if ((r = at_path((int)A0, PTR(A1), p1, !(A2 & 0100000)))) break;
+      if ((A2 & 3) && read_only(p1)) { r = -30; break; }  // EROFS
+      struct stat before;
+      int created = (A2 & 0100) && fstatat(AT_FDCWD, p1, &before, NFA) < 0;
+      r = R(open(p1, (oflags_l2d((int)A2) & ~O_NOFOLLOW) | O_NOFOLLOW_ANY, (int)A3));  // (ANY covers the last too; both together is EINVAL)
+      if (r >= 0) { fd_closed((int)r); if (created) owned_by_creator(NULL, (int)r); }
+      break;
+    }
+    case 61: r = do_getdents64((int)A0, PTR(A1), A2); break;
+    case 62: r = R(lseek((int)A0, (off_t)A1, (int)A2)); if (r == 0 && A1 == 0 && A2 == 0 && A0 < 4096 && dirs[A0]) rewinddir(dirs[A0]); break;
+    case 63: { int ei = nefd ? efd_index((int)A0) : -1; r = ei >= 0 ? eventfd_read(ei, PTR(A1), A2) : R(read((int)A0, PTR(A1), A2)); break; }
+    case 64: { int ei = nefd ? efd_index((int)A0) : -1; r = ei >= 0 ? eventfd_write(ei, PTR(A1), A2) : R(write((int)A0, PTR(A1), A2)); break; }
+    case 65: { struct iovec v[1024], *pv = iov_in(A1, (int)A2, v, 1024); r = pv ? R(readv((int)A0, pv, (int)A2)) : -22; break; }
+    case 66: { struct iovec v[1024], *pv = iov_in(A1, (int)A2, v, 1024); r = pv ? R(writev((int)A0, pv, (int)A2)) : -22; break; }
+    case 67: r = R(pread((int)A0, PTR(A1), A2, A3)); break;
+    case 68: r = R(pwrite((int)A0, PTR(A1), A2, A3)); break;
+    case 69: { struct iovec v[1024], *pv = iov_in(A1, (int)A2, v, 1024); r = pv ? R(preadv((int)A0, pv, (int)A2, (off_t)A3)) : -22; break; }
+    case 70: { struct iovec v[1024], *pv = iov_in(A1, (int)A2, v, 1024); r = pv ? R(pwritev((int)A0, pv, (int)A2, (off_t)A3)) : -22; break; }
+    case 286: case 287: {
+      struct iovec v[1024], *pv = iov_in(A1, (int)A2, v, 1024);
+      if (!pv) { r = -22; break; }
+      if ((int64_t)A3 == -1) r = R(nr == 286 ? readv((int)A0, pv, (int)A2) : writev((int)A0, pv, (int)A2));
+      else r = R(nr == 286 ? preadv((int)A0, pv, (int)A2, (off_t)A3) : pwritev((int)A0, pv, (int)A2, (off_t)A3));
+      break;
+    }
+    case 47: { // fallocate: mode 0 only, by extending
+      if (A1) { r = -95; break; }
+      struct stat st; if (fstat((int)A0, &st) < 0) { r = R(-1); break; }
+      off_t end = (off_t)(A2 + A3);
+      if (end > st.st_size) { fstore_t fs = {F_ALLOCATEALL, F_PEOFPOSMODE, 0, end - st.st_size, 0}; fcntl((int)A0, F_PREALLOCATE, &fs); r = R(ftruncate((int)A0, end)); }
+      else r = 0;
+      break;
+    }
+    case 71: { // sendfile
+      char buf[65536]; int64_t total = 0; size_t left = A3;
+      off_t *po = PTR(A2);
+      off_t pos = po ? *po : lseek((int)A1, 0, SEEK_CUR);
+      int err = 0;
+      while (left) {
+        ssize_t n = pread((int)A1, buf, left < sizeof buf ? left : sizeof buf, pos);
+        if (n < 0) { err = errno; break; }
+        if (n == 0) break;
+        ssize_t w = write((int)A0, buf, n);
+        if (w < 0) { err = errno; break; }
+        pos += w; total += w; left -= w;
+        if (w < n) break;
+      }
+      if (po) *po = pos; else lseek((int)A1, pos, SEEK_SET);
+      r = total ? total : err ? -lerr(err) : 0; break;
+    }
+    case 73: { // ppoll
+      struct timespec *lt = PTR(A2);
+      int ms = lt ? (int)(lt->tv_sec * 1000 + lt->tv_nsec / 1000000) : -1;
+      struct pollfd *pf = sys_pollfds ? sys_pollfds : PTR(A0);  // vm/'s copy, host fds in it
+      // Linux POLLRDHUP etc. differ; the common bits are shared
+      r = R(poll(pf, (nfds_t)A1, ms)); break;
+    }
+    case 78: { // readlinkat
+      if (!dkl_proc_hook && (!strcmp(PTR(A1), "/proc/self/exe") || !strncmp(PTR(A1), "/proc/self/fd/", 14))) {
+        char tgt[4096];
+        if (((char *)PTR(A1))[11] == 'e') strlcpy(tgt, dkl_exe_guest, sizeof tgt);
+        else { int fd = atoi((char *)PTR(A1) + 14); if (fcntl(fd, F_GETPATH, p2) < 0) { r = -2; break; } host_to_guest(p2, tgt, sizeof tgt); }
+        size_t n = strlen(tgt); if (n > A3) n = A3; memcpy(PTR(A2), tgt, n); r = n; break;
+      }
+      if ((r = at_path((int)A0, PTR(A1), p1, 0))) break;
+      ssize_t n = readlink_nfa(p1, p2, sizeof p2 - 1);
+      if (n < 0) { r = R(-1); break; }
+      if ((size_t)n > A3) n = A3;
+      memcpy(PTR(A2), p2, n); r = n; break;
+    }
+    case 79: { // newfstatat
+      struct stat s; int rr;
+      const char *gp = PTR(A1);
+      if (!gp) { r = -14; break; }
+      if (!gp[0] && (A3 & 0x1000)) rr = fstat((int)A0, &s);
+      else { if ((r = at_path((int)A0, gp, p1, !(A3 & 0x100)))) break; rr = fstatat(AT_FDCWD, p1, &s, NFA); }  // (a followed link is resolved already)
+      if (rr < 0) { r = R(-1); break; }
+      if (!gp[0] && (A3 & 0x1000)) stat_d2l(&s, PTR(A2), NULL, (int)A0); else stat_d2l(&s, PTR(A2), p1, -1);
+      r = 0; break;
+    }
+    case 80: { struct stat s; if (fstat((int)A0, &s) < 0) { r = R(-1); break; } stat_d2l(&s, PTR(A1), NULL, (int)A0); r = 0; break; }
+    case 82: case 83: r = R(fsync((int)A0)); break;
+    case 84: r = R(fsync((int)A0)); break;  // sync_file_range: the whole file (macOS has no range)
+    case 223: r = fcntl((int)A0, F_GETFD) < 0 ? -9 : 0; break;  // fadvise64: advice only, taken as read
+    case 88: { // utimensat
+      struct timespec tsv[2], *tp = NULL;
+      if (A2) { memcpy(tsv, PTR(A2), sizeof tsv); tp = tsv;
+        for (int k = 0; k < 2; k++) { if (tsv[k].tv_nsec == (1l << 30) - 1) tsv[k].tv_nsec = UTIME_NOW; else if (tsv[k].tv_nsec == (1l << 30) - 2) tsv[k].tv_nsec = UTIME_OMIT; } }
+      if (!A1) { r = fd_read_only((int)A0) ? -30 : R(futimens((int)A0, tp)); break; }
+      if ((r = at_path_w((int)A0, PTR(A1), p1, !(A3 & 0x100)))) break;
+      r = R(utimensat(AT_FDCWD, p1, tp, NFA)); break;
+    }
+    case 20: r = R(kqueue()); if (r >= 0 && (A0 & 02000000)) fcntl((int)r, F_SETFD, FD_CLOEXEC); break;
+    case 21: r = do_epoll_ctl((int)A0, (int)A1, (int)A2, PTR(A3)); break;
+    case 22: r = do_epoll_wait((int)A0, PTR(A1), (int)A2, (int)A3); break;
+    case 19: r = do_eventfd((unsigned)A0, (int)A1); break;
+    case 85: r = do_timerfd_create((int)A0, (int)A1); break;
+    case 86: r = do_timerfd_settime((int)A0, (int)A1, PTR(A2), A3 ? PTR(A3) : NULL); break;
+    case 87: r = do_timerfd_gettime((int)A0, PTR(A1)); break;
+    case 279: {  // memfd_create: an unlinked file in dkl's private directory
+      char path[1100];
+      snprintf(path, sizeof path, "%s/memfd.XXXXXX", sys_private_dir());
+      int fd = mkstemp(path);
+      if (fd < 0) { r = R(-1); break; }
+      unlink(path);
+      if (A1 & 1) fcntl(fd, F_SETFD, FD_CLOEXEC);  // MFD_CLOEXEC
+      r = fd; break;
+    }
+    case 285: {  // copy_file_range(in, &off_in, out, &off_out, len, flags): through dkl, a MB at a time
+      if (A5) { r = -22; break; }
+      {  // regular files, readable and writable (not appending), and within one file no overlap: else nothing moves
+        struct stat si, so;
+        if (fstat((int)A0, &si) || fstat((int)A2, &so)) { r = R(-1); break; }
+        int fi = fcntl((int)A0, F_GETFL), fo = fcntl((int)A2, F_GETFL);
+        if ((fi & O_ACCMODE) == O_WRONLY || (fo & O_ACCMODE) == O_RDONLY || (fo & O_APPEND)) { r = -9; break; }
+        if (S_ISDIR(si.st_mode) || S_ISDIR(so.st_mode)) { r = -21; break; }
+        if (!S_ISREG(si.st_mode) || !S_ISREG(so.st_mode)) { r = -22; break; }
+        if (si.st_dev == so.st_dev && si.st_ino == so.st_ino) {
+          int64_t a = A1 ? *(int64_t *)PTR(A1) : lseek((int)A0, 0, SEEK_CUR), b = A3 ? *(int64_t *)PTR(A3) : lseek((int)A2, 0, SEEK_CUR);
+          if (a < b + (int64_t)A4 && b < a + (int64_t)A4) { r = -22; break; }
+        }
+      }
+      static __thread char cbuf[1 << 20];
+      size_t n = A4 < sizeof cbuf ? A4 : sizeof cbuf;
+      int64_t *oi = A1 ? PTR(A1) : NULL, *oo = A3 ? PTR(A3) : NULL;
+      ssize_t got = oi ? pread((int)A0, cbuf, n, *oi) : read((int)A0, cbuf, n);
+      if (got <= 0) { r = got < 0 ? R(-1) : 0; break; }
+      ssize_t put = oo ? pwrite((int)A2, cbuf, got, *oo) : write((int)A2, cbuf, got);
+      if (put < 0) { r = R(-1); if (!oi) lseek((int)A0, -got, SEEK_CUR); break; }  // the input as it was
+      if (put < got && !oi) lseek((int)A0, put - got, SEEK_CUR);  // what was read but not written is read again
+      if (oi) *oi += put;
+      if (oo) *oo += put;
+      r = put; break;
+    }
+    case 99: case 293: r = -38; break;
+    case 101: r = R(nanosleep(PTR(A0), PTR(A1))); break;
+    case 113: { clockid_t id = A0 == 1 || A0 == 4 || A0 == 6 || A0 == 7 ? CLOCK_MONOTONIC : A0 == 2 ? CLOCK_PROCESS_CPUTIME_ID : A0 == 3 ? CLOCK_THREAD_CPUTIME_ID : CLOCK_REALTIME;
+      r = R(clock_gettime(id, PTR(A1))); break; }
+    case 114: { struct timespec *t = PTR(A1); if (t) { t->tv_sec = 0; t->tv_nsec = 1000; } r = 0; break; }
+    case 115: { // clock_nanosleep
+      struct timespec *t = PTR(A2);
+      if (A1 & 1) { struct timespec now; clock_gettime(A0 == 1 ? CLOCK_MONOTONIC : CLOCK_REALTIME, &now);
+        struct timespec d = {t->tv_sec - now.tv_sec, t->tv_nsec - now.tv_nsec}; if (d.tv_nsec < 0) { d.tv_sec--; d.tv_nsec += 1000000000; }
+        if (d.tv_sec < 0) { r = 0; break; } r = nanosleep(&d, NULL) < 0 ? -lerr(errno) : 0; }
+      else r = nanosleep(t, PTR(A3)) < 0 ? -lerr(errno) : 0;
+      break;
+    }
+    case 124: sched_yield(); r = 0; break;
+    case 122: r = 0; break;  // sched_setaffinity
+    case 123: { int n = 0; size_t l = sizeof n; sysctlbyname("hw.ncpu", &n, &l, NULL, 0);
+      if (A1 < 8) { r = -22; break; } uint64_t m = n >= 64 ? ~0ull : ((1ull << n) - 1); memcpy(PTR(A2), &m, 8); r = 8; break; }
+    case 153: { struct tms t; clock_t v = times(&t); if (A0) { int64_t *o = PTR(A0); o[0] = t.tms_utime; o[1] = t.tms_stime; o[2] = t.tms_cutime; o[3] = t.tms_cstime; } r = v; break; }
+    // identities: tracked, never refused (the Mac user can do whatever the guest's root can)
+    case 146: if (euid == 0) ruid = euid = suid = (uint32_t)A0; else euid = (uint32_t)A0; r = 0; break;  // setuid
+    case 144: if (euid == 0) rgid = egid = sgid = (uint32_t)A0; else egid = (uint32_t)A0; r = 0; break;  // setgid
+    case 145: if ((int32_t)A0 != -1) ruid = (uint32_t)A0; if ((int32_t)A1 != -1) euid = suid = (uint32_t)A1; r = 0; break;  // setreuid
+    case 143: if ((int32_t)A0 != -1) rgid = (uint32_t)A0; if ((int32_t)A1 != -1) egid = sgid = (uint32_t)A1; r = 0; break;  // setregid
+    case 147: if ((int32_t)A0 != -1) ruid = (uint32_t)A0; if ((int32_t)A1 != -1) euid = (uint32_t)A1; if ((int32_t)A2 != -1) suid = (uint32_t)A2; r = 0; break;
+    case 149: if ((int32_t)A0 != -1) rgid = (uint32_t)A0; if ((int32_t)A1 != -1) egid = (uint32_t)A1; if ((int32_t)A2 != -1) sgid = (uint32_t)A2; r = 0; break;
+    case 148: *(uint32_t *)PTR(A0) = ruid; *(uint32_t *)PTR(A1) = euid; *(uint32_t *)PTR(A2) = suid; r = 0; break;
+    case 150: *(uint32_t *)PTR(A0) = rgid; *(uint32_t *)PTR(A1) = egid; *(uint32_t *)PTR(A2) = sgid; r = 0; break;
+    case 151: r = euid; euid = (uint32_t)A0; break;  // setfsuid: the fs identity follows euid here
+    case 152: r = egid; egid = (uint32_t)A0; break;
+    case 158: { if (A0 >= 1) ((uint32_t *)PTR(A1))[0] = egid; r = 1; break; }
+    case 159: r = 0; break;  // setgroups
+    case 154: r = R(setpgid((pid_t)A0, (pid_t)A1)); break;
+    case 155: r = R(getpgid((pid_t)A0)); break;
+    case 157: r = R(setsid()); break;
+    case 160: { struct lutsname *u = PTR(A0); memset(u, 0, sizeof *u);
+      strcpy(u->s[0], "Linux"); sys_hostname(u->s[1], 65); strcpy(u->s[2], "6.8.0-dkl"); strcpy(u->s[3], "#1 SMP dkl"); strcpy(u->s[4], "aarch64"); strcpy(u->s[5], "(none)"); r = 0; break; }
+    case 163: case 261: { // getrlimit / prlimit64
+      int res = nr == 163 ? (int)A0 : (int)A1; uint64_t *newl = nr == 261 ? PTR(A2) : NULL, *old = nr == 163 ? PTR(A1) : PTR(A3);
+      (void)newl;
+      if (old) { old[0] = old[1] = ~0ull; if (res == 7) { old[0] = 1024; old[1] = 4096; } if (res == 3) { old[0] = 8 << 20; } }
+      r = 0; break;
+    }
+    case 165: { struct rusage ru; r = R(getrusage((int)A0 == -1 ? RUSAGE_CHILDREN : RUSAGE_SELF, &ru));
+      if (!r) { int64_t *o = PTR(A1); memset(o, 0, 144); o[0] = ru.ru_utime.tv_sec; o[1] = ru.ru_utime.tv_usec; o[2] = ru.ru_stime.tv_sec; o[3] = ru.ru_stime.tv_usec; o[4] = ru.ru_maxrss / 1024; }
+      break; }
+    case 166: r = umask((mode_t)A0); break;
+    case 167: // prctl: what container entrypoints ask
+      switch ((int)A0) {
+        case 3: r = 1; break;                          // PR_GET_DUMPABLE
+        case 16: strlcpy(PTR(A1), "dkl", 16); r = 0; break;  // PR_GET_NAME
+        case 23: r = A1 <= 40 ? 1 : -22; break;        // PR_CAPBSET_READ: every capability is bounded in
+        case 39: r = 0; break;                         // PR_GET_NO_NEW_PRIVS
+        case 27: r = 0; break;                         // PR_GET_SECUREBITS
+        case 47: r = (A1 == 1) ? 0 : 0; break;         // PR_CAP_AMBIENT
+        default: r = 0;                                // set name, subreaper, pdeathsig, no_new_privs, ...
+      }
+      break;
+    case 90: case 91: { // capget / capset: root holds every capability, others none; capset is accepted
+      uint32_t *hdr = PTR(A0);
+      if (hdr[0] != 0x20080522 && hdr[0] != 0x20071026 && hdr[0] != 0x19980330) { hdr[0] = 0x20080522; r = A1 ? -22 : 0; break; }
+      if (nr == 90 && A1) {
+        uint32_t *d = PTR(A1);
+        int n = hdr[0] == 0x19980330 ? 1 : 2;
+        for (int k = 0; k < n; k++) { uint32_t all = euid == 0 ? (k ? 0x1ff : 0xffffffff) : 0; d[3 * k] = all; d[3 * k + 1] = all; d[3 * k + 2] = 0; }
+      }
+      r = 0; break;
+    }
+    case 169: { struct timeval tv; r = R(gettimeofday(&tv, NULL)); if (!r && A0) { int64_t *o = PTR(A0); o[0] = tv.tv_sec; o[1] = tv.tv_usec; } if (!r && A1) memset(PTR(A1), 0, 8); break; }  // Darwin's tv_usec is 4 bytes
+    case 174: r = ruid; break;
+    case 175: r = euid; break;
+    case 176: r = rgid; break;
+    case 177: r = egid; break;
+    case 179: { memset(PTR(A0), 0, 112); uint64_t *s = PTR(A0); s[4] = 16ull << 30; s[5] = 8ull << 30; *(uint32_t *)((char *)PTR(A0) + 104) = 1; r = 0; break; }
+    case 198: { int fam = (int)A0 == 10 ? AF_INET6 : (int)A0; int type = (int)A1 & 0xf;
+      if (fam == 16) {  // AF_NETLINK: only NETLINK_ROUTE
+        if (A2 != 0 || nnl == MAXNL) { r = -93; break; }
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) < 0) { r = R(-1); break; }
+        fcntl(sv[1], F_SETFD, FD_CLOEXEC);
+        if (A1 & 02000000) fcntl(sv[0], F_SETFD, FD_CLOEXEC);
+        if (A1 & 04000) fcntl(sv[0], F_SETFL, O_NONBLOCK);
+        nls[nnl].fd = sv[0]; nls[nnl].peer = sv[1]; nnl++;
+        r = sv[0]; break;
+      }
+      r = R(socket(fam, type, (int)A2));
+      if (r >= 0) { if (A1 & 02000000) fcntl((int)r, F_SETFD, FD_CLOEXEC); if (A1 & 04000) fcntl((int)r, F_SETFL, O_NONBLOCK);
+        int one = 1; setsockopt((int)r, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); }
+      break; }
+    case 200: case 203: { if (nnl && nl_index((int)A0) >= 0) { r = 0; break; }
+      struct sockaddr_storage ss; socklen_t dl; if ((r = sockaddr_l2d(PTR(A1), (socklen_t)A2, &ss, &dl))) break;
+      if (nr == 200 && net_dir[0] && (ss.ss_family == AF_INET || ss.ss_family == AF_INET6)) { r = net_bind((int)A0, &ss, dl); break; }
+      if (nr == 200 && !net_dir[0]) {  // no virtual network: listening stays on loopback, never on the Mac's interfaces
+        if (ss.ss_family == AF_INET) { struct sockaddr_in *s4 = (void *)&ss; if (s4->sin_addr.s_addr == htonl(INADDR_ANY) && s4->sin_port) s4->sin_addr.s_addr = htonl(INADDR_LOOPBACK); }
+        if (ss.ss_family == AF_INET6) { struct sockaddr_in6 *s6 = (void *)&ss; if (IN6_IS_ADDR_UNSPECIFIED(&s6->sin6_addr) && s6->sin6_port) s6->sin6_addr = in6addr_loopback; }
+      }
+      if (nr == 203 && (r = net_dest((int)A0, &ss))) break;
+      r = R(nr == 200 ? bind((int)A0, (void *)&ss, dl) : connect((int)A0, (void *)&ss, dl)); break; }
+    case 201: r = R(listen((int)A0, (int)A1)); break;
+    case 202: case 242: { struct sockaddr_storage ss; socklen_t dl = sizeof ss;
+      r = R(accept((int)A0, (void *)&ss, &dl));
+      if (r >= 0) { sockaddr_d2l(&ss, dl, PTR(A1), PTR(A2)); if (nr == 242 && (A3 & 02000000)) fcntl((int)r, F_SETFD, FD_CLOEXEC);
+        if (nr == 242 && (A3 & 04000)) fcntl((int)r, F_SETFL, O_NONBLOCK); }
+      break; }
+    case 204: case 205: { if (nnl && nl_index((int)A0) >= 0) { uint8_t *o = PTR(A1); memset(o, 0, 12); *(uint16_t *)o = 16; *(uint32_t *)(o + 4) = nr == 204 ? getpid() : 0; *(uint32_t *)PTR(A2) = 12; r = 0; break; }
+      struct sockaddr_storage ss; socklen_t dl = sizeof ss;
+      r = R(nr == 204 ? getsockname((int)A0, (void *)&ss, &dl) : getpeername((int)A0, (void *)&ss, &dl));
+      if (!r) { net_view((int)A0, &ss); sockaddr_d2l(&ss, dl, PTR(A1), PTR(A2)); } break; }
+    case 206: { int nli = nnl ? nl_index((int)A0) : -1; if (nli >= 0) { nl_answer(nli, PTR(A1), A2); r = A2; break; }
+      struct sockaddr_storage ss; socklen_t dl = 0; if (A4) { if ((r = sockaddr_l2d(PTR(A4), (socklen_t)A5, &ss, &dl))) break; if (net_dest((int)A0, &ss)) { r = A2; break; } }
+      r = R(sendto((int)A0, PTR(A1), A2, msgf_l2d((int)A3), A4 ? (void *)&ss : NULL, dl)); break; }
+    case 207: { if (nnl && nl_index((int)A0) >= 0) { r = R(recv((int)A0, PTR(A1), A2, msgf_l2d((int)A3))); if (A4) { memset(PTR(A4), 0, 12); *(uint16_t *)PTR(A4) = 16; *(uint32_t *)PTR(A5) = 12; } break; }
+      struct sockaddr_storage ss; socklen_t dl = sizeof ss;
+      r = R(recvfrom((int)A0, PTR(A1), A2, msgf_l2d((int)A3), A4 ? (void *)&ss : NULL, A4 ? &dl : NULL));
+      if (r >= 0 && A4) sockaddr_d2l(&ss, dl, PTR(A4), PTR(A5)); break; }
+    case 208: case 209: { int lv = sockopt_level((int)A1), on = sockopt_name((int)A1, (int)A2);
+      if (on < 0) { r = nr == 208 ? 0 : -92; break; }
+      r = R(nr == 208 ? setsockopt((int)A0, lv, on, PTR(A3), (socklen_t)A4) : getsockopt((int)A0, lv, on, PTR(A3), PTR(A4)));
+      if (r == -22 && nr == 208 && lv == IPPROTO_TCP) r = 0;  // Darwin refuses TCP options on a socket whose connect failed
+      if (!r && nr == 209 && lv == SOL_SOCKET && on == SO_ERROR && *(int *)PTR(A3)) *(int *)PTR(A3) = lerr(*(int *)PTR(A3));
+      break; }
+    case 210: r = R(shutdown((int)A0, (int)A1)); break;
+    case 211: r = do_msg((int)A0, PTR(A1), (int)A2, 1); break;
+    case 212: r = do_msg((int)A0, PTR(A1), (int)A2, 0); break;
+    case 269: {  // sendmmsg: a sendmsg each, as many as go (glibc's resolver sends its A and AAAA queries so)
+      uint8_t *v = PTR(A1);
+      unsigned n = A2 > 1024 ? 1024 : (unsigned)A2;
+      r = 0;
+      for (unsigned k = 0; k < n; k++) {
+        int64_t s = do_msg((int)A0, (struct lmsghdr *)(v + 64 * k), (int)A3, 1);
+        if (s < 0) { if (!k) r = s; break; }
+        *(uint32_t *)(v + 64 * k + 56) = (uint32_t)s;  // msg_len
+        r = k + 1;
+      }
+      break; }
+    case 232: { // mincore: ENOMEM for an unmapped page (libsigsegv probes the address space this way)
+      uint64_t a = gx(A0), end = a + A1;
+      unsigned char *vec = PTR(A2);
+      r = 0;
+      for (uint64_t p = a & ~16383ull; p < end; ) {
+        mach_vm_address_t ra = p; mach_vm_size_t rs = 0; vm_region_basic_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj;
+        if (mach_vm_region(mach_task_self(), &ra, &rs, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj) != KERN_SUCCESS || ra > p) { r = -12; break; }
+        uint64_t stop = ra + rs < end ? ra + rs : end;
+        for (uint64_t q = p; q < stop; q += 16384) vec[(q - (a & ~16383ull)) / 16384] = 1;
+        p = stop;
+      }
+      break;
+    }
+    case 278: arc4random_buf(PTR(A0), A1); r = A1; break;
+    case 291: { // statx
+      const char *gp = PTR(A1);
+      if (!gp || !A4) { r = -14; break; }
+      struct stat st; int rr; int byfd = !gp[0] && (A2 & 0x1000);
+      if (byfd) rr = fstat((int)A0, &st);
+      else { if ((r = at_path((int)A0, gp, p1, !(A2 & 0x100)))) break; rr = fstatat(AT_FDCWD, p1, &st, NFA); }
+      if (rr < 0) { r = R(-1); break; }
+      uint32_t ou, og;
+      guest_owner(&st, byfd ? NULL : p1, byfd ? (int)A0 : -1, &ou, &og);
+      uint8_t *o = PTR(A4);
+      memset(o, 0, 256);
+      *(uint32_t *)(o + 0) = 0x7ff;  // STATX_BASIC_STATS | STATX_BTIME
+      *(uint32_t *)(o + 4) = st.st_blksize;
+      *(uint32_t *)(o + 16) = st.st_nlink; *(uint32_t *)(o + 20) = ou; *(uint32_t *)(o + 24) = og;
+      *(uint16_t *)(o + 28) = (uint16_t)guest_mode(&st, byfd ? NULL : p1, byfd ? (int)A0 : -1);
+      *(uint64_t *)(o + 32) = st.st_ino; *(uint64_t *)(o + 40) = st.st_size; *(uint64_t *)(o + 48) = st.st_blocks;
+      struct timespec ts[4] = {st.st_atimespec, st.st_birthtimespec, st.st_ctimespec, st.st_mtimespec};
+      for (int k = 0; k < 4; k++) { *(int64_t *)(o + 64 + 16 * k) = ts[k].tv_sec; *(uint32_t *)(o + 72 + 16 * k) = (uint32_t)ts[k].tv_nsec; }
+      *(uint32_t *)(o + 128) = major(st.st_rdev); *(uint32_t *)(o + 132) = minor(st.st_rdev);
+      *(uint32_t *)(o + 136) = major(st.st_dev); *(uint32_t *)(o + 140) = minor(st.st_dev);
+      r = 0; break;
+    }
+    default: {
+      DBG("syscall %d unimplemented\n", nr);
+      static uint8_t told[512];  // DKL_UNIMPL=1: each missing call once, to find what images still need
+      if (getenv("DKL_UNIMPL") && nr >= 0 && nr < 512 && !__atomic_exchange_n(&told[nr], 1, __ATOMIC_RELAXED)) fprintf(stderr, "[dkl] unimplemented system call %d\n", nr);
+      r = -38;
+    }
+  }
+  DBG("  -> %lld\n", (long long)r);
+  x[0] = (uint64_t)r;
+}

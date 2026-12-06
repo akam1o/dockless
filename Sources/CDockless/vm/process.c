@@ -1,0 +1,371 @@
+// Processes and their fd tables; clone, execve, wait4, waitid, kill; host fds handed to a process.
+#include "vm.h"
+
+static void fd_grow(files_t *f, int n);
+static files_t *files_dup(files_t *o);
+static int64_t do_wait(vtask_t *t, int kind, int id, int *status, int options, int exits);
+
+int hrefs[MAXHOSTFD];
+uint8_t hkind[MAXHOSTFD];  // 0: not looked at, 1: never makes a call wait (files, /dev/null...), 2: may
+
+// signalfd: a host pipe that holds a byte while one of its signals is pending; a read takes the
+// signals themselves from the process
+struct vsfds_entry vsfds[MAXSFD];
+int vsfd_of(int h) { for (int i = 0; i < MAXSFD; i++) if (vsfds[i].used && vsfds[i].rfd == h) return i; return -1; }
+
+// inotify on FSEvents: a host pipe that holds a byte while events are queued. The stream watches the
+// paths of the instance's watches (FSEvents is recursive; what is not a watched directory's own entry
+// or the watched path itself is dropped) and turns its per-file events into Linux records.
+vino_t vinos[MAXINO];
+dispatch_queue_t ino_queue;
+int vino_of(int h) { for (int i = 0; i < MAXINO; i++) if (vinos[i].used && vinos[i].rfd == h) return i; return -1; }
+
+void proc_set_args(proc_t *p, const char *exe, char **av, char **ev) {
+  strlcpy(p->exe, exe, sizeof p->exe);
+  free(p->cmdline); free(p->environ);
+  size_t n = 0, m = 0;
+  for (int k = 0; av && av[k]; k++) n += strlen(av[k]) + 1;
+  for (int k = 0; ev && ev[k]; k++) m += strlen(ev[k]) + 1;
+  p->cmdline = malloc(n + 1); p->environ = malloc(m + 1);
+  p->cmdlen = p->envlen = 0;
+  for (int k = 0; av && av[k]; k++) { size_t l = strlen(av[k]) + 1; memcpy(p->cmdline + p->cmdlen, av[k], l); p->cmdlen += l; }
+  for (int k = 0; ev && ev[k]; k++) { size_t l = strlen(ev[k]) + 1; memcpy(p->environ + p->envlen, ev[k], l); p->envlen += l; }
+}
+
+proc_t *procs[MAXPROC];
+pthread_mutex_t proc_lock = PTHREAD_MUTEX_INITIALIZER;  // procs, families, fd tables, task lists
+pthread_cond_t proc_cond = PTHREAD_COND_INITIALIZER;   // a process changed state
+static int next_tid_ = 1;
+
+int alloc_pid(void) {  // under proc_lock; tids and pids come from one counter as on Linux
+  for (int k = 0; k < MAXPROC; k++) {
+    int pid = next_tid_++;
+    if (next_tid_ >= 4194304) next_tid_ = 2;
+    int used = 0;
+    for (int i = 0; i < MAXPROC; i++) if (procs[i] && procs[i]->pid == pid) { used = 1; break; }
+    if (!used) return pid;
+  }
+  return -1;
+}
+
+proc_t *proc_by_pid(int pid) {
+  for (int i = 0; i < MAXPROC; i++) if (procs[i] && procs[i]->pid == pid && !procs[i]->reaped) return procs[i];
+  return NULL;
+}
+
+int proc_add(proc_t *p) {
+  for (int i = 0; i < MAXPROC; i++) if (!procs[i]) { procs[i] = p; return 0; }
+  return -11;
+}
+
+// fd table (callers hold proc_lock)
+void href_get(int h) { if (h >= 0 && h < MAXHOSTFD) hrefs[h]++; }
+void href_put(int h) {
+  if (h < 0 || h >= MAXHOSTFD || --hrefs[h] > 0) return;
+  hrefs[h] = 0;
+  hkind[h] = 0;
+  int i = vsfd_of(h);
+  if (i >= 0) { close(vsfds[i].wfd); vsfds[i].used = 0; }
+  int n = vino_of(h);
+  if (n >= 0) {
+    vino_t *v = &vinos[n];
+    pthread_mutex_lock(&v->lock);
+    if (v->stream) { FSEventStreamStop(v->stream); FSEventStreamInvalidate(v->stream); FSEventStreamRelease(v->stream); v->stream = NULL; }
+    for (ino_ev_t *e = v->head; e;) { ino_ev_t *x = e->next; free(e); e = x; }
+    for (int k = 0; k < v->nw; k++) known_free(v, k);
+    v->head = v->tail = NULL; v->queued = 0; v->used = 0; v->nw = 0;
+    close(v->wfd);
+    pthread_mutex_unlock(&v->lock);
+  }
+  sys_close(h);
+}
+int fd_host(proc_t *p, int g) { return p->files && g >= 0 && g < p->files->n ? p->files->host[g] : -1; }
+static void fd_grow(files_t *f, int n) {
+  if (n <= f->n) return;
+  f->host = realloc(f->host, n * sizeof(int));
+  f->cloexec = realloc(f->cloexec, n);
+  for (int k = f->n; k < n; k++) { f->host[k] = -1; f->cloexec[k] = 0; }
+  f->n = n;
+}
+// a new reference to host fd h at the lowest free guest number >= min
+int fd_install(proc_t *p, int h, int min, int cloexec) {
+  files_t *f = p->files;
+  if (!f) return -9;  // the process is gone; a thread of it is still finishing a call
+  if (min < 0 || min >= FD_MAX) return -EINVAL;
+  int g = min;
+  while (g < f->n && f->host[g] >= 0) g++;
+  if (g >= FD_MAX) return -24;  // EMFILE
+  fd_grow(f, g + 64);
+  f->host[g] = h; f->cloexec[g] = cloexec;
+  href_get(h);
+  return g;
+}
+int fd_install_at(proc_t *p, int h, int g, int cloexec) {
+  files_t *f = p->files;
+  if (!f) return -9;
+  if (g < 0 || g >= FD_MAX) return -9;
+  fd_grow(f, g + 64);
+  href_get(h);
+  int old = f->host[g];
+  f->host[g] = h; f->cloexec[g] = cloexec;
+  href_put(old);
+  return g;
+}
+void fd_drop(proc_t *p, int g) {
+  int h = fd_host(p, g);
+  if (h < 0) return;
+  p->files->host[g] = -1;
+  href_put(h);
+}
+// a host fd sys/ just made: its first guest number
+int fd_adopt(proc_t *p, int h, int min) {
+  if (h < 0 || h >= MAXHOSTFD) { if (h >= 0) close(h); return h < 0 ? -9 : -24; }
+  int g = fd_install(p, h, min, (fcntl(h, F_GETFD) & FD_CLOEXEC) != 0);
+  if (g < 0) { sys_close(h); return g; }
+  hrefs[h] = 1;
+  return g;
+}
+static files_t *files_dup(files_t *o) {
+  files_t *f = calloc(1, sizeof *f);
+  f->users = 1;
+  fd_grow(f, o->n);
+  for (int k = 0; k < o->n; k++) { f->host[k] = o->host[k]; f->cloexec[k] = o->cloexec[k]; href_get(o->host[k]); }
+  return f;
+}
+void files_put(files_t *f) {
+  if (--f->users) return;
+  for (int k = 0; k < f->n; k++) href_put(f->host[k]);
+  free(f->host);
+  free(f->cloexec);
+  free(f);
+}
+
+int64_t do_clone(vtask_t *t, uint64_t flags, uint64_t newsp, uint64_t ptid, uint64_t tls, uint64_t ctid) {
+  regs_t *r = malloc(sizeof *r);
+  regs_get(t->vcpu, r);
+  r->x[0] = 0;
+  if (newsp) r->sp = newsp;
+  if (flags & 0x80000) r->tpidr = tls;  // CLONE_SETTLS
+  pthread_mutex_lock(&proc_lock);
+  proc_t *p = t->proc, *np = p;
+  mm_t *m;
+  if (flags & 0x100) { m = t->mm; }  // CLONE_VM
+  else m = mm_fork(t->mm);
+  if (!(flags & 0x10000)) {  // a new process
+    np = calloc(1, sizeof *np);
+    np->parent = (flags & 0x8000) && p->parent ? p->parent : p;  // CLONE_PARENT
+    np->pgid = p->pgid; np->sid = p->sid; np->nice = p->nice;
+    strlcpy(np->cwd, p->cwd, sizeof np->cwd);
+    if (flags & 0x400) { np->files = p->files; p->files->users++; } else np->files = files_dup(p->files);
+    np->mm = m;  // the process's reference: the fork's own, or a new one on a shared address space
+    if (flags & 0x100) __atomic_add_fetch(&m->users, 1, __ATOMIC_SEQ_CST);
+    memcpy(np->act, p->act, sizeof np->act);
+    np->ids = p->ids;
+    strlcpy(np->exe, p->exe, sizeof np->exe);
+    if (p->cmdline) { np->cmdline = malloc(p->cmdlen + 1); memcpy(np->cmdline, p->cmdline, p->cmdlen); np->cmdlen = p->cmdlen; }
+    if (p->environ) { np->environ = malloc(p->envlen + 1); memcpy(np->environ, p->environ, p->envlen); np->envlen = p->envlen; }
+    np->start_ns = mono_ns();
+    np->exit_signal = (int)(flags & 0xff);
+    if (proc_add(np)) { pthread_mutex_unlock(&proc_lock); free(np); free(r); DBG("clone: process table full\n"); return -11; }
+  }
+  int tid = alloc_pid();
+  if (np != p) np->pid = tid;
+  vtask_t *nt = task_new(np, m, r);  // the task's reference
+  nt->tid = tid;
+  nt->blocked = t->blocked;
+  if (np == p) { nt->alt_sp = 0; nt->alt_size = 0; } else { nt->alt_sp = t->alt_sp; nt->alt_size = t->alt_size; }
+  if (flags & 0x200000) nt->clear_tid = ctid;       // CLONE_CHILD_CLEARTID
+  int vfork = (flags & 0x4000) && np != p;
+  if (vfork) np->vfork_waiting = 1;
+  pthread_mutex_unlock(&proc_lock);
+  if ((flags & 0x100000) && ptid && !fault_in(t->mm, ptid, 1)) *(int32_t *)WA(t->mm, ptid) = tid;  // PARENT_SETTID
+  if ((flags & 0x1000000) && ctid && !fault_in(m, ctid, 1)) *(int32_t *)WA(m, ctid) = tid;         // CHILD_SETTID
+  if (task_start(nt)) { DBG("clone: pthread_create failed: %s\n", strerror(errno)); return -11; }
+  if (vfork) {
+    park(t);
+    pthread_mutex_lock(&proc_lock);
+    while (np->vfork_waiting) pthread_cond_wait(&proc_cond, &proc_lock);
+    pthread_mutex_unlock(&proc_lock);
+    unpark(t);
+  }
+  return tid;
+}
+
+int64_t do_execve(vtask_t *t, uint64_t gpath, uint64_t gargv, uint64_t genv) {
+  // everything is copied out of the old address space before it goes
+  char path[4096];
+  strlcpy(path, (char *)gx(gpath), sizeof path);
+  char **av = NULL, **ev = NULL;
+  int na = 0, ne = 0;
+  uint64_t *ap = gargv ? (uint64_t *)gx(gargv) : NULL, *ep = genv ? (uint64_t *)gx(genv) : NULL;
+  while (ap && ap[na]) na++;
+  while (ep && ep[ne]) ne++;
+  av = calloc(na + 1, sizeof *av); ev = calloc(ne + 1, sizeof *ev);
+  for (int k = 0; k < na; k++) av[k] = strdup((char *)gx(ap[k]));
+  for (int k = 0; k < ne; k++) ev[k] = strdup((char *)gx(ep[k]));
+  if (!na) { av[0] = strdup(path); }
+  DBG("vm exec tid %d: %s\n", t->tid, path);
+  mm_t *m = mm_new();
+  uint64_t entry, sp;
+  int r = setup_process(m, path, av, ev, &entry, &sp);
+  if (!r) { pthread_mutex_lock(&proc_lock); proc_set_args(t->proc, path, av, ev); pthread_mutex_unlock(&proc_lock); }
+  for (int k = 0; av[k]; k++) free(av[k]);
+  for (int k = 0; k < ne; k++) free(ev[k]);
+  free(av); free(ev);
+  if (r) { mm_put(m); return r; }
+  mm_t *old = t->mm;
+  pthread_mutex_lock(&proc_lock);
+  proc_t *p = t->proc;
+  for (vtask_t *o = p->tasks; o; o = o->next) if (o != t && !o->dead) { o->dead = 1; kick(o); }
+  mm_t *old_p = p->mm;
+  __atomic_add_fetch(&m->users, 1, __ATOMIC_SEQ_CST);  // m's first reference is the process's, this one the task's
+  t->mm = m;
+  p->mm = m;
+  // close-on-exec descriptors go
+  if (p->files->users > 1) { files_t *f = files_dup(p->files); p->files->users--; p->files = f; }
+  for (int g = 0; g < p->files->n; g++) if (p->files->host[g] >= 0 && p->files->cloexec[g]) fd_drop(p, g);
+  if (p->vfork_waiting) { p->vfork_waiting = 0; pthread_cond_broadcast(&proc_cond); }
+  for (int k = 1; k <= 64; k++) if (p->act[k].handler != 1) memset(&p->act[k], 0, sizeof p->act[k]);
+  t->alt_sp = t->alt_size = 0;
+  pthread_mutex_unlock(&proc_lock);
+  t->clear_tid = 0;
+  dkl_mm = m;
+  mm_put(old);
+  if (old_p) mm_put(old_p);
+  regs_t z = {0};
+  z.sp = sp; z.pc = entry;
+  regs_set(t->vcpu, &z);
+  hv_vcpu_set_sys_reg(t->vcpu, HV_SYS_REG_TTBR0_EL1, m->root | ((uint64_t)m->asid << 48));
+  return 0;
+}
+
+// a child's end, stop or continue, for wait4 and waitid: its pid (0 with WNOHANG and none yet) and its
+// wait status. exits: whether an exited child is what is waited for; options: WNOHANG, WNOWAIT, and
+// WUNTRACED (2) and WCONTINUED (8) for the stops and continues
+// which children: kind 0 any, 1 the one with pid id, 2 those in process group id
+static int64_t do_wait(vtask_t *t, int kind, int id, int *status, int options, int exits) {
+  int parked = 0;
+  pthread_mutex_lock(&proc_lock);
+  proc_t *me = t->proc;
+  for (;;) {
+    int any = 0;
+    for (int i = 0; i < MAXPROC; i++) {
+      proc_t *c = procs[i];
+      if (!c || c->parent != me || c->reaped) continue;
+      if (kind == 1 && c->pid != id) continue;
+      if (kind == 2 && c->pgid != id) continue;
+      any = 1;
+      int ev = c->zombie ? 0 : c->wait_event;
+      if ((ev == 1 && (options & 2)) || (ev == 2 && (options & 8))) {
+        int cpid = c->pid;
+        *status = ev == 1 ? (c->stop_sig << 8) | 0x7f : 0xffff;
+        if (!(options & 0x1000000)) c->wait_event = 0;
+        pthread_mutex_unlock(&proc_lock);
+        unpark(t);
+        return cpid;
+      }
+      if (exits && c->zombie && !c->ntasks) {
+        int cpid = c->pid, st = c->status;
+        if (!(options & 0x1000000)) { c->reaped = 1; procs[i] = NULL; if (c->mm) mm_put(c->mm); free(c->cmdline); free(c->environ); free(c); }  // not WNOWAIT
+        pthread_mutex_unlock(&proc_lock);
+        unpark(t);
+        *status = st;
+        return cpid;
+      }
+    }
+    if (!any) { pthread_mutex_unlock(&proc_lock); unpark(t); return -10; }  // ECHILD
+    if (options & 1) { pthread_mutex_unlock(&proc_lock); unpark(t); return 0; }  // WNOHANG
+    if (t->dead || deliverable(t)) { pthread_mutex_unlock(&proc_lock); unpark(t); return -4; }
+    // about to wait: park once (the task may keep its vCPU, so has_vcpu says nothing), then look again
+    if (!parked) { pthread_mutex_unlock(&proc_lock); park_keep(t); parked = 1; pthread_mutex_lock(&proc_lock); continue; }
+    pthread_cond_wait(&proc_cond, &proc_lock);
+    if (t->has_vcpu && __atomic_load_n(&vcpu_demand, __ATOMIC_ACQUIRE)) { pthread_mutex_unlock(&proc_lock); vcpu_yield(t); pthread_mutex_lock(&proc_lock); }
+  }
+}
+
+int64_t do_wait4(vtask_t *t, int pid, uint64_t gstatus, int options) {
+  int st = 0;
+  int kind = pid > 0 ? 1 : pid == -1 ? 0 : 2;
+  int64_t r = do_wait(t, kind, pid > 0 ? pid : pid == 0 ? t->proc->pgid : -pid, &st, options & (1 | 2 | 8 | 0x1000000), 1);
+  if (r > 0 && gstatus) *(int32_t *)gx(gstatus) = st;
+  return r;
+}
+
+// waitid(idtype, id, infop, options): the same wait, its answer as a siginfo
+int64_t do_waitid(vtask_t *t, int idtype, int id, uint64_t infop, int options) {
+  enum { WEXITED_ = 4, WSTOPPED_ = 2, WCONTINUED_ = 8, WNOHANG_ = 1, WNOWAIT_ = 0x1000000 };
+  if (!(options & (WEXITED_ | WSTOPPED_ | WCONTINUED_)) || (options & ~(WEXITED_ | WSTOPPED_ | WCONTINUED_ | WNOHANG_ | WNOWAIT_ | 0xe0000000))) return -EINVAL;
+  if (idtype < 0 || idtype > 2 || (idtype == 1 && id <= 0) || (idtype == 2 && id < 0)) return -EINVAL;  // P_ALL, P_PID, P_PGID (no pidfds)
+  int gid = idtype == 2 ? (id ? id : t->proc->pgid) : id;
+  if (infop && user_ok(t->proc->mm, infop, 128)) return -EFAULT;  // before a child is consumed
+  int st = 0;
+  int64_t r = do_wait(t, idtype, gid, &st, options & (WNOHANG_ | WNOWAIT_ | WSTOPPED_ | WCONTINUED_), (options & WEXITED_) != 0);
+  if (r < 0) return r;
+  if (infop) {
+    uint8_t *si = (uint8_t *)gx(infop);
+    memset(si, 0, 128);
+    if (r > 0 && ((st & 0xff) == 0x7f || st == 0xffff)) {  // CLD_STOPPED with the stop signal, CLD_CONTINUED
+      *(int32_t *)si = 17;
+      *(int32_t *)(si + 8) = st == 0xffff ? 6 : 5;
+      *(int32_t *)(si + 16) = (int32_t)r;
+      *(int32_t *)(si + 24) = st == 0xffff ? 18 : (st >> 8) & 0xff;
+    } else if (r > 0) {
+      int sig = st & 0x7f;
+      *(int32_t *)si = 17;                                   // si_signo: SIGCHLD
+      *(int32_t *)(si + 8) = !sig ? 1 : (st & 0x80) ? 3 : 2;  // si_code: CLD_EXITED, CLD_DUMPED, CLD_KILLED
+      *(int32_t *)(si + 16) = (int32_t)r;                    // si_pid
+      *(int32_t *)(si + 24) = sig ? sig : (st >> 8) & 0xff;  // si_status: the exit code, or the signal
+    }
+  }
+  return 0;
+}
+
+int64_t do_kill(vtask_t *t, int pid, int sig) {
+  if (sig < 0 || sig > 64) return -EINVAL;
+  pthread_mutex_lock(&proc_lock);
+  int hit = 0;
+  for (int i = 0; i < MAXPROC; i++) {
+    proc_t *p = procs[i];
+    if (!p || p->zombie) continue;
+    if (pid > 0 ? p->pid != pid : pid == 0 ? p->pgid != t->proc->pgid : pid == -1 ? p == init_proc : p->pgid != -pid) continue;
+    hit = 1;
+    if (sig) signal_proc_locked(p, sig);
+  }
+  pthread_mutex_unlock(&proc_lock);
+  return hit ? 0 : -3;
+}
+
+int64_t do_tkill(int tid, int sig) {
+  if (sig < 0 || sig > 64) return -EINVAL;
+  pthread_mutex_lock(&proc_lock);
+  vtask_t *hit = NULL;
+  for (int i = 0; i < MAXPROC && !hit; i++)
+    if (procs[i] && !procs[i]->zombie) for (vtask_t *t = procs[i]->tasks; t; t = t->next) if (t->tid == tid && !t->dead) { hit = t; break; }
+  if (hit && sig) signal_task_locked(hit, sig);
+  pthread_mutex_unlock(&proc_lock);
+  return hit ? 0 : -3;
+}
+// host fds sys/ just made inside a call (pipe2, socketpair, SCM_RIGHTS received): their guest
+// numbers, decided before anything reaches guest memory, where another thread could rewrite them. All
+// or none: on failure every one of them is closed and -errno returned.
+int vm_adopt(const int *h, int n, int *g) {
+  if (!self) { memcpy(g, h, n * sizeof *g); return 0; }
+  pthread_mutex_lock(&proc_lock);
+  int k, r = 0;
+  for (k = 0; k < n; k++) if ((g[k] = fd_adopt(self->proc, h[k], 0)) < 0) { r = g[k]; break; }  // (fd_adopt closes h[k])
+  if (r) {
+    for (int j = 0; j < k; j++) fd_drop(self->proc, g[j]);
+    for (int j = k + 1; j < n; j++) close(h[j]);
+  }
+  pthread_mutex_unlock(&proc_lock);
+  return r;
+}
+// /dev/fd/N names the calling process's fd N. The path is opened later in the call, after a close on
+// another thread could have freed the number: the call gets a dup of its own, closed when it returns.
+int vm_fd(int g) {
+  if (!self) return g;
+  pthread_mutex_lock(&proc_lock);
+  int h = call_dup_locked(fd_host(self->proc, g));
+  pthread_mutex_unlock(&proc_lock);
+  return h;
+}

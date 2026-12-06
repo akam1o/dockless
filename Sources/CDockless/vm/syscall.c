@@ -1,0 +1,654 @@
+// The system call entry: guest buffers checked and prefaulted, fds translated, then the VM's own
+// calls handled here and the rest passed to sys/ (sys_dispatch).
+#include "vm.h"
+
+static int span_ok(mm_t *m, uint64_t va, uint64_t len);
+static int prefault(mm_t *m, uint64_t va, uint64_t len, int write);
+static int user_rw(mm_t *m, uint64_t va, uint64_t len, int write);
+static int strict_args(mm_t *m, int nr, const uint64_t *a);
+static int prefault_iov(mm_t *m, uint64_t iov, uint64_t n, int write);
+static int prefault_msg(mm_t *m, uint64_t msg, int write);
+static int prefault_args(mm_t *m, int nr, const uint64_t *a);
+static int fd_waits(int h, short ev);
+static int may_wait(int nr, const uint64_t *a);
+
+// The host kernel reads and writes guest buffers through the window without faulting them in (it
+// returns EFAULT instead of raising a signal), so the buffers of the calls that hand them to it are
+// made present first.
+// A buffer handed to the host is one host range: each 1 GB region it spans must sit in the next slot
+// of the window, or the host would read and write a different region (or past the window).
+static int span_ok(mm_t *m, uint64_t va, uint64_t len) {
+  if (!len) return 1;
+  if (!va_range_ok(va, len)) return 0;
+  uint64_t r0 = va >> REGION_BITS, r1 = (va + len - 1) >> REGION_BITS;
+  if (r0 == r1) return 1;
+  if (r1 - r0 >= 64) return 0;
+  // every region it crosses into must be mapped where it starts, before any of them gets a slot:
+  // a bad buffer must not use up the window
+  pthread_mutex_lock(&m->lock);
+  int mapped = vma_find(m, va) != NULL;
+  for (uint64_t r = r0 + 1; mapped && r <= r1; r++) mapped = vma_find(m, r << REGION_BITS) != NULL;
+  pthread_mutex_unlock(&m->lock);
+  if (!mapped) return 0;
+  uint64_t h0 = WA(m, r0 << REGION_BITS);
+  for (uint64_t r = r0 + 1; r <= r1; r++) if (WA(m, r << REGION_BITS) != h0 + ((r - r0) << REGION_BITS)) return 0;
+  return 1;
+}
+static int prefault(mm_t *m, uint64_t va, uint64_t len, int write) {
+  if (!va || !len) return 0;
+  if (!span_ok(m, va, len)) return -EFAULT;
+  if (len > (64ull << 20)) len = 64ull << 20;
+  for (uint64_t p = PG_TRUNC(va); p < va + len; p += PG) {
+    uint64_t *e = pte_walk(m, m->root, p, 0);
+    if (!write && e && (*e & PTE_VALID)) continue;
+    fault_in(m, p, write);  // a write also leaves the window writable, which a valid entry does not promise
+  }
+  return 0;
+}
+// a guest range host code reads and writes directly: present and writable, or -EFAULT
+static int user_rw(mm_t *m, uint64_t va, uint64_t len, int write) {
+  if (!va || !span_ok(m, va, len)) return -EFAULT;
+  for (uint64_t p = PG_TRUNC(va); p < va + len; p += PG) if (fault_in(m, p, write)) return -EFAULT;
+  return 0;
+}
+int user_ok(mm_t *m, uint64_t va, uint64_t len) { return user_rw(m, va, len, 1); }
+// the small structures sys/ reads and writes directly for these calls: present (and writable where
+// written), or EFAULT before anything happens
+static int strict_args(mm_t *m, int nr, const uint64_t *a) {
+  switch (nr) {
+    case 86: return user_rw(m, a[2], 32, 0) || (a[3] && user_rw(m, a[3], 32, 1)) ? -EFAULT : 0;  // timerfd_settime
+    case 87: return user_rw(m, a[1], 32, 1);                                                    // timerfd_gettime
+    case 285: return (a[1] && user_rw(m, a[1], 8, 1)) || (a[3] && user_rw(m, a[3], 8, 1)) ? -EFAULT : 0;  // copy_file_range
+  }
+  return 0;
+}
+static int prefault_iov(mm_t *m, uint64_t iov, uint64_t n, int write) {
+  if (n > 1024) return 0;  // sys/ refuses it
+  if (prefault(m, iov, n * 16, 0)) return -EFAULT;
+  for (uint64_t k = 0; k < n; k++) {
+    uint64_t *v = (uint64_t *)WA(m, iov + 16 * k);
+    if (prefault(m, v[0], v[1], write)) return -EFAULT;
+  }
+  return 0;
+}
+static int prefault_msg(mm_t *m, uint64_t msg, int write) {
+  if (prefault(m, msg, 56, write)) return -EFAULT;
+  uint64_t *h = (uint64_t *)WA(m, msg);  // name, namelen, iov, iovlen, control, controllen, flags
+  if (prefault(m, h[0], (uint32_t)h[1], write) || prefault_iov(m, h[2], h[3], write) || prefault(m, h[4], h[5], write)) return -EFAULT;
+  return 0;
+}
+static int prefault_args(mm_t *m, int nr, const uint64_t *a) {
+  switch (nr) {
+    case 63: case 67: return prefault(m, a[1], a[2], 1);            // read, pread64
+    case 64: case 68: return prefault(m, a[1], a[2], 0);            // write, pwrite64
+    case 65: case 69: case 286: return prefault_iov(m, a[1], a[2], 1);  // readv, preadv, preadv2
+    case 66: case 70: case 287: return prefault_iov(m, a[1], a[2], 0);
+    case 206: return prefault(m, a[1], a[2], 0) || prefault(m, a[4], a[5], 0) ? -EFAULT : 0;    // sendto
+    case 207: return prefault(m, a[1], a[2], 1) || (a[4] && (prefault(m, a[5], 4, 1) || prefault(m, a[4], 128, 1))) ? -EFAULT : 0;  // recvfrom
+    case 211: return prefault_msg(m, a[1], 0);
+    case 212: return prefault_msg(m, a[1], 1);
+    case 269: {  // sendmmsg: the headers (msg_len written back), then each message
+      uint64_t n = a[2] > 1024 ? 1024 : a[2];
+      if (!n) return 0;
+      if (user_rw(m, a[1], n * 64, 1)) return -EFAULT;
+      for (uint64_t k = 0; k < n; k++) if (prefault_msg(m, a[1] + 64 * k, 0)) return -EFAULT;
+      return 0; }
+    case 61: return prefault(m, a[1], a[2], 1);                     // getdents64
+    case 78: return prefault(m, a[2], a[3], 1);                     // readlinkat
+    case 71: return a[2] ? prefault(m, a[2], 8, 1) : 0;             // sendfile offset
+  }
+  return 0;
+}
+
+// whether a call through sys/ may wait (a has host fds by now): then it goes without its vCPU
+static int fd_waits(int h, short ev) {
+  if (h < 0) return 0;
+  if (h < MAXHOSTFD && !hkind[h]) {
+    struct stat st;
+    int never = fstat(h, &st) || S_ISREG(st.st_mode) || S_ISDIR(st.st_mode) || (S_ISCHR(st.st_mode) && !isatty(h));
+    hkind[h] = never ? 1 : 2;
+  }
+  if (h < MAXHOSTFD && hkind[h] == 1) return 0;
+  struct pollfd pf = {h, ev, 0};
+  return poll(&pf, 1, 0) == 0;
+}
+static int may_wait(int nr, const uint64_t *a) {
+  switch (nr) {
+    case 63: case 65: case 207: case 212: case 243: case 202: case 242: return fd_waits((int)a[0], POLLIN);   // reads, accept
+    case 64: case 66: case 206: case 211: case 269: return fd_waits((int)a[0], POLLOUT);                    // writes
+    case 73: return !a[2] || ((int64_t *)gx(a[2]))[0] || ((int64_t *)gx(a[2]))[1];                       // ppoll with a timeout
+    case 22: case 441: return (int)a[3] != 0;                                                              // epoll_pwait
+    case 72: case 101: case 115: case 203: case 32: case 137: case 98: return 1;                           // pselect, sleeps, connect, flock
+    case 25: return a[1] == 7 || a[1] == 38;                                                               // F_SETLKW, F_OFD_SETLKW
+  }
+  return 0;
+}
+
+// fd arguments: which registers hold a guest fd (bit k: x[k]); dirfds keep AT_FDCWD
+static uint8_t fdargs[460];
+static uint8_t newfd[460];
+void fd_tables_init(void) {
+  static const int a0[] = {29, 32, 44, 46, 47, 52, 55, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 82, 83, 84, 86, 87, 22, 200, 201, 203, 204,
+                           205, 206, 207, 208, 209, 210, 211, 212, 243, 269, 27, 28, 223, 267, 286, 287, 33, 34, 35, 48, 439, 53, 54, 56,
+                           78, 79, 80, 74, 88, 291, 437, 25, 202, 242, 441, 280, 264, 81, 30, 31, 283, 284, 292};
+  for (unsigned k = 0; k < sizeof a0 / sizeof *a0; k++) fdargs[a0[k]] |= 1;
+  fdargs[285] |= 1 | 4;  // copy_file_range: in and out
+  fdargs[37] |= 1 | 4; fdargs[38] |= 1 | 4; fdargs[276] |= 1 | 4; fdargs[36] |= 2; fdargs[21] |= 1 | 4;
+  fdargs[71] |= 1 | 2; fdargs[76] |= 1 | 4; fdargs[77] |= 1 | 2; fdargs[285] |= 1 | 4;
+  static const int nf[] = {56, 437, 198, 202, 242, 19, 20, 85, 279, 26};
+  for (unsigned k = 0; k < sizeof nf / sizeof *nf; k++) newfd[nf[k]] = 1;
+}
+
+// a guest system call; 1: this thread is done, 2: the whole process is
+int vm_syscall(vtask_t *t) {
+  ctx_t *c = &t->ctx;
+  for (int k = 0; k < 9; k++) hv_vcpu_get_reg(t->vcpu, HV_REG_X0 + k, &c->x[k]);
+  hv_vcpu_get_reg(t->vcpu, HV_REG_X30, &c->x[30]);
+  hv_vcpu_get_sys_reg(t->vcpu, HV_SYS_REG_SP_EL0, &c->sp);
+  hv_vcpu_get_sys_reg(t->vcpu, HV_SYS_REG_ELR_EL1, &c->pc);
+  mm_t *m = t->mm;
+  proc_t *p = t->proc;
+  uint64_t *a = c->x;
+  int nr = (int)a[8];
+  int64_t r;
+  t->orig_x0 = a[0];
+  t->last_nr = nr; t->in_call = 1;
+  DBG("vm sys %d (%llx, %llx, %llx, %llx) tid %d\n", nr, a[0], a[1], a[2], a[3], t->tid);
+  switch (nr) {
+    case 93:  // exit: this thread
+      return 1;
+    case 94:  // exit_group
+      pthread_mutex_lock(&proc_lock); p->exiting = 1; proc_exit_locked(p, ((int)a[0] & 255) << 8); pthread_mutex_unlock(&proc_lock);
+      return 2;
+    case 214: pthread_mutex_lock(&m->lock); r = vm_brk(m, a[0]); pthread_mutex_unlock(&m->lock); break;
+    case 222: {
+      int fd = (int)a[4];
+      if (!(a[3] & 0x20)) { pthread_mutex_lock(&proc_lock); fd = fd_host(p, fd); pthread_mutex_unlock(&proc_lock); if (fd < 0) { r = -9; break; } }
+      pthread_mutex_lock(&m->lock); r = vm_mmap(m, a[0], a[1], (int)a[2], (int)a[3], fd, a[5]); pthread_mutex_unlock(&m->lock);
+      break;
+    }
+    case 215:
+      if ((a[0] & (PG - 1)) || !va_range_ok(a[0], a[1])) { r = -EINVAL; break; }
+      pthread_mutex_lock(&m->lock); writeback(m, a[0], PG_ROUND(a[0] + a[1])); vma_cut(m, a[0], PG_ROUND(a[0] + a[1])); unmap_range(m, a[0], PG_ROUND(a[0] + a[1])); pthread_mutex_unlock(&m->lock);
+      r = 0; break;
+    case 226: if (!va_range_ok(a[0], a[1])) { r = -ENOMEM; break; } pthread_mutex_lock(&m->lock); r = vm_mprotect(m, a[0], a[1], (int)a[2]); pthread_mutex_unlock(&m->lock); break;
+    case 233: if (!va_range_ok(a[0], a[1])) { r = -EINVAL; break; } pthread_mutex_lock(&m->lock); r = vm_madvise(m, a[0], a[1], (int)a[2]); pthread_mutex_unlock(&m->lock); break;
+    case 216: pthread_mutex_lock(&m->lock); r = vm_mremap(m, a[0], a[1], a[2], (int)a[3], a[4]); pthread_mutex_unlock(&m->lock); break;
+    case 227: if (!va_range_ok(a[0], a[1])) { r = -ENOMEM; break; } pthread_mutex_lock(&m->lock); writeback(m, a[0], a[0] + a[1]); pthread_mutex_unlock(&m->lock); r = 0; break;  // msync
+    case 96: t->clear_tid = a[0]; r = t->tid; break;  // set_tid_address
+    case 172: r = p->pid; break;
+    case 178: r = t->tid; break;
+    case 173: pthread_mutex_lock(&proc_lock); r = p->parent ? p->parent->pid : 0; pthread_mutex_unlock(&proc_lock); break;
+    case 155: { pthread_mutex_lock(&proc_lock); proc_t *q = a[0] ? proc_by_pid((int)a[0]) : p; r = q ? q->pgid : -3; pthread_mutex_unlock(&proc_lock); break; }
+    case 154: { pthread_mutex_lock(&proc_lock); proc_t *q = a[0] ? proc_by_pid((int)a[0]) : p; if (q) q->pgid = a[1] ? (int)a[1] : q->pid; r = q ? 0 : -3; pthread_mutex_unlock(&proc_lock); break; }
+    case 156: { pthread_mutex_lock(&proc_lock); proc_t *q = a[0] ? proc_by_pid((int)a[0]) : p; r = q ? q->sid : -3; pthread_mutex_unlock(&proc_lock); break; }
+    case 157: p->sid = p->pgid = p->pid; r = p->sid; break;
+    case 220: r = do_clone(t, a[0], a[1], a[2], a[3], a[4]); break;
+    case 435: r = -38; break;  // clone3: libc falls back to clone
+    case 221: r = do_execve(t, a[0], a[1], a[2]); if (!r) { call_fds_close(); return 0; } break;  // the registers are the new program's
+    case 260: r = do_wait4(t, (int)a[0], a[1], (int)a[2]); break;
+    case 95: r = do_waitid(t, (int)a[0], (int)a[1], a[2], (int)a[3]); break;
+    case 140: case 141: {  // setpriority, getpriority: for processes (which 0); groups and users answer for this one
+      if (a[0] > 2) { r = -EINVAL; break; }
+      pthread_mutex_lock(&proc_lock);
+      proc_t *q = a[0] == 0 && a[1] ? proc_by_pid((int)a[1]) : p;
+      if (!q) r = -3;
+      else if (nr == 141) r = 20 - q->nice;  // the kernel's form: 20 - nice
+      else { int v = (int)a[2]; q->nice = v < -20 ? -20 : v > 19 ? 19 : v; r = 0; }
+      pthread_mutex_unlock(&proc_lock);
+      break;
+    }
+    case 98: r = do_futex(t, a); if (vm_log && (vm_log > 2 || (r < 0 && (vm_log > 1 || (r != -11 && r != -110 && r != -4))))) fprintf(stderr, "[dkl] pid %d tid %d futex %llx op %llx val %llx ts %llx -> %lld\n", p->pid, t->tid, a[0], a[1], a[2], a[3], r); break;
+    case 129: r = do_kill(t, (int)a[0], (int)a[1]); break;
+    case 130: r = do_tkill((int)a[0], (int)a[1]); break;
+    case 131: r = do_tkill((int)a[1], (int)a[2]); break;
+    case 134: {  // rt_sigaction
+      int sig = (int)a[0];
+      if (sig < 1 || sig > 64 || ((sig == 9 || sig == 19) && a[1])) { r = -EINVAL; break; }
+      pthread_mutex_lock(&proc_lock);
+      if (a[2]) memcpy((void *)gx(a[2]), &p->act[sig], 32);
+      if (a[1]) { memcpy(&p->act[sig], (void *)gx(a[1]), 32); if (dropped(p, sig)) { p->pending &= ~SIGBIT(sig); for (vtask_t *o = p->tasks; o; o = o->next) o->pending &= ~SIGBIT(sig); } }
+      pthread_mutex_unlock(&proc_lock);
+      r = 0; break;
+    }
+    case 135: {  // rt_sigprocmask
+      pthread_mutex_lock(&proc_lock);
+      if (a[2]) *(uint64_t *)gx(a[2]) = t->blocked;
+      if (a[1]) {
+        uint64_t set = *(uint64_t *)gx(a[1]);
+        if (a[0] == 0) t->blocked |= set; else if (a[0] == 1) t->blocked &= ~set; else if (a[0] == 2) t->blocked = set;
+        else { pthread_mutex_unlock(&proc_lock); r = -EINVAL; break; }
+        t->blocked &= ~UNBLOCKABLE;
+      }
+      pthread_mutex_unlock(&proc_lock);
+      r = 0; break;
+    }
+    case 136: pthread_mutex_lock(&proc_lock); *(uint64_t *)gx(a[0]) = (t->pending | p->pending) & t->blocked; pthread_mutex_unlock(&proc_lock); r = 0; break;
+    case 133: {  // rt_sigsuspend
+      uint64_t set = *(uint64_t *)gx(a[0]);
+      pthread_mutex_lock(&proc_lock);
+      t->suspend_mask = t->blocked; t->in_suspend = 1;
+      t->blocked = set & ~UNBLOCKABLE;
+      if (!deliverable(t) && !t->dead) { pthread_mutex_unlock(&proc_lock); park(t); pthread_mutex_lock(&proc_lock); }
+      while (!deliverable(t) && !t->dead) pthread_cond_wait(&proc_cond, &proc_lock);
+      pthread_mutex_unlock(&proc_lock);
+      unpark(t);
+      r = -4;
+      hv_vcpu_set_reg(t->vcpu, HV_REG_X0, (uint64_t)r);
+      return 0;  // no restart
+    }
+    case 137: {  // rt_sigtimedwait
+      uint64_t set = *(uint64_t *)gx(a[0]);
+      int64_t ts[2] = {0, 0}; if (a[2]) memcpy(ts, (void *)gx(a[2]), 16);
+      struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += ts[0]; dl.tv_nsec += ts[1]; if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
+      pthread_mutex_lock(&proc_lock);
+      r = -11;
+      for (;;) {
+        uint64_t hit = (t->pending | p->pending) & set;
+        if (hit) {
+          int sig = __builtin_ctzll(hit) + 1;
+          if (t->pending & SIGBIT(sig)) t->pending &= ~SIGBIT(sig); else p->pending &= ~SIGBIT(sig);
+          if (a[1]) { memset((void *)gx(a[1]), 0, 128); *(int32_t *)gx(a[1]) = sig; }
+          r = sig; break;
+        }
+        if (deliverable(t) || t->dead) { r = -4; break; }
+        if (a[2] ? pthread_cond_timedwait(&proc_cond, &proc_lock, &dl) == ETIMEDOUT : pthread_cond_wait(&proc_cond, &proc_lock)) break;
+      }
+      pthread_mutex_unlock(&proc_lock);
+      break;
+    }
+    case 132: {  // sigaltstack
+      if (a[1]) { uint64_t *o = (uint64_t *)gx(a[1]); o[0] = t->alt_sp; o[1] = t->alt_size ? 0 : 2; o[2] = t->alt_size; }
+      if (a[0]) { uint64_t *n = (uint64_t *)gx(a[0]); if ((int)n[1] & 2) { t->alt_sp = t->alt_size = 0; } else { t->alt_sp = n[0]; t->alt_size = n[2]; } }
+      r = 0; break;
+    }
+    case 139: do_sigreturn(t); return 0;  // the registers are the interrupted ones
+    case 118: case 119: r = 0; break;  // sched_setparam, sched_setscheduler: everyone stays SCHED_OTHER
+    case 120: r = 0; break;            // sched_getscheduler: SCHED_OTHER
+    case 121: if (a[1]) *(int32_t *)gx(a[1]) = 0; r = 0; break;  // sched_getparam: priority 0
+    case 168: {  // getcpu: one node; the CPU from the thread, so per-CPU caches spread out
+      int ncpu = 1; size_t l = sizeof ncpu; sysctlbyname("hw.ncpu", &ncpu, &l, NULL, 0);
+      if (a[0]) *(uint32_t *)gx(a[0]) = (uint32_t)(t->tid % (ncpu > 0 ? ncpu : 1));
+      if (a[1]) *(uint32_t *)gx(a[1]) = 0;
+      r = 0; break;
+    }
+    case 29: {  // ioctl: a terminal's (vm/tty.c); FIONREAD on an inotify fd is the size of its queued records
+      if (((a[1] >> 8) & 0xff) == 0x54) {
+        pthread_mutex_lock(&proc_lock);
+        int h = call_dup_locked(fd_host(p, (int)a[0]));
+        pthread_mutex_unlock(&proc_lock);
+        if (h < 0) { r = -9; break; }
+        if (vm_tty_ioctl(t, h, a[1], a[2], &r)) break;
+      }
+      pthread_mutex_lock(&proc_lock);
+      int ino = a[1] == 0x541B ? vino_of(fd_host(p, (int)a[0])) : -1;
+      pthread_mutex_unlock(&proc_lock);
+      if (ino < 0) goto through;
+      vino_t *v = &vinos[ino];
+      pthread_mutex_lock(&v->lock);
+      int total = 0;
+      for (ino_ev_t *e = v->head; e; e = e->next) total += 16 + (e->name[0] ? (int)((strlen(e->name) + 1 + 15) & ~15ul) : 0);
+      pthread_mutex_unlock(&v->lock);
+      *(int32_t *)gx(a[2]) = total;
+      r = 0; break;
+    }
+    case 26: r = ino_init(p, (int)a[0]); break;                                  // inotify_init1
+    case 27: r = ino_add(p, (int)a[0], (char *)gx(a[1]), (uint32_t)a[2]); break;   // inotify_add_watch
+    case 28: r = ino_rm(p, (int)a[0], (int)a[1]); break;                         // inotify_rm_watch
+    case 194: r = do_shmget((int)a[0], a[1], (int)a[2]); break;
+    case 196: r = do_shmat(t, (int)a[0], a[1], (int)a[2]); break;
+    case 197: r = do_shmdt(t, a[0]); break;
+    case 195: r = do_shmctl((int)a[0], (int)a[1] & 0xff, a[2]); break;
+    case 74: {  // signalfd4(fd, mask, size, flags)
+      uint64_t mask = *(uint64_t *)gx(a[1]) & ~UNBLOCKABLE;
+      pthread_mutex_lock(&proc_lock);
+      if ((int)a[0] >= 0) {
+        int i = vsfd_of(fd_host(p, (int)a[0]));
+        if (i < 0) r = -EINVAL; else { vsfds[i].mask = mask; r = a[0]; }
+        pthread_mutex_unlock(&proc_lock);
+        break;
+      }
+      int i, pp[2];
+      for (i = 0; i < MAXSFD && vsfds[i].used; i++) {}
+      if (i == MAXSFD || pipe(pp)) { pthread_mutex_unlock(&proc_lock); r = -24; break; }
+      fcntl(pp[0], F_SETFL, O_NONBLOCK); fcntl(pp[1], F_SETFL, O_NONBLOCK);
+      vsfds[i].used = 1; vsfds[i].rfd = pp[0]; vsfds[i].wfd = pp[1]; vsfds[i].p = p; vsfds[i].mask = mask; vsfds[i].nonblock = (a[3] & 04000) != 0;
+      r = fd_install(p, pp[0], 0, (a[3] & 02000000) != 0);
+      hrefs[pp[0]] = 1;
+      if (((t->pending | p->pending) & mask)) { char b = 1; if (write(pp[1], &b, 1)) {} }
+      pthread_mutex_unlock(&proc_lock);
+      break;
+    }
+    case 102: r = do_setitimer(p, (int)a[0], NULL, a[1] ? (int64_t *)gx(a[1]) : NULL); break;
+    case 103: r = do_setitimer(p, (int)a[0], a[1] ? (int64_t *)gx(a[1]) : NULL, a[2] ? (int64_t *)gx(a[2]) : NULL); break;
+    case 107: {  // timer_create(clock, sigevent, &id)
+      int notify = 0, signo = 14, tid = t->tid; uint64_t value = 0;
+      if (a[1]) { uint8_t *ev = (uint8_t *)gx(a[1]); value = *(uint64_t *)ev; signo = *(int32_t *)(ev + 8); notify = *(int32_t *)(ev + 12); if (notify == 4) tid = *(int32_t *)(ev + 16); }
+      if (notify == 2 || (notify != 1 && (signo < 1 || signo > 64))) { r = -EINVAL; break; }  // SIGEV_THREAD is libc's own
+      pthread_mutex_lock(&proc_lock);
+      int i = vtimer_new(p, notify, signo, tid, a[1] ? value : 0);
+      if (i >= 0 && !a[1]) vtimers[i].value = i;
+      pthread_mutex_unlock(&proc_lock);
+      if (i < 0) { r = i; break; }
+      *(int32_t *)gx(a[2]) = i;
+      r = 0; break;
+    }
+    case 110: case 108: {  // timer_settime(id, flags, new, old), timer_gettime(id, cur)
+      int i = (int)a[0];
+      pthread_mutex_lock(&proc_lock);
+      if (i < 0 || i >= MAXVTIMERS || !vtimers[i].used || vtimers[i].p != p) { pthread_mutex_unlock(&proc_lock); r = -EINVAL; break; }
+      uint64_t oiv = 0, oleft = 0;
+      int64_t *ov = nr == 108 ? (int64_t *)gx(a[1]) : a[3] ? (int64_t *)gx(a[3]) : NULL;
+      if (nr == 110) {
+        int64_t *nv = (int64_t *)gx(a[2]);
+        uint64_t value = nv[2] * 1000000000ull + nv[3], iv = nv[0] * 1000000000ull + nv[1];
+        if (value && (a[1] & 1)) {  // TIMER_ABSTIME, against the realtime clock
+          struct timespec rt; clock_gettime(CLOCK_REALTIME, &rt);
+          uint64_t now = rt.tv_sec * 1000000000ull + rt.tv_nsec;
+          value = value > now ? value - now : 1;
+        }
+        vtimer_set(i, value, iv, &oiv, &oleft);
+      } else { uint64_t now = mono_ns(); oiv = vtimers[i].interval_ns; oleft = vtimers[i].expires_ns > now ? vtimers[i].expires_ns - now : 0; }
+      pthread_mutex_unlock(&proc_lock);
+      if (ov) { ov[0] = oiv / 1000000000; ov[1] = oiv % 1000000000; ov[2] = oleft / 1000000000; ov[3] = oleft % 1000000000; }
+      r = 0; break;
+    }
+    case 109: r = 0; break;  // timer_getoverrun
+    case 111: {
+      pthread_mutex_lock(&proc_lock);
+      int i = (int)a[0];
+      if (i < 0 || i >= MAXVTIMERS || !vtimers[i].used || vtimers[i].p != p) r = -EINVAL; else { vtimer_free(i); r = 0; }
+      pthread_mutex_unlock(&proc_lock);
+      break;
+    }
+    case 17: {  // getcwd
+      char g[4096];
+      sys_host_to_guest(p->cwd, g, sizeof g);
+      size_t n = strlen(g) + 1;
+      if (n > a[1]) { r = -34; break; }
+      memcpy((void *)gx(a[0]), g, n);
+      r = n; break;
+    }
+    case 49: case 50: {  // chdir, fchdir
+      char h[4096];
+      if (nr == 49) { int e = sys_resolve((char *)gx(a[0]), h, 1); if (e) { r = e; break; } }
+      else { pthread_mutex_lock(&proc_lock); int hf = fd_host(p, (int)a[0]); pthread_mutex_unlock(&proc_lock); if (hf < 0 || fcntl(hf, F_GETPATH, h) < 0) { r = -9; break; } }
+      struct stat st;
+      if (fstatat(AT_FDCWD, h, &st, AT_SYMLINK_NOFOLLOW_ANY)) { r = -2; break; }
+      if (!S_ISDIR(st.st_mode)) { r = -20; break; }
+      strlcpy(p->cwd, h, sizeof p->cwd);
+      r = 0; break;
+    }
+    case 23: case 24: {  // dup, dup3
+      pthread_mutex_lock(&proc_lock);
+      int h = fd_host(p, (int)a[0]);
+      if (h < 0) r = -9;
+      else if (nr == 24 && a[0] == a[1]) r = -EINVAL;
+      else if (nr == 23) r = fd_install(p, h, 0, 0);
+      else if ((uint64_t)a[1] >= FD_MAX) r = -9;
+      else r = fd_install_at(p, h, (int)a[1], (a[2] & 0x80000) != 0);
+      pthread_mutex_unlock(&proc_lock);
+      break;
+    }
+    case 57: {  // close
+      pthread_mutex_lock(&proc_lock);
+      int h = fd_host(p, (int)a[0]);
+      if (h >= 0) fd_drop(p, (int)a[0]);
+      pthread_mutex_unlock(&proc_lock);
+      r = h < 0 ? -9 : 0;
+      break;
+    }
+    case 436: {  // close_range
+      pthread_mutex_lock(&proc_lock);
+      for (uint64_t g = a[0]; g <= a[1] && g < (uint64_t)p->files->n; g++) {
+        int h = p->files->host[g];
+        if (h < 0) continue;
+        if (a[2] & 4) p->files->cloexec[g] = 1; else fd_drop(p, (int)g);
+      }
+      pthread_mutex_unlock(&proc_lock);
+      r = 0; break;
+    }
+    case 65: if ((r = vm_tty_read_check(t, (int)a[0]))) break; goto through;  // readv
+    case 63: {  // read: a signalfd's records come from the pending signals; the terminal's stop a background group
+      if ((r = vm_tty_read_check(t, (int)a[0]))) break;
+      pthread_mutex_lock(&proc_lock);
+      int ino = vino_of(fd_host(p, (int)a[0]));
+      if (ino >= 0) { pthread_mutex_unlock(&proc_lock); r = ino_read(t, ino, a[1], a[2]); break; }
+      int i = vsfd_of(fd_host(p, (int)a[0]));
+      if (i < 0) { pthread_mutex_unlock(&proc_lock); goto through; }
+      if (a[2] < 128) { pthread_mutex_unlock(&proc_lock); r = -EINVAL; break; }
+      for (;;) {
+        uint64_t hit = (t->pending | p->pending) & vsfds[i].mask;
+        size_t n = 0;
+        while (hit && n + 128 <= a[2]) {
+          int sig = __builtin_ctzll(hit) + 1;
+          hit &= ~SIGBIT(sig);
+          if (t->pending & SIGBIT(sig)) t->pending &= ~SIGBIT(sig); else p->pending &= ~SIGBIT(sig);
+          uint8_t rec[128] = {0};
+          *(uint32_t *)rec = sig;
+          memcpy((uint8_t *)gx(a[1]) + n, rec, 128);
+          n += 128;
+        }
+        if (n) {
+          char d[64];
+          while (read(vsfds[i].rfd, d, sizeof d) > 0) {}
+          if ((t->pending | p->pending) & vsfds[i].mask) { char b = 1; if (write(vsfds[i].wfd, &b, 1)) {} }
+          r = n; break;
+        }
+        if (vsfds[i].nonblock) { r = -11; break; }
+        if (deliverable(t) || t->dead) { r = -4; break; }
+        pthread_cond_wait(&proc_cond, &proc_lock);
+      }
+      pthread_mutex_unlock(&proc_lock);
+      break;
+    }
+    case 72: {  // pselect6: the sets hold guest fd numbers, so it is a poll of their host fds
+      int nfds = (int)a[0];
+      if (nfds < 0 || nfds > 1024) { r = -EINVAL; break; }
+      uint64_t *sets[3] = {a[1] ? (uint64_t *)gx(a[1]) : NULL, a[2] ? (uint64_t *)gx(a[2]) : NULL, a[3] ? (uint64_t *)gx(a[3]) : NULL};
+      struct pollfd pf[1024]; int gfd[1024], n = 0;
+      pthread_mutex_lock(&proc_lock);
+      int bad = 0;
+      for (int g = 0; g < nfds; g++) {
+        short ev = 0;
+        if (sets[0] && (sets[0][g / 64] >> (g % 64) & 1)) ev |= POLLIN;
+        if (sets[1] && (sets[1][g / 64] >> (g % 64) & 1)) ev |= POLLOUT;
+        if (sets[2] && (sets[2][g / 64] >> (g % 64) & 1)) ev |= POLLPRI;
+        if (!ev) continue;
+        int h = fd_host(p, g);
+        if (h < 0) { bad = 1; break; }
+        pf[n].fd = h; pf[n].events = ev; pf[n].revents = 0; gfd[n++] = g;
+      }
+      pthread_mutex_unlock(&proc_lock);
+      if (bad) { r = -9; break; }
+      int ms = -1;
+      if (a[4]) { int64_t *ts = (int64_t *)gx(a[4]); ms = (int)(ts[0] * 1000 + (ts[1] + 999999) / 1000000); }
+      if (ms) park(t);
+      int got = poll(pf, n, ms);
+      int e = errno;
+      if (ms) unpark(t);
+      if (got < 0) { r = -sys_lerr(e); break; }
+      for (int k = 0; k < 3; k++) if (sets[k]) memset(sets[k], 0, ((nfds + 63) / 64) * 8);
+      r = 0;
+      for (int i = 0; i < n; i++) {
+        int g = gfd[i];
+        if (sets[0] && (pf[i].revents & (POLLIN | POLLHUP | POLLERR))) { sets[0][g / 64] |= 1ull << (g % 64); r++; }
+        if (sets[1] && (pf[i].revents & (POLLOUT | POLLERR))) { sets[1][g / 64] |= 1ull << (g % 64); r++; }
+        if (sets[2] && (pf[i].revents & POLLPRI)) { sets[2][g / 64] |= 1ull << (g % 64); r++; }
+      }
+      break;
+    }
+    case 25:  // fcntl: F_DUPFD and F_DUPFD_CLOEXEC make guest numbers
+      if (a[1] == 0 || a[1] == 1030) {
+        pthread_mutex_lock(&proc_lock);
+        int h = fd_host(p, (int)a[0]);
+        if (h < 0) r = -9;
+        else r = fd_install(p, h, (int)a[2], a[1] == 1030);
+        pthread_mutex_unlock(&proc_lock);
+        break;
+      }
+      if (a[1] == 1 || a[1] == 2) {  // F_GETFD, F_SETFD: the guest fd's own flag
+        pthread_mutex_lock(&proc_lock);
+        int g = (int)a[0];
+        if (fd_host(p, g) < 0) r = -9;
+        else if (a[1] == 1) r = p->files->cloexec[g];
+        else { p->files->cloexec[g] = a[2] & 1; r = 0; }
+        pthread_mutex_unlock(&proc_lock);
+        break;
+      }
+      // fall through
+    default: through: {
+      uint64_t saved[6];
+      memcpy(saved, a, sizeof saved);
+      int pinned[6], npin = 0;
+      if (nr >= 0 && nr < 460 && fdargs[nr]) {
+        pthread_mutex_lock(&proc_lock);
+        int bad = 0;
+        for (int k = 0; k < 6; k++) {
+          if (!(fdargs[nr] & (1 << k))) continue;
+          int g = (int)a[k];
+          if (g == -100 || g < 0) continue;
+          int h = fd_host(p, g);
+          if (h < 0) bad = 1;
+          else if (npin < 6) { href_get(h); pinned[npin++] = h; }  // a close on another thread must not free the number mid-call
+          a[k] = (uint64_t)(int64_t)h;
+        }
+        if (bad) { while (npin) href_put(pinned[--npin]); }
+        pthread_mutex_unlock(&proc_lock);
+        if (bad) { r = -9; break; }
+      }
+      // ppoll: the pollfd array carries fds
+      // poll gets dkl's own copy with host fds (pinned): nothing another thread writes to guest
+      // memory reaches the host call
+      struct pollfd hpf_s[1024], *hpf = hpf_s; int npfd = 0;
+      if (nr == 73) {
+        if (a[1] > FD_MAX || (a[1] && user_ok(m, a[0], a[1] * 8))) {
+          r = a[1] > FD_MAX ? -EINVAL : -EFAULT;
+          if (npin) { pthread_mutex_lock(&proc_lock); while (npin) href_put(pinned[--npin]); pthread_mutex_unlock(&proc_lock); }
+          break;
+        }
+        npfd = (int)a[1];
+        if (npfd > 1024 && !(hpf = malloc(npfd * sizeof *hpf))) { r = -ENOMEM; if (npin) { pthread_mutex_lock(&proc_lock); while (npin) href_put(pinned[--npin]); pthread_mutex_unlock(&proc_lock); } break; }
+        const int32_t *gp = npfd ? (const int32_t *)gx(a[0]) : NULL;
+        pthread_mutex_lock(&proc_lock);
+        for (int k = 0; k < npfd; k++) {
+          int g = gp[2 * k];
+          hpf[k].fd = g < 0 ? -1 : fd_host(p, g);
+          if (g >= 0 && hpf[k].fd < 0) hpf[k].fd = INT32_MAX;  // not open: the host reports POLLNVAL for it, as Linux does
+          hpf[k].events = (short)gp[2 * k + 1]; hpf[k].revents = 0;
+          href_get(hpf[k].fd);
+        }
+        pthread_mutex_unlock(&proc_lock);
+        sys_pollfds = hpf;
+      }
+      dkl_cwd = p->cwd;
+      // a buffer the host kernel will write: registered under proc_lock before it is made writable, so a
+      // fork either sees it (and copies the chunk for the child) or runs first (and the prefault then
+      // breaks the copy-on-write it set up)
+      if (nr == 63 || nr == 67 || nr == 207 || nr == 61) {
+        pthread_mutex_lock(&proc_lock); t->busy_start = a[1]; t->busy_end = a[1] + a[2]; pthread_mutex_unlock(&proc_lock);
+      }
+      if (prefault_args(m, nr, a) || strict_args(m, nr, a)) {
+        t->busy_start = t->busy_end = 0;
+        r = -EFAULT;
+        if (npin) { pthread_mutex_lock(&proc_lock); while (npin) href_put(pinned[--npin]); pthread_mutex_unlock(&proc_lock); }
+        if (nr == 73) { sys_pollfds = NULL; pthread_mutex_lock(&proc_lock); for (int k = 0; k < npfd; k++) href_put(hpf[k].fd); pthread_mutex_unlock(&proc_lock); if (hpf != hpf_s) free(hpf); }
+        break;
+      }
+      int parked = may_wait(nr, a);
+      if (parked) park(t);
+      int hfd0 = (int)a[0];  // the host fd, before the result takes x[0]
+      int coherent = __atomic_load_n(&nfile_sobjs, __ATOMIC_RELAXED) != 0;
+      // copy_file_range (in, &off_in, out, &off_out, len) and sendfile (out, in, &off, count): where they read and write
+      int moving = coherent && (nr == 285 || nr == 71);
+      int src = nr == 285 ? (int)a[0] : (int)a[1], dst = nr == 285 ? (int)a[2] : (int)a[0];
+      uint64_t mlen = nr == 285 ? a[4] : a[3];
+      int64_t src_off = 0, dst_off = 0;
+      if (moving) {
+        uint64_t sp = nr == 285 ? a[1] : a[2];
+        src_off = sp ? *(int64_t *)gx(sp) : lseek(src, 0, SEEK_CUR);
+        dst_off = nr == 285 && a[3] ? *(int64_t *)gx(a[3]) : lseek(dst, 0, SEEK_CUR);
+        if (src_off >= 0) sobj_sync(src, (uint64_t)src_off, mlen, 0);
+      }
+      // a vectored call's iovec as it was when the call ran (the read may land on the array itself)
+      static __thread uint64_t iovs[2 * 1024];
+      int niov = 0;
+      uint64_t vlen = 0;
+      if (coherent && (nr == 65 || nr == 66 || nr == 69 || nr == 70 || nr == 286 || nr == 287) && saved[2] <= 1024) {
+        niov = (int)saved[2];
+        memcpy(iovs, (void *)gx(saved[1]), (size_t)niov * 16);
+        for (int k = 0; k < niov; k++) vlen += iovs[2 * k + 1];
+      }
+      // a read sees what the mappings hold: those bytes go to the file first (as one page cache would
+      // have them already), so the read itself is right wherever it lands, even in the mapping
+      if (coherent && (nr == 63 || nr == 67 || nr == 65 || nr == 69 || nr == 286)) {
+        int64_t at = (nr == 67 || nr == 69 || (nr == 286 && (int64_t)saved[3] != -1)) ? (int64_t)saved[3] : lseek(hfd0, 0, SEEK_CUR);
+        if (at >= 0) sobj_sync(hfd0, (uint64_t)at, nr == 63 || nr == 67 ? saved[2] : vlen, 0);
+      }
+      if (moving && nr == 71 && (fcntl(dst, F_GETFL) & O_APPEND)) { struct stat ds; if (!fstat(dst, &ds)) dst_off = ds.st_size; }  // appending: at the end
+      // a signal already pending and a call that would wait now: not entered, EINTR as the wait would
+      // end (kick's retries would interrupt it anyway; this only saves their delay)
+      int interrupted = 0;
+      if (parked) {
+        uint64_t pend = (__atomic_load_n(&t->pending, __ATOMIC_RELAXED) | __atomic_load_n(&t->proc->pending, __ATOMIC_RELAXED)) &
+                        ~(__atomic_load_n(&t->blocked, __ATOMIC_RELAXED) & ~UNBLOCKABLE);
+        interrupted = pend || __atomic_load_n(&t->dead, __ATOMIC_RELAXED);
+      }
+      if (interrupted) c->x[0] = (uint64_t)-4;  // EINTR, as the host call would have returned
+      else sys_dispatch(c);
+      if (parked) unpark(t);
+      t->busy_start = t->busy_end = 0;
+      r = (int64_t)c->x[0];
+      if (moving && (int64_t)c->x[0] > 0 && dst_off >= 0) sobj_sync(dst, (uint64_t)dst_off, (uint64_t)c->x[0], 1);
+      if (coherent && (r > 0 || ((nr == 46 || nr == 45) && r == 0) || (nr == 56 && r >= 0))) {  // shared file mappings: keep reads and writes in step
+        switch (nr) {
+          case 64: case 68: {  // write, pwrite64: the bytes go into the mappings too
+            uint64_t off = nr == 68 ? saved[3] : (uint64_t)(lseek(hfd0, 0, SEEK_CUR) - r);
+            sobj_io(hfd0, off, saved[1], (uint64_t)r, 0);
+            break;
+          }
+          case 66: case 70: case 287: {  // writev, pwritev (2)
+            int64_t pos = (nr == 66 || (nr == 287 && (int64_t)saved[3] == -1)) ? lseek(hfd0, 0, SEEK_CUR) - r : (int64_t)saved[3];  // (-1 means here only for pwritev2)
+            uint64_t left = (uint64_t)r, *iov = iovs;
+            for (int k = 0; k < niov && left; k++) {
+              uint64_t n = iov[2 * k + 1] < left ? iov[2 * k + 1] : left;
+              sobj_io(hfd0, (uint64_t)pos, iov[2 * k], n, 0);
+              pos += n; left -= n;
+            }
+            break;
+          }
+          case 46: sobj_truncate(hfd0, saved[1]); break;  // ftruncate
+          case 45: {  // truncate by path: the file it named
+            char h[4096];
+            struct stat st;
+            if (!sys_resolve((char *)gx(saved[0]), h, 1) && !stat(h, &st)) sobj_truncate_st(&st, saved[1]);
+            break;
+          }
+          case 56: if (saved[2] & 01000) sobj_truncate((int)r, 0); break;  // openat with O_TRUNC (r: the new host fd)
+        }
+      }
+      if (nr == 73) {
+        sys_pollfds = NULL;
+        int16_t *gp = npfd ? (int16_t *)gx(saved[0]) : NULL;
+        if (r >= 0) for (int k = 0; k < npfd; k++) gp[4 * k + 3] = hpf[k].revents;  // revents only, and only from a poll that ran
+        pthread_mutex_lock(&proc_lock); for (int k = 0; k < npfd; k++) href_put(hpf[k].fd); pthread_mutex_unlock(&proc_lock);
+        if (hpf != hpf_s) free(hpf);
+      }
+      if (npin) { pthread_mutex_lock(&proc_lock); while (npin) href_put(pinned[--npin]); pthread_mutex_unlock(&proc_lock); }
+      if (r >= 0 && nr < 460 && newfd[nr]) { pthread_mutex_lock(&proc_lock); r = fd_adopt(p, (int)r, 0); pthread_mutex_unlock(&proc_lock); }
+      if (nr == 74 && r >= 0 && (int)saved[0] >= 0) r = (int)saved[0];  // signalfd4 on an existing fd
+      if (r == -32 && (nr == 64 || nr == 66 || nr == 68 || nr == 70 || nr == 206 || nr == 211 || nr == 269 || nr == 287 || nr == 71)) {
+        pthread_mutex_lock(&proc_lock); signal_task_locked(t, 13); pthread_mutex_unlock(&proc_lock);
+      }
+    }
+  }
+  t->in_call = 0;
+  call_fds_close();
+  if (r < 0) DBG("vm sys %d tid %d -> %lld\n", nr, t->tid, r);
+  if (vm_log && r == -14) fprintf(stderr, "[dkl] tid %d: call %d (%llx, %llx, %llx, %llx) -> EFAULT\n", t->tid, nr, c->x[0], c->x[1], c->x[2], c->x[3]);
+  if (vm_log && r < 0 && (nr == 134 || nr == 132 || nr == 135)) fprintf(stderr, "[dkl] tid %d: call %d (%llx, %llx, %llx) -> %lld pc %llx lr %llx\n", t->tid, nr, a[0], a[1], a[2], r, c->pc, c->x[30]);
+  hv_vcpu_set_reg(t->vcpu, HV_REG_X0, (uint64_t)r);
+  c->x[0] = (uint64_t)r;  // (read by nothing else: where tests, which have no vCPU, find the result)
+  t->restartable = r == -4;
+  return 0;
+}

@@ -1,0 +1,167 @@
+// /proc for the VM's processes (sys/ keeps the rest: meminfo, cpuinfo, sys/...).
+#include "vm.h"
+
+static FILE *proc_file(const char *dir, int pid, const char *name, char *out);
+static void maps_lines(FILE *f, proc_t *p, int smaps);
+static uint64_t proc_rss_pages(proc_t *p);
+
+static const char *proc_entries[] = {"cmdline", "comm", "environ", "maps", "smaps", "stat", "statm", "status", "cgroup", "mountinfo", "mounts", "oom_score_adj", "limits", NULL};
+static FILE *proc_file(const char *dir, int pid, const char *name, char *out) {
+  int known = !strcmp(name, "x");
+  for (int k = 0; !known && proc_entries[k]; k++) known = !strcmp(name, proc_entries[k]);
+  if (!known) return NULL;  // nothing else is made, so no name reaches the host path
+  snprintf(out, 4096, "%s/%d", dir, pid);
+  mkdir(out, 0700);
+  snprintf(out, 4096, "%s/%d/%s", dir, pid, name);
+  unlink(out);
+  return fopen(out, "w");
+}
+
+static void maps_lines(FILE *f, proc_t *p, int smaps) {
+  mm_t *m = p->mm;
+  if (!m) return;
+  pthread_mutex_lock(&m->lock);
+  for (vma_t *v = m->vmas; v; v = v->next) {
+    char path[4096] = "";
+    if (v->fd >= 0) { char h[4096]; if (fcntl(v->fd, F_GETPATH, h) >= 0) sys_host_to_guest(h, path, sizeof path); }
+    else if (v->start <= STACK_TOP - 1 && v->end >= STACK_TOP) strcpy(path, "[stack]");
+    else if (v->start >= m->brk_base && v->start < PG_ROUND(m->brk_cur) + PG) strcpy(path, "[heap]");
+    else if (v->tramp) strcpy(path, "[vdso]");
+    fprintf(f, "%010llx-%010llx %c%c%c%c %08llx 00:00 0 %s%s\n", v->start, v->end, v->prot & PROT_READ ? 'r' : '-', v->prot & PROT_WRITE ? 'w' : '-',
+            v->prot & PROT_EXEC ? 'x' : '-', v->flags & MAP_SHARED ? 's' : 'p', v->fd >= 0 ? v->off : 0, path[0] ? "                          " : "", path);
+    if (!smaps) continue;
+    uint64_t rss = 0, shared = 0;
+    for (uint64_t va = v->start; va < v->end; va += PG) {
+      if (!(va & (CH - 1)) && !chunk_of(m, va, NULL)) { va += CH - PG; continue; }
+      uint64_t *e = pte_walk(m, m->root, va, 0);
+      if (!e) { va = ((((va >> 21) + 1) << 21)) - PG; continue; }  // no table for this 2 MB
+      if (!has_frame(*e)) continue;
+      rss++;
+      if (*refs(CH_TRUNC((*e & PTE_ADDR) - RAM_IPA) + RAM_IPA) > 1) shared++;
+    }
+    fprintf(f, "Size: %llu kB\nKernelPageSize: 4 kB\nMMUPageSize: 4 kB\nRss: %llu kB\nPss: %llu kB\nShared_Clean: 0 kB\nShared_Dirty: %llu kB\n"
+               "Private_Clean: 0 kB\nPrivate_Dirty: %llu kB\nReferenced: %llu kB\nAnonymous: %llu kB\nSwap: 0 kB\nSwapPss: 0 kB\nLocked: 0 kB\n",
+            (v->end - v->start) / 1024, rss * 4, (rss - shared) * 4 + shared * 2, shared * 4, (rss - shared) * 4, rss * 4, v->fd >= 0 ? 0 : rss * 4);
+  }
+  pthread_mutex_unlock(&m->lock);
+}
+
+static uint64_t proc_rss_pages(proc_t *p) {
+  uint64_t n = 0;
+  if (!p->mm) return 0;
+  for (vma_t *v = p->mm->vmas; v; v = v->next)
+    for (uint64_t va16 = CH_TRUNC(v->start); va16 < v->end; va16 += CH) {
+      uint64_t *e = pte_walk(p->mm, p->mm->root, va16, 0);
+      if (!e) { va16 = ((((va16 >> 21) + 1) << 21)) - CH; continue; }
+      for (int k = 0; k < 4; k++) if (has_frame(e[k])) n++;
+    }
+  return n;
+}
+
+int vm_proc(const char *guest, char *out, int follow, const char *dir) {
+  if (!strcmp(guest, "/proc")) {  // the directory: one entry per live process
+    pthread_mutex_lock(&proc_lock);
+    for (int i = 0; i < MAXPROC; i++) if (procs[i] && !procs[i]->reaped) { char d[4096]; snprintf(d, sizeof d, "%s/%d", dir, procs[i]->pid); mkdir(d, 0700); }
+    pthread_mutex_unlock(&proc_lock);
+    DIR *dd = opendir(dir);
+    struct dirent *de;
+    while (dd && (de = readdir(dd))) {
+      if (de->d_name[0] < '1' || de->d_name[0] > '9') continue;
+      pthread_mutex_lock(&proc_lock);
+      int live = proc_by_pid(atoi(de->d_name)) != NULL;
+      pthread_mutex_unlock(&proc_lock);
+      if (live) continue;
+      char d[4096]; snprintf(d, sizeof d, "%s/%s", dir, de->d_name);
+      DIR *in = opendir(d); struct dirent *fe; char f[4096];
+      while (in && (fe = readdir(in))) if (fe->d_name[0] != '.') { snprintf(f, sizeof f, "%s/%s", d, fe->d_name); unlink(f); }
+      if (in) closedir(in);
+      snprintf(f, sizeof f, "%s/fd", d); rmdir(f);
+      rmdir(d);
+    }
+    if (dd) closedir(dd);
+    strlcpy(out, dir, 4096);
+    return 0;
+  }
+  const char *rest;
+  int pid;
+  if (!strncmp(guest, "/proc/self", 10) && (!guest[10] || guest[10] == '/')) { pid = self ? self->proc->pid : 1; rest = guest + 10; }
+  else if (!strncmp(guest, "/proc/thread-self", 17) && (!guest[17] || guest[17] == '/')) { pid = self ? self->proc->pid : 1; rest = guest + 17; }
+  else if (guest[6] >= '1' && guest[6] <= '9') { char *e; pid = (int)strtol(guest + 6, &e, 10); if (*e && *e != '/') return 1; rest = e; }
+  else return 1;
+  pthread_mutex_lock(&proc_lock);
+  proc_t *p = proc_by_pid(pid);
+  if (!p) { pthread_mutex_unlock(&proc_lock); return -2; }
+  char name[256];
+  strlcpy(name, *rest ? rest + 1 : "", sizeof name);
+  for (size_t l = strlen(name); l && name[l - 1] == '/'; l--) name[l - 1] = 0;
+  int r = 0;
+  FILE *f = NULL;
+  const char *comm = strrchr(p->exe, '/') ? strrchr(p->exe, '/') + 1 : p->exe;
+  int nth = p->ntasks, ppid = p->parent ? p->parent->pid : 0;
+  if (!name[0]) {  // the process's directory
+    snprintf(out, 4096, "%s/%d", dir, pid);
+    mkdir(out, 0700);
+    static const char *files[] = {"cmdline", "comm", "environ", "maps", "smaps", "stat", "statm", "status", "cgroup", "mountinfo", "mounts"};
+    for (unsigned k = 0; k < sizeof files / sizeof *files; k++) { char x[4096]; snprintf(x, sizeof x, "%s/%s", out, files[k]); int fd = open(x, O_CREAT | O_WRONLY, 0600); if (fd >= 0) close(fd); }
+  } else if (!strcmp(name, "exe") || !strcmp(name, "cwd") || !strcmp(name, "root")) {
+    char target[4096];
+    if (name[0] == 'e') strlcpy(target, p->exe, sizeof target);
+    else if (name[0] == 'c') sys_host_to_guest(p->cwd, target, sizeof target);
+    else strcpy(target, "/");
+    if (follow) { pthread_mutex_unlock(&proc_lock); return name[0] == 'c' ? (strlcpy(out, p->cwd, 4096), 0) : sys_resolve(target, out, 1); }
+    proc_file(dir, pid, "x", out); unlink(out);
+    snprintf(out, 4096, "%s/%d/%s", dir, pid, name);
+    unlink(out);
+    if (symlink(target, out)) r = -2;
+  } else if (!strcmp(name, "fd") || !strncmp(name, "fd/", 3)) {
+    char d[4096];
+    snprintf(d, sizeof d, "%s/%d", dir, pid); mkdir(d, 0700);
+    snprintf(d, sizeof d, "%s/%d/fd", dir, pid); mkdir(d, 0700);
+    DIR *dd = opendir(d); struct dirent *de; char x[4096];
+    while (dd && (de = readdir(dd))) if (de->d_name[0] != '.') { snprintf(x, sizeof x, "%s/%s", d, de->d_name); unlink(x); }
+    if (dd) closedir(dd);
+    for (int g = 0; p->files && g < p->files->n; g++) {
+      int h = p->files->host[g];
+      if (h < 0) continue;
+      char hp[4096], target[4096];
+      struct stat st;
+      if (fcntl(h, F_GETPATH, hp) >= 0) sys_host_to_guest(hp, target, sizeof target);
+      else snprintf(target, sizeof target, "%s:[%d]", !fstat(h, &st) && S_ISSOCK(st.st_mode) ? "socket" : "pipe", h);
+      snprintf(x, sizeof x, "%s/%d", d, g);
+      if (symlink(target, x)) {}
+    }
+    if (name[2] == '/') {
+      int g = strspn(name + 3, "0123456789") == strlen(name + 3) && name[3] ? atoi(name + 3) : -1, h = fd_host(p, g);
+      if (h < 0) r = -2;
+      else if (follow) { int d = call_dup_locked(h); if (d < 0) r = -24; else snprintf(out, 4096, "/dev/fd/%d", d); }  // the open file itself, wherever it lives (even outside the root)
+      else snprintf(out, 4096, "%s/%d", d, g);
+    } else strlcpy(out, d, 4096);
+  } else if ((f = proc_file(dir, pid, name, out))) {
+    if (!strcmp(name, "cmdline")) fwrite(p->cmdline ? p->cmdline : "", 1, p->cmdline ? p->cmdlen : 0, f);
+    else if (!strcmp(name, "environ")) fwrite(p->environ ? p->environ : "", 1, p->environ ? p->envlen : 0, f);
+    else if (!strcmp(name, "comm")) fprintf(f, "%.15s\n", comm);
+    else if (!strcmp(name, "maps") || !strcmp(name, "smaps")) maps_lines(f, p, name[0] == 's');
+    else if (!strcmp(name, "stat")) {
+      uint64_t start = p->start_ns / 10000000, rss = proc_rss_pages(p), vsize = 0;
+      for (vma_t *v = p->mm ? p->mm->vmas : NULL; v; v = v->next) vsize += v->end - v->start;
+      fprintf(f, "%d (%.15s) %c %d %d %d 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 %d 0 %llu %llu %llu 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+              pid, comm, p->zombie ? 'Z' : p->stopped ? 'T' : 'S', ppid, p->pgid, p->sid, nth, start, vsize, rss);
+    } else if (!strcmp(name, "statm")) {
+      uint64_t rss = proc_rss_pages(p), vsize = 0;
+      for (vma_t *v = p->mm ? p->mm->vmas : NULL; v; v = v->next) vsize += v->end - v->start;
+      fprintf(f, "%llu %llu 0 0 0 0 0\n", vsize / PG, rss);
+    } else if (!strcmp(name, "status")) {
+      fprintf(f, "Name:\t%.15s\nState:\t%s\nTgid:\t%d\nPid:\t%d\nPPid:\t%d\nUid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\nVmRSS:\t%llu kB\nThreads:\t%d\n",
+              comm, p->zombie ? "Z (zombie)" : "S (sleeping)", pid, pid, ppid, p->ids.r_uid, p->ids.e_uid, p->ids.s_uid, p->ids.e_uid,
+              p->ids.r_gid, p->ids.e_gid, p->ids.s_gid, p->ids.e_gid, proc_rss_pages(p) * 4, nth);
+    } else if (!strcmp(name, "cgroup")) fputs("0::/\n", f);
+    else if (!strcmp(name, "mountinfo")) fputs("1 0 0:1 / / rw - overlay overlay rw\n", f);
+    else if (!strcmp(name, "mounts")) fputs("overlay / overlay rw 0 0\n", f);
+    else if (!strcmp(name, "oom_score_adj")) fputs("0\n", f);
+    else if (!strcmp(name, "limits")) fputs("Limit                     Soft Limit           Hard Limit           Units\nMax open files            1048576              1048576              files\n", f);
+    else { fclose(f); f = NULL; unlink(out); r = -2; }
+    if (f) fclose(f);
+  } else r = -2;
+  pthread_mutex_unlock(&proc_lock);
+  return r;
+}

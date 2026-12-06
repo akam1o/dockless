@@ -1,0 +1,394 @@
+// The VM side of libdockless: each container's processes run in one Hypervisor.framework VM whose
+// kernel is this process. What the files of vm/ share; the rest stays static to each.
+//
+// Containers in a VM: Hypervisor.framework runs Linux code natively at EL0, and this host process is
+// its kernel. The guest's EL1 holds nothing but a vector table that hands every exception to the host
+// (hvc), so page tables, faults, scheduling and system calls are all host code.
+//
+// Memory. Guest physical memory is one shared host region mapped at RAM_IPA, handed out in 16 KB
+// chunks (the host's page size) although the guest's pages are 4 KB. Each address space (mm) also has
+// a host window: a 512 GB reservation of 1 GB slots, each guest region given one as it comes into use
+// (a slot table translates; a region's neighbours get the neighbouring slots where those are free,
+// so a buffer across a region edge is contiguous only then, which span_ok checks). The system-call
+// layer (sys/) reaches guest memory with plain pointers through gx().
+// A window page the guest has not touched yet faults in from the host side too (host_fault).
+#pragma once
+#include "../internal.h"
+#include <dockless.h>
+#include <CoreServices/CoreServices.h>
+#include <Hypervisor/Hypervisor.h>
+#include <dispatch/dispatch.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <libkern/OSCacheControl.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <poll.h>
+#include <os/lock.h>
+#include <pthread.h>
+#include <signal.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
+#define PG 4096ull
+#define CH 16384ull  // a chunk: one host page, four guest pages
+#define PG_TRUNC(x) ((x) & ~(PG - 1))
+#define PG_ROUND(x) PG_TRUNC((x) + PG - 1)
+#define CH_TRUNC(x) ((x) & ~(CH - 1))
+#define RAM_IPA 0x100000000ull
+#define RAM_SIZE (16ull << 30)
+#define VA_BITS 48
+#define VA_SIZE (1ull << VA_BITS)
+#define REGION_BITS 30                       // the window maps the address space 1 GB at a time
+#define WIN_SLOTS 512                        // a 512 GB window per address space
+#define WIN_SIZE ((uint64_t)WIN_SLOTS << REGION_BITS)
+#define NREGIONS (1u << (VA_BITS - REGION_BITS))
+#define KERNEL_VA 0xFFFFFFFFFFE00000ull  // the vector page, through TTBR1
+#define HV(x) do { hv_return_t r_ = (x); if (r_) DIE("%s: %#x", #x, r_); } while (0)
+#define PTE_VALID 1ull
+#define PTE_TABLE 3ull
+#define PTE_PAGE 3ull
+#define PTE_AF (1ull << 10)
+#define PTE_SH (3ull << 8)
+#define PTE_NG (1ull << 11)
+#define PTE_AP_EL0 (1ull << 6)
+#define PTE_AP_RO (1ull << 7)
+#define PTE_PXN (1ull << 53)
+#define PTE_UXN (1ull << 54)
+#define PTE_COW (1ull << 55)  // software: write-protected until the chunk is copied
+#define PTE_SWF (1ull << 56)  // software, in an invalid entry: the page has its frame and contents, no access yet
+#define PTE_ADDR 0x0000FFFFFFFFF000ull
+
+typedef struct mm mm_t;
+
+typedef struct vma {
+  uint64_t start, end;
+  int prot, flags;  // PROT_*, and MAP_SHARED/MAP_PRIVATE
+  int fd;           // file read on fault (a private copy), or -1
+  uint64_t off;     // file offset of start
+  uint64_t filesz;  // bytes of file behind start; the rest reads as zero
+  int tramp;        // the signal return page
+  struct sobj *obj; // MAP_SHARED file or SysV segment: its pages are the object's, shared by every mapping
+  uint64_t obj_off; // object offset of start
+  struct vma *next;
+} vma_t;
+
+// A shared object: memory every MAP_SHARED mapping of one file (or one SysV segment) uses, in chunks
+// made on first touch. A file's chunks start as its bytes and go back to it on writeback.
+typedef struct sobj {
+  int refs;                 // areas mapping it, plus one for a SysV segment that still exists
+  uint64_t dev, ino;        // a file's identity (ino 0: a segment)
+  int fd;                   // the file, or -1
+  int fd_old;               // a read-only fd fd replaced, kept open until the object goes (writeback may be using it)
+  uint64_t *chunks; size_t nchunks;
+  struct sobj *next;
+} sobj_t;
+
+struct mm {
+  pthread_mutex_t lock;  // recursive: a host fault may come while this thread works on the mm
+  uint64_t root;         // level-1 table PA
+  int asid;
+  uint64_t window;       // host address of a 512 GB reservation; each 1 GB slot holds one guest region
+  uint16_t *slot_tab[NREGIONS >> 10];  // region -> slot + 1, in blocks of 1024 regions
+  uint32_t slot_region[WIN_SLOTS];     // slot -> region + 1
+  int slot_hint;
+  os_unfair_lock slot_lock;
+  vma_t *vmas;
+  uint64_t brk_base, brk_cur, mmap_top;
+  uint64_t *tables;      // chunks holding page tables, freed with the mm
+  size_t ntables, cap_tables;
+  uint64_t table_next;   // next free 4 KB in the last table chunk (0: none)
+  int users;
+  int tlb_dirty;
+  int dying;             // being torn down: its window is reset whole afterwards, not chunk by chunk
+};
+#define WA(m, va) win_va((m), (va), 1)
+#define WIN_POOL 8
+
+// ---- tasks: one guest thread on one host thread and one vCPU
+typedef struct proc proc_t;
+typedef struct regs { uint64_t x[31], sp, pc, pstate, tpidr, tpidrro, fpcr, fpsr; uint8_t q[32][16]; } regs_t;
+typedef struct vtask {
+  int tid;
+  proc_t *proc;
+  mm_t *mm;
+  hv_vcpu_t vcpu;
+  hv_vcpu_exit_t *exit;
+  ctx_t ctx;           // what sys/ sees of a system call
+  uint64_t clear_tid;  // CLONE_CHILD_CLEARTID / set_tid_address
+  int dead;            // its process exited: stop at the next exit
+  regs_t *start;       // the EL0 state a new task begins with
+  int has_vcpu;        // a vCPU is held only while the task runs guest code or a call that does not wait
+  regs_t parked;       // the EL0 state while it is not
+  struct vtask *next;  // in its process
+  pthread_t host;
+  uint64_t blocked, pending;     // signal masks (bit n-1: signal n)
+  uint64_t suspend_mask; int in_suspend;  // rt_sigsuspend: the mask to restore after the handler
+  uint64_t alt_sp, alt_size;     // sigaltstack
+  uint64_t orig_x0;              // for restarting an interrupted call
+  int restartable;               // the last call returned EINTR
+  int last_nr, in_call;          // for the SIGINFO dump
+  int rekicking;                 // a retry chain for this task is running (atomic)
+  uint64_t serial;               // unique for the dkl process's life: a tid may come back
+  uint64_t busy_start, busy_end; // a buffer the host kernel may be writing while this task waits in a call
+  int in_stop;                   // waiting while its process is stopped
+  int fault_sig, fault_code;     // a synchronous signal being delivered: its siginfo
+  uint64_t fault_addr;
+} vtask_t;
+#define CALL_FDS 272  // SCM_MAX_FD (253) and a few paths
+#define ST_ADD(var, v) do { if (vm_stats) __atomic_add_fetch(&(var), (v), __ATOMIC_RELAXED); } while (0)
+
+// ---- ELF into an address space
+typedef struct { unsigned char e_ident[16]; uint16_t e_type, e_machine; uint32_t e_version; uint64_t e_entry, e_phoff, e_shoff;
+  uint32_t e_flags; uint16_t e_ehsize, e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx; } ehdr_t;
+typedef struct { uint32_t p_type, p_flags; uint64_t p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align; } phdr_t;
+typedef struct { uint64_t bias, entry, phdr; int phnum; } image_t;
+#define STACK_TOP 0xFFFFFFFFF000ull
+#define TRAMP_VA STACK_TOP  // where a handler without SA_RESTORER returns (Linux's vDSO sigreturn)
+#define STACK_SIZE (8ull << 20)
+#define FLUSH_STUB 0x800  // in the vector page: tlbi, then eret
+#define ERET_STUB 0x900   // eret alone: resume EL0 at ELR_EL1
+#define VCPU_SLOTS 60
+#define VCPU_RESERVE 16
+
+// ---- processes
+// A guest fd names a host fd; dup and fork share the host fd (a Linux open file description) with a
+// count, so one file has one host number and sys/'s per-fd state (eventfd, signalfd, directory
+// streams) stays with it. Close-on-exec belongs to the guest fd.
+typedef struct files { int users, n; int *host; uint8_t *cloexec; } files_t;  // -1: free
+#define MAXHOSTFD 65536
+#define MAXSFD 128
+#define MAXINO 64
+#define MAXWATCH 4096
+typedef struct ino_ev { struct ino_ev *next; int wd; uint32_t mask, cookie; char name[256]; } ino_ev_t;
+typedef struct {
+  int used, rfd, wfd, nonblock, next_wd, dirty;
+  int nw;
+  struct { int wd; uint32_t mask; char path[1024]; char **known; int nknown, capknown; } w[MAXWATCH];  // host paths, resolved; entries seen
+  ino_ev_t *head, *tail;
+  int queued;
+  FSEventStreamRef stream;
+  pthread_mutex_t lock;
+} vino_t;
+
+struct proc {
+  int pid, pgid, sid;
+  int nice;             // setpriority's value, kept and reported (not applied to the host)
+  proc_t *parent;
+  mm_t *mm;
+  files_t *files;
+  char cwd[4096];       // host path
+  int zombie, reaped;
+  int status;           // wait status
+  int exiting;
+  int vfork_waiting;    // the parent waits for this child's exec or exit
+  vtask_t *tasks;
+  int ntasks;
+  struct { uint64_t handler, flags, restorer, mask; } act[65];
+  uint64_t pending;     // process-directed signals
+  int exit_signal;      // sent to the parent at exit (clone's low byte)
+  struct { int timer; uint64_t value; } sigtimer[65];  // a timer's signal carries SI_TIMER and its value
+  int itimer[3];        // setitimer's three timers: their slots in vtimers, +1
+  struct dkl_ids ids;   // uid and gid, real, effective and saved (sys/ reads them through dkl_ids_cur)
+  char exe[1024];       // for /proc: the program (guest path), its arguments and environment (NUL-separated)
+  char *cmdline, *environ;
+  size_t cmdlen, envlen;
+  uint64_t start_ns;
+  int stopped, stop_sig;  // job control: stopped by stop_sig until a SIGCONT
+  int wait_event;       // a stop (1) or a continue (2) its parent has yet to see in wait (WUNTRACED, WCONTINUED)
+};
+#define STOPSIGS (SIGBIT(19) | SIGBIT(20) | SIGBIT(21) | SIGBIT(22))  // SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU
+#define MAXPROC 4096
+#define FD_MAX 1048576  // guest fd numbers, as Linux's default nr_open
+
+// ---- futexes: wait queues keyed by (mm, address) for private ones, by host address for shared ones
+typedef struct fwaiter { uint64_t key1, key2; uint32_t bits; int woken; pthread_cond_t cond; struct fwaiter *next; } fwaiter_t;
+#define FBUCKETS 256
+#define SIGBIT(n) (1ull << ((n) - 1))
+#define UNBLOCKABLE (SIGBIT(9) | SIGBIT(19))
+
+struct fpsimd_rec { uint32_t magic, size, fpsr, fpcr; uint8_t v[32][16]; };
+struct sigframe {
+  uint8_t siginfo[128];
+  uint64_t uc_flags, uc_link, ss_sp; uint32_t ss_flags, ss_pad; uint64_t ss_size;
+  uint64_t uc_sigmask[16];
+  uint64_t mc_pad;
+  uint64_t fault, regs[31], sp, pc, pstate;
+  uint64_t res_pad;
+  struct fpsimd_rec fp;
+  uint32_t end_magic, end_size;
+  uint64_t tpidr;
+};
+#define MAXVTIMERS 512
+typedef struct { int used; proc_t *p; int tid, notify, signo; uint64_t value, interval_ns, expires_ns; dispatch_source_t src; } vtimer_t;
+#define MAXSEGS 256
+#define IN_ACCESS 0x1
+#define IN_MODIFY 0x2
+#define IN_ATTRIB 0x4
+#define IN_CLOSE_WRITE 0x8
+#define IN_MOVED_FROM 0x40
+#define IN_MOVED_TO 0x80
+#define IN_CREATE 0x100
+#define IN_DELETE 0x200
+#define IN_DELETE_SELF 0x400
+#define IN_MOVE_SELF 0x800
+#define IN_IGNORED 0x8000
+#define IN_ISDIR 0x40000000
+#define IN_ONLYDIR 0x01000000
+#define IN_DONT_FOLLOW 0x02000000
+#define IN_MASK_ADD 0x20000000
+#define IN_ONESHOT 0x80000000
+
+// ---- /proc for the VM's processes (sys/procfs.c keeps the rest: meminfo, cpuinfo, sys/...)
+extern int (*dkl_proc_hook)(const char *guest, char *out, int follow, const char *dir);
+
+extern int (*dkl_fd_hook)(int fd);
+extern int (*dkl_adopt_hook)(const int *h, int n, int *g);
+
+// shared between this module's files
+extern __thread struct mm *dkl_mm;
+extern uint8_t *ram;
+extern uint32_t *chunk_refs;
+extern int nfile_sobjs;
+extern int next_asid;
+extern __thread vtask_t *self;
+extern int vm_log;
+extern int vm_stats;
+extern uint64_t kernel_root, vectors_pa;
+extern int vcpu_demand;
+extern int hrefs[MAXHOSTFD];
+extern uint8_t hkind[MAXHOSTFD];
+struct vsfds_entry { int used, rfd, wfd, nonblock; proc_t *p; uint64_t mask; };
+extern struct vsfds_entry vsfds[MAXSFD];
+extern vino_t vinos[MAXINO];
+extern dispatch_queue_t ino_queue;
+extern proc_t *procs[MAXPROC];
+extern pthread_mutex_t proc_lock;
+extern pthread_cond_t proc_cond;
+struct fq_entry { pthread_mutex_t lock; fwaiter_t *head; };
+extern struct fq_entry fq[FBUCKETS];
+extern vtimer_t vtimers[MAXVTIMERS];
+extern proc_t *init_proc;
+uint64_t chunk_alloc(void);
+void chunk_put(uint64_t pa);
+sobj_t *sobj_file(int fd);
+sobj_t *sobj_anon(void);
+void sobj_get(sobj_t *o);
+void sobj_put(sobj_t *o);
+uint64_t sobj_chunk(sobj_t *o, size_t i);
+void sobj_io(int hfd, uint64_t fileoff, uint64_t va, uint64_t len, int to_guest);
+void sobj_sync(int hfd, uint64_t off, uint64_t len, int reload);
+void sobj_truncate_st(const struct stat *stp, uint64_t size);
+void sobj_truncate(int hfd, uint64_t size);
+void vma_hold(vma_t *v);
+void vma_release(vma_t *v);
+uint64_t win_va(mm_t *m, uint64_t va, int alloc);
+uint64_t win_guest(mm_t *m, uint64_t h);
+uint64_t table_alloc(mm_t *m);
+uint64_t *pte_walk(mm_t *m, uint64_t root, uint64_t va, int alloc);
+uint64_t pte_bits(int prot, int cow);
+void win_protect(mm_t *m, uint64_t va16, int ro);
+void win_map(mm_t *m, uint64_t va16, uint64_t pa16, int ro);
+void win_unmap(mm_t *m, uint64_t va16);
+mm_t *mm_new(void);
+vma_t *vma_find(mm_t *m, uint64_t va);
+uint64_t chunk_of(mm_t *m, uint64_t va16, uint64_t **ptes);
+void unmap_range(mm_t *m, uint64_t start, uint64_t end);
+void writeback(mm_t *m, uint64_t start, uint64_t end);
+void vma_cut(mm_t *m, uint64_t start, uint64_t end);
+void vma_add(mm_t *m, uint64_t start, uint64_t end, int prot, int flags, int fd, uint64_t off, uint64_t filesz);
+uint64_t vma_gap(mm_t *m, uint64_t len);
+int fault_in(mm_t *m, uint64_t va, int write);
+mm_t *mm_fork(mm_t *p);
+void mm_put(mm_t *m);
+int call_dup_locked(int h);
+void call_fds_close(void);
+int setup_process(mm_t *m, const char *path, char **argv, char **envp, uint64_t *entry, uint64_t *sp_out);
+void park(vtask_t *t);
+void park_keep(vtask_t *t);
+void vcpu_yield(vtask_t *t);
+void unpark(vtask_t *t);
+int64_t vm_mmap(mm_t *m, uint64_t addr, uint64_t len, int prot, int lflags, int fd, uint64_t off);
+int64_t vm_mremap(mm_t *m, uint64_t old, uint64_t olen, uint64_t nlen, int flags, uint64_t naddr);
+int64_t vm_mprotect(mm_t *m, uint64_t addr, uint64_t len, int prot);
+int va_range_ok(uint64_t va, uint64_t len);
+int64_t vm_brk(mm_t *m, uint64_t want);
+int64_t vm_madvise(mm_t *m, uint64_t addr, uint64_t len, int advice);
+void regs_get(hv_vcpu_t c, regs_t *r);
+void regs_set(hv_vcpu_t c, const regs_t *r);
+int vsfd_of(int h);
+int vino_of(int h);
+void proc_set_args(proc_t *p, const char *exe, char **av, char **ev);
+int alloc_pid(void);
+proc_t *proc_by_pid(int pid);
+int proc_add(proc_t *p);
+void href_get(int h);
+void href_put(int h);
+int fd_host(proc_t *p, int g);
+int fd_install(proc_t *p, int h, int min, int cloexec);
+int fd_install_at(proc_t *p, int h, int g, int cloexec);
+void fd_drop(proc_t *p, int g);
+int fd_adopt(proc_t *p, int h, int min);
+void files_put(files_t *f);
+void futex_init(void);
+int64_t futex_wake(mm_t *m, uint64_t va, int n, int shared, uint32_t bits);
+int64_t do_futex(vtask_t *t, uint64_t *a);
+uint64_t deliverable(vtask_t *t);
+void wake_waiters(void);
+void kick(vtask_t *t);
+int dropped(proc_t *p, int sig);
+void signal_task_locked(vtask_t *t, int sig);
+void signal_proc_locked(proc_t *p, int sig);
+void kick_noop(int sig);
+void host_signals(int tty);
+void host_control(void);
+void control_signal(int sig);
+void to_el1(vtask_t *t);
+int deliver(vtask_t *t, int restart);
+int stop_wait(vtask_t *t);
+int vm_tty_ioctl(vtask_t *t, int h, unsigned long req, uint64_t arg, int64_t *r);
+int64_t vm_tty_read_check(vtask_t *t, int g);
+int pgrp_orphaned(int pgid);
+void do_sigreturn(vtask_t *t);
+uint64_t mono_ns(void);
+int vtimer_new(proc_t *p, int notify, int signo, int tid, uint64_t value);
+void vtimer_free(int i);
+void vtimer_set(int i, uint64_t value_ns, uint64_t interval_ns, uint64_t *old_iv, uint64_t *old_left);
+int64_t do_setitimer(proc_t *p, int which, const int64_t *nv, int64_t *ov);
+int64_t do_shmget(int key, uint64_t size, int flags);
+int64_t do_shmat(vtask_t *t, int id, uint64_t addr, int flags);
+int64_t do_shmdt(vtask_t *t, uint64_t addr);
+int64_t do_shmctl(int id, int cmd, uint64_t buf);
+int busy_ranges(mm_t *m, uint64_t *out, int max);
+int busy_in(mm_t *m, uint64_t va16);
+void known_free(vino_t *v, int i);
+int64_t ino_init(proc_t *p, int flags);
+int64_t ino_add(proc_t *p, int fd, const char *guest, uint32_t mask);
+int64_t ino_rm(proc_t *p, int fd, int wd);
+int64_t ino_read(vtask_t *t, int n, uint64_t buf, uint64_t size);
+vtask_t *task_new(proc_t *p, mm_t *m, regs_t *start);
+int task_start(vtask_t *t);
+void proc_exit_locked(proc_t *p, int status);
+int64_t do_clone(vtask_t *t, uint64_t flags, uint64_t newsp, uint64_t ptid, uint64_t tls, uint64_t ctid);
+int64_t do_execve(vtask_t *t, uint64_t gpath, uint64_t gargv, uint64_t genv);
+int64_t do_wait4(vtask_t *t, int pid, uint64_t gstatus, int options);
+int64_t do_waitid(vtask_t *t, int idtype, int id, uint64_t infop, int options);
+int64_t do_kill(vtask_t *t, int pid, int sig);
+int64_t do_tkill(int tid, int sig);
+int user_ok(mm_t *m, uint64_t va, uint64_t len);
+void fd_tables_init(void);
+int vm_syscall(vtask_t *t);
+int vm_proc(const char *guest, char *out, int follow, const char *dir);
+int vm_adopt(const int *h, int n, int *g);
+int vm_fd(int g);
+
+static inline void *pa_host(uint64_t pa) { return ram + (pa - RAM_IPA); }
+static inline uint32_t *refs(uint64_t pa) { return &chunk_refs[(pa - RAM_IPA) / CH]; }
+// The window maps whole chunks, so the host can write any page of a mapped chunk. Every page of a
+// mapped chunk that an area covers therefore has its contents from the moment the chunk is mapped
+// (a valid entry, or an invalid one carrying the frame), and a chunk shared copy-on-write is mapped
+// read-only in the window so that a host write faults and copies it too.
+static inline int has_frame(uint64_t e) { return (e & PTE_VALID) || (e & PTE_SWF); }

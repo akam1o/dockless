@@ -1,0 +1,172 @@
+// What the integration tests run on: a built dkl (bin/dkl, or $DKL), an Alpine root filesystem in
+// .test-data (fetched once), and the guest programs in Guest/ built for linux/arm64 with zig.
+import Foundation
+
+enum Fixture {
+    static let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().path
+    static let data = "\(repo)/.test-data"
+    static let root = "\(data)/rootfs"
+    static let binary = ProcessInfo.processInfo.environment["DKL"] ?? "\(repo)/bin/dkl"
+
+    // fetched and built once per test process; a failure here is every test's
+    static let ready: Result<Void, Error> = {
+        do {
+            guard FileManager.default.isExecutableFile(atPath: binary) else { throw Failure("no dkl at \(binary): make (or set DKL)") }
+            try FileManager.default.createDirectory(atPath: data, withIntermediateDirectories: true)
+            try check(run("/bin/sh", ["\(repo)/scripts/fetch-rootfs.sh", root]), "fetching the rootfs")
+            let out = "\(root)/tmp/dkl-tests"
+            try FileManager.default.createDirectory(atPath: out, withIntermediateDirectories: true)
+            let guest = "\(repo)/Tests/IntegrationTests/Guest"
+            let pie = ["cc", "-O2", "-fPIE", "-static-pie", "-target", "aarch64-linux-musl"]
+            try check(run(zig, pie + ["-nostdlib", "-o", "\(out)/hello", "\(guest)/hello.c"]), "building hello")
+            for p in ["signals", "boundary", "waitid", "calls", "vcpus", "wakeups", "mremap"] {
+                try check(run(zig, pie + ["-o", "\(out)/\(p)", "\(guest)/\(p).c"]), "building \(p)")
+            }
+            try check(run(zig, ["cc", "-O1", "-target", "aarch64-linux-musl", "-static", "-no-pie", "-o", "\(out)/nopie", "\(guest)/nopie.c"]), "building nopie")
+            return .success(())
+        } catch {
+            return .failure(error)
+        }
+    }()
+
+    // zig, from PATH (or Homebrew's place, for a PATH without it)
+    static var zig: String {
+        let dirs = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init) + ["/opt/homebrew/bin", "/usr/local/bin"]
+        return dirs.map { "\($0)/zig" }.first { FileManager.default.isExecutableFile(atPath: $0) } ?? "zig"
+    }
+
+    struct Failure: Error, CustomStringConvertible {
+        let description: String
+        init(_ d: String) { description = d }
+    }
+
+    static func check(_ r: Output, _ what: String) throws {
+        if r.status != 0 { throw Failure("\(what) failed (\(r.status)): \(r.stderr)") }
+    }
+
+    struct Output {
+        var stdout: String
+        var stderr: String
+        var status: Int32
+    }
+
+    // a program's output and status, killed after timeout seconds
+    static func run(_ path: String, _ args: [String], timeout: TimeInterval = 120, stdin: String? = nil) -> Output {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: path)
+        p.arguments = args
+        let out = Pipe()
+        let err = Pipe()
+        p.standardOutput = out
+        p.standardError = err
+        p.standardInput = FileHandle.nullDevice
+        do { try p.run() } catch { return Output(stdout: "", stderr: "\(error)", status: -1) }
+        let timer = DispatchSource.makeTimerSource(queue: .global())
+        timer.schedule(deadline: .now() + timeout)
+        timer.setEventHandler {
+            p.terminate()
+            let pid = p.processIdentifier
+            DispatchQueue.global().asyncAfter(deadline: .now() + 5) { if p.isRunning { kill(pid, SIGKILL) } }
+        }
+        timer.resume()
+        // both pipes at once: a child stuck writing one never closes the other
+        final class Box: @unchecked Sendable { var d = Data() }
+        let e = Box()
+        let drained = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            e.d = err.fileHandleForReading.readDataToEndOfFile()
+            drained.signal()
+        }
+        let o = out.fileHandleForReading.readDataToEndOfFile()
+        drained.wait()
+        p.waitUntilExit()
+        timer.cancel()
+        return Output(stdout: String(decoding: o, as: UTF8.self), stderr: String(decoding: e.d, as: UTF8.self), status: p.terminationStatus)
+    }
+
+    // dkl run [options] ROOTFS ARGV...
+    static func dkl(_ argv: [String], options: [String] = [], timeout: TimeInterval = 120) throws -> Output {
+        try ready.get()
+        return run(binary, ["run"] + options + [root] + argv, timeout: timeout)
+    }
+
+    // dkl run [options] ROOTFS ARGV... on a pseudo-terminal of its own, as a shell in a terminal window
+    // is (the session leader, the terminal its controlling one), driven by steps: typing, waiting for
+    // output (searched from where the last wait matched), resizing, pausing (a key typed while a shell
+    // still has the terminal raw is input, not a signal). Fails on a wait that times out.
+    enum Step {
+        case send(String)
+        case expect(String)
+        case resize(rows: UInt16, cols: UInt16)
+        case pause(TimeInterval)
+    }
+    static func dklTerminal(_ argv: [String], options: [String] = [], _ steps: [Step], timeout: TimeInterval = 20) throws -> Output {
+        try ready.get()
+        var m: Int32 = 0
+        var s: Int32 = 0
+        var ws = winsize(ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0)
+        guard openpty(&m, &s, nil, nil, &ws) == 0 else { throw Failure("openpty: \(errno)") }
+        defer { close(m) }
+        let name = String(cString: ttyname(s))
+        var fa: posix_spawn_file_actions_t? = nil
+        posix_spawn_file_actions_init(&fa)
+        defer { posix_spawn_file_actions_destroy(&fa) }
+        posix_spawn_file_actions_addopen(&fa, 0, name, O_RDWR, 0)  // opened by the new session's leader: its controlling terminal
+        posix_spawn_file_actions_adddup2(&fa, 0, 1)
+        posix_spawn_file_actions_adddup2(&fa, 0, 2)
+        var attr: posix_spawnattr_t? = nil
+        posix_spawnattr_init(&attr)
+        defer { posix_spawnattr_destroy(&attr) }
+        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT))
+        let args = [binary, "run"] + options + [root] + argv
+        let cargs = args.map { strdup($0) } + [nil]
+        defer { cargs.forEach { free($0) } }
+        var pid: pid_t = 0
+        let r = posix_spawn(&pid, binary, &fa, &attr, cargs, environ)
+        close(s)
+        guard r == 0 else { throw Failure("spawn: \(r)") }
+        var out = [UInt8]()
+        var from = 0
+        // what the terminal shows until cond holds or time runs out
+        func pump(until cond: () -> Bool, for t: TimeInterval) -> Bool {
+            let end = Date().addingTimeInterval(t)
+            while !cond() {
+                if Date() > end { return false }
+                var p = pollfd(fd: m, events: Int16(POLLIN), revents: 0)
+                guard poll(&p, 1, 50) > 0 else { continue }
+                var buf = [UInt8](repeating: 0, count: 4096)
+                let n = read(m, &buf, buf.count)
+                if n <= 0 { return cond() }  // the other side closed
+                out += buf[0..<n]
+            }
+            return true
+        }
+        func text() -> String { String(decoding: out, as: UTF8.self) }
+        var failure: String?
+        for step in steps where failure == nil {
+            switch step {
+            case .send(let t): _ = t.withCString { write(m, $0, strlen($0)) }
+            case .pause(let t): _ = pump(until: { false }, for: t)
+            case .resize(let rows, let cols):
+                var w = winsize(ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0)
+                _ = ioctl(m, TIOCSWINSZ, &w)
+            case .expect(let want):
+                let ok = pump(until: { String(decoding: out[from...], as: UTF8.self).contains(want) }, for: timeout)
+                if ok, let at = String(decoding: out[from...], as: UTF8.self).range(of: want) {
+                    from += String(decoding: out[from...], as: UTF8.self)[..<at.upperBound].utf8.count
+                } else {
+                    failure = "waited for \(want.debugDescription), got: \(text().debugDescription)"
+                }
+            }
+        }
+        if failure != nil { kill(pid, SIGKILL) }
+        _ = pump(until: { false }, for: failure == nil ? 5 : 0.5)
+        var st: Int32 = 0
+        while waitpid(pid, &st, 0) < 0 && errno == EINTR {}
+        if let failure { throw Failure(failure) }
+        return Output(stdout: text(), stderr: "", status: (st & 0x7f) == 0 ? (st >> 8) & 0xff : 128 + (st & 0x7f))
+    }
+
+    // words joined by single spaces, as a shell's $(echo $x) gives them
+    static func words(_ s: String) -> String { s.split(whereSeparator: { $0 == " " || $0 == "\n" || $0 == "\t" }).joined(separator: " ") }
+}
