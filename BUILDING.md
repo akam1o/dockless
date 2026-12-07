@@ -40,6 +40,19 @@ network, bind mounts, the guest boundary, an interactive shell on a pseudo-termi
 store of their own (`.test-data/api-home`) and use Docker's own CLI and compose plugin, which
 `scripts/fetch-docker-tools.sh` fetches into `.test-data/tools` (checksums pinned).
 
+## Compatibility and benchmarks
+
+```sh
+make compat                    # the widely used images through docker and dkl serve, each pulled, checked and removed
+make compat IMAGES="redis php" # the ones whose name matches
+make bench                     # where time goes: scripts/bench
+```
+
+Both build release first. `make compat` writes `.test-data/compat.md`; `DKL_UNIMPL=1` in the
+environment makes dkl name each system call it does not implement, once. `make bench` runs
+`scripts/bench/bench.c` (computation, system calls, files, threads, fork) and `fsbench.c` (the file
+calls Ruby's require makes) in a container, and `fsbench.c` natively on the same files.
+
 ## Install, format, clean
 
 ```sh

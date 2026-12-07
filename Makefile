@@ -48,6 +48,16 @@ integration: dkl
 .PHONY: verify
 verify: all test integration
 
+# the widely used images, each pulled, checked and removed: on a release build
+.PHONY: compat
+compat: release
+	@DKL="$(CURDIR)/bin/dkl" scripts/compat.sh $(IMAGES)
+
+# where time goes: the general and the file-call benchmarks, on a release build
+.PHONY: bench
+bench: release
+	@DKL="$(CURDIR)/bin/dkl" scripts/bench/run.sh
+
 .PHONY: install
 install: release
 	@install -d "$(INSTALL_BIN)"

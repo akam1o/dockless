@@ -108,8 +108,8 @@ make test          # unit tests (the server, builds, pulls, the engine without a
 make integration   # dkl on Linux programs, and Docker's own CLI and compose on dkl serve; needs zig
 ```
 
-[BUILDING.md](BUILDING.md) has the rest: configurations, coverage, installing, formatting,
-debugging.
+[BUILDING.md](BUILDING.md) has the rest: configurations, coverage, compatibility and benchmarks,
+installing, formatting, debugging.
 
 ## How it works
 
