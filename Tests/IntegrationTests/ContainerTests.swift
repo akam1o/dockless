@@ -112,6 +112,52 @@ import Testing
         #expect(try String(contentsOfFile: "\(m)/dir/out", encoding: .utf8) == "from-guest\n")
     }
 
+    // unix sockets on the Mac: one shared with -v (a directory, or the socket itself) is connected
+    // to, :ro too, as in Docker (docker.sock for Traefik, an ssh-agent's); one not shared is refused
+    // even to host code acting for the guest (the sandbox's selftest connects to it)
+    @Test func sharedUnixSockets() throws {
+        let dir = "/tmp/dkl-sock-\(getpid())"  // short: a unix socket's path is capped at 104 bytes
+        try? FileManager.default.removeItem(atPath: dir)
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let path = "\(dir)/s.sock"
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        var a = sockaddr_un()
+        a.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &a.sun_path) { b in path.utf8CString.withUnsafeBytes { b.copyMemory(from: $0) } }
+        let bound = withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
+        try #require(bound == 0 && listen(fd, 8) == 0)
+        final class Count: @unchecked Sendable { var n = 0 }
+        let accepted = Count()
+        let server = Thread {
+            while true {
+                let c = accept(fd, nil, nil)
+                if c < 0 { return }
+                accepted.n += 1
+                var b = [UInt8](repeating: 0, count: 16)
+                _ = read(c, &b, b.count)
+                _ = write(c, "pong", 4)
+                close(c)
+            }
+        }
+        server.start()
+        defer {
+            shutdown(fd, SHUT_RDWR)
+            close(fd)
+        }
+
+        let unshared = try F.dkl(["/bin/true"], env: ["DKL_SANDBOX_SELFTEST": path])
+        #expect(unshared.stderr.contains("connect /tmp/dkl-sock-\(getpid())/s.sock from host code: Operation not permitted"))
+        #expect(accepted.n == 0)
+
+        let byDir = try F.dkl(["/tmp/dkl-tests/unixconnect", "/run/s/s.sock"], options: ["-v", "\(dir):/run/s"])
+        let bySocket = try F.dkl(["/tmp/dkl-tests/unixconnect", "/ssh-agent"], options: ["-v", "\(path):/ssh-agent"])
+        let readOnly = try F.dkl(["/tmp/dkl-tests/unixconnect", "/run/docker.sock"], options: ["-v", "\(path):/run/docker.sock:ro"])
+        let readOnlyDir = try F.dkl(["/tmp/dkl-tests/unixconnect", "/run/s/s.sock"], options: ["-v", "\(dir):/run/s:ro"])
+        #expect(F.words([byDir, bySocket, readOnly, readOnlyDir].map(\.stdout).joined(separator: " ")) == "pong pong pong pong")
+        #expect(accepted.n == 4)
+    }
+
     @Test func guestBoundary() throws {
         let r = try F.dkl(["/tmp/dkl-tests/boundary"])
         #expect(

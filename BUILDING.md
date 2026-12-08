@@ -35,7 +35,7 @@ unit tests' alone.
 The integration tests run `bin/dkl` (or `$DKL`) on an Alpine root filesystem fetched once into
 `.test-data/` (network access the first time), and on the programs in
 `Tests/IntegrationTests/Guest`, built with zig: processes and signals, a non-PIE binary, the virtual
-network, bind mounts, the guest boundary, an interactive shell on a pseudo-terminal (job control,
+network, bind mounts, shared unix sockets, the guest boundary, an interactive shell on a pseudo-terminal (job control,
 `^C`, a resize), and system calls with tests of their own. The API's tests start `dkl serve` on a
 store of their own (`.test-data/api-home`) and use Docker's own CLI and compose plugin, which
 `scripts/fetch-docker-tools.sh` fetches into `.test-data/tools` (checksums pinned).
@@ -72,4 +72,4 @@ make clean                     # bin, .build and .test-data
 - `DKL_API_LOG=1` (or a file's path) logs every API request; a launchd-started server writes to
   `~/.dockless/serve.log`. A container's monitor keeps its state in `~/.dockless/c/ID/state.json`.
 - `DKL_NO_SANDBOX=1` runs without the Seatbelt profile; `DKL_SANDBOX_SELFTEST=1` shows what host
-  code is refused; `DKL_SANDBOX_EXTRA` appends rules while working them out.
+  code is refused (a connect to dkl serve's socket among it; `=PATH` names another unix socket); `DKL_SANDBOX_EXTRA` appends rules while working them out.

@@ -19,7 +19,7 @@ enum Fixture {
             let guest = "\(repo)/Tests/IntegrationTests/Guest"
             let pie = ["cc", "-O2", "-fPIE", "-static-pie", "-target", "aarch64-linux-musl"]
             try check(run(zig, pie + ["-nostdlib", "-o", "\(out)/hello", "\(guest)/hello.c"]), "building hello")
-            for p in ["signals", "boundary", "waitid", "calls", "vcpus", "wakeups", "mremap"] {
+            for p in ["signals", "boundary", "waitid", "calls", "vcpus", "wakeups", "mremap", "unixconnect"] {
                 try check(run(zig, pie + ["-o", "\(out)/\(p)", "\(guest)/\(p).c"]), "building \(p)")
             }
             try check(run(zig, ["cc", "-O1", "-target", "aarch64-linux-musl", "-static", "-no-pie", "-o", "\(out)/nopie", "\(guest)/nopie.c"]), "building nopie")
@@ -51,10 +51,11 @@ enum Fixture {
     }
 
     // a program's output and status, killed after timeout seconds
-    static func run(_ path: String, _ args: [String], timeout: TimeInterval = 120, stdin: String? = nil) -> Output {
+    static func run(_ path: String, _ args: [String], timeout: TimeInterval = 120, stdin: String? = nil, env: [String: String] = [:]) -> Output {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: path)
         p.arguments = args
+        if !env.isEmpty { p.environment = ProcessInfo.processInfo.environment.merging(env) { $1 } }
         let out = Pipe()
         let err = Pipe()
         p.standardOutput = out
@@ -84,10 +85,10 @@ enum Fixture {
         return Output(stdout: String(decoding: o, as: UTF8.self), stderr: String(decoding: e.d, as: UTF8.self), status: p.terminationStatus)
     }
 
-    // dkl run [options] ROOTFS ARGV...
-    static func dkl(_ argv: [String], options: [String] = [], timeout: TimeInterval = 120) throws -> Output {
+    // dkl run [options] ROOTFS ARGV... (with env added to the test's environment)
+    static func dkl(_ argv: [String], options: [String] = [], timeout: TimeInterval = 120, env: [String: String] = [:]) throws -> Output {
         try ready.get()
-        return run(binary, ["run"] + options + [root] + argv, timeout: timeout)
+        return run(binary, ["run"] + options + [root] + argv, timeout: timeout, env: env)
     }
 
     // dkl run [options] ROOTFS ARGV... on a pseudo-terminal of its own, as a shell in a terminal window
