@@ -43,6 +43,7 @@ public enum Build {
         var onbuild: [String] = []  // this image's triggers
         var triggers: [String] = []  // the base's, run right after FROM and not passed on
         var key = ""  // cache key of the last step
+        var snap = ""  // cache key of the last step that made the root (FROM, RUN, COPY, ADD): its snapshot
     }
 
     // ARGs every build has: the platform (dockless builds linux/arm64 only), and the proxies, which a
@@ -165,14 +166,19 @@ public enum Build {
             if clonefile(src, dst, UInt32(CLONE_NOOWNERCOPY)) != 0 { throw Failure("clonefile \(src): \(String(cString: strerror(errno)))") }
         }
         static func cachePath(_ key: String) -> String { "\(Store.home)/b/cache/\(key)" }
-        static func cacheHit(_ st: Stage) -> Bool {
-            guard Store.exists(cachePath(st.key)) else { return false }
-            return (try? cloneInto(cachePath(st.key), st.root)) != nil
+        static func cacheHit(_ st: inout Stage) -> Bool {
+            guard Store.exists(cachePath(st.key)), (try? cloneInto(cachePath(st.key), st.root)) != nil else { return false }
+            st.snap = st.key
+            return true
         }
-        static func cacheStore(_ st: Stage) {
+        // a new snapshot for the key: the image times kept for the old one go with it
+        static func cacheStore(_ st: inout Stage) {
             Store.mkdirs("\(Store.home)/b/cache")
+            Store.rmrf(createdDir(st.key))
             try? cloneInto(st.root, cachePath(st.key))
+            st.snap = st.key
         }
+        static func createdDir(_ snap: String) -> String { "\(Store.home)/b/created/\(snap)" }
 
         static func passwdIDs(_ root: String, _ name: String) -> (Int, Int)? {
             for line in ((try? String(contentsOfFile: "\(root)/etc/passwd", encoding: .utf8)) ?? "").split(separator: "\n") {
@@ -748,6 +754,7 @@ public enum Build {
                 chmod(st.root, 0o755)
                 st.key = "scratch"
                 Builder.keyNext(&st.key, "")
+                st.snap = st.key
             } else {
                 st.name = name?.lowercased() ?? ""
                 st.root = "\(dir)/\(stages.count)"
@@ -771,14 +778,13 @@ public enum Build {
                     st.triggers = (c["OnBuild"] as? [Any])?.compactMap { $0 as? String } ?? []
                 }
                 st.key = (idir as NSString).lastPathComponent
+                st.snap = st.key
             }
             for k in Build.proxyArgs { if let v = buildArgs[k] { st.args[k] = v } }
             return st
         }
 
-        static func config(_ st: Stage) throws -> Data {
-            let f = ISO8601DateFormatter()
-            f.formatOptions = [.withInternetDateTime]
+        static func config(_ st: Stage, created: String) throws -> Data {
             var exposed: [String: Any] = [:]
             for p in st.exposed { exposed[p] = [String: Any]() }
             var labels: [String: Any] = [:]
@@ -799,10 +805,33 @@ public enum Build {
             if !st.onbuild.isEmpty { cfg["OnBuild"] = st.onbuild }
             if let sh = st.shell { cfg["Shell"] = sh }
             let doc: [String: Any] = [
-                "architecture": "arm64", "os": "linux", "created": f.string(from: Date()), "config": cfg,
+                "architecture": "arm64", "os": "linux", "created": created, "config": cfg,
                 "rootfs": ["type": "layers", "diff_ids": [String]()],
             ]
             return try JSONSerialization.data(withJSONObject: doc, options: [.sortedKeys, .withoutEscapingSlashes])
+        }
+        // the image's time, to the nanosecond as Docker's (images of different roots with the same
+        // config are not made in the same one, and the id is the config's digest): when this result
+        // (its root's snapshot, its last step's key and its config) was first built, kept with the
+        // snapshot, so a build all from the cache gives the same image again, as Docker's does; a
+        // new snapshot for the key, or --no-cache, a new time. Builds of the same at once: the first one's
+        static func created(_ st: Stage, noCache: Bool) throws -> String {
+            let path = "\(createdDir(st.snap))/\(Store.sha256(Data((st.key + "\n").utf8) + (try config(st, created: ""))))"
+            if !noCache, let s = try? String(contentsOfFile: path, encoding: .utf8), s.hasSuffix("Z") { return s }
+            let t = Date().timeIntervalSince1970
+            let f = ISO8601DateFormatter()
+            f.formatOptions = [.withInternetDateTime]
+            let now = String(f.string(from: Date(timeIntervalSince1970: t.rounded(.down))).dropLast()) + String(format: ".%09dZ", Int((t - t.rounded(.down)) * 1e9))
+            Store.mkdirs(createdDir(st.snap))
+            let tmp = "\(path).\(getpid())"
+            defer { unlink(tmp) }
+            try? now.write(toFile: tmp, atomically: false, encoding: .utf8)
+            if noCache {
+                rename(tmp, path)  // (this build's time from now on)
+            } else if link(tmp, path) != 0, let s = try? String(contentsOfFile: path, encoding: .utf8), s.hasSuffix("Z") {
+                return s  // another build of the same got there first: its time
+            }
+            return now
         }
 
         // ARG NAME[=default]...: --build-arg's value, else the default here, else the one before FROM
@@ -953,7 +982,7 @@ public enum Build {
                 case "WORKDIR":
                     st.workdir = Builder.cleanPath(exp, base: st.workdir.isEmpty ? "/" : st.workdir)
                     if let host = Store.beneath(st.root, String(st.workdir.dropFirst())) { Builder.mkdirs(host) }
-                    Builder.keyNext(&st.key, sp)
+                    Builder.keyNext(&st.key, "\(sp)|\(st.workdir)")  // (as expanded: it makes that directory in the root)
                 case "USER":
                     st.user = exp
                     Builder.keyNext(&st.key, sp)
@@ -1014,7 +1043,7 @@ public enum Build {
                     for key in st.args.keys { step += "|arg:\(key)=\(st.args[key]!)" }
                     for m in mounts { step += "|mount:" + (try mountKey(m)) }
                     Builder.keyNext(&st.key, step)
-                    if !noCache && Builder.cacheHit(st) {
+                    if !noCache && Builder.cacheHit(&st) {
                         warn("dkl build:   cached")
                         continue
                     }
@@ -1028,19 +1057,19 @@ public enum Build {
                         throw error
                     }
                     if Builder.removeStubs(stubs) { Store.dropPathCache(root: st.root) }  // (removed behind the engines' backs)
-                    Builder.cacheStore(st)
+                    Builder.cacheStore(&st)
                 case "COPY", "ADD":
                     let w = Builder.execForm(exp) ?? Builder.words(exp)
                     var h = SHA256()
                     try copy(st, w, add: op == "ADD", dry: true, docs: ins.heredocs, &h)
                     Builder.keyNext(&st.key, "\(sp)|\(Store.hex(h.finalize()))")
-                    if !noCache && Builder.cacheHit(st) {
+                    if !noCache && Builder.cacheHit(&st) {
                         warn("dkl build:   cached")
                         continue
                     }
                     var h2 = SHA256()
                     try copy(st, w, add: op == "ADD", dry: false, docs: ins.heredocs, &h2)
-                    Builder.cacheStore(st)
+                    Builder.cacheStore(&st)
                 default:
                     throw Failure("\(op) is not supported yet")
                 }
@@ -1050,7 +1079,8 @@ public enum Build {
                 guard let t = stages.firstIndex(where: { $0.name == target }) else { throw Failure("--target \(target): no such stage") }
                 last = t
             }
-            let id = try Store.registerImage(rootfs: stages[last].root, config: try Builder.config(stages[last]), tag: tag)
+            let id = try Store.registerImage(
+                rootfs: stages[last].root, config: try Builder.config(stages[last], created: Builder.created(stages[last], noCache: noCache)), tag: tag)
             print(id.prefix(12))
             return 0
         }
