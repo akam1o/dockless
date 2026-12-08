@@ -70,15 +70,16 @@ void enter_sandbox(const char *root, const char *self) {
   for (int k = 0; k < sys_mount_count(); k++) {  // bind mounts: their sources
     int ro;
     const char *h = sys_mount_host(k, &ro);
-    char q[2100], q2[2100], alt2[PATH_MAX], rule[4400];
+    char q[2100], q2[2100], alt2[PATH_MAX], rule[8800];
     sbpl_quote(q, sizeof q, h);
     nofirmlink(h, alt2, sizeof alt2); sbpl_quote(q2, sizeof q2, alt2);
     if (snprintf(rule, sizeof rule, "(allow %s (subpath %s) (subpath %s))", ro ? "file-read*" : "file-read* file-write*", q, q2) >= (int)sizeof rule) sandbox_fail("rule too long");
     if (strlcat(prof, rule, sizeof prof) >= sizeof prof) sandbox_fail("profile too long");
     // a server keeps its socket in its data directory (mysqld in /var/lib/mysql); a socket shared
     // read-only (-v /var/run/docker.sock:/var/run/docker.sock:ro) is still connected to, as in Docker
-    if (!ro) snprintf(rule, sizeof rule, "(allow network* (local unix-socket (subpath %s) (subpath %s)) (remote unix-socket (subpath %s) (subpath %s)))", q, q2, q, q2);
-    else snprintf(rule, sizeof rule, "(allow network-outbound (remote unix-socket (subpath %s) (subpath %s)))", q, q2);
+    int rn = !ro ? snprintf(rule, sizeof rule, "(allow network* (local unix-socket (subpath %s) (subpath %s)) (remote unix-socket (subpath %s) (subpath %s)))", q, q2, q, q2)
+                 : snprintf(rule, sizeof rule, "(allow network-outbound (remote unix-socket (subpath %s) (subpath %s)))", q, q2);
+    if (rn < 0 || rn >= (int)sizeof rule) sandbox_fail("rule too long");
     if (strlcat(prof, rule, sizeof prof) >= sizeof prof) sandbox_fail("profile too long");
   }
   if (dkl_tty_path()) {  // -t: the terminal dkl was started in
@@ -117,12 +118,17 @@ void enter_sandbox(const char *root, const char *self) {
     // a unix socket nobody passed in: dkl serve's (or the one DKL_SANDBOX_SELFTEST names)
     struct sockaddr_un u = {.sun_len = sizeof u, .sun_family = AF_UNIX};
     const char *t = getenv("DKL_SANDBOX_SELFTEST"), *dh = getenv("DKL_HOME");
-    if (t[0] == '/') strlcpy(u.sun_path, t, sizeof u.sun_path);
-    else if (dh && dh[0]) snprintf(u.sun_path, sizeof u.sun_path, "%s/docker.sock", dh);
-    else snprintf(u.sun_path, sizeof u.sun_path, "%s/.dockless/docker.sock", getenv("HOME") ? getenv("HOME") : "");
-    s = socket(AF_UNIX, SOCK_STREAM, 0);
-    fprintf(stderr, "[dkl] selftest: connect %s from host code: %s\n", u.sun_path, connect(s, (void *)&u, sizeof u) ? strerror(errno) : "ALLOWED");
-    close(s);
+    char sp[PATH_MAX];
+    if (t[0] == '/') strlcpy(sp, t, sizeof sp);
+    else if (dh && dh[0]) snprintf(sp, sizeof sp, "%s/docker.sock", dh);
+    else snprintf(sp, sizeof sp, "%s/.dockless/docker.sock", getenv("HOME") ? getenv("HOME") : "");
+    if (strlcpy(u.sun_path, sp, sizeof u.sun_path) >= sizeof u.sun_path) {  // not a shorter path's socket
+      fprintf(stderr, "[dkl] selftest: connect %s from host code: skipped, too long for a unix socket\n", sp);
+    } else {
+      s = socket(AF_UNIX, SOCK_STREAM, 0);
+      fprintf(stderr, "[dkl] selftest: connect %s from host code: %s\n", sp, connect(s, (void *)&u, sizeof u) ? strerror(errno) : "ALLOWED");
+      close(s);
+    }
   }
 #pragma clang diagnostic pop
 }

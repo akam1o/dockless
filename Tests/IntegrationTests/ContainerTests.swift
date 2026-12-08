@@ -127,13 +127,18 @@ import Testing
         withUnsafeMutableBytes(of: &a.sun_path) { b in path.utf8CString.withUnsafeBytes { b.copyMemory(from: $0) } }
         let bound = withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
         try #require(bound == 0 && listen(fd, 8) == 0)
-        final class Count: @unchecked Sendable { var n = 0 }
+        final class Count: @unchecked Sendable {  // the listener thread's, read by the test's: under a lock
+            private let lock = NSLock()
+            private var count = 0
+            var n: Int { lock.withLock { count } }
+            func add() { lock.withLock { count += 1 } }
+        }
         let accepted = Count()
         let server = Thread {
             while true {
                 let c = accept(fd, nil, nil)
                 if c < 0 { return }
-                accepted.n += 1
+                accepted.add()
                 var b = [UInt8](repeating: 0, count: 16)
                 _ = read(c, &b, b.count)
                 _ = write(c, "pong", 4)
