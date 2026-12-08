@@ -52,13 +52,17 @@ enum TestEnv {
               exec 3<&-
             fi
             [ -n "$ctl" ] || exec "$@"
-            # the control fd: Linux signal numbers, a line each, for the command (as Mac signals)
-            "$@" <&0 &
+            # the control fd: Linux signal numbers, a line each, for the command (as Mac signals).
+            # The command keeps the container's stderr (fd 9 holds it); the script's own goes nowhere,
+            # as bash tells of a job a signal ended ("Terminated: 15") on its stderr, which is the
+            # container's log: the reader killed below, or the command if a signal ends it.
+            exec 9>&2 2>/dev/null
+            "$@" <&0 2>&9 9>&- &
             child=$!
             while read -r n <&"$ctl"; do
               case $n in 1) s=HUP ;; 2) s=INT ;; 3) s=QUIT ;; 10) s=USR1 ;; 12) s=USR2 ;; 15) s=TERM ;; 18) s=CONT ;; 28) s=WINCH ;; *) continue ;; esac
               kill -$s $child
-            done </dev/null >/dev/null 2>&1 &
+            done </dev/null >/dev/null 9>&- &
             reader=$!
             wait $child
             rc=$?
