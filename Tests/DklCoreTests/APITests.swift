@@ -541,3 +541,27 @@ extension Thread {
         return r
     }
 }
+
+@Suite struct ServiceTests {
+    // launchd is given the path dkl was run by, not the versioned one Homebrew's symlink points into
+    @Test func recordsTheInvokedPath() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("svc-\(getpid())").path
+        defer { try? fm.removeItem(atPath: dir) }
+        try fm.createDirectory(atPath: "\(dir)/Caskroom/1.0", withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: "\(dir)/bin", withIntermediateDirectories: true)
+        fm.createFile(atPath: "\(dir)/Caskroom/1.0/dkl", contents: Data())
+        try fm.createSymbolicLink(atPath: "\(dir)/bin/dkl", withDestinationPath: "\(dir)/Caskroom/1.0/dkl")
+        let real = try #require(
+            realpath("\(dir)/Caskroom/1.0/dkl", nil).map { p in
+                defer { free(p) }
+                return String(cString: p)
+            })
+        #expect(Service.invokedPath(arg0: "dkl", path: "/nonexistent:\(dir)/bin", real: real) == "\(dir)/bin/dkl")
+        #expect(Service.invokedPath(arg0: "\(dir)/bin/dkl", path: "", real: real) == "\(dir)/bin/dkl")
+        #expect(Service.invokedPath(arg0: "dkl", path: "bin", real: real, cwd: dir) == "\(dir)/bin/dkl")
+        #expect(Service.invokedPath(arg0: "bin/dkl", path: "", real: real, cwd: dir) == "\(dir)/bin/dkl")
+        #expect(Service.invokedPath(arg0: "dkl", path: "/nonexistent", real: real) == real)
+        #expect(Service.invokedPath(arg0: "/usr/bin/true", path: "", real: real) == real)
+    }
+}

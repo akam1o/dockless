@@ -1,0 +1,102 @@
+name: Release
+
+# A push of a `v*` tag builds dkl, publishes it as that tag's GitHub Release and points the cask in
+# tnayuki/homebrew-dockless at it. Every push to main lints, tests and builds the same way and
+# publishes nothing, so a tree that would not ship is caught before anything is tagged.
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# Tags are released one at a time, so two runs never update the tap from the same revision.
+concurrency:
+  group: ${{ startsWith(github.ref, 'refs/tags/') && 'release' || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # macOS 26 or later is what dkl runs on; the image is the desk's SDK.
+    runs-on: xcode-27
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Lint
+        run: make check
+
+      - name: Unit tests
+        # The server, builds, pulls and the engine without a VM. The integration tests are not run
+        # here: they create VMs, and a hosted runner is itself a VM without nested virtualization.
+        run: make test
+
+      - name: Build
+        # Signed ad hoc with the hypervisor entitlement (signing/dkl.entitlements); the cask's
+        # postflight steps strip Gatekeeper's quarantine on the user's machine.
+        run: make release
+
+      - name: The tag names this version
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          set -euo pipefail
+          have="$(bin/dkl version)"
+          if [ "$have" != "dkl ${GITHUB_REF_NAME#v}" ]; then
+            echo "bin/dkl says \"$have\"; Sources/dkl/main.swift's version must match $GITHUB_REF_NAME"
+            exit 1
+          fi
+
+      - name: Zip
+        # ditto keeps the signature and its entitlements as they are.
+        run: /usr/bin/ditto -c -k --sequesterRsrc bin/dkl dkl.zip
+
+      - name: Publish the tag's Release
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        uses: softprops/action-gh-release@v3
+        with:
+          files: dkl.zip
+          # a re-run leaves the published archive as it is; the cask's sha256 is that archive's
+          overwrite_files: false
+
+      - name: Point the cask at the tag
+        # The cask names the version and the sha256 of the archive the Release holds, read back from
+        # it: on a re-run that is the first run's archive, not the one rebuilt above. Auth is the
+        # `dockless-release-bot` deploy key, registered read-write on the tap and nowhere else. A
+        # re-run finds the cask saying what it would write and pushes nothing; an older tag's run
+        # after a newer release leaves the cask on the newer one.
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        env:
+          TAP_DEPLOY_KEY: ${{ secrets.TAP_DEPLOY_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern dkl.zip --dir "$RUNNER_TEMP/published"
+          sha="$(shasum -a 256 "$RUNNER_TEMP/published/dkl.zip" | cut -d' ' -f1)"
+
+          key="$RUNNER_TEMP/tap_deploy_key"
+          umask 077
+          printf '%s\n' "$TAP_DEPLOY_KEY" > "$key"
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+
+          git clone --depth 1 git@github.com:tnayuki/homebrew-dockless.git "$RUNNER_TEMP/tap"
+          cd "$RUNNER_TEMP/tap"
+          current="$(sed -n 's/^  version "\(.*\)"$/\1/p' Casks/dockless.rb)"
+          if [ "$current" != "$version" ] && [ "$(printf '%s\n%s\n' "$current" "$version" | sort -V | tail -1)" = "$current" ]; then
+            echo "The cask names $current, newer than $version; left as it is."
+            exit 0
+          fi
+          /usr/bin/sed -i '' \
+            -e "s|^  version \".*\"$|  version \"$version\"|" \
+            -e "s|^  sha256 \".*\"$|  sha256 \"$sha\"|" \
+            Casks/dockless.rb
+          if git diff --quiet; then
+            echo "The cask already names $version; nothing to push."
+            exit 0
+          fi
+          git -c user.name='dockless-release-bot' \
+              -c user.email='dockless-release-bot@users.noreply.github.com' \
+              commit -am "Point the cask at $version"
+          git push origin HEAD:main

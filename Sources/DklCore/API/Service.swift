@@ -13,10 +13,28 @@ public enum Service {
 
     static func launchctl(_ args: [String]) -> (lines: [String], status: Int32) { Store.lines("/bin/launchctl", args) }
 
+    // the path this dkl was run by, symlinks kept: Homebrew's bin/dkl outlives an upgrade, the
+    // versioned directory it points into does not
+    static var invokedPath: String {
+        invokedPath(arg0: CommandLine.arguments[0], path: ProcessInfo.processInfo.environment["PATH"] ?? "", real: Run.selfPath)
+    }
+
+    static func invokedPath(arg0: String, path: String, real: String, cwd: String = FileManager.default.currentDirectoryPath) -> String {
+        // launchd starts it from /, so a relative spelling (a PATH entry like `bin`) is made absolute
+        func absolute(_ p: String) -> String { p.hasPrefix("/") ? p : "\(cwd)/\(p)" }
+        let candidates = arg0.contains("/") ? [absolute(arg0)] : path.split(separator: ":").map { absolute("\($0)/\(arg0)") }
+        for c in candidates {
+            guard let r = realpath(c, nil) else { continue }
+            defer { free(r) }
+            if String(cString: r) == real { return c }  // as spelled: `..` after a symlink is not undone lexically
+        }
+        return real
+    }
+
     public static func main(_ argv: [String]) throws -> Int32 {
         switch argv.first ?? "" {
         case "install":
-            let exe = Run.selfPath
+            let exe = invokedPath
             var env: [String: String] = [:]
             if let h = ProcessInfo.processInfo.environment["DKL_HOME"] { env["DKL_HOME"] = h }
             let p: [String: Any] = [

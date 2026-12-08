@@ -3,7 +3,7 @@ import CDockless
 import DklCore
 import Foundation
 
-let version = "0.1.0-dev"
+let version = "0.1.0"
 
 func usage(_ code: Int32) -> Int32 {
     warn(

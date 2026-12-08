@@ -44,17 +44,29 @@ through dkl; but dkl acts for it with your user's rights:
   no more than a descriptor declares, refuses whiteouts that would leave the root, excludes device
   nodes and fails on any extraction error.
 
-## Install and use
+## Install
+
+On an Apple Silicon Mac with macOS 26 or later, from Homebrew (the docker CLI and compose come
+with it):
 
 ```sh
-make release && make install     # /usr/local/bin/dkl (DEST_DIR=... elsewhere)
+brew install --cask tnayuki/dockless/dockless
 dkl service install              # launchd starts dkl serve on ~/.dockless/docker.sock when needed
-brew install docker docker-compose
 docker context create dockless --docker host=unix://$HOME/.dockless/docker.sock
 docker context use dockless
 ```
 
-Then Docker's tools as usual:
+For `docker compose`, Docker looks for the plugin where Homebrew puts it once
+`~/.docker/config.json` says `"cliPluginsExtraDirs": ["/opt/homebrew/lib/docker/cli-plugins"]`.
+
+Nothing stays running: launchd holds the socket and starts the server when a client connects, and
+the server ends once idle. `dkl service uninstall` takes it away again; `brew uninstall --cask
+--zap dockless` removes `~/.dockless` too. To build it yourself instead, see
+[Build from source](#build-from-source).
+
+## Use
+
+Docker's tools as usual:
 
 ```sh
 docker run --rm -it alpine:3.22 sh
@@ -100,10 +112,17 @@ kept in a cache keyed by the steps before it and, for copies, the files' content
 want BuildKit itself (`docker buildx`, compose's bake) are given the classic builder:
 `DOCKER_BUILDKIT=0` and `COMPOSE_BAKE=false` say so where a client does not fall back on its own.
 
-## Build and test
+## Build from source
+
+With Xcode's Swift 6 toolchain:
 
 ```sh
-make               # bin/dkl (debug), signed with the hypervisor entitlement; make release for speed
+make release && make install   # bin/dkl, signed with the hypervisor entitlement, into /usr/local/bin (DEST_DIR=... elsewhere)
+dkl service install            # then the docker context, as above; brew install docker docker-compose for the CLI
+```
+
+```sh
+make               # bin/dkl (debug)
 make test          # unit tests (the server, builds, pulls, the engine without a VM)
 make integration   # dkl on Linux programs, and Docker's own CLI and compose on dkl serve; needs zig
 ```
