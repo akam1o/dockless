@@ -31,17 +31,25 @@ void sys_dispatch(ctx_t *c) {
 #define A4 x[4]
 #define A5 x[5]
 #define PTR(v) ((void *)gx(v))
+  if (__atomic_load_n(&sp_count, __ATOMIC_RELAXED) && sp_call(c, &r)) {  // a call on a SEQPACKET socket (seqpacket.c)
+    DBG("  -> %lld (seqpacket)\n", (long long)r);
+    x[0] = (uint64_t)r;
+    return;
+  }
   switch (nr) {
     case 59: { int fds[2]; r = R(pipe(fds)); if (!r) { if (A1 & 02000000) { fcntl(fds[0], F_SETFD, FD_CLOEXEC); fcntl(fds[1], F_SETFD, FD_CLOEXEC); }
         if (A1 & 04000) { fcntl(fds[0], F_SETFL, O_NONBLOCK); fcntl(fds[1], F_SETFL, O_NONBLOCK); }
         int g[2];
         if ((r = adopt(fds, 2, g))) break;  // (adopt closes both on failure)
         ((int *)PTR(A0))[0] = g[0]; ((int *)PTR(A0))[1] = g[1]; } break; }
-    case 199: { int sv[2]; r = R(socketpair((int)A0, (int)A1 & 0xf, (int)A2, sv));
+    case 199: { int sv[2], seq = (int)A0 == AF_UNIX && (A1 & 0xf) == 5;  // SOCK_SEQPACKET: a stream pair standing for one
+      r = R(socketpair((int)A0, seq ? SOCK_STREAM : (int)A1 & 0xf, (int)A2, sv));
       if (!r) { for (int k = 0; k < 2; k++) { if (A1 & 02000000) fcntl(sv[k], F_SETFD, FD_CLOEXEC); if (A1 & 04000) fcntl(sv[k], F_SETFL, O_NONBLOCK);
           int one = 1; setsockopt(sv[k], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); }
+        if (seq && ((r = sp_new(sv[0])) || (r = sp_new(sv[1])))) { sp_forget(sv[0]); close(sv[0]); close(sv[1]); break; }
         int g[2];
-        if ((r = adopt(sv, 2, g))) break;
+        uint64_t refs[2] = {sp_ref(sv[0]), sp_ref(sv[1])};
+        if ((r = adopt(sv, 2, g))) { sp_forget_if(sv[0], refs[0]); sp_forget_if(sv[1], refs[1]); break; }  // (closed already: their numbers may be another's)
         ((int *)PTR(A3))[0] = g[0]; ((int *)PTR(A3))[1] = g[1]; }
       break; }
     case 25: { // fcntl
@@ -445,9 +453,15 @@ void sys_dispatch(ctx_t *c) {
         nls[nnl].fd = sv[0]; nls[nnl].peer = sv[1]; nnl++;
         r = sv[0]; break;
       }
-      r = R(socket(fam, type, (int)A2));
+      // SOCK_SEQPACKET: Darwin has none; a unix one is a stream socket standing for it, others as on Linux
+      // (asked of Darwin, the sandbox refuses the socket before Darwin can say why: EPERM)
+      int seq = type == 5;
+      if (seq && fam != AF_UNIX) { r = -93; break; }  // EPROTONOSUPPORT
+      r = R(socket(fam, seq ? SOCK_STREAM : type, (int)A2));
       if (r >= 0) { if (A1 & 02000000) fcntl((int)r, F_SETFD, FD_CLOEXEC); if (A1 & 04000) fcntl((int)r, F_SETFL, O_NONBLOCK);
-        int one = 1; setsockopt((int)r, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); }
+        int one = 1; setsockopt((int)r, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+        int e = seq ? sp_new((int)r) : 0;
+        if (e) { close((int)r); r = e; } }
       break; }
     case 200: case 203: { if (nnl && nl_index((int)A0) >= 0) { r = 0; break; }
       struct sockaddr_storage ss; socklen_t dl; if ((r = sockaddr_l2d(PTR(A1), (socklen_t)A2, &ss, &dl))) break;
@@ -457,10 +471,15 @@ void sys_dispatch(ctx_t *c) {
         if (ss.ss_family == AF_INET6) { struct sockaddr_in6 *s6 = (void *)&ss; if (IN6_IS_ADDR_UNSPECIFIED(&s6->sin6_addr) && s6->sin6_port) s6->sin6_addr = in6addr_loopback; }
       }
       if (nr == 203 && (r = net_dest((int)A0, &ss))) break;
-      r = R(nr == 200 ? bind((int)A0, (void *)&ss, dl) : connect((int)A0, (void *)&ss, dl)); break; }
+      int un = ss.ss_family == AF_UNIX && ((struct sockaddr_un *)&ss)->sun_path[0];  // a socket's file: SEQPACKET or not (seqpacket.c)
+      if (nr == 203 && un && (r = sp_connecting((int)A0, ((struct sockaddr_un *)&ss)->sun_path))) break;
+      r = R(nr == 200 ? bind((int)A0, (void *)&ss, dl) : connect((int)A0, (void *)&ss, dl));
+      if (nr == 200 && !r && un) sp_bound((int)A0, ((struct sockaddr_un *)&ss)->sun_path);
+      break; }
     case 201: r = R(listen((int)A0, (int)A1)); break;
     case 202: case 242: { struct sockaddr_storage ss; socklen_t dl = sizeof ss;
       r = R(accept((int)A0, (void *)&ss, &dl));
+      if (r >= 0 && sp_is((int)A0)) { int e = sp_new((int)r); if (e) { close((int)r); r = e; break; } }  // a SEQPACKET listener's connection is one too
       if (r >= 0) { sockaddr_d2l(&ss, dl, PTR(A1), PTR(A2)); if (nr == 242 && (A3 & 02000000)) fcntl((int)r, F_SETFD, FD_CLOEXEC);
         if (nr == 242 && (A3 & 04000)) fcntl((int)r, F_SETFL, O_NONBLOCK); }
       break; }
@@ -478,6 +497,7 @@ void sys_dispatch(ctx_t *c) {
     case 208: case 209: { int lv = sockopt_level((int)A1), on = sockopt_name((int)A1, (int)A2);
       if (on < 0) { r = nr == 208 ? 0 : -92; break; }
       r = R(nr == 208 ? setsockopt((int)A0, lv, on, PTR(A3), (socklen_t)A4) : getsockopt((int)A0, lv, on, PTR(A3), PTR(A4)));
+      if (!r && nr == 208 && lv == SOL_SOCKET && on == SO_RCVBUF) sp_rcvbuf((int)A0);  // never the size that marks a SEQPACKET socket (seqpacket.c)
       if (r == -22 && nr == 208 && lv == IPPROTO_TCP) r = 0;  // Darwin refuses TCP options on a socket whose connect failed
       if (!r && nr == 209 && lv == SOL_SOCKET && on == SO_ERROR && *(int *)PTR(A3)) *(int *)PTR(A3) = lerr(*(int *)PTR(A3));
       break; }

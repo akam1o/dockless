@@ -58,6 +58,11 @@ static int strict_args(mm_t *m, int nr, const uint64_t *a) {
   switch (nr) {
     case 86: return user_rw(m, a[2], 32, 0) || (a[3] && user_rw(m, a[3], 32, 1)) ? -EFAULT : 0;  // timerfd_settime
     case 87: return user_rw(m, a[1], 32, 1);                                                    // timerfd_gettime
+    case 209: {                                                                                 // getsockopt: the length, and what of the value sys/ writes itself (an int: SO_TYPE)
+      if (user_rw(m, a[4], 4, 1)) return -EFAULT;
+      int32_t l = *(int32_t *)WA(m, a[4]);
+      return l > 0 && user_rw(m, a[3], (uint64_t)(l < 4 ? l : 4), 1) ? -EFAULT : 0;
+    }
     case 285: return (a[1] && user_rw(m, a[1], 8, 1)) || (a[3] && user_rw(m, a[3], 8, 1)) ? -EFAULT : 0;  // copy_file_range
   }
   return 0;

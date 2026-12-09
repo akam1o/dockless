@@ -363,6 +363,7 @@ static int vf_call(ctx_t *c, uint8_t mask) {
     case 71: {  // sendfile(out, in, &off, count): in is the vfd
       struct vfile *in = vf_get((int)x[1]);
       if (!in || vfd_is((int)x[0])) { r = -9; break; }
+      if (sp_is((int)x[0])) { r = -22; break; }  // to a SEQPACKET socket: bytes without messages (seqpacket.c)
       if (in->dir) { r = -22; break; }
       char buf[65536]; int64_t total = 0; size_t left = x[3];
       int64_t *po = x[2] ? GP(x[2]) : NULL;

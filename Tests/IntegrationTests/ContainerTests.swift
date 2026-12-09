@@ -196,6 +196,11 @@ import Testing
                 == "timer=1,1,1 idle=-1 memfd=memfd,W,memfd,fresh trunc=1,0 copy=4,emfd,5 prio=0,5 overlap=-1 advise=0 sync=0\n")
     }
 
+    // Rust's std starts a child through fork on a SEQPACKET pair, and hears of a failed exec on it
+    @Test func seqpacketPairsCarryAChildsExec() throws {
+        #expect(try F.dockless(["/tmp/dockless-tests/seqpacket"]).stdout == "exec=0 missing=2 msgs=3,0,5,0 inet=-1,93\n")
+    }
+
     @Test func mremapAndEmptyPaths() throws {
         #expect(try F.dockless(["/tmp/dockless-tests/mremap"]).stdout == "move=1 inplace=1,1 across=1 shrink=1 none=1 realloc=1 empty=1\n")
     }

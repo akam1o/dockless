@@ -165,6 +165,20 @@ struct iovec *iov_in(uint64_t p, int n, struct iovec *buf, int cap);
 int nl_index(int fd);
 void nl_answer(int i, const char *req, size_t n);
 int64_t do_msg(int fd, struct lmsghdr *lm, int flags, int send);
+// AF_UNIX SOCK_SEQPACKET on stream sockets (seqpacket.c)
+extern int sp_count;
+int sp_new(int h);
+int sp_is(int h);
+void sp_adopt(int h);
+void sp_rcvbuf(int h);
+void sp_bound(int h, const char *p);
+int sp_connecting(int h, const char *p);
+void sp_forget(int h);
+uint64_t sp_ref(int h);
+void sp_forget_if(int h, uint64_t ref);
+int64_t sp_sendmsg(int h, const struct msghdr *m, int dflags);
+int64_t sp_recvmsg(int h, struct msghdr *m, int dflags);
+int sp_call(ctx_t *c, int64_t *r);
 int64_t do_epoll_ctl(int ep, int op, int fd, struct lepoll_event *ev);
 int64_t do_epoll_wait(int ep, struct lepoll_event *out, int max, int ms);
 // the image as a lower layer (index.c), the layers (overlay.c), its open files (vfd.c)

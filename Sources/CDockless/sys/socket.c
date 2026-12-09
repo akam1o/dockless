@@ -122,8 +122,10 @@ int64_t do_msg(int fd, struct lmsghdr *lm, int flags, int send) {
     }
     m.msg_control = cbuf; m.msg_controllen = (socklen_t)o;
   } else if (!send && lm->control) { m.msg_control = cbuf; m.msg_controllen = sizeof cbuf; }
-  ssize_t n = send ? sendmsg(fd, &m, msgf_l2d(flags)) : recvmsg(fd, &m, msgf_l2d(flags));
-  if (n < 0) return R(-1);
+  int64_t n;
+  if (sp_is(fd)) n = send ? sp_sendmsg(fd, &m, msgf_l2d(flags)) : sp_recvmsg(fd, &m, msgf_l2d(flags));  // a message whole (seqpacket.c)
+  else n = R(send ? sendmsg(fd, &m, msgf_l2d(flags)) : recvmsg(fd, &m, msgf_l2d(flags)));
+  if (n < 0) return n;
   if (!send) {
     if (lm->name) { uint32_t ll = lm->namelen; sockaddr_d2l(&ss, m.msg_namelen, (void *)gx(lm->name), &ll); lm->namelen = ll; }
     if (lm->control) {
@@ -136,7 +138,14 @@ int64_t do_msg(int fd, struct lmsghdr *lm, int flags, int send) {
           m.msg_flags |= MSG_CTRUNC;
           continue;
         }
-        if (rights && adopt((int *)CMSG_DATA(h), (int)(dlen / 4), (int *)CMSG_DATA(h))) { m.msg_flags |= MSG_CTRUNC; continue; }  // none taken: dropped, as a truncation
+        int hs[sizeof cbuf / 4], nh = rights ? (int)(dlen / 4) : 0;
+        uint64_t refs[sizeof cbuf / 4];
+        for (int k = 0; k < nh; k++) { hs[k] = ((int *)CMSG_DATA(h))[k]; sp_adopt(hs[k]); refs[k] = sp_ref(hs[k]); }  // a SEQPACKET socket back
+        if (rights && adopt((int *)CMSG_DATA(h), nh, (int *)CMSG_DATA(h))) {  // none taken: dropped, as a truncation
+          for (int k = 0; k < nh; k++) sp_forget_if(hs[k], refs[k]);  // (closed already: their numbers may be another's)
+          m.msg_flags |= MSG_CTRUNC;
+          continue;
+        }
         *(uint64_t *)(out + o) = 16 + dlen; *(int *)(out + o + 8) = h->cmsg_level == SOL_SOCKET ? 1 : h->cmsg_level; *(int *)(out + o + 12) = h->cmsg_type;
         memcpy(out + o + 16, CMSG_DATA(h), dlen);
         o += (16 + dlen + 7) & ~7ul;
