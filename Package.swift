@@ -8,6 +8,10 @@ let package = Package(
     platforms: [.macOS("26.0")],
     products: [.executable(name: "dockless", targets: ["dockless"])],
     targets: [
+        // Zstandard's decompressor, vendored as released (Sources/CZstd/README.md): zstd image layers
+        .target(
+            name: "CZstd", exclude: ["LICENSE", "README.md"], publicHeadersPath: "include",
+            cSettings: [.define("ZSTD_DISABLE_ASM", to: "1"), .define("ZSTD_LEGACY_SUPPORT", to: "0"), .define("DEBUGLEVEL", to: "0")]),
         .target(
             name: "CDockless", publicHeadersPath: "include",
             cSettings: [.unsafeFlags(["-Wno-unused-function", "-fno-common"])],
