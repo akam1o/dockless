@@ -78,11 +78,11 @@ static void guest_owner_m(const struct stat *st, const char *path, int fd, uint3
 void guest_owner(const struct stat *st, const char *path, int fd, uint32_t *u, uint32_t *g) {
   guest_owner_m(st, path, fd, u, g, dk_xattrs(st, path, fd));
 }
-int set_owner(const char *path, int fd, int64_t u, int64_t g) {
-  struct stat st;
-  if (path ? lstat(path, &st) : fstat(fd, &st)) return -1;
+// the owner recorded (-1 keeps one); what was stat'ed before, in st
+static int record_owner(const char *path, int fd, int64_t u, int64_t g, struct stat *st) {
+  if (path ? lstat(path, st) : fstat(fd, st)) return -1;
   uint32_t cu, cg;
-  guest_owner(&st, path, fd, &cu, &cg);
+  guest_owner(st, path, fd, &cu, &cg);
   if (u != -1 && (uint32_t)u != 0xffffffff) cu = (uint32_t)u;
   if (g != -1 && (uint32_t)g != 0xffffffff) cg = (uint32_t)g;
   char v[64];
@@ -90,14 +90,88 @@ int set_owner(const char *path, int fd, int64_t u, int64_t g) {
   if (cu == 0 && cg == 0) return path ? (removexattr(path, OWNER_XATTR, XATTR_NOFOLLOW_ANY), 0) : (fremovexattr(fd, OWNER_XATTR, 0), 0);
   return path ? setxattr(path, OWNER_XATTR, v, strlen(v), 0, XATTR_NOFOLLOW_ANY) : fsetxattr(fd, OWNER_XATTR, v, strlen(v), 0, 0);
 }
+// the set-ID bits Linux takes away from a file (on chown, and on a write without CAP_FSETID): setuid,
+// and setgid with group execute (without it, setgid is mandatory locking and stays)
+static uint32_t setid_kill(uint32_t m) { return (m & S_ISUID) | ((m & (S_ISGID | S_IXGRP)) == (S_ISGID | S_IXGRP) ? S_ISGID : 0); }
+static int setid_take(const char *path, int fd, const struct stat *st) {
+  uint32_t m = guest_mode(st, path, fd), kill = setid_kill(m);
+  return kill ? set_mode(path, fd, (mode_t)(m & 07777 & ~kill)) : 0;
+}
+// chown: also takes a file's setuid bit away, and setgid with group execute, as Linux does for root
+// too and with both ids -1
+int set_owner(const char *path, int fd, int64_t u, int64_t g) {
+  struct stat st;
+  int r = record_owner(path, fd, u, g, &st);
+  if (!r && !S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode)) r = setid_take(path, fd, &st);
+  return r;
+}
+
+// A write or a truncation by a process without CAP_FSETID (a non-root guest here) takes the set-ID
+// bits away too. The bits are only recorded (the Mac never sees them), so dockless does it: a file that has
+// them is remembered by identity when it is opened for writing or given them, and a non-root guest's
+// write to it takes them away. Nearly always none is remembered, and a write costs one load.
+#define SW_SIZE 32
+static struct { dev_t dev; ino_t ino; } swatch[SW_SIZE];
+static int swatch_n, swatch_next;  // remembered; once full, the slot the next one takes (the oldest's)
+static os_unfair_lock sw_lock = OS_UNFAIR_LOCK_INIT;
+static void setid_remember(const struct stat *st) {
+  os_unfair_lock_lock(&sw_lock);
+  int i = 0;
+  while (i < swatch_n && !(swatch[i].dev == st->st_dev && swatch[i].ino == st->st_ino)) i++;
+  if (i == swatch_n) {
+    if (swatch_n < SW_SIZE) i = swatch_n;
+    else { i = swatch_next; swatch_next = (swatch_next + 1) % SW_SIZE; }
+    swatch[i].dev = st->st_dev; swatch[i].ino = st->st_ino;
+    if (i == swatch_n) __atomic_store_n(&swatch_n, swatch_n + 1, __ATOMIC_RELEASE);
+  }
+  os_unfair_lock_unlock(&sw_lock);
+}
+static int setid_forget(const struct stat *st) {  // whether it was remembered
+  os_unfair_lock_lock(&sw_lock);
+  int i = 0;
+  while (i < swatch_n && !(swatch[i].dev == st->st_dev && swatch[i].ino == st->st_ino)) i++;
+  int had = i < swatch_n;
+  if (had) { swatch[i] = swatch[swatch_n - 1]; __atomic_store_n(&swatch_n, swatch_n - 1, __ATOMIC_RELEASE); }
+  os_unfair_lock_unlock(&sw_lock);
+  return had;
+}
+// a file just opened for writing (truncated, when O_TRUNC)
+void setid_opened(int fd, int truncated) {
+  struct stat st;
+  if (fstat(fd, &st) || !S_ISREG(st.st_mode) || !setid_kill(guest_mode(&st, NULL, fd))) return;
+  if (truncated && euid) setid_take(NULL, fd, &st);
+  else setid_remember(&st);
+}
+// fd was just written to or truncated
+void setid_written(int fd) {
+  struct stat st;
+  if (!__atomic_load_n(&swatch_n, __ATOMIC_ACQUIRE) || !euid || fstat(fd, &st) || !setid_forget(&st)) return;
+  setid_take(NULL, fd, &st);
+}
+// path was just truncated
+void setid_truncated(const char *path) {
+  struct stat st;
+  if (!euid || lstat(path, &st) || !S_ISREG(st.st_mode)) return;
+  setid_forget(&st);
+  setid_take(path, -1, &st);
+}
+// a file just made with set-ID bits in its mode: the Mac's open leaves them out, Linux keeps them (the
+// rest of the mode is as the Mac's open made it, through the umask)
+void created_set_id(int fd, mode_t m) {
+  struct stat st;
+  if ((m & 06000) && !fstat(fd, &st)) set_mode(NULL, fd, (st.st_mode & 01777) | (m & 06000));
+}
+// a file a non-root guest made: its owner, its mode as asked
 void owned_by_creator(const char *path, int fd) {
-  if (euid || egid) set_owner(path, fd, euid, egid);
+  struct stat st;
+  if (euid || egid) record_owner(path, fd, euid, egid, &st);
 }
 
 // Modes the Mac user could not work with (a 0444 file, a 0555 directory) are kept writable on the
-// host and the guest's mode is recorded beside the owner; stat reports the recorded one.
-static int needs_record(mode_t m, int dir) { return dir ? (m & 0700) != 0700 : (m & 0600) != 0600; }
-static mode_t host_mode(mode_t m, int dir) { return m | (dir ? 0700 : 0600); }
+// host and the guest's mode is recorded beside the owner; stat reports the recorded one. So are the
+// setuid and setgid bits: a container's root is a clone of its image, and cloning clears them.
+static int needs_record(mode_t m, int dir) { return (m & 06000) || (dir ? (m & 0700) != 0700 : (m & 0600) != 0600); }
+static mode_t host_mode(mode_t m, int dir) { return (m & ~06000) | (dir ? 0700 : 0600); }  // (set-ID bits only for the guest: on the Mac they would make the Mac user's own setuid program)
 
 static uint32_t guest_mode_m(const struct stat *st, const char *path, int fd, int have) {
   char v[16];
@@ -118,6 +192,7 @@ int set_mode(const char *path, int fd, mode_t m) {
     char v[16];
     snprintf(v, sizeof v, "%o", m);
     if (path ? setxattr(path, MODE_XATTR, v, strlen(v), 0, XATTR_NOFOLLOW_ANY) : fsetxattr(fd, MODE_XATTR, v, strlen(v), 0, 0)) return -1;
+    if (!dir && setid_kill(m)) setid_remember(&st);  // (a write may take them away again)
     m = host_mode(m, dir);
   } else if (path) removexattr(path, MODE_XATTR, XATTR_NOFOLLOW_ANY);
   else fremovexattr(fd, MODE_XATTR, 0);

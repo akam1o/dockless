@@ -462,7 +462,7 @@ int vm_start(const char *path, char **argv, char **envp) {
   p->mm = m;
   dkl_cwd = p->cwd;
   uint64_t entry, sp;
-  int r = setup_process(m, path, argv, envp, &entry, &sp);
+  int r = setup_exec(m, path, argv, envp, &entry, &sp, &p->ids);
   if (r) { fprintf(stderr, "dockless: %s: %s\n", path, strerror(r == -2 ? ENOENT : r == -13 ? EACCES : r == -8 ? ENOEXEC : r == -40 ? ELOOP : -r)); return 127; }
   regs_t *start = calloc(1, sizeof *start);
   start->sp = sp; start->pc = entry;

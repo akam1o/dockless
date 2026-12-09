@@ -333,8 +333,8 @@ public enum Build {
                     }
                     if mkdir(host, 0o755) == 0 {
                         let mode = m.mode ?? 0o755
-                        chmod(host, mode | 0o700)
-                        if mode & 0o700 != 0o700 {
+                        chmod(host, (mode & ~0o6000) | 0o700)
+                        if mode & 0o700 != 0o700 || mode & 0o6000 != 0 {
                             let v = String(mode, radix: 8)
                             setxattr(host, "dev.tnayuki.dockless.mode", v, v.utf8.count, 0, XATTR_NOFOLLOW)
                         }
@@ -475,8 +475,8 @@ public enum Build {
             }
         }
         func setMode(_ path: String, _ m: mode_t) {
-            chmod(path, m | 0o600)
-            if (m & 0o600) != 0o600 {
+            chmod(path, (m & ~0o6000) | 0o600)  // set-ID bits for the guest only (CDockless's sys/identity.c, host_mode)
+            if (m & 0o600) != 0o600 || (m & 0o6000) != 0 {  // (setuid and setgid: a clone clears them)
                 let v = String(m, radix: 8)
                 setxattr(path, "dev.tnayuki.dockless.mode", v, v.utf8.count, 0, XATTR_NOFOLLOW)
             } else {
@@ -504,12 +504,22 @@ public enum Build {
             let byExclude = !xrel.isEmpty && Builder.matches(o.exclude, xrel)
             let skip = byIgnore || byExclude
             if skip && !(isDir && (!byIgnore || ignoreHasExceptions) && (!byExclude || o.exclude.contains { $0.negate })) { return }
-            if !skip { h.update(data: Data(rel.utf8) + [0]) }
+            if !skip {
+                h.update(data: Data(rel.utf8) + [0])
+                h.update(data: Data("mode=\(Builder.recordedMode(src) ?? "-")".utf8) + [0])  // a mode only the guest has, in every entry's key
+            }
             if !dry && lazy && !skip { Builder.mkdirs((dst as NSString).deletingLastPathComponent) }
             switch sb.st_mode & S_IFMT {
             case S_IFDIR:
                 if !dry && !skip {
-                    mkdir(dst, (sb.st_mode & 0o7777) | 0o700)
+                    let m = Builder.guestMode(src, sb)
+                    if mkdir(dst, (m & ~0o6000) | 0o700) == 0 {  // one made here (one already there keeps its mode)
+                        chmod(dst, (m & ~0o6000) | 0o700)  // (past the umask)
+                        if m & 0o700 != 0o700 || m & 0o6000 != 0 {
+                            let v = String(m, radix: 8)
+                            setxattr(dst, "dev.tnayuki.dockless.mode", v, v.utf8.count, 0, XATTR_NOFOLLOW)
+                        }
+                    }
                     setOwner(dst, o.chown, st)
                 }
                 let names = try FileManager.default.contentsOfDirectory(atPath: src).sorted { Array($0.utf8).lexicographicallyPrecedes(Array($1.utf8)) }
@@ -545,11 +555,22 @@ public enum Build {
                     if out >= 0 && write(out, buf, n) != n { throw Failure("\(dst): write failed") }
                 }
                 if !dry {
-                    setMode(dst, o.chmod.flatMap { mode_t($0, radix: 8) } ?? (sb.st_mode & 0o7777))
+                    setMode(dst, o.chmod.flatMap { mode_t($0, radix: 8) } ?? Builder.guestMode(src, sb))
                     setOwner(dst, o.chown, st)
                 }
             default: return
             }
+        }
+
+        // the mode a stage's file has for the guest: the recorded one (set-ID bits, modes the Mac user
+        // cannot work with), else the Mac's
+        static func guestMode(_ p: String, _ sb: stat) -> mode_t {
+            recordedMode(p).flatMap { mode_t($0, radix: 8) }.map { $0 & 0o7777 } ?? sb.st_mode & 0o7777
+        }
+        static func recordedMode(_ p: String) -> String? {
+            var b = [CChar](repeating: 0, count: 16)
+            let n = getxattr(p, "dev.tnayuki.dockless.mode", &b, b.count - 1, 0, XATTR_NOFOLLOW)
+            return n > 0 ? String(decoding: b.prefix(n).map { UInt8(bitPattern: $0) }, as: UTF8.self) : nil
         }
 
         static func isArchive(_ p: String) -> Bool { [".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz", ".tar.zst"].contains { p.hasSuffix($0) && p.count > $0.count } }

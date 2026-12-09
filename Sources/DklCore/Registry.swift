@@ -260,20 +260,42 @@ public enum Registry {
         ]
         for d in devices { args += ["--exclude", d] }
         let r = Store.run("/usr/bin/tar", args)  // tar refuses entries escaping the root (absolute paths, "..", links)
+        // tar clears setuid and setgid bits it cannot give their owner, and a clone of the root would
+        // clear them anyway: they are read from the listing (in the same order as names)
+        let special: [Int: mode_t] =
+            verbose.lines.count == names.count
+            ? Dictionary(uniqueKeysWithValues: verbose.lines.enumerated().compactMap { i, l in Self.specialBits(l).map { (i, $0) } }) : [:]
         // what this layer made unusable for the Mac user (a 0555 directory stops the next layer) is made
         // usable, with the image's mode recorded for the guest (CDockless's sys/identity.c, guest_mode)
-        for n in names {
+        var last: [String: Int] = [:]  // a path the layer has twice is its last entry
+        for (i, n) in names.enumerated() { last[n] = i }
+        for (i, n) in names.enumerated() where last[n] == i {
             guard let p = Store.beneath(rootfs, n) else { continue }
             var st = stat()
             guard lstat(p, &st) == 0, (st.st_mode & S_IFMT) != S_IFLNK else { continue }
             let need: mode_t = (st.st_mode & S_IFMT) == S_IFDIR ? 0o700 : 0o600
-            if (st.st_mode & need) != need {
-                let v = String(st.st_mode & 0o7777, radix: 8)
-                chmod(p, (st.st_mode & 0o7777) | need)  // first: an attribute takes write permission to set
+            let bits = special[i] ?? 0
+            if (st.st_mode & need) != need || bits != 0 {
+                let v = String((st.st_mode & 0o7777) | bits, radix: 8)
+                chmod(p, (st.st_mode & 0o1777) | need)  // first: an attribute takes write permission to set (set-ID bits tar kept: the guest's only)
                 setxattr(p, "dev.tnayuki.dockless.mode", v, v.utf8.count, 0, XATTR_NOFOLLOW)
+            } else if (st.st_mode & S_IFMT) == S_IFDIR {
+                // a directory a lower layer had is updated in place, attributes and all (a file is made
+                // anew): a mode recorded for it then is not this layer's
+                removexattr(p, "dev.tnayuki.dockless.mode", XATTR_NOFOLLOW)
             }
         }
         if r != 0 { throw Failure("layer extraction failed (tar exit \(r))") }
+    }
+
+    // the setuid and setgid bits of a `tar -tv` line ("-rwsr-xr-x ..."), when it has any
+    static func specialBits(_ line: String) -> mode_t? {
+        let c = Array(line.prefix(10))
+        guard c.count == 10, c[0] != "l" else { return nil }
+        var m: mode_t = 0
+        if c[3] == "s" || c[3] == "S" { m |= mode_t(S_ISUID) }
+        if c[6] == "s" || c[6] == "S" { m |= mode_t(S_ISGID) }
+        return m == 0 ? nil : m
     }
 
     // a descriptor's declared size, when it has a sane one

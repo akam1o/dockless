@@ -137,7 +137,11 @@ void rdev_d2l(dev_t d, uint32_t *ma, uint32_t *mi);  // a device's number as Lin
 uint64_t rdev_d2l64(dev_t d);
 void guest_owner(const struct stat *st, const char *path, int fd, uint32_t *u, uint32_t *g);
 int set_owner(const char *path, int fd, int64_t u, int64_t g);
+void created_set_id(int fd, mode_t m);
 void owned_by_creator(const char *path, int fd);
+void setid_opened(int fd, int truncated);  // a non-root guest's write takes set-ID bits away (identity.c)
+void setid_written(int fd);
+void setid_truncated(const char *path);
 uint32_t guest_mode(const struct stat *st, const char *path, int fd);
 int set_mode(const char *path, int fd, mode_t m);
 void stat_d2l(const struct stat *s, struct lstat *l, const char *path, int fd);

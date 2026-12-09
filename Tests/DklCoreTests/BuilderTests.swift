@@ -29,6 +29,38 @@ import Testing
     }
     func read(_ p: String) -> String? { try? String(contentsOfFile: p, encoding: .utf8) }
 
+    // a mode only the guest has (setuid, a 0555 directory) goes with a file a later stage copies
+    @Test func copyFromKeepsRecordedModes() throws {
+        let ctx = context([
+            "Dockerfile": """
+            FROM unit/build-base:1 AS first
+            COPY --chmod=4755 tool /tool
+            COPY --chmod=555 d/ /ro/
+
+            FROM unit/build-base:1
+            COPY --from=first /tool /tool
+            COPY --from=first /ro /ro
+
+            """,
+            "tool": "t", "d/f": "f",
+        ])
+        #expect(try build(["-t", "unit/modes:1", ctx]) == 0)
+        let (root, _) = image("unit/modes:1")
+        func recorded(_ p: String) -> String? {
+            var b = [CChar](repeating: 0, count: 16)
+            let n = getxattr(p, "dev.tnayuki.dockless.mode", &b, b.count - 1, 0, XATTR_NOFOLLOW)
+            return n > 0 ? String(decoding: b.prefix(n).map { UInt8(bitPattern: $0) }, as: UTF8.self) : nil
+        }
+        var st = stat()
+        #expect(recorded("\(root)/tool") == "4755" && lstat("\(root)/tool", &st) == 0 && st.st_mode & 0o7000 == 0)  // not on the Mac
+        #expect(recorded("\(root)/ro/f") == "555")
+        // the same file with another mode only the guest has: the later COPY is no cache hit
+        let df = "\(ctx)/Dockerfile"
+        try read(df)!.replacingOccurrences(of: "--chmod=4755", with: "--chmod=6755").write(toFile: df, atomically: true, encoding: .utf8)
+        #expect(try build(["-t", "unit/modes:2", ctx]) == 0)
+        #expect(recorded("\(image("unit/modes:2").root)/tool") == "6755")
+    }
+
     @Test func instructionsCopiesAndCache() throws {
         let ctx = context([
             "Dockerfile": """

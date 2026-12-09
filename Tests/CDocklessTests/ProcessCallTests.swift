@@ -151,7 +151,9 @@ extension Engine {
             #expect(sys(167, 3) == 1)  // PR_GET_DUMPABLE
             #expect(sys(167, 23, 10) == 1)  // PR_CAPBSET_READ
             #expect(sys(167, 23, 41) == -22)
-            #expect(sys(167, 39) == 0)
+            #expect(sys(167, 39) == 0)  // PR_GET_NO_NEW_PRIVS
+            #expect(sys(167, 38, 2) == -22)  // PR_SET_NO_NEW_PRIVS takes 1 only
+            #expect(sys(167, 38, 1) == 0 && sys(167, 39) == 1)  // and keeps it (exec then ignores set-ID bits)
             #expect(sys(167, 27) == 0)
             #expect(sys(167, 47, 1) == 0)
             #expect(sys(167, 15, b.c("x")) == 0)  // PR_SET_NAME: accepted

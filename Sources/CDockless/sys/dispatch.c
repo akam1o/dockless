@@ -110,7 +110,7 @@ void sys_dispatch(ctx_t *c) {
       uint64_t *o = PTR(A1); memset(o, 0, 120);
       o[0] = 0xEF53; o[1] = sf.f_bsize; o[2] = sf.f_blocks; o[3] = sf.f_bfree; o[4] = sf.f_bavail; o[5] = sf.f_files; o[6] = sf.f_ffree;
       o[8] = 255; o[9] = sf.f_bsize; r = 0; break; }
-    case 45: if (!(r = sys_resolve(PTR(A0), p1, 1))) r = R(truncate_nfa(p1, (off_t)A1)); break;
+    case 45: if (!(r = sys_resolve(PTR(A0), p1, 1)) && !(r = R(truncate_nfa(p1, (off_t)A1)))) setid_truncated(p1); break;
     case 46: r = R(ftruncate((int)A0, A1)); break;
     case 48: case 439: {  // faccessat: X_OK from the mode bits (the sandbox treats an X_OK probe as an exec)
       if ((r = at_path((int)A0, PTR(A1), p1, 1))) break;
@@ -133,10 +133,27 @@ void sys_dispatch(ctx_t *c) {
       if ((r = at_path((int)A0, PTR(A1), p1, !(A2 & 0100000)))) break;
       if (!dkl_tty_path() && !strcmp(p1, "/dev/tty")) { r = -6; break; }  // no controlling terminal: ENXIO (sys/path.c)
       if ((A2 & 3) && read_only(p1)) { r = -30; break; }  // EROFS
-      struct stat before;
-      int created = (A2 & 0100) && fstatat(AT_FDCWD, p1, &before, NFA) < 0;
-      r = R(open(p1, (oflags_l2d((int)A2) & ~O_NOFOLLOW) | O_NOFOLLOW_ANY, (int)A3));  // (ANY covers the last too; both together is EINVAL)
-      if (r >= 0) { fd_closed((int)r); if (created) owned_by_creator(NULL, (int)r); }
+      int fl = (oflags_l2d((int)A2) & ~O_NOFOLLOW) | O_NOFOLLOW_ANY, created = 0;  // (ANY covers the last too; both together is EINVAL)
+      if ((A2 & 0100) && !(A2 & 0200)) {  // O_CREAT alone: whether this call made the file, from an exclusive try
+        for (int tries = 0; tries < 8; tries++) {  // (an entry removed between the two: try again)
+          int h = open(p1, fl | O_EXCL, (int)A3);
+          if (h >= 0) { r = h; created = 1; break; }
+          if (errno != EEXIST) { r = R(h); break; }
+          struct stat ds;
+          if (!fstatat(AT_FDCWD, p1, &ds, NFA) && S_ISDIR(ds.st_mode)) { r = -21; break; }  // EISDIR, as O_CREAT on a directory is
+          r = R(open(p1, fl & ~O_CREAT));
+          if (r >= 0 && !fstat((int)r, &ds) && S_ISDIR(ds.st_mode)) { close((int)r); r = -21; }  // (one swapped in meanwhile)
+          if (r != -2) break;
+        }
+      } else {
+        r = R(open(p1, fl, (int)A3));
+        created = r >= 0 && (A2 & 0100);
+      }
+      if (r >= 0) {
+        fd_closed((int)r);
+        if (created) { created_set_id((int)r, (mode_t)A3); owned_by_creator(NULL, (int)r); }
+        else if (A2 & 3) setid_opened((int)r, (A2 & 01000) != 0);
+      }
       break;
     }
     case 61: r = do_getdents64((int)A0, PTR(A1), A2); break;
@@ -316,7 +333,8 @@ void sys_dispatch(ctx_t *c) {
         case 3: r = 1; break;                          // PR_GET_DUMPABLE
         case 16: strlcpy(PTR(A1), "dockless", 16); r = 0; break;  // PR_GET_NAME
         case 23: r = A1 <= 40 ? 1 : -22; break;        // PR_CAPBSET_READ: every capability is bounded in
-        case 39: r = 0; break;                         // PR_GET_NO_NEW_PRIVS
+        case 38: if (A1 != 1 || A2 || A3 || A4) r = -22; else { IDS->no_new_privs = 1; r = 0; } break;  // PR_SET_NO_NEW_PRIVS: no set-ID exec from now on
+        case 39: r = IDS->no_new_privs; break;         // PR_GET_NO_NEW_PRIVS
         case 27: r = 0; break;                         // PR_GET_SECUREBITS
         case 47: r = (A1 == 1) ? 0 : 0; break;         // PR_CAP_AMBIENT
         default: r = 0;                                // set name, subreaper, pdeathsig, no_new_privs, ...
@@ -442,6 +460,9 @@ void sys_dispatch(ctx_t *c) {
       r = -38;
     }
   }
+  // what changed a file's contents: a non-root guest's write takes its set-ID bits away (identity.c)
+  if (r > 0 ? nr == 64 || nr == 66 || nr == 68 || nr == 70 || nr == 287 || nr == 71 || nr == 285 : r == 0 && (nr == 46 || nr == 47))
+    setid_written((int)(nr == 285 ? A2 : A0));
   DBG("  -> %lld\n", (long long)r);
   x[0] = (uint64_t)r;
 }

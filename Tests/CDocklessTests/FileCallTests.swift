@@ -133,8 +133,13 @@ extension Engine {
             lstat(f, &st)
             #expect(st.st_mode & 0o777 == 0o644)  // still the Mac user's to write
             #expect(xattrNames(f) == ["dev.tnayuki.dockless.mode"])
-            #expect(sys(53, atFdcwd, b.c("/f"), 0o4755) == 0)  // nothing to record: the attribute goes
+            #expect(sys(53, atFdcwd, b.c("/f"), 0o4755) == 0)  // setuid: recorded too, a clone would clear it
             #expect(b.stat("/f")?.mode == UInt32(S_IFREG) | 0o4755)
+            lstat(f, &st)
+            #expect(st.st_mode & 0o7777 == 0o755)  // and only for the guest: no setuid program on the Mac
+            #expect(xattrNames(f) == ["dev.tnayuki.dockless.mode"])
+            #expect(sys(53, atFdcwd, b.c("/f"), 0o755) == 0)  // nothing to record: the attribute goes
+            #expect(b.stat("/f")?.mode == UInt32(S_IFREG) | 0o755)
             #expect(xattrNames(f).isEmpty)
             b.dir("/d")
             let fd = b.open("/d", directory)
@@ -145,6 +150,41 @@ extension Engine {
             #expect(sys(52, reg(fd), 0o700) == 0)
             #expect(xattrNames(b.host("/d")).isEmpty)
             sys_close(fd)
+        }
+
+        // a non-root guest's write or truncation takes setuid away (and setgid with group execute), as
+        // Linux does without CAP_FSETID; root's keeps them
+        @Test func writesTakeSetIDBitsAway() {
+            let b = Box()
+            _ = b.file("/w")
+            let x = b.c("x")
+            #expect(sys(53, atFdcwd, b.c("/w"), 0o6777) == 0)
+            let fd = b.open("/w", 1)  // O_WRONLY
+            #expect(sys(64, reg(fd), x, 1) == 1 && b.stat("/w")?.mode == UInt32(S_IFREG) | 0o6777)
+            #expect(sys(147, 1000, 1000, 1000) == 0)
+            #expect(sys(64, reg(fd), x, 1) == 1 && b.stat("/w")?.mode == UInt32(S_IFREG) | 0o777)
+            #expect(sys(147, 0, 0, 0) == 0)
+            #expect(sys(53, atFdcwd, b.c("/w"), 0o4777) == 0)  // given them again while open: the next write too
+            #expect(sys(147, 1000, 1000, 1000) == 0)
+            #expect(sys(68, reg(fd), x, 1, 0) == 1 && b.stat("/w")?.mode == UInt32(S_IFREG) | 0o777)
+            sys_close(fd)
+            #expect(sys(147, 0, 0, 0) == 0)
+            #expect(sys(53, atFdcwd, b.c("/w"), 0o2777) == 0)
+            #expect(sys(147, 1000, 1000, 1000) == 0)
+            #expect(sys(45, b.c("/w"), 0) == 0 && b.stat("/w")?.mode == UInt32(S_IFREG) | 0o777)  // truncate
+            #expect(sys(147, 0, 0, 0) == 0)
+            #expect(sys(53, atFdcwd, b.c("/w"), 0o4777) == 0)
+            #expect(sys(147, 1000, 1000, 1000) == 0)
+            let t = b.open("/w", 0o1001)  // O_WRONLY | O_TRUNC
+            #expect(t >= 0 && b.stat("/w")?.mode == UInt32(S_IFREG) | 0o777)
+            sys_close(t)
+            #expect(sys(147, 0, 0, 0) == 0)
+            #expect(sys(53, atFdcwd, b.c("/w"), 0o2767) == 0)  // setgid without group execute: kept
+            #expect(sys(147, 1000, 1000, 1000) == 0)
+            let k = b.open("/w", 1)
+            #expect(sys(64, reg(k), x, 1) == 1 && b.stat("/w")?.mode == UInt32(S_IFREG) | 0o2767)
+            sys_close(k)
+            #expect(sys(147, 0, 0, 0) == 0)
         }
 
         @Test func ownersAreRecordedNotApplied() {
@@ -158,6 +198,26 @@ extension Engine {
             #expect(sys(55, reg(fd), 7, 7) == 0)
             #expect(b.stat("/f")?.uid == 7)
             #expect(sys(54, reg(fd), b.c(""), 0, 0, 0x1000) == 0)  // AT_EMPTY_PATH: the fd's file, back to root
+            // chown takes setuid away (and setgid with group execute), even with both ids -1
+            #expect(sys(53, atFdcwd, b.c("/f"), 0o6755) == 0)
+            #expect(sys(54, atFdcwd, b.c("/f"), reg(-1), reg(-1), 0) == 0 && b.stat("/f")?.mode == UInt32(S_IFREG) | 0o755)
+            #expect(sys(53, atFdcwd, b.c("/f"), 0o6755) == 0)
+            #expect(sys(54, atFdcwd, b.c("/f"), 0, 0, 0) == 0 && b.stat("/f")?.mode == UInt32(S_IFREG) | 0o755)
+            // a file a non-root guest creates setuid stays so: recording its owner is no chown
+            #expect(sys(147, 1000, 1000, 1000) == 0)
+            let was = sys(166, 0o22)  // umask
+            #expect(b.open("/g", 0o101, 0o4755) >= 0)  // O_CREAT | O_WRONLY
+            #expect(b.stat("/g")?.uid == 1000 && b.stat("/g")?.mode == UInt32(S_IFREG) | 0o4755)
+            #expect(sys(53, atFdcwd, b.c("/g"), 0o644) == 0)
+            #expect(b.open("/g", 0o101, 0o6777) >= 0)  // there already: the mode asked for is not its
+            b.dir("/gd")
+            #expect(b.open("/gd", 0o100) == -21)  // O_CREAT on a directory: EISDIR
+            #expect(b.stat("/g")?.mode == UInt32(S_IFREG) | 0o644)
+            sys(166, UInt64(was))
+            #expect(sys(147, 0, 0, 0) == 0)
+            #expect(sys(53, atFdcwd, b.c("/f"), 0o2745) == 0)  // setgid without group execute: kept
+            #expect(sys(54, atFdcwd, b.c("/f"), 0, 0, 0) == 0 && b.stat("/f")?.mode == UInt32(S_IFREG) | 0o2745)
+            #expect(sys(53, atFdcwd, b.c("/f"), 0o644) == 0)
             #expect(xattrNames(f).isEmpty)
             var u: UInt32 = 9
             var g: UInt32 = 9

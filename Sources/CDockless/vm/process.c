@@ -207,7 +207,8 @@ int64_t do_execve(vtask_t *t, uint64_t gpath, uint64_t gargv, uint64_t genv) {
   DBG("vm exec tid %d: %s\n", t->tid, path);
   mm_t *m = mm_new();
   uint64_t entry, sp;
-  int r = setup_process(m, path, av, ev, &entry, &sp);
+  struct dkl_ids ids = t->proc->ids;  // the new program's, in force once the old image's other threads are gone
+  int r = setup_exec(m, path, av, ev, &entry, &sp, &ids);
   if (!r) { pthread_mutex_lock(&proc_lock); proc_set_args(t->proc, path, av, ev); pthread_mutex_unlock(&proc_lock); }
   for (int k = 0; av[k]; k++) free(av[k]);
   for (int k = 0; k < ne; k++) free(ev[k]);
@@ -217,6 +218,7 @@ int64_t do_execve(vtask_t *t, uint64_t gpath, uint64_t gargv, uint64_t genv) {
   pthread_mutex_lock(&proc_lock);
   proc_t *p = t->proc;
   for (vtask_t *o = p->tasks; o; o = o->next) if (o != t && !o->dead) { o->dead = 1; kick(o); }
+  p->ids = ids;
   mm_t *old_p = p->mm;
   __atomic_add_fetch(&m->users, 1, __ATOMIC_SEQ_CST);  // m's first reference is the process's, this one the task's
   t->mm = m;

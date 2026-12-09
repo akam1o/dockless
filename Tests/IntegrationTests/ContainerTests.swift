@@ -177,6 +177,19 @@ import Testing
                 == "nowait=0 pid_ok=1 code=1 status=7 again=0 pid_ok=1 nohang=0 pid=0 killed=0 code=1 sig=15 group=-1,0 own=1 none=-1 errno_ok=1\n")
     }
 
+    // a setuid program (sudo) runs as its owner: the bit a guest chmod sets is kept, and exec takes it
+    @Test func setuidPrograms() throws {
+        let r = try F.dockless([
+            "/bin/sh", "-c",
+            "cp /tmp/dockless-tests/setuid /tmp/dockless-tests/setuid-root && chmod 4755 /tmp/dockless-tests/setuid-root && stat -c %a /tmp/dockless-tests/setuid-root",
+        ])
+        #expect(r.stdout == "4755\n")
+        let u = try F.dockless(
+            ["/bin/sh", "-c", "/tmp/dockless-tests/setuid-root; /tmp/dockless-tests/setuid; /tmp/dockless-tests/setuid nnp /tmp/dockless-tests/setuid-root"],
+            options: ["--ids", "1000:1000:1000:1000:1000:1000"])
+        #expect(u.stdout == "r=1000 e=0 s=0 aux=1000,0 secure=1\nr=1000 e=1000 s=1000 aux=1000,1000 secure=0\nr=1000 e=1000 s=1000 aux=1000,1000 secure=0\n")
+    }
+
     @Test func timerfdMemfdAndFriends() throws {
         #expect(
             try F.dockless(["/tmp/dockless-tests/calls"]).stdout

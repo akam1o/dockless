@@ -46,9 +46,12 @@ int sys_net_hosts(const char *name);  // --hosts: which file of the network dire
 void sys_prepare_resolv(void);  // "ruid:euid:suid:rgid:egid:sgid"
 void sys_dispatch(ctx_t *c);
 int64_t sys_close(int fd);  // close and forget what sys/ kept for the fd
-struct dkl_ids { uint32_t r_uid, e_uid, s_uid, r_gid, e_gid, s_gid; };
+struct dkl_ids { uint32_t r_uid, e_uid, s_uid, r_gid, e_gid, s_gid, no_new_privs; };  // (inherited and kept across exec)
 extern __thread struct dkl_ids *dkl_ids_cur;  // a VM process's identities while its task runs
 struct dkl_ids *sys_ids(void);  // the container's starting identities
+struct stat;
+uint32_t guest_mode(const struct stat *st, const char *path, int fd);  // the mode and owner the guest sees
+void guest_owner(const struct stat *st, const char *path, int fd, uint32_t *u, uint32_t *g);
 int sys_lerr(int e);  // a Darwin errno as Linux numbers it
 void sys_host_to_guest(const char *host, char *out, size_t n);
 int sys_mount(const char *host, const char *guest, int ro);  // before sys_init's root is used: bind mounts

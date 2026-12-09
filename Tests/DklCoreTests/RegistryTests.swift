@@ -92,7 +92,10 @@ final class FakeRegistry: @unchecked Sendable {
         let root = TestEnv.dir("rootfs")
         let one = "\(root).1.tgz"
         let two = "\(root).2.tgz"
-        try layer([("etc", nil), ("etc/keep", "k"), ("gone", nil), ("gone/x", "x"), ("opq", nil), ("opq/old", "o"), ("ro", nil), ("ro/f", "f")], modes: ["ro": 0o555]).write(
+        try layer(
+            [("etc", nil), ("etc/keep", "k"), ("gone", nil), ("gone/x", "x"), ("opq", nil), ("opq/old", "o"), ("ro", nil), ("ro/f", "f"), ("sudo", "s")],
+            modes: ["ro": 0o555, "sudo": 0o4755]
+        ).write(
             to: URL(fileURLWithPath: one))
         try layer([(".wh.gone", ""), ("opq", nil), ("opq/.wh..wh..opq", ""), ("opq/new", "n")]).write(to: URL(fileURLWithPath: two))
         try Registry.applyLayer(one, root)
@@ -105,6 +108,29 @@ final class FakeRegistry: @unchecked Sendable {
         var b = [CChar](repeating: 0, count: 16)
         let n = getxattr("\(root)/ro", "dev.tnayuki.dockless.mode", &b, b.count, 0, XATTR_NOFOLLOW)
         #expect(n > 0 && String(decoding: b.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self) == "555")
+        // a setuid program: the bit tar and clones clear, kept for the guest
+        b = [CChar](repeating: 0, count: 16)
+        let m = getxattr("\(root)/sudo", "dev.tnayuki.dockless.mode", &b, b.count, 0, XATTR_NOFOLLOW)
+        #expect(m > 0 && String(decoding: b.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self) == "4755")
+        var hs = stat()
+        #expect(lstat("\(root)/sudo", &hs) == 0 && hs.st_mode & 0o6000 == 0)  // the guest's only: not on the Mac's file
+        // a later layer's mode for a directory a lower one recorded (tar updates a directory in place;
+        // a plain ustar layer, as registries have them: none of the Mac's metadata to restore)
+        let upper = TestEnv.dir("upper")
+        Store.mkdirs("\(upper)/ro")
+        chmod("\(upper)/ro", 0o755)
+        _ = Store.lines("/usr/bin/tar", ["--no-mac-metadata", "--no-xattrs", "--format", "ustar", "-cf", "\(upper).tar", "-C", upper, "ro"])
+        try Registry.applyLayer("\(upper).tar", root)
+        #expect(getxattr("\(root)/ro", "dev.tnayuki.dockless.mode", nil, 0, 0, XATTR_NOFOLLOW) < 0)
+        // a path the layer has twice: its last entry is what is on disk, and what is recorded
+        let twice = TestEnv.dir("twice")
+        try "a".write(toFile: "\(twice)/x", atomically: true, encoding: .utf8)
+        chmod("\(twice)/x", 0o4755)
+        _ = Store.lines("/usr/bin/tar", ["-cf", "\(twice).tar", "-C", twice, "x"])
+        chmod("\(twice)/x", 0o755)
+        _ = Store.lines("/usr/bin/tar", ["-rf", "\(twice).tar", "-C", twice, "x"])
+        try Registry.applyLayer("\(twice).tar", root)
+        #expect(getxattr("\(root)/x", "dev.tnayuki.dockless.mode", nil, 0, 0, XATTR_NOFOLLOW) < 0)
         // a whiteout reaching out of the root, an unreadable layer: refused
         let bad = TestEnv.dir("bad")
         Store.mkdirs("\(bad)/a")

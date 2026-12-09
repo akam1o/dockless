@@ -307,6 +307,8 @@ void mm_put(mm_t *m);
 int call_dup_locked(int h);
 void call_fds_close(void);
 int setup_process(mm_t *m, const char *path, char **argv, char **envp, uint64_t *entry, uint64_t *sp_out);
+// the same for a process with identities ids, which a setuid or setgid program changes (on success only)
+int setup_exec(mm_t *m, const char *path, char **argv, char **envp, uint64_t *entry, uint64_t *sp_out, struct dkl_ids *ids);
 void park(vtask_t *t);
 void park_keep(vtask_t *t);
 void vcpu_yield(vtask_t *t);
