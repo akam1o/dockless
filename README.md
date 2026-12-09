@@ -130,15 +130,18 @@ dockless. Still, do not run untrusted images: dockless is young, unaudited and a
   the container's root, its bind mounts (read-only ones read-only), its virtual network directory
   and a private scratch directory (plus the system libraries, read-only); exec only of dockless itself;
   listening only on loopback (Seatbelt lets a bind to 0.0.0.0 through but refuses connections
-  arriving from other interfaces); outgoing connections allowed. A profile that cannot be entered,
-  or would be cut short, stops dockless rather than running unconfined.
+  arriving from other interfaces); outgoing IP connections allowed; unix sockets only within the
+  container's root and its bind mounts (a socket shared read-only, such as
+  `-v /var/run/docker.sock:/var/run/docker.sock:ro`, can still be connected to, as in Docker), so
+  dockless cannot reach the server's socket or an ssh-agent nobody passed it. A profile that cannot be
+  entered, or would be cut short, stops dockless rather than running unconfined.
 - Paths are resolved inside the container root in user space, and the host call that then uses one
   refuses a symlink anywhere in it, so a guest thread that swaps a directory for a link in between
   gets an error, not the Mac's file. Fd numbers, address ranges and buffer spans a call carries are
   checked before dockless uses them, and fds a call makes or passes are never read back from guest
   memory (`Tests/IntegrationTests/Guest/boundary.c`). `/dev` shows a fixed set of host devices;
   processes, signals and SysV IPC are the container's own; without a virtual network, wildcard binds
-  stay on loopback. Outgoing connections (including to the Mac at 10.89.255.254) are not confined.
+  stay on loopback. Outgoing IP connections (including to the Mac at 10.89.255.254) are not confined.
 - The server's socket (`~/.dockless/docker.sock`) is your user's alone (mode 0600): whoever can
   connect to it can run anything as you, as with Docker's.
 - Pulling verifies every manifest, config and layer digest, accepts only canonical SHA-256 digests,
