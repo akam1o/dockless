@@ -114,6 +114,33 @@ import Testing
         #expect(!contents(up).contains("bin/busybox") && contents(up).contains("etc/motd"))
     }
 
+    // reading below directories the container wrote in (root's /usr, /etc, /usr/share/apk): what a copy
+    // of the unpacked root shows after the same writes, links through them followed; what is made after
+    // a lookup found nothing there is seen, a write to what root has already in between
+    static let ownDirs = """
+        mkdir -p /usr/share/apk/new; echo x > /usr/x; echo y > /etc/y; rm /usr/share/apk/keys/aarch64/*616ae350*
+        mkdir /usr/lib/gone; touch /usr/lib/gone/f; rm -r /usr/lib/gone
+        """
+    static let ownDirsAfter = """
+        test -e /usr/q || echo absent; echo again >> /usr/x; touch /usr/q; test -e /usr/q && echo present
+        stat -c %F /usr/lib/gone 2>&1 | tail -c 26; mkdir /usr/lib/gone; ls -A /usr/lib/gone | wc -l
+        """
+    @Test func readsBelowItsOwnDirectories() throws {
+        _ = try Self.chain.get()  // (first: making the chain makes its store anew)
+        let clone = "\(F.data)/layers-store/clone-\(UUID().uuidString.prefix(8))"
+        try F.check(F.run("/bin/cp", ["-c", "-R", F.root, clone]), "cloning the root")
+        defer { try? FileManager.default.removeItem(atPath: clone) }
+        let up = upper("own")
+        #expect(F.run(F.binary, ["run", clone, "/bin/sh", "-c", Self.ownDirs]).status == 0)
+        #expect(try layered(up, ["/bin/sh", "-c", Self.ownDirs]).status == 0)
+        for script in [Self.reads, Self.ownDirsAfter] {
+            let a = F.run(F.binary, ["run", clone, "/bin/sh", "-c", script]).stdout.split(separator: "\n")
+            let r = try layered(up, ["/bin/sh", "-c", script])
+            let b = r.stdout.split(separator: "\n")
+            #expect(r.status == 0 && a == b, "\(zip(a, b).filter { $0 != $1 }.prefix(5)) \(a.count) \(b.count) \(r.stderr.prefix(300))")
+        }
+    }
+
     // locks between processes on an image's file; a rename into a mount (EXDEV: copied and removed, the
     // image's file stays gone); a link to /proc in the image followed; a file open to read sees a write
     // through another open, which copied it up, but not a file put in its place; a rename that fails

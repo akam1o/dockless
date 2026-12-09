@@ -5,8 +5,9 @@
 //  - a directory in root flagged UF_OPAQUE hides the image's directory of that name and all below it.
 // Whatever is changed is first copied up (made in root from the image's); calls that only read are
 // answered from the image directly (stat, open, readlink, access, exec, getdents: sys/vfd.c).
-// What root lacks is remembered (by path, with a generation every change to root moves, shared by
-// every dockless on the same root): most lookups then cost no host call.
+// What root lacks, and which of its directories it has, is remembered (by path, with a generation
+// every change to root moves, shared by every dockless on the same root): most lookups then cost no
+// host call, below a directory the container wrote in too.
 #include "sys.h"
 
 #define WH_FLAG UF_OPAQUE
@@ -18,9 +19,14 @@ int sys_ov_on(void) { return ov_on; }
 static uint64_t ovcache[OVC_SIZE];
 static uint32_t ov_gen_local = 1, *ovg = &ov_gen_local;
 static uint64_t ovh(const char *s, size_t n) { uint64_t h = 1469598103934665603ull; for (size_t i = 0; i < n; i++) h = (h ^ (uint8_t)s[i]) * 1099511628211ull; return h; }
-static uint64_t ovc_word(uint64_t h, uint32_t g) { return (h ^ ((uint64_t)g * 0x9E3779B97F4A7C15ull)) | 1; }
-static int ovc_absent(uint64_t h) { return __atomic_load_n(&ovcache[h & (OVC_SIZE - 1)], __ATOMIC_ACQUIRE) == ovc_word(h, __atomic_load_n(ovg, __ATOMIC_ACQUIRE)); }
-static void ovc_put(uint64_t h, uint32_t g) { __atomic_store_n(&ovcache[h & (OVC_SIZE - 1)], ovc_word(h, g), __ATOMIC_RELEASE); }
+// an entry: the path's hash and the generation, its low two bits what root has there
+enum { OVC_NONE, OVC_ABSENT, OVC_DIR, OVC_OPAQUE };
+static uint64_t ovc_word(uint64_t h, uint32_t g) { return (h ^ ((uint64_t)g * 0x9E3779B97F4A7C15ull)) & ~3ull; }
+static int ovc_get(uint64_t h) {
+  uint64_t w = __atomic_load_n(&ovcache[h & (OVC_SIZE - 1)], __ATOMIC_ACQUIRE);
+  return (w & ~3ull) == ovc_word(h, __atomic_load_n(ovg, __ATOMIC_ACQUIRE)) ? (int)(w & 3) : OVC_NONE;
+}
+static void ovc_put(uint64_t h, uint32_t g, int what) { __atomic_store_n(&ovcache[h & (OVC_SIZE - 1)], ovc_word(h, g) | (uint64_t)what, __ATOMIC_RELEASE); }
 // after anything in root changed (never before: a lookup between would remember the old state)
 void ov_bump(void) { __atomic_add_fetch(ovg, 1, __ATOMIC_ACQ_REL); }
 __thread int ov_pending;
@@ -81,12 +87,21 @@ int up_get(const char *c, size_t n, struct stat *st) {
   char h[8192];
   if (n == 1) return fstatat(AT_FDCWD, root, st, 0) ? 0 : 1;
   uint64_t hh = ovh(c, n);
-  if (ovc_absent(hh)) return 0;
+  if (ovc_get(hh) == OVC_ABSENT) return 0;
   uint32_t g = __atomic_load_n(ovg, __ATOMIC_ACQUIRE);
   up_host(c, n, h);
-  if (fstatat(AT_FDCWD, h, st, NFA)) { if (errno == ENOENT || errno == ENOTDIR) ovc_put(hh, g); return 0; }
+  if (fstatat(AT_FDCWD, h, st, NFA)) { if (errno == ENOENT || errno == ENOTDIR) ovc_put(hh, g, OVC_ABSENT); return 0; }
+  if (S_ISDIR(st->st_mode)) ovc_put(hh, g, st->st_flags & WH_FLAG ? OVC_OPAQUE : OVC_DIR);
   if (S_ISREG(st->st_mode) && (st->st_flags & WH_FLAG) && st->st_size == 0) return 2;
   return 1;
+}
+// a directory on the way, as up_get has it (0, or 1 and its mode and flags in st), remembered when
+// it is root's: only what a lookup goes on by, not the directory's own attributes
+static int up_get_dir(const char *c, size_t n, struct stat *st) {
+  int k = ovc_get(ovh(c, n));
+  if (k == OVC_ABSENT) return 0;
+  if (k == OVC_DIR || k == OVC_OPAQUE) { st->st_mode = S_IFDIR | 0755; st->st_flags = k == OVC_OPAQUE ? WH_FLAG : 0; return 1; }
+  return up_get(c, n, st);
 }
 static int is_opaque(const struct stat *st) { return S_ISDIR(st->st_mode) && (st->st_flags & WH_FLAG); }
 // a directory of root's emptied of its whiteouts, and of nothing else (a file made meanwhile stays,
@@ -167,14 +182,22 @@ restart:;
   if (ov_special(path)) { strlcpy(o->canon, path, sizeof o->canon); return 1; }
   ov_tidy(path);
   size_t gl = strlen(path);
-  // the common case: the first component not in root, so the whole path is the image's: one lookup
-  // (a symlink at the end, when followed, then its target's)
+  // the common case: a directory on the way that root lacks, every one before it a plain directory of
+  // root's, so the rest of the path is the image's: one lookup (a symlink at the end, when followed,
+  // then its target's). The last component counts only as remembered absent: one root has is walked
   if (gl > 1 && path[gl - 1] != '/' && !strstr(path, "/.") && (!nmnt || !ov_mounted(path, gl))) {
-    const char *s = strchr(path + 1, '/');
-    size_t fl = s ? (size_t)(s - path) : gl;
     struct stat st;
     const struct idx_ent *e;
-    if (up_get(path, fl, &st) == 0 && (e = idx_find(path, gl))) {
+    int image = 0;
+    uint32_t g = ov_gen();  // (all of it seen in one generation, or walked)
+    for (const char *s = strchr(path + 1, '/');; s = strchr(s + 1, '/')) {
+      if (!s) { image = ovc_get(ovh(path, gl)) == OVC_ABSENT; break; }
+      int us = up_get_dir(path, (size_t)(s - path), &st);
+      if (us == 0) { image = 1; break; }
+      if (us != 1 || !S_ISDIR(st.st_mode) || is_opaque(&st)) break;
+    }
+    if (image && ov_gen() != g) image = 0;
+    if (image && (e = idx_find(path, gl))) {
       if (!(follow && S_ISLNK(idx_mode(e)))) {
         o->where = 2; o->e = e; o->lower_vis = 1;
         memcpy(o->canon, path, gl + 1); o->cl = gl;
@@ -232,7 +255,7 @@ restart:;
     r += n;
     if (nmnt && ov_mounted(cur, cl)) { snprintf(o->canon, sizeof o->canon, "%s%s", cur, r); return 1; }
     struct stat st;
-    int us = up_alive ? up_get(cur, cl, &st) : 0;
+    int us = !up_alive ? 0 : last ? up_get(cur, cl, &st) : up_get_dir(cur, cl, &st);
     const struct idx_ent *le = low_alive ? idx_find_h(cur, cl, hs) : NULL;
     int exists = us == 1 || (us == 0 && le);
     if (!exists) {
