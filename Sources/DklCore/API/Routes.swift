@@ -402,7 +402,7 @@ extension API {
         let base = (host as NSString).lastPathComponent
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-        p.arguments = ["-cf", "-", "-C", parent, base]
+        p.arguments = ["--no-xattrs", "--no-mac-metadata", "-cf", "-", "-C", parent, base]  // (Docker's archives carry no Mac attributes: the client would try to set them)
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = FileHandle.nullDevice
