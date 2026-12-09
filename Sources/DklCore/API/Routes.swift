@@ -181,6 +181,59 @@ extension API {
         return true
     }
 
+    // The zeros a tar lacks after its last entry, when only they are missing: the docker CLI, given a
+    // Dockerfile from outside the context, adds it (and a .dockerignore) to the tar and ends the stream
+    // with neither that entry's padding nor the end-of-archive blocks. Docker's reader takes that,
+    // bsdtar does not. 0: the archive ends as it should; nil: it ends inside an entry's header or
+    // data, or is no tar, or has sizes other than its headers' (a PAX size, a GNU sparse file), and
+    // stays as it is for bsdtar to judge
+    static func tarTail(_ d: Data) -> Int? {
+        d.withUnsafeBytes { (b: UnsafeRawBufferPointer) -> Int? in
+            var off = 0
+            while off + 512 <= b.count {
+                let h = b[off..<(off + 512)]
+                if h.allSatisfy({ $0 == 0 }) { return 0 }  // the end-of-archive blocks begin
+                let f = h.dropFirst(124).prefix(12)  // the size: octal, or base-256 when the first bit is set
+                var size = 0
+                if let c = f.first, c & 0x80 != 0 {
+                    for (i, c) in f.enumerated() {
+                        guard size < Int.max >> 8 else { return nil }
+                        size = size << 8 | Int(i == 0 ? c & 0x7f : c)
+                    }
+                } else {
+                    for c in f where c != 0 && c != 0x20 {
+                        guard (0x30...0x37).contains(c), size < Int.max >> 3 else { return nil }
+                        size = size << 3 | Int(c - 0x30)
+                    }
+                }
+                let data = off + 512
+                if size > b.count - data { return nil }  // cut inside its data (checked first: no overflow below)
+                let type = h[h.startIndex + 156]
+                if type == 0x53 { return nil }  // 'S': GNU sparse, whose data is not its size
+                if type == 0x78 || type == 0x67 {  // 'x', 'g': PAX records ("LEN KEY=VALUE\n"), which may give the size of what follows
+                    var p = data
+                    let end = data + size
+                    while p < end && b[p] != 0 {
+                        var len = 0
+                        var q = p
+                        while q < end, (0x30...0x39).contains(b[q]), len < 1 << 40 {
+                            len = len * 10 + Int(b[q] - 0x30)
+                            q += 1
+                        }
+                        guard q < end, b[q] == 0x20, q > p, len <= end - p, q + 1 < p + len else { return nil }  // (malformed: left alone)
+                        let key = b[(q + 1)..<(p + len)].prefix { $0 != 0x3d }
+                        if key.elementsEqual("size".utf8) { return nil }
+                        p += len
+                    }
+                }
+                let next = data + (size + 511) / 512 * 512
+                if next >= b.count { return next - b.count + 1024 }  // the last entry: its padding, then the end
+                off = next
+            }
+            return off == b.count && off > 0 ? 1024 : nil
+        }
+    }
+
     // ---- POST /build: the context as a tar, built by `dockless build` (its output streamed as Docker's)
     static func build(_ r: Request, _ conn: Conn) throws -> Bool {
         let ctx = "\(Store.home)/tmp/build-\(newID().prefix(12))"
@@ -190,7 +243,47 @@ extension API {
         try r.body.write(to: URL(fileURLWithPath: tarFile))
         defer { unlink(tarFile) }
         // bsdtar refuses absolute names, .. and extracting through links: the context stays in ctx
-        guard Store.run("/usr/bin/tar", ["-xf", tarFile, "-C", ctx], quiet: true) == 0 else { throw APIError(400, "the build context is not a tar archive") }
+        // (its success, and whether it found the input cut short)
+        func extract() -> (ok: Bool, short: Bool) {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+            p.arguments = ["-xf", tarFile, "-C", ctx]
+            p.standardOutput = FileHandle.nullDevice
+            let err = Pipe()
+            p.standardError = err
+            do { try p.run() } catch { return (false, false) }
+            var said = Data()  // the last of what it said (the truncation is its last entry's error)
+            while case let d = err.fileHandleForReading.availableData, !d.isEmpty { said = (said + d).suffix(4096) }
+            p.waitUntilExit()
+            return (p.terminationReason == .exit && p.terminationStatus == 0, said.range(of: Data("Truncated input file".utf8)) != nil)
+        }
+        func putTail(_ tar: Data) throws -> Bool {
+            guard let n = tarTail(tar) else { return false }
+            if n > 0, let fh = FileHandle(forWritingAtPath: tarFile) {
+                defer { try? fh.close() }
+                try fh.seekToEnd()
+                try fh.write(contentsOf: Data(count: n))
+            }
+            return true
+        }
+        // the docker CLI's tar with a Dockerfile from outside the context lacks its tail (tarTail): put
+        // on before extracting. compose's classic builder gzips that same tar: only one bsdtar finds
+        // cut short (its entries written out already) is unpacked, given the tail and extracted again
+        let gzipped = r.body.starts(with: [0x1f, 0x8b])
+        if !gzipped { _ = try putTail(r.body) }
+        let first = extract()
+        if !first.ok {
+            guard gzipped, first.short else { throw APIError(400, "the build context is not a tar archive") }
+            Store.rmrf(ctx)  // (what the first try left: gone before the archive is unpacked beside it)
+            Store.mkdirs(ctx)
+            let gz = "\(tarFile).gz"
+            defer { unlink(gz) }
+            guard rename(tarFile, gz) == 0, Store.run("/usr/bin/gunzip", ["-f", gz], quiet: true) == 0,
+                let tar = try? Data(contentsOf: URL(fileURLWithPath: tarFile), options: .alwaysMapped), try putTail(tar)
+            else { throw APIError(400, "the build context is not a tar archive") }
+            guard extract().ok else { throw APIError(400, "the build context is not a tar archive") }
+        }
+        unlink(tarFile)  // (extracted: not kept through the build)
         var args = ["build"]
         let tags = r.query["t"] ?? []
         for t in tags where !t.isEmpty { args += ["-t", t] }

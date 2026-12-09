@@ -488,6 +488,55 @@ enum Wire {
             raw: try Data(contentsOf: URL(fileURLWithPath: "\(ctx).tar")))
         #expect(r.status == 200 && r.text.contains("errorDetail") && r.text.contains("not run"))
         #expect(Wire.call("POST", "/build", raw: Data("not a tar".utf8)).status == 400)
+        // a context as the docker CLI sends one with a Dockerfile from outside it: the last entry
+        // unpadded, no end-of-archive blocks
+        let outside = TestEnv.dir("outside")
+        try "FROM scratch\n".write(toFile: "\(outside)/.dockerfile.0123", atomically: true, encoding: .utf8)
+        _ = Store.lines("/usr/bin/tar", ["--no-mac-metadata", "--no-xattrs", "--format", "ustar", "-cf", "\(outside).tar", "-C", outside, ".dockerfile.0123"])
+        let cut = try Data(contentsOf: URL(fileURLWithPath: "\(outside).tar")).prefix(512 + 13)
+        let o = Wire.call("POST", "/build?dockerfile=.dockerfile.0123", raw: cut)
+        #expect(o.status == 200 && o.text.contains("not run"), "\(o.text)")
+        // and gzipped, as compose's classic builder sends it
+        try cut.write(to: URL(fileURLWithPath: "\(outside).cut"))
+        _ = Store.run("/usr/bin/gzip", ["-f", "\(outside).cut"], quiet: true)
+        let gz = Wire.call("POST", "/build?dockerfile=.dockerfile.0123", raw: try Data(contentsOf: URL(fileURLWithPath: "\(outside).cut.gz")))
+        #expect(gz.status == 200 && gz.text.contains("not run"), "\(gz.text)")
+        #expect(Wire.call("POST", "/build", raw: Data([0x1f, 0x8b, 1, 2, 3])).status == 400)  // no gzip after all
+        // only the zeros it lacks are put on: a tar cut inside a file's data is still refused
+        let whole = try Data(contentsOf: URL(fileURLWithPath: "\(outside).tar"))
+        #expect(API.tarTail(whole) == 0 && API.tarTail(cut) == 499 + 1024 && API.tarTail(whole.prefix(1024)) == 1024)
+        #expect(API.tarTail(whole.prefix(512 + 5)) == nil && API.tarTail(whole.prefix(100)) == nil && API.tarTail(Data("not a tar".utf8)) == nil)
+        #expect(Wire.call("POST", "/build?dockerfile=.dockerfile.0123", raw: whole.prefix(512 + 5)).status == 400)
+        var huge = whole
+        huge.replaceSubrange(124..<136, with: [0x80, 0, 0, 0, 0x7f] + [UInt8](repeating: 0xff, count: 5) + [0xfe, 0xff])  // a base-256 size near Int.max
+        #expect(API.tarTail(huge) == nil)
+        // a PAX size for what follows: its headers' sizes are not the whole story, so it is left alone;
+        // other PAX records (a long name) are no matter
+        func header(_ name: String, _ type: Character, _ size: Int) -> Data {
+            var h = [UInt8](repeating: 0, count: 512)
+            func put(_ at: Int, _ s: String) { for (k, c) in s.utf8.enumerated() { h[at + k] = c } }
+            put(0, name)
+            put(100, "0000644")
+            put(108, "0000000")
+            put(116, "0000000")
+            put(124, String(format: "%011o", size))
+            put(136, "00000000000")
+            put(148, "        ")
+            h[156] = type.asciiValue!
+            put(257, "ustar")
+            put(263, "00")
+            put(148, String(format: "%06o", h.reduce(0) { $0 + Int($1) }))
+            h[154] = 0
+            return Data(h)
+        }
+        func paxThen(_ record: String) -> Data {
+            let r = Data(record.utf8)
+            return header("PaxHeader/f", "x", r.count) + r + Data(count: 512 - r.count) + header("f", "0", 1) + Data("x".utf8)
+        }
+        #expect(API.tarTail(paxThen("12 size=100\n")) == nil)
+        #expect(API.tarTail(paxThen("11 path=ff\n")) == 511 + 1024)
+        #expect(API.tarTail(paxThen("22 path=a\n12 size=1\nb\n")) == 511 + 1024)  // (a name with a line like one in it)
+        #expect(API.tarTail(paxThen("99 path=ff\n")) == nil)  // a record longer than the records: malformed
     }
 
     @Test func events() {

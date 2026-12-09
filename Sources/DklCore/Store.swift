@@ -221,14 +221,23 @@ public enum Store {
         return true
     }
 
-    // a built image: rootfs (cloned) and an OCI config, stored like a pulled one and named by tag
+    // a built image: rootfs (cloned) and an OCI config, stored like a pulled one and named by tag.
+    // One there already (a build all from the cache) is the same image and stays as it is; a new one
+    // is made aside and renamed into place whole, never over one there
     static func registerImage(rootfs: String, config: Data, tag: String?) throws -> String {
         let id = sha256(config)
         let dir = "\(home)/i/\(id)"
-        rmrf(dir)
-        mkdirs(dir)
-        if clonefile(rootfs, "\(dir)/rootfs", UInt32(CLONE_NOOWNERCOPY)) != 0 { throw Failure("clonefile: \(String(cString: strerror(errno)))") }
-        try config.write(to: URL(fileURLWithPath: "\(dir)/config.json"))
+        func complete() -> Bool { exists("\(dir)/config.json") }  // (written last)
+        if !complete() {
+            let tmp = "\(dir).tmp.\(getpid())"
+            defer { rmrf(tmp) }
+            rmrf(tmp)
+            mkdirs(tmp)
+            if clonefile(rootfs, "\(tmp)/rootfs", UInt32(CLONE_NOOWNERCOPY)) != 0 { throw Failure("clonefile: \(String(cString: strerror(errno)))") }
+            try config.write(to: URL(fileURLWithPath: "\(tmp)/config.json"))
+            // (another build may have put the same one there meanwhile)
+            if renamex_np(tmp, dir, UInt32(RENAME_EXCL)) != 0 && !complete() { throw Failure("\(dir): \(String(cString: strerror(errno)))") }
+        }
         if let tag, !tag.isEmpty { setRef(tag, id) }
         return id
     }

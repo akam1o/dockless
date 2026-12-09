@@ -130,6 +130,28 @@ import Testing
         #expect(read("\(image("unit/built:3").root)/child") == "ok\n" && image("unit/built:3").config["OnBuild"] == nil)
     }
 
+    // a build all from the cache is the same image, a second later too; a step run again (--no-cache)
+    // makes a new snapshot, and an image made on the old one is not named for the new one
+    @Test func imageIDFollowsTheSnapshot() throws {
+        let ctx = context(["Dockerfile": "FROM unit/build-base:1\nRUN od -An -N8 -tx1 /dev/urandom > rnd\nARG L=a\nLABEL l=$L\n"])
+        func rnd(_ tag: String) -> String? { read("\(image(tag).root)/rnd") }
+        #expect(try build(["-t", "unit/snap:a", ctx]) == 0)
+        let a = Store.imageDir("unit/snap:a")
+        let first = rnd("unit/snap:a")
+        sleep(1)
+        #expect(try build(["-t", "unit/snap:a", ctx]) == 0)
+        #expect(Store.imageDir("unit/snap:a") == a && rnd("unit/snap:a") == first)
+        #expect(try build(["-t", "unit/snap:b", "--no-cache", "--build-arg", "L=b", ctx]) == 0)
+        #expect(rnd("unit/snap:b") != first)
+        #expect(try build(["-t", "unit/snap:a2", ctx]) == 0)
+        #expect(Store.imageDir("unit/snap:a2") != a && rnd("unit/snap:a2") == rnd("unit/snap:b") && rnd("unit/snap:a") == first)
+        // WORKDIR as expanded: a directory of its own for each value
+        let wd = context(["Dockerfile": "FROM unit/build-base:1\nARG D=a\nWORKDIR /$D\nWORKDIR /\n"])
+        #expect(try build(["-t", "unit/wd:a", wd]) == 0)
+        #expect(try build(["-t", "unit/wd:b", "--build-arg", "D=b", wd]) == 0)
+        #expect(Store.exists("\(image("unit/wd:b").root)/b") && !Store.exists("\(image("unit/wd:b").root)/a"))
+    }
+
     @Test func mountsAndSecrets() throws {
         let secret = "\(TestEnv.dir("secret"))/token"
         try "s3cret".write(toFile: secret, atomically: true, encoding: .utf8)
