@@ -142,7 +142,8 @@ extension Engine {
             let b = Box()
             #expect(b.resolve("/dev/null") == (0, "/dev/null"))
             #expect(b.resolve("/dev/urandom") == (0, "/dev/urandom"))
-            #expect(b.resolve("/dev/tty").0 == -6)  // no terminal (-t): ENXIO
+            #expect(b.resolve("/dev/tty") == (0, "/dev/tty"))  // no terminal (-t): there, but opening it is ENXIO
+            #expect(b.open("/dev/tty", 2) == -6)
             #expect(b.resolve("/dev/console").0 == -6)
             #expect(b.resolve("/dev/stdin") == (0, "/dev/fd/0"))
             #expect(b.resolve("/dev/stderr") == (0, "/dev/fd/2"))

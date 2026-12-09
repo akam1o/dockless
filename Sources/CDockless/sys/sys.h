@@ -133,6 +133,8 @@ void host_to_guest(const char *host, char *out, size_t n);
 int oflags_l2d(int f);
 int oflags_d2l(int d);
 uint64_t dev_d2l(dev_t d);
+void rdev_d2l(dev_t d, uint32_t *ma, uint32_t *mi);  // a device's number as Linux gives it
+uint64_t rdev_d2l64(dev_t d);
 void guest_owner(const struct stat *st, const char *path, int fd, uint32_t *u, uint32_t *g);
 int set_owner(const char *path, int fd, int64_t u, int64_t g);
 void owned_by_creator(const char *path, int fd);

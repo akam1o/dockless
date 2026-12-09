@@ -102,8 +102,10 @@ int resolve_at(const char *base_host, const char *guest, char *out, int follow, 
   if (guest[0] == '/' && !strncmp(guest, "/dev/", 5)) {  // a fixed set of host devices; the rest of /dev is the image's
     static const char *pass[] = {"null", "zero", "full", "random", "urandom", NULL};
     const char *d = guest + 5;
-    // the terminal (-t), by its own names; without one, ENXIO as for a process with no controlling terminal
+    // the terminal (-t), by its own names. Without one, /dev/tty is still there (the Mac's, which
+    // openat refuses with ENXIO, as for a process with no controlling terminal); the others, ENXIO
     if (!strcmp(d, "tty") || !strcmp(d, "pts/0") || !strcmp(d, "console")) {
+      if (!dkl_tty_path() && d[0] == 't') { strlcpy(out, "/dev/tty", 4096); return 0; }
       if (!dkl_tty_path()) return -6;
       strlcpy(out, dkl_tty_path(), 4096);
       return 0;

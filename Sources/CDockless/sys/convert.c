@@ -44,9 +44,31 @@ int oflags_d2l(int d) {
   if (d & O_DSYNC) f |= 010000;
   return f;
 }
-uint64_t dev_d2l(dev_t d) {
-  uint64_t ma = major(d), mi = minor(d);
-  return ((ma & 0xfff) << 8) | (mi & 0xff) | ((mi & ~0xffull) << 12) | ((ma & ~0xfffull) << 32);
+static uint64_t dev_l(uint64_t ma, uint64_t mi) { return ((ma & 0xfff) << 8) | (mi & 0xff) | ((mi & ~0xffull) << 12) | ((ma & ~0xfffull) << 32); }
+uint64_t dev_d2l(dev_t d) { return dev_l(major(d), minor(d)); }
+
+// The devices a container sees (sys/path.c) are the Mac's, numbered as Linux numbers them: programs
+// check /dev/null for 1,3 and a terminal for a pty's major (136). Other numbers pass as they are.
+static struct { const char *host; uint32_t ma, mi; dev_t d; int ok; } devs[] = {
+  {"/dev/null", 1, 3}, {"/dev/zero", 1, 5}, {"/dev/random", 1, 8}, {"/dev/urandom", 1, 9}, {"/dev/tty", 5, 0}, {NULL, 136, 0}};
+static void devs_init(void) {
+  for (size_t k = 0; k < sizeof devs / sizeof *devs; k++) {
+    const char *h = devs[k].host ? devs[k].host : dkl_tty_path();  // the terminal (-t): /dev/pts/0 inside
+    struct stat st;
+    if (h && !stat(h, &st) && S_ISCHR(st.st_mode)) { devs[k].d = st.st_rdev; devs[k].ok = 1; }
+  }
+}
+void rdev_d2l(dev_t d, uint32_t *ma, uint32_t *mi) {
+  static pthread_once_t once = PTHREAD_ONCE_INIT;
+  pthread_once(&once, devs_init);
+  for (size_t k = sizeof devs / sizeof *devs; k-- > 0;)  // the terminal first: with -t, /dev/tty is it
+    if (devs[k].ok && devs[k].d == d) { *ma = devs[k].ma; *mi = devs[k].mi; return; }
+  *ma = major(d); *mi = minor(d);
+}
+uint64_t rdev_d2l64(dev_t d) {
+  uint32_t ma, mi;
+  rdev_d2l(d, &ma, &mi);
+  return dev_l(ma, mi);
 }
 // As in a rootless container, the Mac user is the guest's root. Guest identities are kept here and
 // survive exec; an owner a guest gives a file with chown, or a non-root guest creates it with, is

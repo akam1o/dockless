@@ -9,6 +9,12 @@ static void proc_cleanup(void);
 char dkl_exe_guest[4096];  // the guest path being run, for /proc/self/exe
 char proc_dir[256];
 
+// when the Mac booted, as Linux's btime: what ps adds a process's start (since boot, in ticks) to
+static time_t boot_time(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);  // the clock /proc/uptime and a process's start are measured by
+  return time(NULL) - ts.tv_sec;
+}
 static FILE *open_private(const char *path) {
   unlink(path);
   int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
@@ -138,7 +144,7 @@ int proc_path(const char *guest, char *out, int follow) {
     if (OPEN()) for (int k = 0; k < n; k++) fprintf(f, "processor\t: %d\nBogoMIPS\t: 48.00\nFeatures\t: fp asimd aes pmull sha1 sha2 crc32 atomics\nCPU implementer\t: 0x61\n\n", k);
   } else if (!rest && !strcmp(name, "stat")) {  // glibc counts the cpuN lines for get_nprocs
     int n = 1; size_t l = sizeof n; sysctlbyname("hw.ncpu", &n, &l, NULL, 0);
-    if (OPEN()) { fprintf(f, "cpu  0 0 0 0 0 0 0 0 0 0\n"); for (int k = 0; k < n; k++) fprintf(f, "cpu%d 0 0 0 0 0 0 0 0 0 0\n", k); fprintf(f, "btime %ld\n", (long)time(NULL)); }
+    if (OPEN()) { fprintf(f, "cpu  0 0 0 0 0 0 0 0 0 0\n"); for (int k = 0; k < n; k++) fprintf(f, "cpu%d 0 0 0 0 0 0 0 0 0 0\n", k); fprintf(f, "btime %ld\n", (long)boot_time()); }
   } else if (!rest && !strcmp(name, "uptime")) {
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     if (OPEN()) fprintf(f, "%ld.%02ld 0.00\n", (long)ts.tv_sec, ts.tv_nsec / 10000000);

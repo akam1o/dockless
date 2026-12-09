@@ -131,6 +131,7 @@ void sys_dispatch(ctx_t *c) {
     case 56: { // openat
       DBG("open %s\n", (char *)PTR(A1));
       if ((r = at_path((int)A0, PTR(A1), p1, !(A2 & 0100000)))) break;
+      if (!dkl_tty_path() && !strcmp(p1, "/dev/tty")) { r = -6; break; }  // no controlling terminal: ENXIO (sys/path.c)
       if ((A2 & 3) && read_only(p1)) { r = -30; break; }  // EROFS
       struct stat before;
       int created = (A2 & 0100) && fstatat(AT_FDCWD, p1, &before, NFA) < 0;
@@ -430,7 +431,7 @@ void sys_dispatch(ctx_t *c) {
       *(uint64_t *)(o + 32) = st.st_ino; *(uint64_t *)(o + 40) = st.st_size; *(uint64_t *)(o + 48) = st.st_blocks;
       struct timespec ts[4] = {st.st_atimespec, st.st_birthtimespec, st.st_ctimespec, st.st_mtimespec};
       for (int k = 0; k < 4; k++) { *(int64_t *)(o + 64 + 16 * k) = ts[k].tv_sec; *(uint32_t *)(o + 72 + 16 * k) = (uint32_t)ts[k].tv_nsec; }
-      *(uint32_t *)(o + 128) = major(st.st_rdev); *(uint32_t *)(o + 132) = minor(st.st_rdev);
+      rdev_d2l(st.st_rdev, (uint32_t *)(o + 128), (uint32_t *)(o + 132));
       *(uint32_t *)(o + 136) = major(st.st_dev); *(uint32_t *)(o + 140) = minor(st.st_dev);
       r = 0; break;
     }

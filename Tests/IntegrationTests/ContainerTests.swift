@@ -43,7 +43,7 @@ import Testing
                 unblocked with SIG_IGN, alive
                 alarm + siglongjmp ok
                 recv MSG_DONTWAIT -> -1 errno=11 (want -1/11)
-                /dev/null major=3 minor=2
+                /dev/null major=1 minor=3
 
                 """)
         #expect(r.status == 3)
@@ -222,7 +222,7 @@ import Testing
         let r = try F.docklessTerminal(
             ["/bin/sh"], options: ["-t"],
             [
-                .expect("# "), .send("tty\r"), .expect("/dev/pts/0"),
+                .expect("# "), .send("tty\r"), .expect("/dev/pts/0"), .send("stat -c pty=%t,%T /dev/pts/0\r"), .expect("pty=88,0"),
                 .send("sleep 30\r"), .pause(0.5), .send("\u{1A}"), .expect("Stopped"), .send("fg\r"), .expect("sleep 30"), .pause(0.5), .send("\u{03}"),
                 .send("echo st=$?\r"), .expect("st=130"),
                 .send("cat &\r"), .pause(0.5), .send("\r"), .expect("Stopped (tty input)"), .send("kill -9 %1\r"), .send("\r"), .expect("Killed"),
@@ -236,8 +236,16 @@ import Testing
 
     // without -t the guest sees no terminal, as on Docker's pipes, even when dockless runs in one
     @Test func noTerminalWithoutT() throws {
-        let r = try F.docklessTerminal(["/bin/sh", "-c", "tty; [ -t 0 ] || echo pipes; (: > /dev/tty) 2>/dev/null || echo no-dev-tty"], [.expect("no-dev-tty")])
-        #expect(r.stdout.contains("not a tty") && r.stdout.contains("pipes"))
+        let r = try F.docklessTerminal(
+            ["/bin/sh", "-c", "tty; [ -t 0 ] || echo pipes; [ -c /dev/tty ] && stat -c char-dev=%t,%T /dev/tty; (: > /dev/tty) 2>/dev/null || echo no-dev-tty"],
+            [.expect("no-dev-tty")])
+        #expect(r.stdout.contains("not a tty") && r.stdout.contains("pipes") && r.stdout.contains("char-dev=5,0"))
+    }
+
+    // ps's start time: btime in /proc/stat plus the process's start in ticks, which is now
+    @Test func processStartTime() throws {
+        let r = try F.dockless(["/bin/sh", "-c", "b=$(awk '/btime/{print $2}' /proc/stat); s=$(awk '{print $22}' /proc/self/stat); echo $((b + s / 100 - $(date +%s)))"])
+        #expect(["0\n", "-1\n", "1\n"].contains(r.stdout))
     }
 
     @Test func signalsWakeEveryHostWait() throws {
