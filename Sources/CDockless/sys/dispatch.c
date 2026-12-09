@@ -118,7 +118,7 @@ void sys_dispatch(ctx_t *c) {
     case 43: case 44: { struct statfs sf; int rr;
       if (nr == 43 && sys_ov_on()) {
         struct ovr o;
-        int ir = ov_resolve(PTR(A0), 1, &o);
+        int ir = ov_at(-100, PTR(A0), 1, &o);  // (a relative path from the working directory)
         if (ir < 0) { r = ir; break; }
         if (ir == 0 && o.where == 0) { r = -2; break; }
         if (ir == 0) strlcpy(p1, root, sizeof p1);

@@ -425,7 +425,7 @@ void sys_dispatch_fds(ctx_t *c, uint8_t mask) {
 int sys_exec_open(const char *guest, int *fd, uint32_t *mode, uint32_t *uid, uint32_t *gid, int need_x) {
   char host[4096];
   struct ovr o;
-  int r = sys_ov_on() ? ov_resolve(guest, 1, &o) : 1;
+  int r = sys_ov_on() ? ov_at(-100, guest, 1, &o) : 1;  // (a relative path from the working directory)
   if (r < 0) return r;
   if (r == 0 && o.where == 0) return -2;
   if (r == 0 && o.where == 2) {
@@ -454,7 +454,7 @@ int sys_exec_open(const char *guest, int *fd, uint32_t *mode, uint32_t *uid, uin
 // need not be in root)
 int sys_chdir_path(const char *g, char *out) {
   struct ovr o;
-  int r = sys_ov_on() ? ov_resolve(g, 1, &o) : 1;
+  int r = sys_ov_on() ? ov_at(-100, g, 1, &o) : 1;  // (a relative path from the working directory)
   if (r < 0) return r;
   if (r == 1) {
     if ((r = sys_resolve(g, out, 1))) return r;
