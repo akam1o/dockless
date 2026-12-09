@@ -168,8 +168,10 @@ import Testing
             ], options: ["-v", "\(m):/m"])
         // (/proc/mounts: dockless's says overlay)
         #expect(F.words(r.stdout) == "locked-out moved overla added Welcome still-gone keys-gone keys-left=0 from the image 1 null-ok")
-        // paths relative to the working directory, an image's directory: chdir, statfs, a program run
-        #expect(try layered(upper("rel"), ["/tmp/dockless-tests/relpaths"]).stdout == "/usr/lib\nran\n")
+        // paths relative to the working directory, an image's directory: chdir, statfs, a program run (and the
+        // unpacked root's, for the program's /proc/self/exe)
+        #expect(try layered(upper("rel"), ["/tmp/dockless-tests/relpaths"]).stdout == "/usr/lib\n/usr/../bin/busybox\n")
+        #expect(F.run(F.binary, ["run", F.root, "/tmp/dockless-tests/relpaths"]).stdout == "/usr/lib\n/usr/../bin/busybox\n")
         // poll on an image's file opened 100 times (no host fd behind any): all ready at once, as a regular
         // file is; the file asking for nothing, poll waits
         #expect(try layered(upper("poll"), ["/tmp/dockless-tests/pollfile", "/etc/os-release"]).stdout == "100 100 pipe-not\n0 waited\n")

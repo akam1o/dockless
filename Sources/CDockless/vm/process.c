@@ -20,8 +20,32 @@ vino_t vinos[MAXINO];
 dispatch_queue_t ino_queue;
 int vino_of(int h) { for (int i = 0; i < MAXINO; i++) if (vinos[i].used && vinos[i].rfd == h) return i; return -1; }
 
-void proc_set_args(proc_t *p, const char *exe, char **av, char **ev) {
-  strlcpy(p->exe, exe, sizeof p->exe);
+// the program's path as /proc shows it: absolute, a relative one from the working directory (. and
+// doubled slashes gone; .. kept, a symlink before it followed when the path is); too long, as given
+static void exe_path(const char *cwd, const char *exe, char *out, size_t n) {
+  char g[4096] = "";
+  if (exe[0] != '/') sys_host_to_guest(cwd, g, sizeof g);
+  strlcat(g, "/", sizeof g);
+  if (strlcat(g, exe, sizeof g) >= sizeof g) { strlcpy(out, exe, n); return; }
+  size_t o = 0;
+  for (const char *r = g; *r;) {
+    while (*r == '/') r++;
+    const char *e = strchr(r, '/');
+    size_t k = e ? (size_t)(e - r) : strlen(r);
+    if (k == 0) break;
+    if (!(k == 1 && r[0] == '.')) {
+      if (o + 1 + k >= n) { strlcpy(out, exe, n); return; }
+      out[o++] = '/'; memcpy(out + o, r, k); o += k;
+    }
+    r += k;
+  }
+  if (!o) out[o++] = '/';
+  out[o] = 0;
+}
+
+void proc_set_args(proc_t *p, const char *exe, char **av, char **ev) { proc_set_args_cwd(p, p->cwd, exe, av, ev); }
+void proc_set_args_cwd(proc_t *p, const char *cwd, const char *exe, char **av, char **ev) {
+  exe_path(cwd, exe, p->exe, sizeof p->exe);
   free(p->cmdline); free(p->environ);
   size_t n = 0, m = 0;
   for (int k = 0; av && av[k]; k++) n += strlen(av[k]) + 1;
@@ -208,8 +232,15 @@ int64_t do_execve(vtask_t *t, uint64_t gpath, uint64_t gargv, uint64_t genv) {
   mm_t *m = mm_new();
   uint64_t entry, sp;
   struct dkl_ids ids = t->proc->ids;  // the new program's, in force once the old image's other threads are gone
+  // one working directory for the program looked up and for /proc's path to it (another thread's chdir
+  // meanwhile changes neither)
+  char cwd[sizeof t->proc->cwd];
+  strlcpy(cwd, t->proc->cwd, sizeof cwd);
+  const char *was_cwd = dkl_cwd;
+  dkl_cwd = cwd;
   int r = setup_exec(m, path, av, ev, &entry, &sp, &ids);
-  if (!r) { pthread_mutex_lock(&proc_lock); proc_set_args(t->proc, path, av, ev); pthread_mutex_unlock(&proc_lock); }
+  dkl_cwd = was_cwd;
+  if (!r) { pthread_mutex_lock(&proc_lock); proc_set_args_cwd(t->proc, cwd, path, av, ev); pthread_mutex_unlock(&proc_lock); }
   for (int k = 0; av[k]; k++) free(av[k]);
   for (int k = 0; k < ne; k++) free(ev[k]);
   free(av); free(ev);
