@@ -1,48 +1,54 @@
 # dockless
 
-Run Linux arm64 containers on Apple Silicon macOS without a Linux VM, with Docker's own tools: the
-docker CLI, docker compose, devcontainers and Testcontainers talk to dkl as they would to Docker. The
-command is `dkl`; the library is `libdockless`.
+**Docker on your Mac without a Linux VM.** No Linux kernel to boot, no memory to set aside for it,
+no disk image to grow, no file sharing layer. The docker CLI, docker compose, devcontainers and
+Testcontainers talk to dkl as they would to Docker; Linux arm64 programs run natively on Apple
+Silicon, and dkl is their kernel.
 
-Each container gets one Hypervisor.framework VM with no kernel in it: its programs run natively at
-EL0, and the dkl process is their kernel. Every exception (a system call, a page fault) leaves the VM
-for dkl, which keeps the page tables, schedules the threads and answers Linux system calls with
-Darwin ones. Files are the Mac's own files and sockets the Mac's own sockets, so a container starts
-in milliseconds and takes the memory and disk its processes actually use. Nothing stays running when
-no container does: launchd starts the server when a client connects, and it ends once idle.
+```sh
+docker run --rm -it alpine:3.22 sh    # 0.2 s, and nothing was booted for it
+docker compose up -d                  # your compose.yaml as it is
+docker build -t app .                 # DOCKER_BUILDKIT=0 in front if buildx is installed
+```
 
-Early prototype. Its scope is the widely used Docker Hub images that have arm64 builds, for
-development. What needs a real Linux kernel — amd64-only images, privileged containers, kernel
-features such as iptables or FUSE, isolation you can rely on — is left to VM-based runtimes.
+## Why
 
-## Security
+|                                                    | dkl       | Docker Desktop |
+| -------------------------------------------------- | --------- | -------------- |
+| `docker run --rm alpine true`                      | 0.20 s    | 0.21 s         |
+| the same, with nothing running before              | 0.3–0.6 s | 6–7 s          |
+| Memory on the Mac for an idle `postgres:17-alpine` | 160 MB    | 3.5 GB         |
 
-Do not run untrusted images. Guest code runs in its own VM, so it reaches nothing of the Mac but
-through dkl; but dkl acts for it with your user's rights:
+M4, 32 GB; Docker Desktop 4.101 as installed; memory is the resident size of all their processes.
+Nothing to boot, nothing to size in advance, and a stopped container's memory is the Mac's again.
 
-- The guest's memory is a VM's: guest code cannot touch dkl's memory or the Mac's, and every system
-  call is a Linux one dkl answers. The large part of dkl that does so — paths, files, sockets — is
-  the attack surface, not a kernel.
-- So every dkl process also enters a Seatbelt profile before any guest code runs: files only within
-  the container's root, its bind mounts (read-only ones read-only), its virtual network directory
-  and a private scratch directory (plus the system libraries, read-only); exec only of dkl itself;
-  listening only on loopback (Seatbelt lets a bind to 0.0.0.0 through but refuses connections
-  arriving from other interfaces); outgoing connections allowed. A profile that cannot be entered,
-  or would be cut short, stops dkl rather than running unconfined.
-- Paths are resolved inside the container root in user space, and the host call that then uses one
-  refuses a symlink anywhere in it, so a guest thread that swaps a directory for a link in between
-  gets an error, not the Mac's file. Fd numbers, address ranges and buffer spans a call carries are
-  checked before dkl uses them, and fds a call makes or passes are never read back from guest
-  memory (`Tests/IntegrationTests/Guest/boundary.c`). `/dev` shows a fixed set of host devices;
-  processes, signals and SysV IPC are the container's own; without a virtual network, wildcard binds
-  stay on loopback. Outgoing connections (including to the Mac at 10.89.255.254) are not confined.
-- The server's socket (`~/.dockless/docker.sock`) is your user's alone (mode 0600): whoever can
-  connect to it can run anything as you, as with Docker's.
-- Pulling verifies every manifest, config and layer digest, accepts only canonical SHA-256 digests,
-  talks HTTPS only (redirects too, and the registry's token is not carried to another host; a
-  registry on loopback that does not answer HTTPS is spoken to over HTTP, as Docker allows), reads
-  no more than a descriptor declares, refuses whiteouts that would leave the root, excludes device
-  nodes and fails on any extraction error.
+- **Disk is what your files use.** Containers are APFS clones of their image, so ten take the disk
+  of one, and there is no VM disk image that only grows.
+- **Your files, not a copy.** `-v .:/app` is your directory itself (a single file works too), and
+  inotify sees your editor's changes, so hot reload just works.
+- **Nothing running when nothing runs.** launchd starts the server when a client connects, and it
+  ends once idle.
+- **Docker's own tools, unchanged**: compose, `docker build`, Testcontainers. 24 widely used images,
+  postgres, mysql, redis, nginx, node, python and java among them, pass `make compat`.
+- **Sandboxed.** Each container runs in a Hypervisor.framework VM of its own, and dkl itself in a
+  Seatbelt profile limited to the container's files ([Security](#security)).
+
+## Trade-offs
+
+dkl is an early prototype, for development. A runtime with a real Linux kernel in a VM
+([Related work](#related-work)) is the one to choose when you need:
+
+- **amd64 images.** Only linux/arm64 runs.
+- **A real Linux kernel**: privileged containers, namespaces, cgroups, iptables, FUSE, ptrace,
+  io_uring.
+- **Isolation you can rely on.** dkl keeps containers in ([Security](#security)), but is no kernel:
+  do not run untrusted images.
+- **Fast system calls.** Each one leaves the VM for dkl: a `stat` takes 6.2 µs against 1.3
+  natively. Computation runs at native speed.
+- **BuildKit.** dkl has the classic builder only: with buildx installed, set `DOCKER_BUILDKIT=0`
+  (and `COMPOSE_BAKE=false` for compose).
+
+The full list is in [What it cannot do](#what-it-cannot-do).
 
 ## Install
 
@@ -59,10 +65,8 @@ docker context use dockless
 For `docker compose`, Docker looks for the plugin where Homebrew puts it once
 `~/.docker/config.json` says `"cliPluginsExtraDirs": ["/opt/homebrew/lib/docker/cli-plugins"]`.
 
-Nothing stays running: launchd holds the socket and starts the server when a client connects, and
-the server ends once idle. `dkl service uninstall` takes it away again; `brew uninstall --cask
---zap dockless` removes `~/.dockless` too. To build it yourself instead, see
-[Build from source](#build-from-source).
+`dkl service uninstall` takes the launchd job away again; `brew uninstall --cask --zap dockless`
+removes `~/.dockless` too. To build it yourself instead, see [Build from source](#build-from-source).
 
 ## Use
 
@@ -82,7 +86,7 @@ docker build -t app .
 - `-v HOST:GUEST` shows a Mac directory or a single file at GUEST (`:ro` makes writes fail with
   EROFS); a named volume is a directory in `~/.dockless/volumes`, which starts as a copy of what the
   image has where it is mounted. Both are the Mac's own files, not a copy.
-- `-p 5432:15432` publishes on the Mac's `127.0.0.1:15432`; an unpublished port stays on loopback
+- `-p 15432:5432` publishes on the Mac's `127.0.0.1:15432`; an unpublished port stays on loopback
   under another number, so two containers can both listen on 5432.
 - A network is a set of names: every container shares one virtual network, 10.89.0.0/16, and a
   container's `/etc/hosts` names those on its networks (and their aliases); `host.docker.internal`
@@ -111,26 +115,46 @@ heredocs, `COPY --from`/`--chown`/`--chmod`/`--parents`/`--exclude`, `.dockerign
 kept in a cache keyed by the steps before it and, for copies, the files' contents. Clients that
 want BuildKit itself (`docker buildx`, compose's bake) are given the classic builder:
 `DOCKER_BUILDKIT=0` and `COMPOSE_BAKE=false` say so where a client does not fall back on its own.
+Compose's classic builder never sends a `dockerfile_inline`: it builds the context's Dockerfile
+instead, so put the inline one in a file.
 
-## Build from source
+## Security
 
-With Xcode's Swift 6 toolchain:
+A container is kept in by three layers: its own VM, dkl's checks, and a Seatbelt profile around
+dkl. Still, do not run untrusted images: dkl is young, unaudited and acts with your user's rights.
 
-```sh
-make release && make install   # bin/dkl, signed with the hypervisor entitlement, into /usr/local/bin (DEST_DIR=... elsewhere)
-dkl service install            # then the docker context, as above; brew install docker docker-compose for the CLI
-```
-
-```sh
-make               # bin/dkl (debug)
-make test          # unit tests (the server, builds, pulls, the engine without a VM)
-make integration   # dkl on Linux programs, and Docker's own CLI and compose on dkl serve; needs zig
-```
-
-[BUILDING.md](BUILDING.md) has the rest: configurations, coverage, compatibility and benchmarks,
-installing, formatting, debugging.
+- The guest's memory is a VM's: guest code cannot touch dkl's memory or the Mac's, and every system
+  call is a Linux one dkl answers. The large part of dkl that does so — paths, files, sockets — is
+  the attack surface, not a kernel.
+- So every dkl process also enters a Seatbelt profile before any guest code runs: files only within
+  the container's root, its bind mounts (read-only ones read-only), its virtual network directory
+  and a private scratch directory (plus the system libraries, read-only); exec only of dkl itself;
+  listening only on loopback (Seatbelt lets a bind to 0.0.0.0 through but refuses connections
+  arriving from other interfaces); outgoing connections allowed. A profile that cannot be entered,
+  or would be cut short, stops dkl rather than running unconfined.
+- Paths are resolved inside the container root in user space, and the host call that then uses one
+  refuses a symlink anywhere in it, so a guest thread that swaps a directory for a link in between
+  gets an error, not the Mac's file. Fd numbers, address ranges and buffer spans a call carries are
+  checked before dkl uses them, and fds a call makes or passes are never read back from guest
+  memory (`Tests/IntegrationTests/Guest/boundary.c`). `/dev` shows a fixed set of host devices;
+  processes, signals and SysV IPC are the container's own; without a virtual network, wildcard binds
+  stay on loopback. Outgoing connections (including to the Mac at 10.89.255.254) are not confined.
+- The server's socket (`~/.dockless/docker.sock`) is your user's alone (mode 0600): whoever can
+  connect to it can run anything as you, as with Docker's.
+- Pulling verifies every manifest, config and layer digest, accepts only canonical SHA-256 digests,
+  talks HTTPS only (redirects too, and the registry's token is not carried to another host; a
+  registry on loopback that does not answer HTTPS is spoken to over HTTP, as Docker allows), reads
+  no more than a descriptor declares, refuses whiteouts that would leave the root, excludes device
+  nodes and fails on any extraction error.
 
 ## How it works
+
+Each container gets one Hypervisor.framework VM with no kernel in it: its programs run natively at
+EL0, and the dkl process is their kernel. Every exception (a system call, a page fault) leaves the VM
+for dkl, which keeps the page tables, schedules the threads and answers Linux system calls with
+Darwin ones. Files are the Mac's own files and sockets the Mac's own sockets, which is where the
+start, the memory and the file sharing above come from. The command is `dkl`; the library is
+`libdockless`.
 
 - **The VM** (`Sources/CDockless/vm`). One Hypervisor.framework VM per container. Its EL1 holds only
   a vector table whose every entry is `hvc`; the guest runs at EL0 with 4 KB pages and a 48-bit
@@ -167,6 +191,17 @@ installing, formatting, debugging.
   pause and resize. A server reads the files and asks the monitors, so it can end, and be started
   again, while containers run. The store, pulls and builds are there too.
 
+## Related work
+
+- [Noah](https://github.com/linux-noah/noah) (2016–2020) ran Linux x86_64 programs on Intel Macs
+  the same way: a Hypervisor.framework VM with no kernel in it, its system calls answered by the
+  host process with Darwin ones. dkl does that on Apple Silicon, and puts images, builds and the
+  Docker Engine API on top.
+- WSL 1 and gVisor also answer Linux system calls without a Linux kernel: in Windows's kernel, and
+  in a user-space kernel on Linux.
+- Docker Desktop, OrbStack, colima and Apple's `container` run a real Linux kernel in a VM:
+  everything a kernel has, amd64 too, for a VM's start, memory and file sharing.
+
 ## What it cannot do
 
 By design, or not without much more work:
@@ -192,3 +227,21 @@ Not yet:
 - In the API: BuildKit itself (`docker buildx`, compose's bake); network and block I/O numbers in
   stats; networks keep names apart, not addresses (a container that knows another's address
   reaches it); events only while a server runs.
+
+## Build from source
+
+With Xcode's Swift 6 toolchain:
+
+```sh
+make release && make install   # bin/dkl, signed with the hypervisor entitlement, into /usr/local/bin (DEST_DIR=... elsewhere)
+dkl service install            # then the docker context, as above; brew install docker docker-compose for the CLI
+```
+
+```sh
+make               # bin/dkl (debug)
+make test          # unit tests (the server, builds, pulls, the engine without a VM)
+make integration   # dkl on Linux programs, and Docker's own CLI and compose on dkl serve; needs zig
+```
+
+[BUILDING.md](BUILDING.md) has the rest: configurations, coverage, compatibility and benchmarks,
+installing, formatting, debugging.
