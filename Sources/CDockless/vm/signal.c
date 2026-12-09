@@ -126,9 +126,9 @@ void signal_proc_locked(proc_t *p, int sig) {
 
 void kick_noop(int sig) { (void)sig; }
 
-// What dkl itself is sent to end it (docker stop's SIGTERM, compose down, ^C without -t) goes to the
-// container's first process, as Docker passes it on: the guest decides, and dkl ends when it does
-// (SIGKILL still ends dkl at once). With -t, ^C and ^\ are the terminal's (vm/tty.c).
+// What dockless itself is sent to end it (docker stop's SIGTERM, compose down, ^C without -t) goes to the
+// container's first process, as Docker passes it on: the guest decides, and dockless ends when it does
+// (SIGKILL still ends dockless at once). With -t, ^C and ^\ are the terminal's (vm/tty.c).
 void host_signals(int tty) {
   static const int hs[6] = {SIGTERM, SIGHUP, SIGUSR1, SIGUSR2, SIGINT, SIGQUIT}, ls[6] = {15, 1, 10, 12, 2, 3};
   static dispatch_source_t src[6];
@@ -160,7 +160,7 @@ void host_control(void) {
   int fd = dkl_control_fd;
   if (fd < 0) return;
   fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
-  fcntl(fd, F_SETFD, FD_CLOEXEC);  // not a guest's: dkl's own exec (a guest exec) must not keep it
+  fcntl(fd, F_SETFD, FD_CLOEXEC);  // not a guest's: dockless's own exec (a guest exec) must not keep it
   static char line[32];
   static size_t n;
   dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0));

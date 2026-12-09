@@ -198,7 +198,7 @@ int vm_syscall(vtask_t *t) {
       pthread_mutex_unlock(&proc_lock);
       break;
     }
-    case 98: r = do_futex(t, a); if (vm_log && (vm_log > 2 || (r < 0 && (vm_log > 1 || (r != -11 && r != -110 && r != -4))))) fprintf(stderr, "[dkl] pid %d tid %d futex %llx op %llx val %llx ts %llx -> %lld\n", p->pid, t->tid, a[0], a[1], a[2], a[3], r); break;
+    case 98: r = do_futex(t, a); if (vm_log && (vm_log > 2 || (r < 0 && (vm_log > 1 || (r != -11 && r != -110 && r != -4))))) fprintf(stderr, "[dockless] pid %d tid %d futex %llx op %llx val %llx ts %llx -> %lld\n", p->pid, t->tid, a[0], a[1], a[2], a[3], r); break;
     case 129: r = do_kill(t, (int)a[0], (int)a[1]); break;
     case 130: r = do_tkill((int)a[0], (int)a[1]); break;
     case 131: r = do_tkill((int)a[1], (int)a[2]); break;
@@ -518,7 +518,7 @@ int vm_syscall(vtask_t *t) {
         if (bad) { r = -9; break; }
       }
       // ppoll: the pollfd array carries fds
-      // poll gets dkl's own copy with host fds (pinned): nothing another thread writes to guest
+      // poll gets dockless's own copy with host fds (pinned): nothing another thread writes to guest
       // memory reaches the host call
       struct pollfd hpf_s[1024], *hpf = hpf_s; int npfd = 0;
       if (nr == 73) {
@@ -645,8 +645,8 @@ int vm_syscall(vtask_t *t) {
   t->in_call = 0;
   call_fds_close();
   if (r < 0) DBG("vm sys %d tid %d -> %lld\n", nr, t->tid, r);
-  if (vm_log && r == -14) fprintf(stderr, "[dkl] tid %d: call %d (%llx, %llx, %llx, %llx) -> EFAULT\n", t->tid, nr, c->x[0], c->x[1], c->x[2], c->x[3]);
-  if (vm_log && r < 0 && (nr == 134 || nr == 132 || nr == 135)) fprintf(stderr, "[dkl] tid %d: call %d (%llx, %llx, %llx) -> %lld pc %llx lr %llx\n", t->tid, nr, a[0], a[1], a[2], r, c->pc, c->x[30]);
+  if (vm_log && r == -14) fprintf(stderr, "[dockless] tid %d: call %d (%llx, %llx, %llx, %llx) -> EFAULT\n", t->tid, nr, c->x[0], c->x[1], c->x[2], c->x[3]);
+  if (vm_log && r < 0 && (nr == 134 || nr == 132 || nr == 135)) fprintf(stderr, "[dockless] tid %d: call %d (%llx, %llx, %llx) -> %lld pc %llx lr %llx\n", t->tid, nr, a[0], a[1], a[2], r, c->pc, c->x[30]);
   hv_vcpu_set_reg(t->vcpu, HV_REG_X0, (uint64_t)r);
   c->x[0] = (uint64_t)r;  // (read by nothing else: where tests, which have no vCPU, find the result)
   t->restartable = r == -4;

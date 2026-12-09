@@ -1,4 +1,4 @@
-// Test-only SPI: what Tests/CDocklessTests reaches of libdockless's internals. dkl never calls any of
+// Test-only SPI: what Tests/CDocklessTests reaches of libdockless's internals. dockless never calls any of
 // it; the engine's own files include this header only so that each declaration here is checked
 // against its definition. Most entries are the internal functions themselves (their prototypes as in
 // sys/sys.h and vm/vm.h, with the engine's own types left opaque); the dkl_test_* ones are thin
@@ -22,7 +22,7 @@ struct proc;
 struct vtask;
 
 // ---- setup: the sys/ state a test starts from
-// root as the container's root and private_dir as dkl's private directory (both host paths the test
+// root as the container's root and private_dir as dockless's private directory (both host paths the test
 // owns); no mounts, no path cache, no network, the guest's identities all 0, no hostname, no /proc dir
 void dkl_test_reset(const char *root, const char *private_dir);
 void dkl_test_set_cwd(const char *host);  // this thread's working directory (copied), as vm/ sets it; NULL: none

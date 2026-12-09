@@ -100,7 +100,7 @@ static void ino_restart(vino_t *v) {
                                   kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer | kFSEventStreamCreateFlagUseCFTypes * 0);
   CFRelease(arr);
   if (!v->stream) return;
-  if (!ino_queue) ino_queue = dispatch_queue_create("dkl.inotify", NULL);
+  if (!ino_queue) ino_queue = dispatch_queue_create("dockless.inotify", NULL);
   FSEventStreamSetDispatchQueue(v->stream, ino_queue);
   FSEventStreamStart(v->stream);
 }

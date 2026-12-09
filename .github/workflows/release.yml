@@ -1,6 +1,6 @@
 name: Release
 
-# A push of a `v*` tag builds dkl, publishes it as that tag's GitHub Release and points the cask in
+# A push of a `v*` tag builds dockless, publishes it as that tag's GitHub Release and points the cask in
 # tnayuki/homebrew-dockless at it. Every push to main lints, tests and builds the same way and
 # publishes nothing, so a tree that would not ship is caught before anything is tagged.
 on:
@@ -19,7 +19,7 @@ concurrency:
 
 jobs:
   build:
-    # macOS 26 or later is what dkl runs on; the image is the desk's SDK.
+    # macOS 26 or later is what dockless runs on; the image is the desk's SDK.
     runs-on: xcode-27
     steps:
       - name: Checkout
@@ -34,7 +34,7 @@ jobs:
         run: make test
 
       - name: Build
-        # Signed ad hoc with the hypervisor entitlement (signing/dkl.entitlements); the cask's
+        # Signed ad hoc with the hypervisor entitlement (signing/dockless.entitlements); the cask's
         # postflight steps strip Gatekeeper's quarantine on the user's machine.
         run: make release
 
@@ -42,21 +42,21 @@ jobs:
         if: ${{ startsWith(github.ref, 'refs/tags/v') }}
         run: |
           set -euo pipefail
-          have="$(bin/dkl version)"
-          if [ "$have" != "dkl ${GITHUB_REF_NAME#v}" ]; then
-            echo "bin/dkl says \"$have\"; Sources/dkl/main.swift's version must match $GITHUB_REF_NAME"
+          have="$(bin/dockless version)"
+          if [ "$have" != "dockless ${GITHUB_REF_NAME#v}" ]; then
+            echo "bin/dockless says \"$have\"; Sources/dockless/main.swift's version must match $GITHUB_REF_NAME"
             exit 1
           fi
 
       - name: Zip
         # ditto keeps the signature and its entitlements as they are.
-        run: /usr/bin/ditto -c -k --sequesterRsrc bin/dkl dkl.zip
+        run: /usr/bin/ditto -c -k --sequesterRsrc bin/dockless dockless.zip
 
       - name: Publish the tag's Release
         if: ${{ startsWith(github.ref, 'refs/tags/v') }}
         uses: softprops/action-gh-release@v3
         with:
-          files: dkl.zip
+          files: dockless.zip
           # a re-run leaves the published archive as it is; the cask's sha256 is that archive's
           overwrite_files: false
 
@@ -73,8 +73,8 @@ jobs:
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
-          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern dkl.zip --dir "$RUNNER_TEMP/published"
-          sha="$(shasum -a 256 "$RUNNER_TEMP/published/dkl.zip" | cut -d' ' -f1)"
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern dockless.zip --dir "$RUNNER_TEMP/published"
+          sha="$(shasum -a 256 "$RUNNER_TEMP/published/dockless.zip" | cut -d' ' -f1)"
 
           key="$RUNNER_TEMP/tap_deploy_key"
           umask 077

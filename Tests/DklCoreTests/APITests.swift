@@ -479,7 +479,7 @@ enum Wire {
     }
 
     @Test func buildsGoToDklBuild() throws {
-        // the stand-in engine is not dkl build: the failure comes back in Docker's form
+        // the stand-in engine is not dockless build: the failure comes back in Docker's form
         let ctx = TestEnv.dir("ctx")
         try "FROM scratch\n".write(toFile: "\(ctx)/Dockerfile", atomically: true, encoding: .utf8)
         _ = Store.lines("/usr/bin/tar", ["-cf", "\(ctx).tar", "-C", ctx, "."])
@@ -543,25 +543,25 @@ extension Thread {
 }
 
 @Suite struct ServiceTests {
-    // launchd is given the path dkl was run by, not the versioned one Homebrew's symlink points into
+    // launchd is given the path dockless was run by, not the versioned one Homebrew's symlink points into
     @Test func recordsTheInvokedPath() throws {
         let fm = FileManager.default
         let dir = fm.temporaryDirectory.appendingPathComponent("svc-\(getpid())").path
         defer { try? fm.removeItem(atPath: dir) }
         try fm.createDirectory(atPath: "\(dir)/Caskroom/1.0", withIntermediateDirectories: true)
         try fm.createDirectory(atPath: "\(dir)/bin", withIntermediateDirectories: true)
-        fm.createFile(atPath: "\(dir)/Caskroom/1.0/dkl", contents: Data())
-        try fm.createSymbolicLink(atPath: "\(dir)/bin/dkl", withDestinationPath: "\(dir)/Caskroom/1.0/dkl")
+        fm.createFile(atPath: "\(dir)/Caskroom/1.0/dockless", contents: Data())
+        try fm.createSymbolicLink(atPath: "\(dir)/bin/dockless", withDestinationPath: "\(dir)/Caskroom/1.0/dockless")
         let real = try #require(
-            realpath("\(dir)/Caskroom/1.0/dkl", nil).map { p in
+            realpath("\(dir)/Caskroom/1.0/dockless", nil).map { p in
                 defer { free(p) }
                 return String(cString: p)
             })
-        #expect(Service.invokedPath(arg0: "dkl", path: "/nonexistent:\(dir)/bin", real: real) == "\(dir)/bin/dkl")
-        #expect(Service.invokedPath(arg0: "\(dir)/bin/dkl", path: "", real: real) == "\(dir)/bin/dkl")
-        #expect(Service.invokedPath(arg0: "dkl", path: "bin", real: real, cwd: dir) == "\(dir)/bin/dkl")
-        #expect(Service.invokedPath(arg0: "bin/dkl", path: "", real: real, cwd: dir) == "\(dir)/bin/dkl")
-        #expect(Service.invokedPath(arg0: "dkl", path: "/nonexistent", real: real) == real)
+        #expect(Service.invokedPath(arg0: "dockless", path: "/nonexistent:\(dir)/bin", real: real) == "\(dir)/bin/dockless")
+        #expect(Service.invokedPath(arg0: "\(dir)/bin/dockless", path: "", real: real) == "\(dir)/bin/dockless")
+        #expect(Service.invokedPath(arg0: "dockless", path: "bin", real: real, cwd: dir) == "\(dir)/bin/dockless")
+        #expect(Service.invokedPath(arg0: "bin/dockless", path: "", real: real, cwd: dir) == "\(dir)/bin/dockless")
+        #expect(Service.invokedPath(arg0: "dockless", path: "/nonexistent", real: real) == real)
         #expect(Service.invokedPath(arg0: "/usr/bin/true", path: "", real: real) == real)
     }
 }

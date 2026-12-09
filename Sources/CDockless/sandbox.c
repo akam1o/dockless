@@ -1,5 +1,5 @@
 // Seatbelt around the whole process: the host side that acts for the guest (files, sockets) is kept
-// to the container's files, loopback listening and outgoing connections, and re-executing dkl.
+// to the container's files, loopback listening and outgoing connections, and re-executing dockless.
 #include "run.h"
 
 static void sandbox_fail(const char *why);
@@ -7,9 +7,9 @@ static void sbpl_quote(char *out, size_t n, const char *s);
 static void nofirmlink(const char *path, char *out, size_t n);
 
 // Seatbelt around the whole process: the host side that acts for the guest (files, sockets) is kept
-// to the container's files, loopback listening and outgoing connections, and re-executing dkl.
-// A rule cut short would allow more than it names (a subpath of a prefix): any truncation stops dkl.
-static void sandbox_fail(const char *why) { fprintf(stderr, "dkl: sandbox: %s\n", why); exit(125); }
+// to the container's files, loopback listening and outgoing connections, and re-executing dockless.
+// A rule cut short would allow more than it names (a subpath of a prefix): any truncation stops dockless.
+static void sandbox_fail(const char *why) { fprintf(stderr, "dockless: sandbox: %s\n", why); exit(125); }
 static void sbpl_quote(char *out, size_t n, const char *s) {
   size_t k = 0;
   out[k++] = '"';
@@ -29,8 +29,8 @@ static void nofirmlink(const char *path, char *out, size_t n) {
 }
 
 void enter_sandbox(const char *root, const char *self) {
-  if (getenv("DKL_NO_SANDBOX")) return;
-  if (sandbox_check(getpid(), NULL, 0) == 1) return;  // a re-executed dkl keeps its parent's
+  if (getenv("DOCKLESS_NO_SANDBOX")) return;
+  if (sandbox_check(getpid(), NULL, 0) == 1) return;  // a re-executed dockless keeps its parent's
   char qroot[2100], qself[2100], qpriv[2100], qnet[2100], prof[65536], alt[PATH_MAX], qroot2[2100], qself2[2100];
   sbpl_quote(qroot, sizeof qroot, root);
   sbpl_quote(qself, sizeof qself, self);
@@ -60,7 +60,7 @@ void enter_sandbox(const char *root, const char *self) {
            "(allow network* (local unix-socket (subpath %s)) (remote unix-socket (subpath %s)))",
            qself, qself2, qself, qself2, qself, qself2, qroot, qroot2, qpriv, qnet, qroot, qroot);
   if (pn < 0 || pn >= (int)sizeof prof) sandbox_fail("profile too long");
-  // the files dkl's own stdin, stdout and stderr were opened on (a shell's redirections, often outside
+  // the files dockless's own stdin, stdout and stderr were opened on (a shell's redirections, often outside
   // the container): already open, but fstat on them still asks the sandbox
   for (int k = 0; k < sys_mount_count(); k++) {  // bind mounts: their sources
     int ro;
@@ -75,7 +75,7 @@ void enter_sandbox(const char *root, const char *self) {
       if (strlcat(prof, rule, sizeof prof) >= sizeof prof) sandbox_fail("profile too long");
     }
   }
-  if (dkl_tty_path()) {  // -t: the terminal dkl was started in
+  if (dkl_tty_path()) {  // -t: the terminal dockless was started in
     char q[2100], rule[2300];
     sbpl_quote(q, sizeof q, dkl_tty_path());
     snprintf(rule, sizeof rule, "(allow file-read* file-write* file-ioctl (literal %s))", q);
@@ -89,24 +89,24 @@ void enter_sandbox(const char *root, const char *self) {
     snprintf(rule, sizeof rule, "(allow file-read* file-write* (literal %s))", q);
     if (strlcat(prof, rule, sizeof prof) >= sizeof prof) sandbox_fail("profile too long");
   }
-  if (getenv("DKL_SANDBOX_EXTRA") && strlcat(prof, getenv("DKL_SANDBOX_EXTRA"), sizeof prof) >= sizeof prof) sandbox_fail("profile too long");  // for working out rules
+  if (getenv("DOCKLESS_SANDBOX_EXTRA") && strlcat(prof, getenv("DOCKLESS_SANDBOX_EXTRA"), sizeof prof) >= sizeof prof) sandbox_fail("profile too long");  // for working out rules
   char *err = NULL;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-  if (sandbox_init(prof, 0, &err)) {  // (an already sandboxed dkl returned above)
-    fprintf(stderr, "dkl: sandbox not entered: %s\n", err ? err : "?");
+  if (sandbox_init(prof, 0, &err)) {  // (an already sandboxed dockless returned above)
+    fprintf(stderr, "dockless: sandbox not entered: %s\n", err ? err : "?");
     exit(125);
   }
-  if (getenv("DKL_SANDBOX_SELFTEST")) {  // what host code acting for a guest could still do
+  if (getenv("DOCKLESS_SANDBOX_SELFTEST")) {  // what host code acting for a guest could still do
     char p[1024];
     snprintf(p, sizeof p, "%s/.zshrc", getenv("HOME") ? getenv("HOME") : "/");
     int fd = open(p, O_RDONLY);
-    fprintf(stderr, "[dkl] selftest: open %s from host code: %s\n", p, fd >= 0 ? "ALLOWED" : strerror(errno));
+    fprintf(stderr, "[dockless] selftest: open %s from host code: %s\n", p, fd >= 0 ? "ALLOWED" : strerror(errno));
     int s = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in a = {.sin_len = sizeof a, .sin_family = AF_INET, .sin_port = htons(47123)};
-    fprintf(stderr, "[dkl] selftest: bind 0.0.0.0 from host code: %s\n", bind(s, (void *)&a, sizeof a) ? strerror(errno) : "ALLOWED");
+    fprintf(stderr, "[dockless] selftest: bind 0.0.0.0 from host code: %s\n", bind(s, (void *)&a, sizeof a) ? strerror(errno) : "ALLOWED");
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); close(s); s = socket(AF_INET, SOCK_STREAM, 0);
-    fprintf(stderr, "[dkl] selftest: bind 127.0.0.1 from host code: %s\n", bind(s, (void *)&a, sizeof a) ? strerror(errno) : "allowed");
+    fprintf(stderr, "[dockless] selftest: bind 127.0.0.1 from host code: %s\n", bind(s, (void *)&a, sizeof a) ? strerror(errno) : "allowed");
     close(s);
   }
 #pragma clang diagnostic pop

@@ -1,5 +1,5 @@
 // Test-only SPI (include/dockless_testing.h): guest memory without a VM, and processes and tasks that
-// never run, for the parts of vm/ that need no vCPU. Nothing in dkl calls these.
+// never run, for the parts of vm/ that need no vCPU. Nothing in dockless calls these.
 #include "vm.h"
 #include <dockless_testing.h>
 
@@ -38,7 +38,7 @@ uint64_t dkl_test_gx(mm_t *m, uint64_t a) {
 // result is left in ctx.x[0]. The task holds a "vCPU" (has_vcpu) so that nothing unparks it; a call
 // that would wait parks it, though, and a park needs a real one: tests make no such call.
 int64_t dkl_test_vm_syscall(vtask_t *t, int nr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, int *done) {
-  // what task_run and vm_start set up for a task's calls (the hooks, process-wide in dkl, only for this one)
+  // what task_run and vm_start set up for a task's calls (the hooks, process-wide in dockless, only for this one)
   vtask_t *was_self = self;
   mm_t *was_mm = dkl_mm;
   struct dkl_ids *was_ids = dkl_ids_cur;

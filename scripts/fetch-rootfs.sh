@@ -5,7 +5,7 @@ DIR=${1:?usage: fetch-rootfs.sh DIR}
 VERSION=3.25.0
 SHA256=d5b86450b26f7c28fd3a9384615e5b7054d1fb16addcabd8444478598dfb7672
 TARBALL=alpine-minirootfs-$VERSION-aarch64.tar.gz
-CACHE=${XDG_CACHE_HOME:-$HOME/Library/Caches}/dkl
+CACHE=${XDG_CACHE_HOME:-$HOME/Library/Caches}/dockless
 [ -f "$DIR/etc/alpine-release" ] && exit 0
 mkdir -p "$CACHE" "$DIR"
 if [ ! -f "$CACHE/$TARBALL" ]; then

@@ -1,4 +1,4 @@
-// Running an API container: the engine (`dkl run [options] ROOTFS ARGV`) as a child of the server,
+// Running an API container: the engine (`dockless run [options] ROOTFS ARGV`) as a child of the server,
 // its own session, its output read here into the container's log and to whoever is attached, its end
 // waited for here (and the restart policy applied). An exec is the same engine on the container's
 // files, network and mounts.
@@ -178,7 +178,7 @@ extension API {
             if ch.control >= 0 { close(ch.control) }
             if ch.stdin >= 0 && !tty { close(ch.stdin) }
             for o in ch.out { close(o.fd) }
-            throw APIError(500, "cannot start dkl: \(String(cString: strerror(r)))")
+            throw APIError(500, "cannot start dockless: \(String(cString: strerror(r)))")
         }
         let env = Data(l.env.joined(separator: "\0").utf8)
         let w = ep[1]
@@ -224,13 +224,13 @@ extension API {
     }
 
     // ---- monitors: each container's (and exec's) own process, found by a short socket path (a unix
-    // socket's is capped at 104 bytes; a store's path is not): /tmp/dkl-UID/STORE-NAME.sock
+    // socket's is capped at 104 bytes; a store's path is not): /tmp/dockless-UID/STORE-NAME.sock
     static func socketPath(_ name: String) -> String {
-        let dir = "/tmp/dkl-\(getuid())"
+        let dir = "/tmp/dockless-\(getuid())"
         mkdir(dir, 0o700)
         return "\(dir)/\(Store.sha256(Data(Store.home.utf8)).prefix(8))-\(name).sock"
     }
-    // how a monitor starts: `dkl __monitor SPEC`, in a session of its own, outliving the server
+    // how a monitor starts: `dockless __monitor SPEC`, in a session of its own, outliving the server
     // (unit tests run it in a thread instead)
     nonisolated(unsafe) static var monitorLauncher: (String) -> Void = { spec in
         var fa: posix_spawn_file_actions_t? = nil

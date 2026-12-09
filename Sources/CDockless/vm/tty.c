@@ -1,7 +1,7 @@
-// The terminal a container gets with -t: the caller's own, with dkl in its foreground. Darwin's line
+// The terminal a container gets with -t: the caller's own, with dockless in its foreground. Darwin's line
 // discipline does the work (echo, line editing, ^C); what Linux programs see of it is kept here: the
 // foreground process group and session as guest ids, termios in Linux's layout, and the signals the
-// line discipline sends dkl (^C, ^\, ^Z, a resize) passed on to the guest's foreground group. Without
+// line discipline sends dockless (^C, ^\, ^Z, a resize) passed on to the guest's foreground group. Without
 // -t the guest has no terminal: terminal ioctls answer ENOTTY, as on Docker's pipes.
 #include "vm.h"
 #include <termios.h>
@@ -29,7 +29,7 @@ static void forward(int sig) {
   pthread_mutex_unlock(&proc_lock);
 }
 
-// before the sandbox: stdin must be a terminal; it is put back as it was when dkl ends
+// before the sandbox: stdin must be a terminal; it is put back as it was when dockless ends
 int dkl_tty_open(void) {
   if (!isatty(0) || tcgetattr(0, &saved)) return -1;
   tty_on = 1;
@@ -43,13 +43,13 @@ int dkl_tty_open(void) {
   static const int sigs[4] = {SIGINT, SIGQUIT, SIGTSTP, SIGWINCH};  // Linux numbers 2, 3, 20, 28
   static const int lsigs[4] = {2, 3, 20, 28};
   for (int k = 0; k < 4; k++) {
-    signal(sigs[k], SIG_IGN);  // dkl itself neither ends nor stops; the source still sees them
+    signal(sigs[k], SIG_IGN);  // dockless itself neither ends nor stops; the source still sees them
     sources[k] = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, sigs[k], 0, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0));
     int ls = lsigs[k];
     dispatch_source_set_event_handler(sources[k], ^{ forward(ls); });
     dispatch_resume(sources[k]);
   }
-  signal(SIGTTOU, SIG_IGN);  // termios changes go through even if the shell around dkl moved it to the background
+  signal(SIGTTOU, SIG_IGN);  // termios changes go through even if the shell around dockless moved it to the background
   signal(SIGTTIN, SIG_IGN);
   return 0;
 }

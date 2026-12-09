@@ -103,7 +103,7 @@ final class FakeRegistry: @unchecked Sendable {
         #expect(!fm.fileExists(atPath: "\(root)/.wh.gone") && !fm.fileExists(atPath: "\(root)/opq/.wh..wh..opq"))
         // the 0555 directory: usable for the Mac user, its image mode kept for the guest
         var b = [CChar](repeating: 0, count: 16)
-        let n = getxattr("\(root)/ro", "com.dockless.mode", &b, b.count, 0, XATTR_NOFOLLOW)
+        let n = getxattr("\(root)/ro", "dev.tnayuki.dockless.mode", &b, b.count, 0, XATTR_NOFOLLOW)
         #expect(n > 0 && String(decoding: b.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self) == "555")
         // a whiteout reaching out of the root, an unreadable layer: refused
         let bad = TestEnv.dir("bad")

@@ -1,4 +1,4 @@
-// dkl build end to end on the stand-in engine (TestSupport.swift): RUN steps run on the Mac in the
+// dockless build end to end on the stand-in engine (TestSupport.swift): RUN steps run on the Mac in the
 // stage's root, so the Dockerfiles here keep to relative paths in what they run.
 import Darwin
 import Foundation

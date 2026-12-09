@@ -132,7 +132,7 @@ extension Engine {
             var st = stat()
             lstat(f, &st)
             #expect(st.st_mode & 0o777 == 0o644)  // still the Mac user's to write
-            #expect(xattrNames(f) == ["com.dockless.mode"])
+            #expect(xattrNames(f) == ["dev.tnayuki.dockless.mode"])
             #expect(sys(53, atFdcwd, b.c("/f"), 0o4755) == 0)  // nothing to record: the attribute goes
             #expect(b.stat("/f")?.mode == UInt32(S_IFREG) | 0o4755)
             #expect(xattrNames(f).isEmpty)

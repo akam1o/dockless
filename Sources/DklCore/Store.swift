@@ -1,4 +1,4 @@
-// What dkl keeps on disk, under ~/.dockless (or $DKL_HOME), kept short because unix socket paths
+// What dockless keeps on disk, under ~/.dockless (or $DOCKLESS_HOME), kept short because unix socket paths
 // inside a container become host paths, and macOS caps those at 104 bytes:
 //   blobs/sha256/<hex>   layers and configs as fetched (a layer goes once unpacked)
 //   refs/<ref>           the image id (config digest) a reference resolved to
@@ -24,17 +24,17 @@ public enum Store {
     nonisolated(unsafe) static var homeOverride: String?
     static var home: String { homeOverride ?? defaultHome }
     static let defaultHome: String = {
-        let h = ProcessInfo.processInfo.environment["DKL_HOME"] ?? "\(NSHomeDirectory())/.dockless"
+        let h = ProcessInfo.processInfo.environment["DOCKLESS_HOME"] ?? "\(NSHomeDirectory())/.dockless"
         mkdir(h, 0o700)
         guard let real = realpath(h, nil) else {
-            warn("dkl: \(h): \(String(cString: strerror(errno)))")
+            warn("dockless: \(h): \(String(cString: strerror(errno)))")
             exit(125)
         }
         defer { free(real) }
         let abs = String(cString: real)  // mkdirs and the containers' paths want it absolute
         var st = stat()
         if lstat(h, &st) != 0 || (st.st_mode & S_IFMT) != S_IFDIR || st.st_uid != getuid() || (st.st_mode & 0o022) != 0 {
-            warn("dkl: \(h) must be a directory owned by you and not writable by others")
+            warn("dockless: \(h) must be a directory owned by you and not writable by others")
             exit(125)
         }
         return abs

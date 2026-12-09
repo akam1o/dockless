@@ -1,14 +1,14 @@
-// `dkl serve`: the Docker Engine API on a unix socket, so Docker's own tools (the docker CLI, docker
-// compose, Testcontainers, devcontainers) run their containers on dkl. A thread per connection.
+// `dockless serve`: the Docker Engine API on a unix socket, so Docker's own tools (the docker CLI, docker
+// compose, Testcontainers, devcontainers) run their containers on dockless. A thread per connection.
 import Darwin
 import Foundation
 
 public enum Serve {
     public static func monitor(_ spec: String) -> Int32 { Monitor.main(spec) }
 
-    // `dkl serve [--socket PATH] [--idle SECONDS] [--launchd]`: --idle ends the server once no client
+    // `dockless serve [--socket PATH] [--idle SECONDS] [--launchd]`: --idle ends the server once no client
     // has been connected for that long (containers go on: their monitors keep them); --launchd takes
-    // the listening socket launchd made (`dkl service install`) and is idle after 10 seconds unless told
+    // the listening socket launchd made (`dockless service install`) and is idle after 10 seconds unless told
     public static func main(_ argv: [String]) throws -> Int32 {
         var sock = "\(Store.home)/docker.sock"
         var idle: Double?
@@ -30,7 +30,7 @@ public enum Serve {
         Store.mkdirs(API.dir)
         // one server per store, whatever its socket: the state is its alone
         let lk = open("\(API.dir)/serve.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
-        guard lk >= 0, flock(lk, LOCK_EX | LOCK_NB) == 0 else { throw Failure("another dkl serve is using \(Store.home)") }
+        guard lk >= 0, flock(lk, LOCK_EX | LOCK_NB) == 0 else { throw Failure("another dockless serve is using \(Store.home)") }
         Store.mkdirs(API.netDir)
         API.lock.lock()
         API.loadNetworks()
@@ -49,7 +49,7 @@ public enum Serve {
             idle = idle ?? 10
         } else {
             fd = try listen(sock)
-            warn("dkl serve: listening on \(sock)\n  export DOCKER_HOST=unix://\(sock)")
+            warn("dockless serve: listening on \(sock)\n  export DOCKER_HOST=unix://\(sock)")
         }
         if let idle {
             Thread.detachNewThread {
@@ -110,8 +110,8 @@ public enum Serve {
 extension API {
     static func serveConnection(_ conn: Conn) {
         while let req = conn.readRequest() {
-            if let l = ProcessInfo.processInfo.environment["DKL_API_LOG"] {  // 1: to stderr; a path: to that file
-                let line = "dkl serve: \(req.method) \(req.rawPath)"
+            if let l = ProcessInfo.processInfo.environment["DOCKLESS_API_LOG"] {  // 1: to stderr; a path: to that file
+                let line = "dockless serve: \(req.method) \(req.rawPath)"
                 if l.hasPrefix("/"), let h = FileHandle(forWritingAtPath: l) ?? (FileManager.default.createFile(atPath: l, contents: nil) ? FileHandle(forWritingAtPath: l) : nil) {
                     h.seekToEndOfFile()
                     h.write(Data((line + "\n").utf8))

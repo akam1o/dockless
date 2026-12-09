@@ -57,7 +57,7 @@ import Testing
     init() { _ = TestEnv.home }  // the test store, before anything reads Store.home
 
     let root: String = {
-        let d = FileManager.default.temporaryDirectory.appendingPathComponent("dkl-beneath-\(getpid())").path
+        let d = FileManager.default.temporaryDirectory.appendingPathComponent("dockless-beneath-\(getpid())").path
         try? FileManager.default.createDirectory(atPath: "\(d)/a/b", withIntermediateDirectories: true)
         try? FileManager.default.createSymbolicLink(atPath: "\(d)/link", withDestinationPath: "/etc")
         FileManager.default.createFile(atPath: "\(d)/file", contents: Data())

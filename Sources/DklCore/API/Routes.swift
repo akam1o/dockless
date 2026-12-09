@@ -1,5 +1,5 @@
 // The API's networks, volumes, images, builds (the classic /build: a tar of the context, built by
-// `dkl build`) and archives (docker cp, Testcontainers' copies into a container).
+// `dockless build`) and archives (docker cp, Testcontainers' copies into a container).
 import Darwin
 import Foundation
 
@@ -123,7 +123,7 @@ extension API {
         if m == "POST" && p.count == 2 && p[1] == "create" {
             guard var from = r.q("fromImage"), !from.isEmpty else { throw APIError(400, "importing images (fromSrc) is not supported") }
             if let t = r.q("tag"), !t.isEmpty { from += t.hasPrefix("sha256:") ? "@\(t)" : ":\(t)" }
-            if let pl = r.q("platform"), !pl.isEmpty, !pl.hasPrefix("linux/arm64") { throw APIError(400, "dkl runs linux/arm64 images only (asked for \(pl))") }
+            if let pl = r.q("platform"), !pl.isEmpty, !pl.hasPrefix("linux/arm64") { throw APIError(400, "dockless runs linux/arm64 images only (asked for \(pl))") }
             conn.startChunked()
             conn.chunkJSON(["status": "Pulling from \(familiar(from).split(separator: ":").first ?? "")", "id": Store.Ref(from).tag])
             pullLock.lock()
@@ -181,7 +181,7 @@ extension API {
         return true
     }
 
-    // ---- POST /build: the context as a tar, built by `dkl build` (its output streamed as Docker's)
+    // ---- POST /build: the context as a tar, built by `dockless build` (its output streamed as Docker's)
     static func build(_ r: Request, _ conn: Conn) throws -> Bool {
         let ctx = "\(Store.home)/tmp/build-\(newID().prefix(12))"
         Store.mkdirs(ctx)

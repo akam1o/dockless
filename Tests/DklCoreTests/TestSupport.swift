@@ -8,7 +8,7 @@ import Foundation
 enum TestEnv {
     // the store, set up once per test process before anything reads it
     static let home: String = {
-        let d = FileManager.default.temporaryDirectory.appendingPathComponent("dkl-unit-\(getpid())").path
+        let d = FileManager.default.temporaryDirectory.appendingPathComponent("dockless-unit-\(getpid())").path
         try? FileManager.default.createDirectory(atPath: d, withIntermediateDirectories: true)
         chmod(d, 0o700)
         let real =

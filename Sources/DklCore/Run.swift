@@ -1,4 +1,4 @@
-// Running the engine: this program again, as `dkl run [options] ROOTFS PATH ARGS` (libdockless's
+// Running the engine: this program again, as `dockless run [options] ROOTFS PATH ARGS` (libdockless's
 // dkl_main), spawned rather than forked (a pull leaves URLSession's threads behind, and a fork must
 // not inherit their locks); and what a container's start needs from its root (its user, its working
 // directory, its volumes).
@@ -78,7 +78,7 @@ public enum Run {
         return (uid, gid, home)
     }
 
-    // Every process of a container is a dkl process whose arguments name the container's root: when the
+    // Every process of a container is a dockless process whose arguments name the container's root: when the
     // main process ends, the rest (daemons that detached from it, say) are stopped, as Docker does.
     static func argsMention(_ pid: pid_t, _ needle: String) -> Bool {
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
@@ -98,7 +98,7 @@ public enum Run {
             for pid in pids.prefix(max(0, n)) where pid > 1 && pid != getpid() {
                 var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
                 guard proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { continue }
-                guard (String(decoding: path.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self) as NSString).lastPathComponent == "dkl", argsMention(pid, rootfs)
+                guard (String(decoding: path.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self) as NSString).lastPathComponent == "dockless", argsMention(pid, rootfs)
                 else { continue }
                 kill(pid, round > 0 ? SIGKILL : SIGTERM)
                 left += 1
@@ -133,7 +133,7 @@ public enum Run {
         if !stdin { posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0) }
         var saved = termios()
         let restore = tty && tcgetattr(0, &saved) == 0
-        defer { if restore { tcsetattr(0, TCSANOW, &saved) } }  // whatever the container left it in, even if dkl was killed
+        defer { if restore { tcsetattr(0, TCSANOW, &saved) } }  // whatever the container left it in, even if dockless was killed
         let w = try envPipe(env, &fa)
         var full = args
         if w != nil, let cmd = full.first { full = [cmd, "--env-fd", "3"] + full.dropFirst() }
@@ -148,10 +148,10 @@ public enum Run {
                 for e in envReadEnds { close(e) }
                 envReadEnds.removeAll()
             }
-            throw Failure("cannot start dkl: \(String(cString: strerror(r)))")
+            throw Failure("cannot start dockless: \(String(cString: strerror(r)))")
         }
         envSend(env, to: w)
-        if ignoreSignals {  // the container's main process: signals for dkl go to it, and its end ends the container
+        if ignoreSignals {  // the container's main process: signals for dockless go to it, and its end ends the container
             signal(SIGINT, SIG_IGN)
             signal(SIGTERM, SIG_IGN)
             signal(SIGQUIT, SIG_IGN)

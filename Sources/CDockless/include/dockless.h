@@ -28,7 +28,7 @@ __attribute__((visibility("default"))) int dkl_exec(const dkl_options *o, const 
 // [--hosts FILE]] [-p G:H]... [-e K=V]... [-v HOST:GUEST[:ro]]... ROOT PATH [ARGS...]`: argv[0] is the
 // program name and argv[1] is "run". -t: stdin is a terminal the container takes as its own; --env-fd
 // reads NUL-separated -e entries from an inherited fd (off the command line); --path-cache is for a
-// root only dkl changes; --hosts names the file of DIR that is /etc/hosts (DIR/hosts otherwise);
+// root only dockless changes; --hosts names the file of DIR that is /etc/hosts (DIR/hosts otherwise);
 // --hostname is the name uname gives (the Mac's otherwise); --control-fd: an inherited fd a server writes
 // Linux signal numbers to, a line each, for the container's first process.
 __attribute__((visibility("default"))) int dkl_main(int argc, char **argv);

@@ -43,7 +43,7 @@ final class Conn: @unchecked Sendable {
     static let maxBody = 8 << 30  // a build context or an archive
     // streams (attach, logs -f, events) write through a queue of their own, never under API.lock: a
     // client that stops reading holds up only itself, and is dropped once 8 MB wait for it
-    private let queue = DispatchQueue(label: "dkl.conn")
+    private let queue = DispatchQueue(label: "dockless.conn")
     private var pending = 0
     private let plock = NSLock()
     @discardableResult

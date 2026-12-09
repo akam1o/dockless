@@ -25,9 +25,9 @@ int call_dup_locked(int h) {
   return d;
 }
 void call_fds_close(void) { while (ncall_fds) close(call_fds[--ncall_fds]); }
-int vm_log;  // DKL_VMLOG: the few lines worth having without the full trace
+int vm_log;  // DOCKLESS_VMLOG: the few lines worth having without the full trace
 
-// DKL_STATS=1: where a container's time went, printed when it ends (host nanoseconds, summed over threads)
+// DOCKLESS_STATS=1: where a container's time went, printed when it ends (host nanoseconds, summed over threads)
 int vm_stats;
 static uint64_t st_guest, st_sys, st_fault, st_park, st_unpark, st_fork, st_exec;
 static uint64_t st_nsys, st_nfault, st_ncancel, st_npark, st_nfork, st_nexec;
@@ -35,12 +35,12 @@ static uint64_t st_sys_ns[460], st_sys_n[460];
 static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 static void stats_print(void) {
   if (!vm_stats) return;
-  fprintf(stderr, "[dkl] stats: guest %.2fs | syscalls %llu, %.2fs | faults %llu, %.2fs | canceled exits %llu\n", st_guest / 1e9, st_nsys, st_sys / 1e9, st_nfault, st_fault / 1e9, st_ncancel);
-  fprintf(stderr, "[dkl] stats: park %llu, %.2fs + unpark %.2fs | fork %llu, %.2fs | exec %llu, %.2fs\n", st_npark, st_park / 1e9, st_unpark / 1e9, st_nfork, st_fork / 1e9, st_nexec, st_exec / 1e9);
+  fprintf(stderr, "[dockless] stats: guest %.2fs | syscalls %llu, %.2fs | faults %llu, %.2fs | canceled exits %llu\n", st_guest / 1e9, st_nsys, st_sys / 1e9, st_nfault, st_fault / 1e9, st_ncancel);
+  fprintf(stderr, "[dockless] stats: park %llu, %.2fs + unpark %.2fs | fork %llu, %.2fs | exec %llu, %.2fs\n", st_npark, st_park / 1e9, st_unpark / 1e9, st_nfork, st_fork / 1e9, st_nexec, st_exec / 1e9);
   int order[460]; for (int k = 0; k < 460; k++) order[k] = k;
   for (int a = 0; a < 460; a++) for (int b = a + 1; b < 460; b++) if (st_sys_ns[order[b]] > st_sys_ns[order[a]]) { int x = order[a]; order[a] = order[b]; order[b] = x; }
   for (int k = 0; k < 12 && st_sys_ns[order[k]]; k++)
-    fprintf(stderr, "[dkl] stats:   sys %3d: %8llu calls %7.2fs (%.1f us each)\n", order[k], st_sys_n[order[k]], st_sys_ns[order[k]] / 1e9, st_sys_ns[order[k]] / 1e3 / (st_sys_n[order[k]] ? st_sys_n[order[k]] : 1));
+    fprintf(stderr, "[dockless] stats:   sys %3d: %8llu calls %7.2fs (%.1f us each)\n", order[k], st_sys_n[order[k]], st_sys_ns[order[k]] / 1e9, st_sys_ns[order[k]] / 1e3 / (st_sys_n[order[k]] ? st_sys_n[order[k]] : 1));
 }
 
 // a host access to a window page the guest has not touched: fault it in and retry
@@ -162,7 +162,7 @@ void park(vtask_t *t) {
   vcpu_give(t);
   ST_ADD(st_npark, 1); ST_ADD(st_park, now_ns() - t0);
 }
-// for waits dkl's own loops run (futexes, wait4): the vCPU stays while plenty are free and no task is
+// for waits dockless's own loops run (futexes, wait4): the vCPU stays while plenty are free and no task is
 // short of one; those loops give it up when vcpu_demand says so (vcpu_yield)
 void park_keep(vtask_t *t) {
   if (!t || !t->has_vcpu) return;
@@ -355,7 +355,7 @@ static void task_run(vtask_t *t) {
         pthread_mutex_unlock(&t->mm->lock);
         kill_sig = 11;
         t->fault_sig = 11; t->fault_code = fv ? 2 : 1; t->fault_addr = far;  // SEGV_ACCERR, SEGV_MAPERR
-        if (vm_log || t->proc->act[11].handler <= 1) fprintf(stderr, "dkl: pid %d: segmentation fault at %#llx (pc %#llx, esr %#llx)\n", t->proc->pid, far, elr, esr);
+        if (vm_log || t->proc->act[11].handler <= 1) fprintf(stderr, "dockless: pid %d: segmentation fault at %#llx (pc %#llx, esr %#llx)\n", t->proc->pid, far, elr, esr);
       }
     } else if (ec == 0x18 && (esr & 1) && ((esr >> 20) & 3) == 3 && !((esr >> 14) & 7) && !((esr >> 10) & 15)) {
       // MRS of an ID register, which Linux emulates for EL0: the vCPU's own value
@@ -371,7 +371,7 @@ static void task_run(vtask_t *t) {
       if (!fault_in(t->mm, elr, 0)) insn = *(uint32_t *)WA(t->mm, elr);
       kill_sig = 4;
       t->fault_sig = 4; t->fault_code = 1; t->fault_addr = elr;  // ILL_ILLOPC
-      if (vm_log || t->proc->act[4].handler <= 1) fprintf(stderr, "dkl: pid %d: exception class %#x at %#llx (esr %#llx, instruction %08x)\n", t->proc->pid, ec, elr, esr, insn);
+      if (vm_log || t->proc->act[4].handler <= 1) fprintf(stderr, "dockless: pid %d: exception class %#x at %#llx (esr %#llx, instruction %08x)\n", t->proc->pid, ec, elr, esr, insn);
     }
     if (kill_sig) {  // a synchronous signal: to its handler if there is one, else the process ends
       pthread_mutex_lock(&proc_lock);
@@ -418,22 +418,22 @@ static void *task_thread(void *arg) {
 // SIGINFO (^T): what every process and thread is doing
 static void vm_dump(int sig) {
   (void)sig;
-  fprintf(stderr, "[dkl] vcpus free %d\n", vcpu_free);
+  fprintf(stderr, "[dockless] vcpus free %d\n", vcpu_free);
   for (int i = 0; i < MAXPROC; i++) {
     proc_t *p = procs[i];
     if (!p) continue;
-    fprintf(stderr, "[dkl] pid %d ppid %d zombie %d exiting %d tasks %d\n", p->pid, p->parent ? p->parent->pid : 0, p->zombie, p->exiting, p->ntasks);
+    fprintf(stderr, "[dockless] pid %d ppid %d zombie %d exiting %d tasks %d\n", p->pid, p->parent ? p->parent->pid : 0, p->zombie, p->exiting, p->ntasks);
     for (vtask_t *t = p->tasks; t; t = t->next)
-      fprintf(stderr, "[dkl]   tid %d dead %d vcpu %d %s %d\n", t->tid, t->dead, t->has_vcpu, t->in_call ? "in call" : "last call", t->last_nr);
+      fprintf(stderr, "[dockless]   tid %d dead %d vcpu %d %s %d\n", t->tid, t->dead, t->has_vcpu, t->in_call ? "in call" : "last call", t->last_nr);
   }
 }
 
 // Runs path as the container's first process in a fresh VM, sys/ already set up (root, ids,
 // network); returns its exit status the way a shell reports it.
 int vm_start(const char *path, char **argv, char **envp) {
-  if (getenv("DKL_DEBUG")) dkl_debug = 1;
-  if (getenv("DKL_VMLOG")) vm_log = atoi(getenv("DKL_VMLOG")) > 0 ? atoi(getenv("DKL_VMLOG")) : 1;
-  if (getenv("DKL_STATS")) vm_stats = 1;
+  if (getenv("DOCKLESS_DEBUG")) dkl_debug = 1;
+  if (getenv("DOCKLESS_VMLOG")) vm_log = atoi(getenv("DOCKLESS_VMLOG")) > 0 ? atoi(getenv("DOCKLESS_VMLOG")) : 1;
+  if (getenv("DOCKLESS_STATS")) vm_stats = 1;
   signal(SIGINFO, vm_dump);
   dkl_proc_hook = vm_proc;
   dkl_fd_hook = vm_fd;
@@ -449,7 +449,7 @@ int vm_start(const char *path, char **argv, char **envp) {
   p->pid = p->pgid = p->sid = alloc_pid();
   proc_add(p);
   pthread_mutex_unlock(&proc_lock);
-  // the working directory, through the mounts: a directory dkl made for a mount point is the mount
+  // the working directory, through the mounts: a directory dockless made for a mount point is the mount
   char hc[4096], gc[4096];
   if (!getcwd(hc, sizeof hc)) strlcpy(hc, "/", sizeof hc);
   sys_host_to_guest(hc, gc, sizeof gc);
@@ -463,7 +463,7 @@ int vm_start(const char *path, char **argv, char **envp) {
   dkl_cwd = p->cwd;
   uint64_t entry, sp;
   int r = setup_process(m, path, argv, envp, &entry, &sp);
-  if (r) { fprintf(stderr, "dkl: %s: %s\n", path, strerror(r == -2 ? ENOENT : r == -13 ? EACCES : r == -8 ? ENOEXEC : r == -40 ? ELOOP : -r)); return 127; }
+  if (r) { fprintf(stderr, "dockless: %s: %s\n", path, strerror(r == -2 ? ENOENT : r == -13 ? EACCES : r == -8 ? ENOEXEC : r == -40 ? ELOOP : -r)); return 127; }
   regs_t *start = calloc(1, sizeof *start);
   start->sp = sp; start->pc = entry;
   pthread_mutex_lock(&proc_lock);

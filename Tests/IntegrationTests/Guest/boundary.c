@@ -1,4 +1,4 @@
-// The guest boundary: what a container's code hands dkl must not reach past its own fds, address
+// The guest boundary: what a container's code hands dockless must not reach past its own fds, address
 // space, root and mounts. Prints one token per check; tests/run.sh compares the line.
 #define _GNU_SOURCE
 #include <errno.h>

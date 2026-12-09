@@ -1,4 +1,4 @@
-// dkl: the dockless command line. The engine (libdockless, C) runs a container; this decides which.
+// dockless: the dockless command line. The engine (libdockless, C) runs a container; this decides which.
 import CDockless
 import DklCore
 import Foundation
@@ -8,21 +8,21 @@ let version = "0.1.0"
 func usage(_ code: Int32) -> Int32 {
     warn(
         """
-        dkl \(version): Linux arm64 containers on macOS, each in a VM with no kernel: dkl is their kernel
+        dockless \(version): Linux arm64 containers on macOS, each in a VM with no kernel: dockless is their kernel
 
-        Docker's own tools (docker, docker compose, devcontainers, Testcontainers) run containers on dkl
+        Docker's own tools (docker, docker compose, devcontainers, Testcontainers) run containers on dockless
         through the Docker Engine API it serves:
 
-          dkl service install          dkl serve, started by launchd when a client connects to
+          dockless service install          dockless serve, started by launchd when a client connects to
                                        ~/.dockless/docker.sock, ended when idle (uninstall, status)
-          dkl serve [--socket PATH] [--idle SECONDS]
+          dockless serve [--socket PATH] [--idle SECONDS]
                                        the server in the foreground
-          dkl run [-t] [options] ROOTFS_DIR PATH [ARGS...]
+          dockless run [-t] [options] ROOTFS_DIR PATH [ARGS...]
                                        the engine, on a root directory (what each container runs)
-          dkl build [-t TAG] [-f Dockerfile] [--build-arg K=V]... [--secret id=ID,src=PATH|env=VAR]...
+          dockless build [-t TAG] [-f Dockerfile] [--build-arg K=V]... [--secret id=ID,src=PATH|env=VAR]...
                     [--target STAGE] [--no-cache] CONTEXT
                                        the builder docker build uses
-          dkl version
+          dockless version
         """)
     return code
 }
@@ -32,7 +32,7 @@ func command(_ failStatus: Int32, _ body: () throws -> Int32) -> Int32 {
     do {
         return try body()
     } catch {
-        warn("dkl: \(error)")
+        warn("dockless: \(error)")
         return failStatus
     }
 }
@@ -51,7 +51,7 @@ func dispatch(_ args: [String]) -> Int32 {
         guard rest.count == 1 else { return usage(2) }
         return Serve.monitor(rest[0])
     case "version", "--version":
-        print("dkl \(version)")
+        print("dockless \(version)")
         return 0
     case "help", "--help", "-h": return usage(0)
     default: return usage(2)

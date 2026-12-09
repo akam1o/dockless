@@ -59,9 +59,9 @@ struct lstat {
   uint64_t dev, ino; uint32_t mode, nlink, uid, gid; uint64_t rdev, pad1; int64_t size; int32_t blksize, pad2;
   int64_t blocks, atime, atime_ns, mtime, mtime_ns, ctime, ctime_ns; uint32_t unused[2];
 };
-#define OWNER_XATTR "com.dockless.owner"
+#define OWNER_XATTR "dev.tnayuki.dockless.owner"
 #define XC_SIZE 16384
-#define MODE_XATTR "com.dockless.mode"
+#define MODE_XATTR "dev.tnayuki.dockless.mode"
 #define MAXEFD 64
 
 struct lutsname { char s[6][65]; };

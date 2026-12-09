@@ -1,4 +1,4 @@
-// dkl build: reading the parts of a Dockerfile that BuildKit added, without touching any file —
+// dockless build: reading the parts of a Dockerfile that BuildKit added, without touching any file —
 // heredocs, instruction flags, RUN --mount specs, HEALTHCHECK, ONBUILD, ADD's URLs, and the
 // .dockerignore patterns (moby's patternmatcher, ** and ! included).
 import Foundation

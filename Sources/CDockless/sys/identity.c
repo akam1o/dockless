@@ -1,4 +1,4 @@
-// Identities and ownership: the guest's uids and gids, and the owner and mode dkl records beside a
+// Identities and ownership: the guest's uids and gids, and the owner and mode dockless records beside a
 // file in extended attributes (and remembers by ctime), turned into Linux stat structures.
 #include "sys.h"
 
@@ -22,15 +22,15 @@ void sys_set_ids(const char *spec) {
 static void ids_spec(char *out, size_t n) { snprintf(out, n, "%u:%u:%u:%u:%u:%u", ruid, euid, suid, rgid, egid, sgid); }
 
 // the owner a guest sees: the recorded one, else root for what the Mac user owns
-// which of dkl's attributes a file carries (1: owner, 2: mode). Asking APFS for an attribute a file
+// which of dockless's attributes a file carries (1: owner, 2: mode). Asking APFS for an attribute a file
 // lacks costs ~8 us; listing its attributes ~1 us, and most files have none of ours.
-// Which files carry dkl's attributes, remembered by identity: adding or removing an attribute moves the
+// Which files carry dockless's attributes, remembered by identity: adding or removing an attribute moves the
 // file's ctime, so an entry with the same ctime still holds. Listing the attributes is the costliest
 // part of a stat inside the sandbox (~3 us); most files are stat'ed again and again.
 static struct { uint64_t dev, ino; int64_t cs, cns; int have, used; } xcache[XC_SIZE];
 static os_unfair_lock xc_lock = OS_UNFAIR_LOCK_INIT;
 static int dk_xattrs(const struct stat *st, const char *path, int fd) {
-  if (S_ISLNK(st->st_mode)) return 0;  // none on a symlink: dkl's calls refuse to set one there (NOFOLLOW_ANY)
+  if (S_ISLNK(st->st_mode)) return 0;  // none on a symlink: dockless's calls refuse to set one there (NOFOLLOW_ANY)
   unsigned h = (unsigned)((st->st_ino * 0x9E3779B97F4A7C15ull ^ (uint64_t)st->st_dev) >> 50) & (XC_SIZE - 1);
   os_unfair_lock_lock(&xc_lock);
   int hit = xcache[h].used && xcache[h].ino == st->st_ino && xcache[h].dev == (uint64_t)st->st_dev &&
@@ -57,8 +57,8 @@ static int dk_xattrs_list(const char *path, int fd) {
   if (n < 0) return 3;  // no listing (too long, or refused): ask for each, as before
   int m = 0;
   for (ssize_t k = 0; k < n; k += strlen(names + k) + 1) {
-    if (!strcmp(names + k, "com.dockless.owner")) m |= 1;
-    else if (!strcmp(names + k, "com.dockless.mode")) m |= 2;
+    if (!strcmp(names + k, "dev.tnayuki.dockless.owner")) m |= 1;
+    else if (!strcmp(names + k, "dev.tnayuki.dockless.mode")) m |= 2;
   }
   return m;
 }

@@ -1,4 +1,4 @@
-// dkl serve: the Docker Engine API on a unix socket, spoken to as Docker's clients do (a store of its
+// dockless serve: the Docker Engine API on a unix socket, spoken to as Docker's clients do (a store of its
 // own under .test-data; alpine pulled once, network access the first time).
 import Darwin
 import Foundation
@@ -6,7 +6,7 @@ import Testing
 
 @Suite(.serialized) struct ApiTests {
     static let home = "\(Fixture.data)/api-home"
-    static let sock = "/tmp/dkl-api-test-\(getpid()).sock"  // short: a unix socket's path is capped at 104 bytes, a checkout's is not
+    static let sock = "/tmp/dockless-api-test-\(getpid()).sock"  // short: a unix socket's path is capped at 104 bytes, a checkout's is not
 
     // one request on a connection of its own: the status and the body (chunks joined)
     static func call(_ method: String, _ path: String, _ body: Any? = nil) throws -> (status: Int, body: Data) {
@@ -102,7 +102,7 @@ import Testing
         let server = Process()
         server.executableURL = URL(fileURLWithPath: Fixture.binary)
         server.arguments = ["serve", "--socket", sock]
-        server.environment = ProcessInfo.processInfo.environment.merging(["DKL_HOME": home]) { $1 }
+        server.environment = ProcessInfo.processInfo.environment.merging(["DOCKLESS_HOME": home]) { $1 }
         server.standardError = FileHandle.nullDevice
         try server.run()
         for _ in 0..<50 where (try? connect()).map({ close($0) }) == nil { usleep(100_000) }

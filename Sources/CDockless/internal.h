@@ -1,4 +1,4 @@
-// dkl internals: Linux arm64 containers on macOS, in a Hypervisor.framework VM with dkl as their kernel.
+// dockless internals: Linux arm64 containers on macOS, in a Hypervisor.framework VM with dockless as their kernel.
 #pragma once
 #include <stdint.h>
 #include <pthread.h>
@@ -18,8 +18,8 @@ typedef struct ctx {
 } ctx_t;
 
 extern int dkl_debug;
-#define DBG(...) do { if (dkl_debug) { fprintf(stderr, "[dkl %d] ", getpid()); fprintf(stderr, __VA_ARGS__); } } while (0)
-#define DIE(...) do { fprintf(stderr, "[dkl] fatal: " __VA_ARGS__); fputc('\n', stderr); abort(); } while (0)
+#define DBG(...) do { if (dkl_debug) { fprintf(stderr, "[dockless %d] ", getpid()); fprintf(stderr, __VA_ARGS__); } } while (0)
+#define DIE(...) do { fprintf(stderr, "[dockless] fatal: " __VA_ARGS__); fputc('\n', stderr); abort(); } while (0)
 
 // A guest address space is mirrored at a host window (vm/memory.c), 1 GB region by region: gx() turns a guest
 // address of the process the current thread serves into the host address of the same byte.
@@ -37,7 +37,7 @@ extern int dkl_control_fd;  // vm/signal.c: a server's control fd (--control-fd)
 // sys/
 void sys_init(const char *root, const char *self);
 int sys_resolve(const char *guest, char *out, int follow);
-void sys_path_cache(int on);  // remember symlink-free directories: for roots only dkl changes
+void sys_path_cache(int on);  // remember symlink-free directories: for roots only dockless changes
 void sys_set_ids(const char *spec);
 const char *sys_private_dir(void);
 void sys_set_private_dir(const char *d);  // per-user scratch directory, made before sandboxing

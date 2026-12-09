@@ -1,4 +1,4 @@
-// dkl's private directory, /etc/resolv.conf, the CPU count under /sys, and the /proc files sys/
+// dockless's private directory, /etc/resolv.conf, the CPU count under /sys, and the /proc files sys/
 // answers (the VM's own processes are vm/procfs.c's).
 #include "sys.h"
 
@@ -28,7 +28,7 @@ static void proc_cleanup(void) {
 }
 
 // a private directory for generated files: mkdtemp in the per-user temporary directory
-// <per-user temporary directory>/dkl: private to the user, and the only place generated files go
+// <per-user temporary directory>/dockless: private to the user, and the only place generated files go
 static char private_dir[256];
 void sys_set_private_dir(const char *d) { strlcpy(private_dir, d, sizeof private_dir); }  // from the parent, already checked
 
@@ -37,7 +37,7 @@ const char *sys_private_dir(void) {
   if (dir[0]) return dir;
   char base[200];
   if (!confstr(_CS_DARWIN_USER_TEMP_DIR, base, sizeof base)) return NULL;
-  snprintf(dir, sizeof private_dir, "%sdkl", base);
+  snprintf(dir, sizeof private_dir, "%sdockless", base);
   mkdir(dir, 0700);
   struct stat st;
   if (lstat(dir, &st) || !S_ISDIR(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 077)) { dir[0] = 0; return NULL; }
@@ -123,10 +123,10 @@ int proc_path(const char *guest, char *out, int follow) {
   #define OPEN() (f = open_private(out))
   if (rest && !strcmp(name, "stat")) {
     if (OPEN()) fprintf(f, "%d (%s) R %d %d %d 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0\n", getpid(),
-                        strrchr(dkl_exe_guest, '/') ? strrchr(dkl_exe_guest, '/') + 1 : "dkl", getppid(), getpgrp(), getsid(0));
+                        strrchr(dkl_exe_guest, '/') ? strrchr(dkl_exe_guest, '/') + 1 : "dockless", getppid(), getpgrp(), getsid(0));
   } else if (rest && !strcmp(name, "status")) {
     if (OPEN()) fprintf(f, "Name:\t%s\nState:\tR (running)\nPid:\t%d\nPPid:\t%d\nUid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\nThreads:\t1\n",
-                        strrchr(dkl_exe_guest, '/') ? strrchr(dkl_exe_guest, '/') + 1 : "dkl", getpid(), getppid(), ruid, euid, suid, euid, rgid, egid, sgid, egid);
+                        strrchr(dkl_exe_guest, '/') ? strrchr(dkl_exe_guest, '/') + 1 : "dockless", getpid(), getppid(), ruid, euid, suid, euid, rgid, egid, sgid, egid);
   } else if (rest && !strcmp(name, "cmdline")) {
     if (OPEN()) fputs(dkl_exe_guest, f), fputc(0, f);
   } else if (!rest && !strcmp(name, "meminfo")) {
@@ -145,7 +145,7 @@ int proc_path(const char *guest, char *out, int follow) {
   } else if (!rest && !strcmp(name, "loadavg")) {
     if (OPEN()) fputs("0.00 0.00 0.00 1/1 1\n", f);
   } else if (!rest && !strcmp(name, "version")) {
-    if (OPEN()) fputs("Linux version 6.8.0-dkl (dockless) #1 SMP\n", f);
+    if (OPEN()) fputs("Linux version 6.8.0-dockless (dockless) #1 SMP\n", f);
   } else if (rest && (!strcmp(name, "cgroup") || !strcmp(name, "mountinfo") || !strcmp(name, "mounts")) ) {
     if (OPEN()) { if (name[0] == 'c') fputs("0::/\n", f); else if (name[5] == 'i') fputs("1 0 0:1 / / rw - overlay overlay rw\n", f); else fputs("overlay / overlay rw 0 0\n", f); }
   } else if (!rest && !strcmp(name, "mounts")) {
@@ -155,7 +155,7 @@ int proc_path(const char *guest, char *out, int follow) {
   } else if (!rest && !strcmp(name, "sys/kernel/ostype")) {
     if (OPEN()) fputs("Linux\n", f);
   } else if (!rest && !strcmp(name, "sys/kernel/osrelease")) {
-    if (OPEN()) fputs("6.8.0-dkl\n", f);
+    if (OPEN()) fputs("6.8.0-dockless\n", f);
   } else if (!rest && !strcmp(name, "sys/vm/overcommit_memory")) {
     if (OPEN()) fputs("1\n", f);
   } else if (!rest && !strcmp(name, "sys/net/core/somaxconn")) {

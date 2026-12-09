@@ -132,7 +132,7 @@ typedef struct vtask {
   int restartable;               // the last call returned EINTR
   int last_nr, in_call;          // for the SIGINFO dump
   int rekicking;                 // a retry chain for this task is running (atomic)
-  uint64_t serial;               // unique for the dkl process's life: a tid may come back
+  uint64_t serial;               // unique for the dockless process's life: a tid may come back
   uint64_t busy_start, busy_end; // a buffer the host kernel may be writing while this task waits in a call
   int in_stop;                   // waiting while its process is stopped
   int fault_sig, fault_code;     // a synchronous signal being delivered: its siginfo

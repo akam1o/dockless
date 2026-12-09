@@ -49,8 +49,8 @@ int read_only(const char *host) {
 // One word per slot, the hash mixed with the generation, read and written whole: no torn pair.
 static uint64_t dcache[DC_SIZE];
 static uint32_t dc_gen_local = 1, *dcg = &dc_gen_local;
-static int dc_on;  // only for a root dkl owns (a container's, a build stage's): nothing else changes it
-// The generation is shared by every engine on the same root (dkl exec runs another one): it lives in
+static int dc_on;  // only for a root dockless owns (a container's, a build stage's): nothing else changes it
+// The generation is shared by every engine on the same root (dockless exec runs another one): it lives in
 // POSIX shared memory named after the root, so a removal in one is seen by all.
 int dc_wanted;
 void sys_path_cache(int on) { dc_wanted = on; }  // (set up once the root is known: sys_init)
@@ -201,7 +201,7 @@ int at_path(int dirfd, const char *guest, char *out, int follow) {
 // The resolved path is checked once and used later by the host call: a guest thread could swap a
 // directory on it for a symlink in between. Every host call on a resolved path therefore refuses a
 // symlink anywhere in it (resolution already followed the guest's own links, and the root, the
-// mounts and dkl's directories are real paths); the few calls without such a flag go through
+// mounts and dockless's directories are real paths); the few calls without such a flag go through
 // their parent directory, opened the same way.
 int parent_fd(const char *path, const char **base) {
   char dir[4096];

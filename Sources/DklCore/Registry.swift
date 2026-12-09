@@ -270,7 +270,7 @@ public enum Registry {
             if (st.st_mode & need) != need {
                 let v = String(st.st_mode & 0o7777, radix: 8)
                 chmod(p, (st.st_mode & 0o7777) | need)  // first: an attribute takes write permission to set
-                setxattr(p, "com.dockless.mode", v, v.utf8.count, 0, XATTR_NOFOLLOW)
+                setxattr(p, "dev.tnayuki.dockless.mode", v, v.utf8.count, 0, XATTR_NOFOLLOW)
             }
         }
         if r != 0 { throw Failure("layer extraction failed (tar exit \(r))") }
@@ -344,7 +344,7 @@ public enum Registry {
             chmod("\(tmp)/rootfs", 0o755)  // the image's / (mkdirs makes private directories)
             do {
                 for (i, d) in digests.enumerated() {
-                    warn("dkl: layer \(i + 1)/\(digests.count) \(d!.prefix(19))")
+                    warn("dockless: layer \(i + 1)/\(digests.count) \(d!.prefix(19))")
                     let lb = try c.blob(d!, size: sizes[i])
                     try applyLayer(lb, "\(tmp)/rootfs")
                     unlink(lb)  // unpacked: the compressed layer is not kept

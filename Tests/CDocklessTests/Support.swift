@@ -8,7 +8,7 @@ import Testing
 /// suite that touches them is nested in this one and runs one test at a time.
 @Suite(.serialized) struct Engine {}
 
-/// A container root and dkl's private directory in a new temporary directory, with sys/ reset onto them;
+/// A container root and dockless's private directory in a new temporary directory, with sys/ reset onto them;
 /// all of it removed when the box goes.
 final class Box: @unchecked Sendable {  // (one test uses it at a time)
     let base: String
@@ -18,8 +18,8 @@ final class Box: @unchecked Sendable {  // (one test uses it at a time)
 
     init() {
         // short: a unix socket's host path must fit 104 bytes
-        var tmpl = Array("/tmp/dkl-unit-XXXXXX".utf8CString)
-        let t = mkdtemp(&tmpl).map { String(cString: $0) } ?? "/tmp/dkl-unit-\(getpid())"
+        var tmpl = Array("/tmp/dockless-unit-XXXXXX".utf8CString)
+        let t = mkdtemp(&tmpl).map { String(cString: $0) } ?? "/tmp/dockless-unit-\(getpid())"
         var real = [CChar](repeating: 0, count: Int(PATH_MAX))
         base = realpath(t, &real) != nil ? str(real) : t  // the engine compares resolved spellings
         root = base + "/root"
@@ -161,11 +161,11 @@ func onTaskStack<T>(_ body: @escaping @Sendable () -> T) -> T {
 
 func isOpen(_ fd: Int32) -> Bool { fcntl(fd, F_GETFD) != -1 }
 
-/// dkl's extended attributes on a file (the Mac may add its own)
+/// dockless's extended attributes on a file (the Mac may add its own)
 func xattrNames(_ path: String) -> [String] {
     var b = [CChar](repeating: 0, count: 1024)
     let n = listxattr(path, &b, b.count, XATTR_NOFOLLOW)
     guard n > 0 else { return [] }
     let names = b[0..<n].split(separator: 0).map { String(decoding: $0.map { UInt8(bitPattern: $0) }, as: UTF8.self) }
-    return names.filter { $0.hasPrefix("com.dockless.") }
+    return names.filter { $0.hasPrefix("dev.tnayuki.dockless.") }
 }

@@ -1,4 +1,4 @@
-// A container's monitor (`dkl __monitor SPEC`): what keeps a container going without a server. It
+// A container's monitor (`dockless __monitor SPEC`): what keeps a container going without a server. It
 // starts the engine, writes its output to the container's log and its state to a file, applies the
 // restart policy, runs the healthcheck, and on a unix socket of its own takes what the server asks:
 // attach (output out, input in), signals, stop, kill, pause, resize, and a stream of its events. The
@@ -84,7 +84,7 @@ final class Monitor: @unchecked Sendable {
     // ---- the entry: runs until the container has ended for good; its last exit code
     static func main(_ specPath: String) -> Int32 {
         guard let d = FileManager.default.contents(atPath: specPath), let spec = try? JSONDecoder().decode(MonitorSpec.self, from: d) else {
-            warn("dkl: \(specPath): no monitor spec")
+            warn("dockless: \(specPath): no monitor spec")
             return 125
         }
         signal(SIGPIPE, SIG_IGN)
@@ -227,7 +227,7 @@ final class Monitor: @unchecked Sendable {
         return code
     }
 
-    func appendErr(_ s: String) { API.appendLog(spec.log, 2, Data("dkl: \(s)\n".utf8)) }
+    func appendErr(_ s: String) { API.appendLog(spec.log, 2, Data("dockless: \(s)\n".utf8)) }
 
     // output: into the log, and to the attached
     func pump(_ fd: Int32, _ stream: UInt8, close owns: Bool) {

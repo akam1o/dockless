@@ -2,7 +2,7 @@
 import Darwin
 import Foundation
 
-// ---- volumes: directories under ~/.dockless/volumes (what `dkl run -v NAME:...` uses too), their
+// ---- volumes: directories under ~/.dockless/volumes (what `dockless run -v NAME:...` uses too), their
 // labels and creation time kept under api/volumes
 extension API {
     static var volumesDir: String { "\(Store.home)/volumes" }

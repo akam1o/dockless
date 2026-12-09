@@ -1,5 +1,5 @@
 // Test-only SPI (include/dockless_testing.h): sys/'s state reset between tests, and a system call made
-// the way vm/ passes one on. Nothing in dkl calls these.
+// the way vm/ passes one on. Nothing in dockless calls these.
 #include "sys.h"
 #include <dockless_testing.h>
 
@@ -13,7 +13,7 @@ void dkl_test_reset(const char *r, const char *private_dir) {
   proc_dir[0] = 0;  // (made again, under private_dir, when a /proc file is first asked for)
   dkl_proc_hook = NULL;
   sys_set_private_dir(private_dir);
-  sys_init(r, "/dkl");
+  sys_init(r, "/dockless");
   dkl_cwd = NULL;
 }
 

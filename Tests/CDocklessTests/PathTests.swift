@@ -169,7 +169,7 @@ extension Engine {
             b.dir("/a/b")
             b.dir("/c/b")
             sys_path_cache(1)
-            sys_init(b.root, "/dkl")
+            sys_init(b.root, "/dockless")
             defer {
                 dkl_test_dc_unlink()
                 dkl_test_path_reset()

@@ -229,7 +229,7 @@ void sys_dispatch(ctx_t *c) {
     case 85: r = do_timerfd_create((int)A0, (int)A1); break;
     case 86: r = do_timerfd_settime((int)A0, (int)A1, PTR(A2), A3 ? PTR(A3) : NULL); break;
     case 87: r = do_timerfd_gettime((int)A0, PTR(A1)); break;
-    case 279: {  // memfd_create: an unlinked file in dkl's private directory
+    case 279: {  // memfd_create: an unlinked file in dockless's private directory
       char path[1100];
       snprintf(path, sizeof path, "%s/memfd.XXXXXX", sys_private_dir());
       int fd = mkstemp(path);
@@ -238,7 +238,7 @@ void sys_dispatch(ctx_t *c) {
       if (A1 & 1) fcntl(fd, F_SETFD, FD_CLOEXEC);  // MFD_CLOEXEC
       r = fd; break;
     }
-    case 285: {  // copy_file_range(in, &off_in, out, &off_out, len, flags): through dkl, a MB at a time
+    case 285: {  // copy_file_range(in, &off_in, out, &off_out, len, flags): through dockless, a MB at a time
       if (A5) { r = -22; break; }
       {  // regular files, readable and writable (not appending), and within one file no overlap: else nothing moves
         struct stat si, so;
@@ -299,7 +299,7 @@ void sys_dispatch(ctx_t *c) {
     case 155: r = R(getpgid((pid_t)A0)); break;
     case 157: r = R(setsid()); break;
     case 160: { struct lutsname *u = PTR(A0); memset(u, 0, sizeof *u);
-      strcpy(u->s[0], "Linux"); sys_hostname(u->s[1], 65); strcpy(u->s[2], "6.8.0-dkl"); strcpy(u->s[3], "#1 SMP dkl"); strcpy(u->s[4], "aarch64"); strcpy(u->s[5], "(none)"); r = 0; break; }
+      strcpy(u->s[0], "Linux"); sys_hostname(u->s[1], 65); strcpy(u->s[2], "6.8.0-dockless"); strcpy(u->s[3], "#1 SMP dockless"); strcpy(u->s[4], "aarch64"); strcpy(u->s[5], "(none)"); r = 0; break; }
     case 163: case 261: { // getrlimit / prlimit64
       int res = nr == 163 ? (int)A0 : (int)A1; uint64_t *newl = nr == 261 ? PTR(A2) : NULL, *old = nr == 163 ? PTR(A1) : PTR(A3);
       (void)newl;
@@ -313,7 +313,7 @@ void sys_dispatch(ctx_t *c) {
     case 167: // prctl: what container entrypoints ask
       switch ((int)A0) {
         case 3: r = 1; break;                          // PR_GET_DUMPABLE
-        case 16: strlcpy(PTR(A1), "dkl", 16); r = 0; break;  // PR_GET_NAME
+        case 16: strlcpy(PTR(A1), "dockless", 16); r = 0; break;  // PR_GET_NAME
         case 23: r = A1 <= 40 ? 1 : -22; break;        // PR_CAPBSET_READ: every capability is bounded in
         case 39: r = 0; break;                         // PR_GET_NO_NEW_PRIVS
         case 27: r = 0; break;                         // PR_GET_SECUREBITS
@@ -436,8 +436,8 @@ void sys_dispatch(ctx_t *c) {
     }
     default: {
       DBG("syscall %d unimplemented\n", nr);
-      static uint8_t told[512];  // DKL_UNIMPL=1: each missing call once, to find what images still need
-      if (getenv("DKL_UNIMPL") && nr >= 0 && nr < 512 && !__atomic_exchange_n(&told[nr], 1, __ATOMIC_RELAXED)) fprintf(stderr, "[dkl] unimplemented system call %d\n", nr);
+      static uint8_t told[512];  // DOCKLESS_UNIMPL=1: each missing call once, to find what images still need
+      if (getenv("DOCKLESS_UNIMPL") && nr >= 0 && nr < 512 && !__atomic_exchange_n(&told[nr], 1, __ATOMIC_RELAXED)) fprintf(stderr, "[dockless] unimplemented system call %d\n", nr);
       r = -38;
     }
   }

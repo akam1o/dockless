@@ -1,4 +1,4 @@
-// The Docker Engine API's objects as `dkl serve` keeps them: containers (each run by a dkl engine
+// The Docker Engine API's objects as `dockless serve` keeps them: containers (each run by a dockless engine
 // process this one starts), execs, networks and volumes, kept under ~/.dockless/api so a restarted
 // server still knows them. One lock guards them all; waits use its condition.
 import Darwin
@@ -10,7 +10,7 @@ enum API {
     static let serverVersion = "29.10.1"
     static var dir: String { "\(Store.home)/api" }
     // every API container shares one engine network directory; a container's /etc/hosts is its own
-    // and names only the containers it shares a network with (dkl's networks are sets of names)
+    // and names only the containers it shares a network with (dockless's networks are sets of names)
     static var netDir: String { "\(Store.home)/net/api" }
     static let gateway = "10.89.255.254"  // the Mac, as host.docker.internal
 

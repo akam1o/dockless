@@ -1,17 +1,17 @@
 #!/bin/bash
-# Compatibility run over widely used images, through Docker's own CLI and dkl serve: each image is
+# Compatibility run over widely used images, through Docker's own CLI and dockless serve: each image is
 # pulled, checked with a command that does real work, then removed again, so only one image is on
 # disk at a time.
 #
 #   make compat                 all of them (a release build)
 #   make compat IMAGES="redis php"  the ones whose name matches; scripts/compat.sh runs it directly
 #
-# The server is one of its own on a socket of its own, unless one already has the store (dkl service
+# The server is one of its own on a socket of its own, unless one already has the store (dockless service
 # install's): then that one. Official images come from ECR Public's mirror of Docker Hub's library,
 # which allows far more anonymous pulls than Docker Hub does.
 set -u
 cd "$(dirname "$0")/.."
-DKL=${DKL:-$PWD/bin/dkl}
+DOCKLESS=${DOCKLESS:-$PWD/bin/dockless}
 L=public.ecr.aws/docker/library
 OUT=.test-data/compat.md
 TIMEOUT=${TIMEOUT:-300}
@@ -19,12 +19,12 @@ mkdir -p .test-data
 TMPD=$(mktemp -d)
 sh scripts/fetch-docker-tools.sh .test-data/tools
 export DOCKER_CONFIG=$PWD/.test-data/tools/config
-"$DKL" serve --socket "$TMPD/d.sock" --idle 3600 2>"$TMPD/serve.log" &
+"$DOCKLESS" serve --socket "$TMPD/d.sock" --idle 3600 2>"$TMPD/serve.log" &
 SERVER=$!
 disown $SERVER
 trap 'kill $SERVER 2>/dev/null; rm -rf "$TMPD"' EXIT
 for _ in $(seq 50); do [ -S "$TMPD/d.sock" ] && break; kill -0 $SERVER 2>/dev/null || break; sleep 0.1; done
-if [ -S "$TMPD/d.sock" ]; then export DOCKER_HOST=unix://$TMPD/d.sock; else export DOCKER_HOST=unix://${DKL_HOME:-$HOME/.dockless}/docker.sock; fi
+if [ -S "$TMPD/d.sock" ]; then export DOCKER_HOST=unix://$TMPD/d.sock; else export DOCKER_HOST=unix://${DOCKLESS_HOME:-$HOME/.dockless}/docker.sock; fi
 docker() { .test-data/tools/docker "$@"; }
 
 # name | image | docker run options | check (run by sh in the container) | expected output (grep -E)

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Docker's own clients, to try `dkl serve` with: the docker CLI and the compose plugin (macOS arm64,
+# Docker's own clients, to try `dockless serve` with: the docker CLI and the compose plugin (macOS arm64,
 # static builds from Docker's downloads), checked against pinned SHA-256s, into DIR (default
 # .test-data/tools): DIR/docker, and DIR/config/cli-plugins/docker-compose for DOCKER_CONFIG=DIR/config.
 set -eu

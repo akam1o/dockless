@@ -1,7 +1,7 @@
 #!/bin/sh
 # Unit-test coverage: the unit test bundles' line, function and region counts per source file, from
 # the profile `swift test --enable-code-coverage` left (run by `make coverage`). The integration tests
-# are not counted: they test bin/dkl as it ships, not instrumented.
+# are not counted: they test bin/dockless as it ships, not instrumented.
 set -eu
 cd "$(dirname "$0")/.."
 data=$(dirname "$(swift test --show-codecov-path --disable-automatic-resolution)")

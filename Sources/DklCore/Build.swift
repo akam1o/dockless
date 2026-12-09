@@ -1,7 +1,7 @@
-// dkl build: a Dockerfile into an image.
+// dockless build: a Dockerfile into an image.
 //
 // Each stage works on a root filesystem under ~/.dockless/b/<build>/<stage>. FROM clones the base
-// image's root; RUN runs in it through dkl itself; COPY and ADD copy from the context or another
+// image's root; RUN runs in it through dockless itself; COPY and ADD copy from the context or another
 // stage. After every step the root is cloned (APFS clonefile, so only what changed takes space)
 // into a cache entry keyed by the previous key and the step, the files' contents included for
 // COPY and ADD: an unchanged step is a clone of its cache entry.
@@ -222,9 +222,9 @@ public enum Build {
             return p
         }
 
-        // ---- RUN: dkl run [--ids ...] [-v HOST:GUEST[:ro]]... ROOT ARGV... in the stage's working directory
+        // ---- RUN: dockless run [--ids ...] [-v HOST:GUEST[:ro]]... ROOT ARGV... in the stage's working directory
         func run(_ st: Stage, _ argv: [String], volumes: [String] = [], env extra: [String] = []) throws {
-            var a = ["run", "--path-cache", "1"]  // a stage's root is dkl's own
+            var a = ["run", "--path-cache", "1"]  // a stage's root is dockless's own
             if !st.user.isEmpty {
                 let parts = st.user.split(separator: ":", maxSplits: 1).map(String.init)
                 var uid = 0
@@ -336,11 +336,11 @@ public enum Build {
                         chmod(host, mode | 0o700)
                         if mode & 0o700 != 0o700 {
                             let v = String(mode, radix: 8)
-                            setxattr(host, "com.dockless.mode", v, v.utf8.count, 0, XATTR_NOFOLLOW)
+                            setxattr(host, "dev.tnayuki.dockless.mode", v, v.utf8.count, 0, XATTR_NOFOLLOW)
                         }
                         if (m.uid ?? 0) != 0 || (m.gid ?? 0) != 0 {
                             let v = "\(m.uid ?? 0):\(m.gid ?? 0)"
-                            setxattr(host, "com.dockless.owner", v, v.utf8.count, 0, XATTR_NOFOLLOW)
+                            setxattr(host, "dev.tnayuki.dockless.owner", v, v.utf8.count, 0, XATTR_NOFOLLOW)
                         }
                         if let from = m.from {  // a new cache starts as a copy of from's source
                             let src = try Builder.inside(try sourceRoot(from).root, m.source)
@@ -357,7 +357,7 @@ public enum Build {
                     // a private copy (mode 0600 on the Mac, the mount's mode for the guest) mounted read-only and
                     // removed after the step, or a variable for the step only: never in the root or the cache
                     guard let s = secrets[m.id] else {
-                        if m.required { throw Failure("secret \(m.id) is required: dkl build --secret id=\(m.id),src=PATH") }
+                        if m.required { throw Failure("secret \(m.id) is required: dockless build --secret id=\(m.id),src=PATH") }
                         continue
                     }
                     var value: Data
@@ -380,10 +380,10 @@ public enum Build {
                     value.resetBytes(in: 0..<value.count)
                     guard n == value.count else { throw Failure("secret \(m.id): write failed") }
                     let mode = String(m.mode ?? 0o400, radix: 8)
-                    setxattr(f, "com.dockless.mode", mode, mode.utf8.count, 0, XATTR_NOFOLLOW)
+                    setxattr(f, "dev.tnayuki.dockless.mode", mode, mode.utf8.count, 0, XATTR_NOFOLLOW)
                     if (m.uid ?? 0) != 0 || (m.gid ?? 0) != 0 {
                         let v = "\(m.uid ?? 0):\(m.gid ?? 0)"
-                        setxattr(f, "com.dockless.owner", v, v.utf8.count, 0, XATTR_NOFOLLOW)
+                        setxattr(f, "dev.tnayuki.dockless.owner", v, v.utf8.count, 0, XATTR_NOFOLLOW)
                     }
                     vols.append("\(f):\(m.target):ro")
                 default: throw Failure("--mount type=\(m.type) is not supported")
@@ -402,7 +402,7 @@ public enum Build {
             return (vols, env, undo)
         }
 
-        // the places dkl makes in the root for mounts that land where nothing is (deepest first), so that
+        // the places dockless makes in the root for mounts that land where nothing is (deepest first), so that
         // those still empty after the step can go: the layer keeps no mount points, as BuildKit's
         static func stubs(_ root: String, _ guest: String) -> [String] {
             var out: [String] = []
@@ -469,18 +469,18 @@ public enum Build {
             if parts.count > 1, Int(parts[1]) == nil, let g = Builder.groupID(st.root, parts[1]) { gid = g }
             if uid != 0 || gid != 0 {
                 let v = "\(uid):\(gid)"
-                setxattr(path, "com.dockless.owner", v, v.utf8.count, 0, XATTR_NOFOLLOW)
+                setxattr(path, "dev.tnayuki.dockless.owner", v, v.utf8.count, 0, XATTR_NOFOLLOW)
             } else {
-                removexattr(path, "com.dockless.owner", XATTR_NOFOLLOW)
+                removexattr(path, "dev.tnayuki.dockless.owner", XATTR_NOFOLLOW)
             }
         }
         func setMode(_ path: String, _ m: mode_t) {
             chmod(path, m | 0o600)
             if (m & 0o600) != 0o600 {
                 let v = String(m, radix: 8)
-                setxattr(path, "com.dockless.mode", v, v.utf8.count, 0, XATTR_NOFOLLOW)
+                setxattr(path, "dev.tnayuki.dockless.mode", v, v.utf8.count, 0, XATTR_NOFOLLOW)
             } else {
-                removexattr(path, "com.dockless.mode", XATTR_NOFOLLOW)
+                removexattr(path, "dev.tnayuki.dockless.mode", XATTR_NOFOLLOW)
             }
         }
 
@@ -569,7 +569,7 @@ public enum Build {
                     let fh = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
                     g = Registry.Get(.file(fh))
                     g!.plainHTTP = true
-                    warn("dkl build:   fetching \(url)")
+                    warn("dockless build:   fetching \(url)")
                     let st = g!.run(url, token: nil, accept: nil)
                     try? fh.close()
                     if st != 0 && st < 500 && st != 429 { break }
@@ -817,7 +817,7 @@ public enum Build {
 
         func main(_ argv: [String]) throws -> Int32 {
             let usage =
-                "usage: dkl build [-t TAG] [-f Dockerfile] [--build-arg K=V]... [--secret id=ID,src=PATH|env=VAR]... [--target STAGE] [--platform linux/arm64] [--no-cache] CONTEXT"
+                "usage: dockless build [-t TAG] [-f Dockerfile] [--build-arg K=V]... [--secret id=ID,src=PATH|env=VAR]... [--target STAGE] [--platform linux/arm64] [--no-cache] CONTEXT"
             var tag: String?
             var file: String?
             var target: String?
@@ -889,7 +889,7 @@ public enum Build {
                 let opEnd = sp.firstIndex(where: { $0 == " " || $0 == "\t" }) ?? sp.endIndex
                 let op = sp[..<opEnd].uppercased()
                 let rest = String(sp[opEnd...].drop(while: { $0 == " " || $0 == "\t" }))
-                warn("dkl build: [\(k)/\(instrs.count)] \(op) \(rest.prefix(100))")
+                warn("dockless build: [\(k)/\(instrs.count)] \(op) \(rest.prefix(100))")
 
                 if op == "ARG" && cur == nil {  // before the first FROM: values for FROM lines, and defaults for stages
                     var tmp = Stage()
@@ -923,7 +923,7 @@ public enum Build {
                     cur = stages.count - 1
                     let trig = stages[cur!].triggers
                     if !trig.isEmpty {  // the base's ONBUILD, first thing in this stage
-                        warn("dkl build:   \(trig.count) ONBUILD trigger\(trig.count == 1 ? "" : "s") from \(image)")
+                        warn("dockless build:   \(trig.count) ONBUILD trigger\(trig.count == 1 ? "" : "s") from \(image)")
                         instrs.insert(contentsOf: trig.flatMap { Builder.parse($0) }, at: k)
                         stages[cur!].triggers = []
                     }
@@ -1003,7 +1003,7 @@ public enum Build {
                             guard ["default", "none", "host"].contains(v) else { throw Failure("RUN --network=\(v): default, none or host") }
                         case "security":
                             guard ["insecure", "sandbox"].contains(v) else { throw Failure("RUN --security=\(v): sandbox or insecure") }
-                            if v == "insecure" { warn("dkl build:   --security=insecure: ignored, dkl has no privileged mode") }
+                            if v == "insecure" { warn("dockless build:   --security=insecure: ignored, dockless has no privileged mode") }
                         default: throw Failure("RUN --\(kv[0]) is not supported")
                         }
                     }
@@ -1015,7 +1015,7 @@ public enum Build {
                     for m in mounts { step += "|mount:" + (try mountKey(m)) }
                     Builder.keyNext(&st.key, step)
                     if !noCache && Builder.cacheHit(st) {
-                        warn("dkl build:   cached")
+                        warn("dockless build:   cached")
                         continue
                     }
                     let (vols, env, undo) = try prepareMounts(st, mounts, script: script)
@@ -1035,7 +1035,7 @@ public enum Build {
                     try copy(st, w, add: op == "ADD", dry: true, docs: ins.heredocs, &h)
                     Builder.keyNext(&st.key, "\(sp)|\(Store.hex(h.finalize()))")
                     if !noCache && Builder.cacheHit(st) {
-                        warn("dkl build:   cached")
+                        warn("dockless build:   cached")
                         continue
                     }
                     var h2 = SHA256()

@@ -1,19 +1,19 @@
-// `dkl service install | uninstall | status`: dkl serve as a launchd agent started on demand. launchd
-// holds the socket (~/.dockless/docker.sock) and starts `dkl serve --launchd` when a client connects;
+// `dockless service install | uninstall | status`: dockless serve as a launchd agent started on demand. launchd
+// holds the socket (~/.dockless/docker.sock) and starts `dockless serve --launchd` when a client connects;
 // the server ends once idle. Nothing stays running but the containers themselves (their monitors are
 // in sessions of their own, and launchd leaves them be: AbandonProcessGroup).
 import Darwin
 import Foundation
 
 public enum Service {
-    static let label = "com.dockless.dkl"
+    static let label = "dev.tnayuki.dockless"
     static var plist: String { "\(NSHomeDirectory())/Library/LaunchAgents/\(label).plist" }
     static var socket: String { "\(Store.home)/docker.sock" }
     static var domain: String { "gui/\(getuid())" }
 
     static func launchctl(_ args: [String]) -> (lines: [String], status: Int32) { Store.lines("/bin/launchctl", args) }
 
-    // the path this dkl was run by, symlinks kept: Homebrew's bin/dkl outlives an upgrade, the
+    // the path this dockless was run by, symlinks kept: Homebrew's bin/dockless outlives an upgrade, the
     // versioned directory it points into does not
     static var invokedPath: String {
         invokedPath(arg0: CommandLine.arguments[0], path: ProcessInfo.processInfo.environment["PATH"] ?? "", real: Run.selfPath)
@@ -36,7 +36,7 @@ public enum Service {
         case "install":
             let exe = invokedPath
             var env: [String: String] = [:]
-            if let h = ProcessInfo.processInfo.environment["DKL_HOME"] { env["DKL_HOME"] = h }
+            if let h = ProcessInfo.processInfo.environment["DOCKLESS_HOME"] { env["DOCKLESS_HOME"] = h }
             let p: [String: Any] = [
                 "Label": label,
                 "ProgramArguments": [exe, "serve", "--launchd"],
@@ -55,7 +55,7 @@ public enum Service {
             try data.write(to: URL(fileURLWithPath: plist), options: .atomic)
             let r = launchctl(["bootstrap", domain, plist])
             guard r.status == 0 else { throw Failure("launchctl bootstrap: \(r.lines.joined(separator: " "))") }
-            print("dkl serve starts when a client connects to \(socket)")
+            print("dockless serve starts when a client connects to \(socket)")
             print("  docker context create dockless --docker host=unix://\(socket) && docker context use dockless")
             return 0
         case "uninstall":
@@ -68,7 +68,7 @@ public enum Service {
         case "status":
             let r = launchctl(["print", "\(domain)/\(label)"])
             guard r.status == 0 else {
-                print("not installed (dkl service install)")
+                print("not installed (dockless service install)")
                 return 1
             }
             let state = r.lines.first { $0.trimmingCharacters(in: .whitespaces).hasPrefix("state = ") }?.trimmingCharacters(in: .whitespaces) ?? "state = ?"

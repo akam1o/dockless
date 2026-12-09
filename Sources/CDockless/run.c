@@ -6,22 +6,22 @@ static void crash(int sig, siginfo_t *si, void *uc);
 int dkl_debug;
 static const char *exe_name = "?";
 
-// a fault in dkl itself (guest faults never reach here: the VM takes them): where it was
+// a fault in dockless itself (guest faults never reach here: the VM takes them): where it was
 static void crash(int sig, siginfo_t *si, void *uc) {
   uint64_t hpc = ((ucontext_t *)uc)->uc_mcontext->__ss.__pc;
   Dl_info di = {0};
   dladdr((void *)hpc, &di);
-  fprintf(stderr, "[dkl] %s pid %d: host signal %d addr %p at host pc %#llx (%s+%#llx)\n", exe_name, getpid(), sig, si->si_addr, hpc,
+  fprintf(stderr, "[dockless] %s pid %d: host signal %d addr %p at host pc %#llx (%s+%#llx)\n", exe_name, getpid(), sig, si->si_addr, hpc,
           di.dli_sname ? di.dli_sname : "?", di.dli_saddr ? hpc - (uint64_t)di.dli_saddr : 0);
   _exit(128 + sig);
 }
 
 int dkl_exec(const dkl_options *o, const char *path, char *const argv[]) {
-  if (getenv("DKL_DEBUG")) dkl_debug = 1;
+  if (getenv("DOCKLESS_DEBUG")) dkl_debug = 1;
   char self[1024], selfreal[1024], rootbuf[1024];
   uint32_t sz = sizeof self;
   _NSGetExecutablePath(self, &sz);
-  // inside the sandbox (a re-executed dkl) the directories above the root cannot be read, so the
+  // inside the sandbox (a re-executed dockless) the directories above the root cannot be read, so the
   // paths a parent passed down, already canonical, are taken as they are
   if (!realpath(self, selfreal)) strlcpy(selfreal, self, sizeof selfreal);
   if (!realpath(o->root, rootbuf)) {
@@ -46,13 +46,13 @@ int dkl_exec(const dkl_options *o, const char *path, char *const argv[]) {
     char spec[2100], host[PATH_MAX], at[PATH_MAX];
     strlcpy(spec, o->mounts[k], sizeof spec);
     char *g = strchr(spec, ':');
-    if (!g || spec[0] != '/') { fprintf(stderr, "dkl: -v %s: HOST:GUEST with an absolute HOST\n", o->mounts[k]); return -22; }
+    if (!g || spec[0] != '/') { fprintf(stderr, "dockless: -v %s: HOST:GUEST with an absolute HOST\n", o->mounts[k]); return -22; }
     *g++ = 0;
     char *opt = strchr(g, ':'); int ro = 0;
     if (opt) { *opt++ = 0; ro = !strcmp(opt, "ro"); }
-    if (g[0] != '/' || strstr(g, "/..")) { fprintf(stderr, "dkl: -v %s: GUEST must be an absolute path\n", o->mounts[k]); return -22; }
+    if (g[0] != '/' || strstr(g, "/..")) { fprintf(stderr, "dockless: -v %s: GUEST must be an absolute path\n", o->mounts[k]); return -22; }
     struct stat hs;
-    if (stat(spec, &hs)) { char cmd[2200]; snprintf(cmd, sizeof cmd, "mkdir -p '%s'", spec); if (system(cmd) || stat(spec, &hs)) { fprintf(stderr, "dkl: -v %s: %s\n", o->mounts[k], strerror(errno)); return -2; } }
+    if (stat(spec, &hs)) { char cmd[2200]; snprintf(cmd, sizeof cmd, "mkdir -p '%s'", spec); if (system(cmd) || stat(spec, &hs)) { fprintf(stderr, "dockless: -v %s: %s\n", o->mounts[k], strerror(errno)); return -2; } }
     if (!realpath(spec, host)) return -2;
     // the mount point inside root, made component by component without following links
     strlcpy(at, rootbuf, sizeof at);
@@ -62,7 +62,7 @@ int dkl_exec(const dkl_options *o, const char *path, char *const argv[]) {
       nextc = strtok_r(NULL, "/", &save);
       strlcat(at, "/", sizeof at); strlcat(at, c, sizeof at);
       struct stat ms;
-      if (!lstat(at, &ms)) { if (S_ISLNK(ms.st_mode)) { fprintf(stderr, "dkl: -v %s: %s is a link in the image\n", o->mounts[k], at + strlen(rootbuf)); return -22; } continue; }
+      if (!lstat(at, &ms)) { if (S_ISLNK(ms.st_mode)) { fprintf(stderr, "dockless: -v %s: %s is a link in the image\n", o->mounts[k], at + strlen(rootbuf)); return -22; } continue; }
       if (nextc || S_ISDIR(hs.st_mode)) mkdir(at, 0755);
       else { int fd = open(at, O_CREAT | O_WRONLY, 0644); if (fd >= 0) close(fd); }
     }
@@ -73,7 +73,7 @@ int dkl_exec(const dkl_options *o, const char *path, char *const argv[]) {
   // keep the host cwd inside root when the caller's cwd is outside it
   char cwd[4096];
   if (!getcwd(cwd, sizeof cwd) || strncmp(cwd, rootbuf, strlen(rootbuf))) chdir(rootbuf);
-  if (o->tty && dkl_tty_open()) { fprintf(stderr, "dkl: -t: the input device is not a TTY\n"); exit(125); }
+  if (o->tty && dkl_tty_open()) { fprintf(stderr, "dockless: -t: the input device is not a TTY\n"); exit(125); }
   if (sandbox_check(getpid(), NULL, 0) != 1) sys_prepare_resolv();
   enter_sandbox(rootbuf, selfreal);
 
@@ -126,7 +126,7 @@ int dkl_main(int argc, char **argv) {
     if (!strcmp(a, "--ids")) { sys_set_ids(v); i += 2; continue; }
     if (!strcmp(a, "--hostname")) { sys_set_hostname(v); i += 2; continue; }
     if (!strcmp(a, "--control-fd")) { dkl_control_fd = atoi(v); i += 2; continue; }
-    if (!strcmp(a, "--path-cache")) { sys_path_cache(atoi(v)); i += 2; continue; }  // a root only dkl changes (see sys/path.c)
+    if (!strcmp(a, "--path-cache")) { sys_path_cache(atoi(v)); i += 2; continue; }  // a root only dockless changes (see sys/path.c)
     if (!strcmp(a, "--env-fd")) {  // the environment, NUL-separated, from an inherited fd: values stay off the command line
       int fd = atoi(v);
       size_t cap = 1 << 16, n = 0;
@@ -138,7 +138,7 @@ int dkl_main(int argc, char **argv) {
       buf[n] = 0;
       for (size_t at = 0; at < n; at += strlen(buf + at) + 1) {
         if (!buf[at]) continue;
-        if (nenv == 4096) { fprintf(stderr, "dkl: more than 4096 environment variables\n"); return 2; }
+        if (nenv == 4096) { fprintf(stderr, "dockless: more than 4096 environment variables\n"); return 2; }
         envs[nenv++] = buf + at;
       }
       i += 2;
@@ -146,9 +146,9 @@ int dkl_main(int argc, char **argv) {
     }
     else if (!strcmp(a, "--net")) o.net_dir = v;
     else if (!strcmp(a, "--ip")) o.ip = v;
-    else if (!strcmp(a, "--hosts")) { if (sys_net_hosts(v)) { fprintf(stderr, "dkl: --hosts %s: a file name in the --net directory\n", v); return 2; } }
+    else if (!strcmp(a, "--hosts")) { if (sys_net_hosts(v)) { fprintf(stderr, "dockless: --hosts %s: a file name in the --net directory\n", v); return 2; } }
     else if (!strcmp(a, "--publish") || !strcmp(a, "-p")) { if (o.npublish < 32) pubs[o.npublish++] = v; }
-    else if (!strcmp(a, "--env") || !strcmp(a, "-e")) { if (nenv == 4096) { fprintf(stderr, "dkl: more than 4096 environment variables\n"); return 2; } envs[nenv++] = (char *)v; }
+    else if (!strcmp(a, "--env") || !strcmp(a, "-e")) { if (nenv == 4096) { fprintf(stderr, "dockless: more than 4096 environment variables\n"); return 2; } envs[nenv++] = (char *)v; }
     else if (!strcmp(a, "--volume") || !strcmp(a, "-v")) { if (o.nmounts < 32) mnts[o.nmounts++] = v; }
     else break;
     i += 2;
@@ -172,6 +172,6 @@ int dkl_main(int argc, char **argv) {
     o.envp = merged;
   }
   int r = dkl_exec(&o, argv[i + 1], &argv[i + 1]);
-  fprintf(stderr, "dkl: %s: cannot execute (errno %d)\n", argv[i + 1], -r);
+  fprintf(stderr, "dockless: %s: cannot execute (errno %d)\n", argv[i + 1], -r);
   return r == -2 ? 127 : 126;  // as a shell (and Docker) tells them apart: not found, or not runnable
 }

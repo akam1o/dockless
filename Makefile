@@ -1,4 +1,4 @@
-# dkl builds on Apple Silicon macOS: SwiftPM builds it, this signs it with the hypervisor entitlement
+# dockless builds on Apple Silicon macOS: SwiftPM builds it, this signs it with the hypervisor entitlement
 # and stages it in bin/. See BUILDING.md.
 BUILD_CONFIGURATION ?= debug
 WARNINGS_AS_ERRORS ?= true
@@ -12,18 +12,18 @@ INSTALL_BIN = $(patsubst %/,%,$(DEST_DIR))/bin
 SWIFT_SRC = $(shell find Sources Tests Package.swift -type f -name '*.swift')
 
 .PHONY: all
-all: dkl
+all: dockless
 
 .PHONY: build
 build:
-	@$(SWIFT_BUILD) --product dkl
+	@$(SWIFT_BUILD) --product dockless
 
-.PHONY: dkl
-dkl: build
+.PHONY: dockless
+dockless: build
 	@mkdir -p bin
-	@cp "$(BUILD_BIN_DIR)/dkl" bin/dkl
-	@codesign $(CODESIGN_OPTS) --entitlements signing/dkl.entitlements bin/dkl
-	@echo "bin/dkl ($(BUILD_CONFIGURATION))"
+	@cp "$(BUILD_BIN_DIR)/dockless" bin/dockless
+	@codesign $(CODESIGN_OPTS) --entitlements signing/dockless.entitlements bin/dockless
+	@echo "bin/dockless ($(BUILD_CONFIGURATION))"
 
 .PHONY: release
 release: BUILD_CONFIGURATION = release
@@ -40,10 +40,10 @@ coverage:
 	@$(SWIFT) test $(SWIFT_CONFIGURATION) --enable-code-coverage --skip IntegrationTests
 	@scripts/coverage.sh
 
-# dkl on Linux programs; needs zig, and network access once for an Alpine rootfs (in .test-data)
+# dockless on Linux programs; needs zig, and network access once for an Alpine rootfs (in .test-data)
 .PHONY: integration
-integration: dkl
-	@DKL="$${DKL:-$(CURDIR)/bin/dkl}" $(SWIFT) test $(SWIFT_CONFIGURATION) --filter IntegrationTests
+integration: dockless
+	@DOCKLESS="$${DOCKLESS:-$(CURDIR)/bin/dockless}" $(SWIFT) test $(SWIFT_CONFIGURATION) --filter IntegrationTests
 
 .PHONY: verify
 verify: all test integration
@@ -51,18 +51,18 @@ verify: all test integration
 # the widely used images, each pulled, checked and removed: on a release build
 .PHONY: compat
 compat: release
-	@DKL="$(CURDIR)/bin/dkl" scripts/compat.sh $(IMAGES)
+	@DOCKLESS="$(CURDIR)/bin/dockless" scripts/compat.sh $(IMAGES)
 
 # where time goes: the general and the file-call benchmarks, on a release build
 .PHONY: bench
 bench: release
-	@DKL="$(CURDIR)/bin/dkl" scripts/bench/run.sh
+	@DOCKLESS="$(CURDIR)/bin/dockless" scripts/bench/run.sh
 
 .PHONY: install
 install: release
 	@install -d "$(INSTALL_BIN)"
-	@install -m 755 bin/dkl "$(INSTALL_BIN)/dkl"
-	@echo "installed $(INSTALL_BIN)/dkl"
+	@install -m 755 bin/dockless "$(INSTALL_BIN)/dockless"
+	@echo "installed $(INSTALL_BIN)/dockless"
 
 .PHONY: fmt
 fmt:

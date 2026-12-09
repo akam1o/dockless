@@ -1,4 +1,4 @@
-// What the integration tests run on: a built dkl (bin/dkl, or $DKL), an Alpine root filesystem in
+// What the integration tests run on: a built dockless (bin/dockless, or $DOCKLESS), an Alpine root filesystem in
 // .test-data (fetched once), and the guest programs in Guest/ built for linux/arm64 with zig.
 import Foundation
 
@@ -6,15 +6,15 @@ enum Fixture {
     static let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().path
     static let data = "\(repo)/.test-data"
     static let root = "\(data)/rootfs"
-    static let binary = ProcessInfo.processInfo.environment["DKL"] ?? "\(repo)/bin/dkl"
+    static let binary = ProcessInfo.processInfo.environment["DOCKLESS"] ?? "\(repo)/bin/dockless"
 
     // fetched and built once per test process; a failure here is every test's
     static let ready: Result<Void, Error> = {
         do {
-            guard FileManager.default.isExecutableFile(atPath: binary) else { throw Failure("no dkl at \(binary): make (or set DKL)") }
+            guard FileManager.default.isExecutableFile(atPath: binary) else { throw Failure("no dockless at \(binary): make (or set DOCKLESS)") }
             try FileManager.default.createDirectory(atPath: data, withIntermediateDirectories: true)
             try check(run("/bin/sh", ["\(repo)/scripts/fetch-rootfs.sh", root]), "fetching the rootfs")
-            let out = "\(root)/tmp/dkl-tests"
+            let out = "\(root)/tmp/dockless-tests"
             try FileManager.default.createDirectory(atPath: out, withIntermediateDirectories: true)
             let guest = "\(repo)/Tests/IntegrationTests/Guest"
             let pie = ["cc", "-O2", "-fPIE", "-static-pie", "-target", "aarch64-linux-musl"]
@@ -84,13 +84,13 @@ enum Fixture {
         return Output(stdout: String(decoding: o, as: UTF8.self), stderr: String(decoding: e.d, as: UTF8.self), status: p.terminationStatus)
     }
 
-    // dkl run [options] ROOTFS ARGV...
-    static func dkl(_ argv: [String], options: [String] = [], timeout: TimeInterval = 120) throws -> Output {
+    // dockless run [options] ROOTFS ARGV...
+    static func dockless(_ argv: [String], options: [String] = [], timeout: TimeInterval = 120) throws -> Output {
         try ready.get()
         return run(binary, ["run"] + options + [root] + argv, timeout: timeout)
     }
 
-    // dkl run [options] ROOTFS ARGV... on a pseudo-terminal of its own, as a shell in a terminal window
+    // dockless run [options] ROOTFS ARGV... on a pseudo-terminal of its own, as a shell in a terminal window
     // is (the session leader, the terminal its controlling one), driven by steps: typing, waiting for
     // output (searched from where the last wait matched), resizing, pausing (a key typed while a shell
     // still has the terminal raw is input, not a signal). Fails on a wait that times out.
@@ -100,7 +100,7 @@ enum Fixture {
         case resize(rows: UInt16, cols: UInt16)
         case pause(TimeInterval)
     }
-    static func dklTerminal(_ argv: [String], options: [String] = [], _ steps: [Step], timeout: TimeInterval = 20) throws -> Output {
+    static func docklessTerminal(_ argv: [String], options: [String] = [], _ steps: [Step], timeout: TimeInterval = 20) throws -> Output {
         try ready.get()
         var m: Int32 = 0
         var s: Int32 = 0
