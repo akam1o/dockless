@@ -1,10 +1,13 @@
 // What dockless keeps on disk, under ~/.dockless (or $DOCKLESS_HOME), kept short because unix socket paths
 // inside a container become host paths, and macOS caps those at 104 bytes:
-//   blobs/sha256/<hex>   layers and configs as fetched (a layer goes once unpacked)
+//   blobs/sha256/<hex>   layers and configs as fetched (a layer goes once read in)
 //   refs/<ref>           the image id (config digest) a reference resolved to
-//   i/<id>/rootfs        an image's unpacked root filesystem, with config.json beside it
-//   c/<id>/rootfs        a container's root filesystem, an APFS clone of its image's
+//   i/<id>/config.json   an image's config, and chain beside it (its top chain's ID; empty: no layers)
+//   c/<id>/rootfs        a container's root filesystem: what it changed, over its image's chain (lower)
 //   b/                   builds under way, and the build cache
+//   layers/<diffID>      a layer's files' contents, once (CDockless's sys/index.c)
+//   chains/<chainID>     the table of an image's tree up to a layer
+// What dockless 0.1 left there (images as unpacked trees, containers as their clones) is not read.
 //   volumes/<name>       named volumes
 import CryptoKit
 import Darwin
@@ -183,8 +186,10 @@ public enum Store {
             id = all[0]
         }
         let dir = "\(home)/i/\(id)"
-        return exists(dir) ? dir : nil
+        return isImage(dir) ? dir : nil
     }
+    // an image's directory as this dockless keeps one (0.1's had rootfs instead of chain)
+    static func isImage(_ dir: String) -> Bool { exists("\(dir)/config.json") && exists("\(dir)/chain") }
 
     struct ImageConfig {
         var env: [String] = [], entrypoint: [String] = [], cmd: [String] = []
@@ -217,35 +222,152 @@ public enum Store {
         for r in (try? FileManager.default.contentsOfDirectory(atPath: "\(home)/refs")) ?? [] where !r.hasPrefix(".") {
             if refID("\(home)/refs/\(r)") == id { unlink("\(home)/refs/\(r)") }
         }
-        rmrf(dir)
+        // gone, and its chains and layers swept, in one hold of the lock alone: a container being created
+        // either finds the image whole and names its chain, or finds no image
+        withLayersLock(exclusive: true) {
+            rmrf(dir)
+            sweepLayersLocked()
+        }
         return true
     }
 
-    // a built image: rootfs (cloned) and an OCI config, stored like a pulled one and named by tag.
-    // One there already (a build all from the cache) is the same image and stays as it is; a new one
-    // is made aside and renamed into place whole, never over one there
-    static func registerImage(rootfs: String, config: Data, tag: String?) throws -> String {
+    // ---- images as layers
+    // the chain an image's containers read as their lower layer (nil: the image has no layers)
+    static func lower(ofImage dir: String) -> String? {
+        let id = ((try? String(contentsOfFile: "\(dir)/chain", encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return isID(id) ? "\(home)/chains/\(id)" : nil
+    }
+    // Docker's chain IDs: the first layer's diff ID, then each the digest of the one before and the next diff ID
+    static func chainIDs(_ diffIDs: [String]) -> [String] {
+        var out: [String] = []
+        for d in diffIDs { out.append(out.last.map { "sha256:" + sha256(Data("\($0) \(d)".utf8)) } ?? d) }
+        return out
+    }
+    static func diffIDs(ofImage dir: String) -> [String] {
+        guard let data = FileManager.default.contents(atPath: "\(dir)/config.json"),
+            let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let r = j["rootfs"] as? [String: Any]
+        else { return [] }
+        return (r["diff_ids"] as? [Any])?.compactMap { $0 as? String }.filter(validDigest) ?? []
+    }
+    // chains and layers a pull or a build under way makes or reads, kept from a sweep until it is done:
+    // pins/<pid>-<op>, a line each ("chains/<id>", "layers/<id>"), gone with the operation or its process.
+    // A sweep holds layers.lock alone while it looks and removes; pinning, and making a chain to pin, hold
+    // it shared, so what a sweep removes was never pinned while it ran.
+    // what one process does with a blob at a time, across processes (a pull's, a build's): locks/<name>,
+    // held while body runs (a lock file stays: removing it would let a waiter lock one nobody else sees)
+    static func withLock<T>(_ name: String, _ body: () throws -> T) rethrows -> T {
+        mkdirs("\(home)/locks")
+        let fd = open("\(home)/locks/\(name)", O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+        if fd >= 0 { while flock(fd, LOCK_EX) != 0 && errno == EINTR {} }
+        defer { if fd >= 0 { close(fd) } }
+        return try body()
+    }
+    static func withLayersLock<T>(exclusive: Bool, _ body: () throws -> T) rethrows -> T {
+        mkdirs(home)
+        let fd = open("\(home)/layers.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+        if fd >= 0 { while flock(fd, exclusive ? LOCK_EX : LOCK_SH) != 0 && errno == EINTR {} }
+        defer { if fd >= 0 { close(fd) } }
+        return try body()
+    }
+    static func pin(_ op: String, _ chains: [String], layers: [String] = []) {
+        mkdirs("\(home)/pins")
+        let path = "\(home)/pins/\(getpid())-\(op)"
+        if !exists(path) { FileManager.default.createFile(atPath: path, contents: nil) }
+        guard let h = FileHandle(forWritingAtPath: path) else { return }
+        defer { try? h.close() }
+        _ = try? h.seekToEnd()
+        let text =
+            chains.map { "chains/\(($0 as NSString).lastPathComponent)\n" }.joined() + layers.map { "layers/\($0.hasPrefix("sha256:") ? String($0.dropFirst(7)) : $0)\n" }.joined()
+        try? h.write(contentsOf: Data(text.utf8))
+    }
+    static func unpin(_ op: String) { unlink("\(home)/pins/\(getpid())-\(op)") }
+
+    // chains and layers no image or container reads any more
+    static func sweepLayers() { withLayersLock(exclusive: true) { sweepLayersLocked() } }
+    private static func sweepLayersLocked() {
+        var chains = Set<String>()
+        var layerIDs = Set<String>()
+        for f in (try? FileManager.default.contentsOfDirectory(atPath: "\(home)/pins")) ?? [] {  // under way
+            guard let pid = pid_t(f.prefix { $0 != "-" }) else { continue }
+            if kill(pid, 0) != 0 && errno == ESRCH {
+                unlink("\(home)/pins/\(f)")
+                continue
+            }
+            for l in ((try? String(contentsOfFile: "\(home)/pins/\(f)", encoding: .utf8)) ?? "").split(separator: "\n") {
+                let p = l.split(separator: "/", maxSplits: 1).map(String.init)
+                guard p.count == 2 else { continue }
+                if p[0] == "chains" { chains.insert(p[1]) } else if p[0] == "layers" { layerIDs.insert(p[1]) }
+            }
+        }
+        for id in (try? FileManager.default.contentsOfDirectory(atPath: "\(home)/i")) ?? [] where isID(id) {
+            let dir = "\(home)/i/\(id)"
+            guard isImage(dir), lower(ofImage: dir) != nil else { continue }
+            let d = diffIDs(ofImage: dir)
+            for c in chainIDs(d) { chains.insert(String(c.dropFirst(7))) }
+            for x in d { layerIDs.insert(String(x.dropFirst(7))) }
+        }
+        for c in (try? FileManager.default.contentsOfDirectory(atPath: "\(home)/c")) ?? [] {
+            let lw = ((try? String(contentsOfFile: "\(home)/c/\(c)/lower", encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !lw.isEmpty else { continue }
+            chains.insert((lw as NSString).lastPathComponent)
+            for b in Layers.blobs(lw) { layerIDs.insert(b) }
+        }
+        for k in (try? FileManager.default.contentsOfDirectory(atPath: "\(home)/b/lcache")) ?? [] {  // what builds' cache names
+            let l = ((try? String(contentsOfFile: "\(home)/b/lcache/\(k)", encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+            guard let top = l.first else { continue }
+            chains.insert(top)
+            for d in l.dropFirst() { layerIDs.insert(String(d.dropFirst(7))) }
+        }
+        for (sub, keep) in [("chains", chains), ("layers", layerIDs)] {
+            for f in (try? FileManager.default.contentsOfDirectory(atPath: "\(home)/\(sub)")) ?? [] where isID(f) && !keep.contains(f) {
+                unlink("\(home)/\(sub)/\(f)")
+            }
+        }
+    }
+
+    // an image: its config (naming its diff IDs) and its chain (nil: none, no layers), stored as a pulled
+    // one is and named by tag. One there already (a build all from the cache) is the same image and
+    // stays as it is; a new one is made aside and renamed into place whole, never over one there
+    static func registerLayers(chain: String?, config: Data, tag: String?) throws -> String {
         let id = sha256(config)
         let dir = "\(home)/i/\(id)"
-        func complete() -> Bool { exists("\(dir)/config.json") }  // (written last)
-        if !complete() {
+        if !isImage(dir) {
+            if exists(dir) { rmrf(dir) }  // (0.1's, an unpacked tree: not read, replaced)
             let tmp = "\(dir).tmp.\(getpid())"
             defer { rmrf(tmp) }
             rmrf(tmp)
             mkdirs(tmp)
-            if clonefile(rootfs, "\(tmp)/rootfs", UInt32(CLONE_NOOWNERCOPY)) != 0 { throw Failure("clonefile: \(String(cString: strerror(errno)))") }
+            try "\(chain.map { ($0 as NSString).lastPathComponent } ?? "")\n".write(toFile: "\(tmp)/chain", atomically: true, encoding: .utf8)
             try config.write(to: URL(fileURLWithPath: "\(tmp)/config.json"))
-            // (another build may have put the same one there meanwhile)
-            if renamex_np(tmp, dir, UInt32(RENAME_EXCL)) != 0 && !complete() { throw Failure("\(dir): \(String(cString: strerror(errno)))") }
+            if renamex_np(tmp, dir, UInt32(RENAME_EXCL)) != 0 && !isImage(dir) { throw Failure("\(dir): \(String(cString: strerror(errno)))") }
         }
         if let tag, !tag.isEmpty { setRef(tag, id) }
         return id
     }
 
+    // docker builder prune: every build's cache (its chains, and the image times kept with them) goes,
+    // then the chains and layers nothing else reads (0.1's snapshots too, b/cache)
+    static func pruneBuildCache() -> [String: Any] {
+        func kb(_ paths: [String]) -> Int {
+            let ex = paths.filter(exists)
+            guard !ex.isEmpty else { return 0 }
+            return lines("/usr/bin/du", ["-sk"] + ex).lines.reduce(0) { $0 + (Int($1.split(separator: "\t").first ?? "") ?? 0) }
+        }
+        var gone: [String] = []
+        for sub in ["cache", "lcache"] {
+            gone += ((try? FileManager.default.contentsOfDirectory(atPath: "\(home)/b/\(sub)")) ?? []).filter(isID)
+        }
+        let before = kb(["\(home)/b/cache", "\(home)/b/lcache", "\(home)/b/created", "\(home)/chains", "\(home)/layers"])
+        for sub in ["cache", "lcache", "created"] { rmrf("\(home)/b/\(sub)") }
+        sweepLayers()
+        let after = kb(["\(home)/chains", "\(home)/layers"])
+        return ["CachesDeleted": Array(Set(gone)).sorted(), "SpaceReclaimed": max(0, before - after) * 1024]
+    }
+
     // ---- containers
     static func containerDir(_ id: String) -> String { "\(home)/c/\(id)" }
 
-    // a container's root, cloned from its image's; a random id unless one is given
+    // a container's root: empty, over its image's chain (lower names it); a random id unless one is given
     static func createContainer(image dir: String, id given: String?) throws -> (id: String, rootfs: String) {
         var id = given ?? ""
         if id.isEmpty {
@@ -255,12 +377,22 @@ public enum Store {
         }
         let cdir = containerDir(id)
         mkdirs(cdir)
-        try "\(dir)\n".write(toFile: "\(cdir)/image", atomically: true, encoding: .utf8)  // first: a clone cut short is still a container to remove
-        // cloned under another name and renamed when whole: a rootfs that exists is a complete one
+        try "\(dir)\n".write(toFile: "\(cdir)/image", atomically: true, encoding: .utf8)  // first: one cut short is still a container to remove
+        // made under another name and renamed when whole: a rootfs that exists is a complete one
         let rootfs = "\(cdir)/rootfs"
         let tmp = "\(cdir)/rootfs.tmp"
         rmrf(tmp)
-        if clonefile("\(dir)/rootfs", tmp, UInt32(CLONE_NOOWNERCOPY)) != 0 { throw Failure("clonefile: \(String(cString: strerror(errno)))") }
+        mkdirs(tmp)
+        chmod(tmp, 0o755)
+        // the image there still, and its chain named, in one hold of the lock a sweep takes alone (an image
+        // removed meanwhile is gone, not taken for one without layers)
+        try withLayersLock(exclusive: false) {
+            guard isImage(dir), let chain = try? String(contentsOfFile: "\(dir)/chain", encoding: .utf8) else {
+                throw Failure("\((dir as NSString).lastPathComponent.prefix(12)): no such image")
+            }
+            let id = chain.trimmingCharacters(in: .whitespacesAndNewlines)  // (empty: an image without layers)
+            try "\(isID(id) ? "\(home)/chains/\(id)" : "")\n".write(toFile: "\(cdir)/lower", atomically: true, encoding: .utf8)
+        }
         // /dev/shm and /dev/pts as Docker provides them (POSIX shared memory lives in /dev/shm)
         mkdirs("\(tmp)/dev/shm")
         chmod("\(tmp)/dev/shm", 0o1777)
@@ -279,5 +411,6 @@ public enum Store {
         var h: UInt64 = 1_469_598_103_934_665_603
         for b in root.utf8 { h = (h ^ UInt64(b)) &* 1_099_511_628_211 }
         shm_unlink(String(format: "/dkl.%016llx", h))
+        shm_unlink(String(format: "/dklo.%016llx", h))  // (the layers' generation: sys/overlay.c)
     }
 }

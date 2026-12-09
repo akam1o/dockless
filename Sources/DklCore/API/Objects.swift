@@ -96,13 +96,17 @@ extension API {
     static func imageSize(_ id: String) -> Int {
         let cache = "\(Store.home)/i/\(id)/size"
         if let s = try? String(contentsOfFile: cache, encoding: .utf8), let n = Int(s.trimmingCharacters(in: .whitespacesAndNewlines)) { return n }
-        let r = Store.lines("/usr/bin/du", ["-sk", "\(Store.home)/i/\(id)/rootfs"])
-        let n = (Int(r.lines.first?.split(separator: "\t").first ?? "") ?? 0) * 1024
+        let dir = "\(Store.home)/i/\(id)"
+        var n = 0  // its layers' contents
+        for d in Store.diffIDs(ofImage: dir) {
+            var st = stat()
+            if stat("\(Store.home)/layers/\(d.dropFirst(7))", &st) == 0 { n += Int(st.st_size) }
+        }
         try? "\(n)\n".write(toFile: cache, atomically: true, encoding: .utf8)
         return n
     }
     static func imageIDs() -> [String] {
-        ((try? FileManager.default.contentsOfDirectory(atPath: "\(Store.home)/i")) ?? []).filter { Store.isID($0) && Store.exists("\(Store.home)/i/\($0)/config.json") }
+        ((try? FileManager.default.contentsOfDirectory(atPath: "\(Store.home)/i")) ?? []).filter { Store.isID($0) && Store.isImage("\(Store.home)/i/\($0)") }
     }
     // an image id from a reference, an id or sha256:id
     static func imageID(_ ref: String) -> String? {

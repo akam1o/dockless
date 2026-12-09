@@ -20,7 +20,7 @@ extension API {
         var gid = 0
         var home = "/root"
         if let u = user {
-            let r = Run.lookupUser(c.rootfs, u)
+            let r = Run.lookupUser(c.rootfs, u, lower: c.lower)
             (uid, gid) = (r.uid, r.gid)
             if let h = r.home { home = h }
         }
@@ -33,7 +33,7 @@ extension API {
         if !l.env.contains(where: { $0.hasPrefix("HOME=") }) { l.env.append("HOME=\(home)") }
         if (e?.tty ?? c.tty) && !l.env.contains(where: { $0.hasPrefix("TERM=") }) { l.env.append("TERM=xterm") }
         if !l.env.contains(where: { $0.hasPrefix("HOSTNAME=") }) { l.env.append("HOSTNAME=\(c.config["Hostname"] as? String ?? c.short)") }
-        l.cwd = try Run.workdir(c.rootfs, e?.workdir ?? (c.config["WorkingDir"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "/")
+        l.cwd = try Run.workdir(c.rootfs, e?.workdir ?? (c.config["WorkingDir"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "/", lower: c.lower)
 
         var a: [String] = (e?.tty ?? c.tty) ? ["-t"] : []
         a += [
@@ -42,6 +42,7 @@ extension API {
         ]
         if e == nil { for p in c.ports where p.proto == "tcp" { a += ["-p", "\(p.guest):\(p.host)"] } }
         for m in try mounts(c) { a += ["-v", m] }
+        if let lw = c.lower { a += ["--lower", lw] }  // an image of layers under the container's own root
         a.append(c.rootfs)
         if let e {
             a += e.cmd
@@ -58,7 +59,7 @@ extension API {
     static func mounts(_ c: Ctr) throws -> [String] {
         var out: [String] = []
         func add(_ src: String, _ dst: String, ro: Bool) throws {
-            let host = try Run.volumeSource(src, guest: dst, rootfs: c.rootfs, startwd: "/")
+            let host = try Run.volumeSource(src, guest: dst, rootfs: c.rootfs, startwd: "/", lower: c.lower)
             out.append("\(host):\(dst)\(ro ? ":ro" : "")")
         }
         for b in c.hostConfig["Binds"] as? [String] ?? [] {

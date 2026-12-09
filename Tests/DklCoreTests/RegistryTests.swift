@@ -88,56 +88,7 @@ final class FakeRegistry: @unchecked Sendable {
         return try! Data(contentsOf: URL(fileURLWithPath: out))
     }
 
-    @Test func layersApplyWhiteoutsAndModes() throws {
-        let root = TestEnv.dir("rootfs")
-        let one = "\(root).1.tgz"
-        let two = "\(root).2.tgz"
-        try layer(
-            [("etc", nil), ("etc/keep", "k"), ("gone", nil), ("gone/x", "x"), ("opq", nil), ("opq/old", "o"), ("ro", nil), ("ro/f", "f"), ("sudo", "s")],
-            modes: ["ro": 0o555, "sudo": 0o4755]
-        ).write(
-            to: URL(fileURLWithPath: one))
-        try layer([(".wh.gone", ""), ("opq", nil), ("opq/.wh..wh..opq", ""), ("opq/new", "n")]).write(to: URL(fileURLWithPath: two))
-        try Registry.applyLayer(one, root)
-        try Registry.applyLayer(two, root)
-        let fm = FileManager.default
-        #expect(fm.fileExists(atPath: "\(root)/etc/keep") && !fm.fileExists(atPath: "\(root)/gone"))
-        #expect(!fm.fileExists(atPath: "\(root)/opq/old") && fm.fileExists(atPath: "\(root)/opq/new"))
-        #expect(!fm.fileExists(atPath: "\(root)/.wh.gone") && !fm.fileExists(atPath: "\(root)/opq/.wh..wh..opq"))
-        // the 0555 directory: usable for the Mac user, its image mode kept for the guest
-        var b = [CChar](repeating: 0, count: 16)
-        let n = getxattr("\(root)/ro", "dev.tnayuki.dockless.mode", &b, b.count, 0, XATTR_NOFOLLOW)
-        #expect(n > 0 && String(decoding: b.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self) == "555")
-        // a setuid program: the bit tar and clones clear, kept for the guest
-        b = [CChar](repeating: 0, count: 16)
-        let m = getxattr("\(root)/sudo", "dev.tnayuki.dockless.mode", &b, b.count, 0, XATTR_NOFOLLOW)
-        #expect(m > 0 && String(decoding: b.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self) == "4755")
-        var hs = stat()
-        #expect(lstat("\(root)/sudo", &hs) == 0 && hs.st_mode & 0o6000 == 0)  // the guest's only: not on the Mac's file
-        // a later layer's mode for a directory a lower one recorded (tar updates a directory in place;
-        // a plain ustar layer, as registries have them: none of the Mac's metadata to restore)
-        let upper = TestEnv.dir("upper")
-        Store.mkdirs("\(upper)/ro")
-        chmod("\(upper)/ro", 0o755)
-        _ = Store.lines("/usr/bin/tar", ["--no-mac-metadata", "--no-xattrs", "--format", "ustar", "-cf", "\(upper).tar", "-C", upper, "ro"])
-        try Registry.applyLayer("\(upper).tar", root)
-        #expect(getxattr("\(root)/ro", "dev.tnayuki.dockless.mode", nil, 0, 0, XATTR_NOFOLLOW) < 0)
-        // a path the layer has twice: its last entry is what is on disk, and what is recorded
-        let twice = TestEnv.dir("twice")
-        try "a".write(toFile: "\(twice)/x", atomically: true, encoding: .utf8)
-        chmod("\(twice)/x", 0o4755)
-        _ = Store.lines("/usr/bin/tar", ["-cf", "\(twice).tar", "-C", twice, "x"])
-        chmod("\(twice)/x", 0o755)
-        _ = Store.lines("/usr/bin/tar", ["-rf", "\(twice).tar", "-C", twice, "x"])
-        try Registry.applyLayer("\(twice).tar", root)
-        #expect(getxattr("\(root)/x", "dev.tnayuki.dockless.mode", nil, 0, 0, XATTR_NOFOLLOW) < 0)
-        // a whiteout reaching out of the root, an unreadable layer: refused
-        let bad = TestEnv.dir("bad")
-        Store.mkdirs("\(bad)/a")
-        _ = Store.lines("/usr/bin/tar", ["-cf", "\(bad).tar", "-C", bad, "a"])
-        let evil = "\(bad).evil.tar"
-        try layer([("x", "y")]).write(to: URL(fileURLWithPath: evil))
-        #expect(throws: (any Error).self) { try Registry.applyLayer("\(bad)/nothing.tar", root) }
+    @Test func descriptorSizes() {
         #expect(Registry.size(["size": 12]) == 12 && Registry.size(["size": -1]) == nil && Registry.size(nil) == nil)
     }
 
@@ -146,8 +97,13 @@ final class FakeRegistry: @unchecked Sendable {
         let reg = FakeRegistry()
         let repo = "team/app"
         let l1 = layer([("hello.txt", "hello from a layer")])
+        // the diff ID: the uncompressed tar's digest
+        let gz = TestEnv.dir("gz") + "/l.tar.gz"
+        try l1.write(to: URL(fileURLWithPath: gz))
+        let sum: String = Store.lines("/bin/sh", ["-c", "/usr/bin/gzip -dc '\(gz)' | /usr/bin/shasum -a 256"]).lines.first ?? ""
+        let diff = "sha256:" + String(sum.prefix(64))
         let config = try JSONSerialization.data(withJSONObject: [
-            "architecture": "arm64", "os": "linux", "config": ["Cmd": ["sh"]], "rootfs": ["type": "layers", "diff_ids": [String]()],
+            "architecture": "arm64", "os": "linux", "config": ["Cmd": ["sh"]], "rootfs": ["type": "layers", "diff_ids": [diff]],
         ])
         let cfgDigest = reg.blob(repo, config)
         let layerDigest = reg.blob(repo, l1)
@@ -178,7 +134,12 @@ final class FakeRegistry: @unchecked Sendable {
         #expect(Store.Ref(ref).loopback && !Store.Ref("ghcr.io/x").loopback && Store.Ref("[::1]:5000/x").loopback)
         let id = try Registry.pull("\(ref):1.0")
         #expect(id == String(cfgDigest.dropFirst(7)))
-        #expect((try? String(contentsOfFile: "\(Store.home)/i/\(id)/rootfs/hello.txt", encoding: .utf8)) == "hello from a layer")
+        // read in as a layer: its chain the image's, its contents read from it, no tree unpacked
+        let lower = Store.lower(ofImage: "\(Store.home)/i/\(id)")
+        #expect(lower == "\(Store.home)/chains/\(diff.dropFirst(7))" && !Store.exists("\(Store.home)/i/\(id)/rootfs"))
+        #expect(Layers.read(lower: lower ?? "", upper: "", "/hello.txt") == "hello from a layer")
+        #expect(Store.exists("\(Store.home)/layers/\(diff.dropFirst(7))"))
+        #expect(!(((try? FileManager.default.contentsOfDirectory(atPath: "\(Store.home)/pins")) ?? []).contains { $0.contains("-pull.") }))  // (the pull's own: gone with it)
         #expect(Store.imageDir("\(ref):1.0") == "\(Store.home)/i/\(id)")
         #expect(try Registry.image("\(ref):1.0") == "\(Store.home)/i/\(id)")  // there already: no pull
         #expect(throws: (any Error).self) { try Registry.pull("\(ref):amd64-only") }
@@ -189,10 +150,65 @@ final class FakeRegistry: @unchecked Sendable {
         _ = try Registry.pull("\(ref)@\(mDigest)")
         #expect(reg.hits.filter { $0.contains("/blobs/") }.count == before)
         #expect(Store.removeImage("\(ref):1.0"))
+        #expect(!Store.exists("\(Store.home)/chains/\(diff.dropFirst(7))") && !Store.exists("\(Store.home)/layers/\(diff.dropFirst(7))"))  // swept
         // what killed pulls left behind (a pid that is gone) is swept
         Store.mkdirs("\(Store.home)/i/x.tmp.999999")
         Registry.sweep()
         #expect(!FileManager.default.fileExists(atPath: "\(Store.home)/i/x.tmp.999999"))
+    }
+
+    // two pulls at once of images sharing a layer (two builds, a build and the server): the layer's blob is
+    // one file, fetched, read in and removed by one of them while the other waits; both images whole
+    @Test func pullsAtOnceShareALayer() throws {
+        _ = TestEnv.home
+        let reg = FakeRegistry()
+        let repo = "team/shared"
+        func diffID(_ gz: Data) throws -> String {
+            let f = TestEnv.dir("gz") + "/l.tar.gz"
+            try gz.write(to: URL(fileURLWithPath: f))
+            return "sha256:" + String((Store.lines("/bin/sh", ["-c", "/usr/bin/gzip -dc '\(f)' | /usr/bin/shasum -a 256"]).lines.first ?? "").prefix(64))
+        }
+        let shared = layer([("base.txt", "shared base")])
+        var refs: [String] = []
+        for name in ["one", "two"] {
+            let own = layer([("\(name).txt", name)])
+            let config = try JSONSerialization.data(withJSONObject: [
+                "architecture": "arm64", "os": "linux", "config": ["Cmd": [name]], "rootfs": ["type": "layers", "diff_ids": [try diffID(shared), try diffID(own)]],
+            ])
+            let manifest = try JSONSerialization.data(withJSONObject: [
+                "schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "config": ["mediaType": "application/vnd.oci.image.config.v1+json", "digest": reg.blob(repo, config), "size": config.count],
+                "layers": [
+                    ["mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": reg.blob(repo, shared), "size": shared.count],
+                    ["mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": reg.blob(repo, own), "size": own.count],
+                ],
+            ])
+            reg.routes["/v2/\(repo)/manifests/\(name)"] = ("application/vnd.oci.image.manifest.v1+json", manifest)
+            refs.append("127.0.0.1:\(reg.port)/\(repo):\(name)")
+        }
+        final class Out: @unchecked Sendable {
+            let lock = NSLock()
+            var ids: [String: String] = [:]
+            var errors: [String] = []
+        }
+        let out = Out()
+        DispatchQueue.concurrentPerform(iterations: 2) { k in
+            do {
+                let id = try Registry.pull(refs[k])
+                out.lock.lock()
+                out.ids[refs[k]] = id
+                out.lock.unlock()
+            } catch {
+                out.lock.lock()
+                out.errors.append("\(error)")
+                out.lock.unlock()
+            }
+        }
+        #expect(out.errors.isEmpty, "\(out.errors)")
+        for (k, name) in ["one", "two"].enumerated() {
+            let lower = Store.lower(ofImage: "\(Store.home)/i/\(out.ids[refs[k]] ?? "")") ?? ""
+            #expect(Layers.read(lower: lower, upper: "", "/base.txt") == "shared base" && Layers.read(lower: lower, upper: "", "/\(name).txt") == name)
+        }
     }
 
     @Test func plainHTTPStaysOnLoopback() {

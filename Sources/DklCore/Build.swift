@@ -44,6 +44,9 @@ public enum Build {
         var triggers: [String] = []  // the base's, run right after FROM and not passed on
         var key = ""  // cache key of the last step
         var snap = ""  // cache key of the last step that made the root (FROM, RUN, COPY, ADD): its snapshot
+        // root holds only what the stage changed since its last layer, over lower (its chain; nil: nothing below)
+        var lower: String?
+        var diffs: [String] = []  // its layers' diff IDs, the base's first
     }
 
     // ARGs every build has: the platform (dockless builds linux/arm64 only), and the proxies, which a
@@ -161,34 +164,94 @@ public enum Build {
             return out
         }
 
-        static func cloneInto(_ src: String, _ dst: String) throws {
-            Store.rmrf(dst)
-            if clonefile(src, dst, UInt32(CLONE_NOOWNERCOPY)) != 0 { throw Failure("clonefile \(src): \(String(cString: strerror(errno)))") }
+        // an empty tree (the source an image with no layers gives)
+        static func emptyRoot(in dir: String) -> String {
+            Store.mkdirs("\(dir)/empty")
+            return "\(dir)/empty"
         }
-        static func cachePath(_ key: String) -> String { "\(Store.home)/b/cache/\(key)" }
+        // a chain's tree as a directory (a COPY --from's source), written out once per build
+        static func chainRoot(_ lw: String, in dir: String) throws -> String {
+            let out = "\(dir)/chain-\((lw as NSString).lastPathComponent.prefix(16))"
+            if Store.exists("\(out)/.done") { return "\(out)/root" }
+            Store.rmrf(out)
+            Store.mkdirs("\(out)/root")
+            guard Layers.export(lower: lw, upper: nil, "/", to: "\(out)/root") else { throw Failure("\(lw): could not be written out") }
+            FileManager.default.createFile(atPath: "\(out)/.done", contents: nil)
+            return "\(out)/root"
+        }
+        // a step's result, by its key: the stage's chain and diff IDs (lines: the chain's ID or "-", then the diff IDs)
+        static func cachePath(_ key: String) -> String { "\(Store.home)/b/lcache/\(key)" }
         static func cacheHit(_ st: inout Stage) -> Bool {
-            guard Store.exists(cachePath(st.key)), (try? cloneInto(cachePath(st.key), st.root)) != nil else { return false }
-            st.snap = st.key
-            return true
+            do {
+                let l = ((try? String(contentsOfFile: cachePath(st.key), encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+                guard let top = l.first else { return false }
+                let lower = top == "-" ? nil : "\(Store.home)/chains/\(top)"
+                let diffs = Array(l.dropFirst())
+                // (its chain and layers still here, pinned while the lock says no sweep runs: a prune may have taken them)
+                let here = Store.withLayersLock(exclusive: false) { () -> Bool in
+                    guard lower.map(Store.exists) ?? true, diffs.allSatisfy({ Store.exists("\(Store.home)/layers/\($0.dropFirst(7))") }) else { return false }
+                    Store.pin("build", lower.map { [$0] } ?? [], layers: diffs)
+                    return true
+                }
+                guard here else { return false }
+                resetRoot(st.root)
+                st.lower = lower
+                st.diffs = diffs
+                st.snap = st.key
+                return true
+            }
         }
         // a new snapshot for the key: the image times kept for the old one go with it
-        static func cacheStore(_ st: inout Stage) {
-            Store.mkdirs("\(Store.home)/b/cache")
+        static func cacheStore(_ st: inout Stage) throws {
             Store.rmrf(createdDir(st.key))
-            try? cloneInto(st.root, cachePath(st.key))
+            try commit(&st)
+            Store.mkdirs("\(Store.home)/b/lcache")
+            let top = st.lower.map { ($0 as NSString).lastPathComponent } ?? "-"
+            try ([top] + st.diffs).joined(separator: "\n").appending("\n").write(toFile: cachePath(st.key), atomically: true, encoding: .utf8)
             st.snap = st.key
+        }
+        static func resetRoot(_ root: String) {
+            Store.rmrf(root)
+            Store.mkdirs(root)
+            chmod(root, 0o755)
+            Store.dropPathCache(root: root)
+        }
+        // what a stage changed (its root) made a layer on its chain, the root then empty
+        static func commit(_ st: inout Stage) throws {
+            guard !((try? FileManager.default.contentsOfDirectory(atPath: st.root)) ?? []).isEmpty else { return }
+            let chains = "\(Store.home)/chains"
+            Store.mkdirs(chains)
+            Store.mkdirs("\(Store.home)/layers")
+            // (made and pinned in one hold of the lock: a sweep never sees the chain unpinned)
+            let w = try Store.withLayersLock(exclusive: false) { () throws -> (diff: String, chain: String) in
+                let w = try Layers.commit(parent: st.lower, upper: st.root, chains: chains)
+                Store.pin("build", [w.chain], layers: [w.diff])  // (until the build is done)
+                return w
+            }
+            st.diffs.append("sha256:\(w.diff)")
+            st.lower = "\(chains)/\(w.chain)"
+            resetRoot(st.root)
+        }
+        // a directory of a stage made in its root, the image's on the way copied up; its host path
+        static func layerDir(_ st: Stage, _ guest: String) -> String? {
+            guard let lw = st.lower else {
+                let h = st.root + (guest == "/" ? "" : guest)
+                mkdirs(h)
+                return h
+            }
+            return Layers.up(lower: lw, upper: st.root, guest.isEmpty ? "/" : guest, mkdirs: true)
         }
         static func createdDir(_ snap: String) -> String { "\(Store.home)/b/created/\(snap)" }
 
-        static func passwdIDs(_ root: String, _ name: String) -> (Int, Int)? {
-            for line in ((try? String(contentsOfFile: "\(root)/etc/passwd", encoding: .utf8)) ?? "").split(separator: "\n") {
+        static func passwdIDs(_ root: String, _ name: String, lower: String? = nil) -> (Int, Int)? {
+            for line in Run.rootFile(root, lower: lower, "/etc/passwd").split(separator: "\n") {
                 let f = line.split(separator: ":", omittingEmptySubsequences: false)
                 if f.count > 3 && f[0] == name { return (Int(f[2]) ?? 0, Int(f[3]) ?? 0) }
             }
             return nil
         }
-        static func groupID(_ root: String, _ name: String) -> Int? {
-            for line in ((try? String(contentsOfFile: "\(root)/etc/group", encoding: .utf8)) ?? "").split(separator: "\n") {
+        static func groupID(_ root: String, _ name: String, lower: String? = nil) -> Int? {
+            for line in Run.rootFile(root, lower: lower, "/etc/group").split(separator: "\n") {
                 let f = line.split(separator: ":", omittingEmptySubsequences: false)
                 if f.count > 2 && f[0] == name { return Int(f[2]) ?? 0 }
             }
@@ -213,10 +276,13 @@ public enum Build {
         func sourceRoot(_ from: String?) throws -> (root: String, key: String) {
             guard let from else { return (ctx, "") }
             if let s = stages.firstIndex(where: { $0.name == from.lowercased() }) ?? Int(from).flatMap({ $0 >= 0 && $0 < stages.count ? $0 : nil }) {
-                return (stages[s].root, stages[s].key)
+                try Builder.commit(&stages[s])  // (its tree written out from its chain)
+                if let lw = stages[s].lower { return (try Builder.chainRoot(lw, in: dir), stages[s].key) }
+                return (stages[s].root, stages[s].key)  // (nothing in it: an empty scratch stage)
             }
             let idir = try Registry.image(from)
-            return ("\(idir)/rootfs", (idir as NSString).lastPathComponent)
+            guard let lw = Store.lower(ofImage: idir) else { return (Builder.emptyRoot(in: dir), (idir as NSString).lastPathComponent) }
+            return (try Builder.chainRoot(lw, in: dir), (idir as NSString).lastPathComponent)
         }
         // a path inside such a root, refusing ".." and links on the way and at the end (a stage's link must
         // not mount or copy the Mac's files)
@@ -237,7 +303,7 @@ public enum Build {
                 var gid = parts.count > 1 ? Int(parts[1]) ?? 0 : 0
                 if let n = Int(parts[0]) {
                     uid = n
-                } else if let ids = Builder.passwdIDs(st.root, parts[0]) {
+                } else if let ids = Builder.passwdIDs(st.root, parts[0], lower: st.lower) {
                     uid = ids.0
                     if parts.count == 1 { gid = ids.1 }
                 }
@@ -248,10 +314,10 @@ public enum Build {
             for k in st.args.keys where st.env[k] == nil { env.append("\(k)=\(st.args[k]!)") }  // ARG values are visible to RUN
             for k in st.env.keys { env.append("\(k)=\(st.env[k]!)") }
             env += extra
+            if let lw = st.lower { a += ["--lower", lw] }  // its root over its chain
             a.append(st.root)
             a += argv
-            let wd = st.root + (st.workdir.isEmpty ? "/" : st.workdir)
-            Builder.mkdirs(wd)
+            guard let wd = Builder.layerDir(st, st.workdir.isEmpty ? "/" : st.workdir) else { throw Failure("WORKDIR \(st.workdir) is not a plain directory") }
             let r = try Run.spawnSelf(a, env: env, in: wd)
             if r != 0 { throw Failure("RUN failed (exit \(r))") }
         }
@@ -410,14 +476,16 @@ public enum Build {
 
         // the places dockless makes in the root for mounts that land where nothing is (deepest first), so that
         // those still empty after the step can go: the layer keeps no mount points, as BuildKit's
-        static func stubs(_ root: String, _ guest: String) -> [String] {
+        static func stubs(_ root: String, _ guest: String, lower: String? = nil) -> [String] {
             var out: [String] = []
             var cur = root
+            var g = ""
             var missing = false
             for c in guest.split(separator: "/") {
                 cur += "/" + c
+                g += "/" + c
                 var sb = stat()
-                if missing || lstat(cur, &sb) != 0 {
+                if missing || (lstat(cur, &sb) != 0 && !(lower.map { Layers.has(lower: $0, g) } ?? false)) {
                     missing = true
                     out.append(cur)
                 }
@@ -468,11 +536,11 @@ public enum Build {
             let parts = spec.split(separator: ":", maxSplits: 1).map(String.init)
             var uid = Int(parts[0]) ?? 0
             var gid = parts.count > 1 ? Int(parts[1]) ?? 0 : uid
-            if Int(parts[0]) == nil, let ids = Builder.passwdIDs(st.root, parts[0]) {  // names from the stage's passwd and group
+            if Int(parts[0]) == nil, let ids = Builder.passwdIDs(st.root, parts[0], lower: st.lower) {  // names from the stage's passwd and group
                 uid = ids.0
                 if parts.count == 1 { gid = ids.1 }
             }
-            if parts.count > 1, Int(parts[1]) == nil, let g = Builder.groupID(st.root, parts[1]) { gid = g }
+            if parts.count > 1, Int(parts[1]) == nil, let g = Builder.groupID(st.root, parts[1], lower: st.lower) { gid = g }
             if uid != 0 || gid != 0 {
                 let v = "\(uid):\(gid)"
                 setxattr(path, "dev.tnayuki.dockless.owner", v, v.utf8.count, 0, XATTR_NOFOLLOW)
@@ -654,6 +722,9 @@ public enum Build {
             if !dry {
                 var parent = destabs
                 if !destDir, let sl = parent.lastIndex(of: "/") { parent = String(parent[..<sl]) }
+                // (the image's directories on the way copied up first; one there at the destination: into it)
+                guard Builder.layerDir(st, parent.isEmpty ? "/" : parent) != nil else { throw Failure("destination \(destabs) is not a plain directory") }
+                if let lw = st.lower { _ = Layers.up(lower: lw, upper: st.root, destabs) }
                 guard let d = Store.beneath(st.root, String(parent.drop(while: { $0 == "/" }))) else { throw Failure("destination \(destabs) leaves the root") }
                 dhost = d
                 Builder.mkdirs(dhost)
@@ -767,7 +838,12 @@ public enum Build {
                 st.onbuild = []
                 st.name = name?.lowercased() ?? ""
                 st.root = "\(dir)/\(stages.count)"
-                try Builder.cloneInto(b.root, st.root)
+                if let i = stages.firstIndex(where: { $0.name == image.lowercased() }) {  // its changes a layer first, then over the same chain
+                    try Builder.commit(&stages[i])
+                    st.lower = stages[i].lower
+                    st.diffs = stages[i].diffs
+                }
+                Builder.resetRoot(st.root)
             } else if image == "scratch" {
                 st.name = name?.lowercased() ?? ""
                 st.root = "\(dir)/\(stages.count)"
@@ -780,7 +856,19 @@ public enum Build {
                 st.name = name?.lowercased() ?? ""
                 st.root = "\(dir)/\(stages.count)"
                 let idir = try Registry.image(image)
-                try Builder.cloneInto("\(idir)/rootfs", st.root)
+                // the stage over the image's chain, found and pinned in one hold of the lock (an image removed
+                // meanwhile is swept either before, and found gone, or after the pin)
+                try Store.withLayersLock(exclusive: false) {
+                    guard let lw = Store.lower(ofImage: idir) else { return }  // (no layers: nothing below)
+                    let diffs = Store.diffIDs(ofImage: idir)
+                    guard Store.exists(lw), diffs.allSatisfy({ Store.exists("\(Store.home)/layers/\($0.dropFirst(7))") }) else {
+                        throw Failure("\(image): removed while the build began")
+                    }
+                    Store.pin("build", [lw], layers: diffs)
+                    st.lower = lw
+                    st.diffs = diffs
+                }
+                Builder.resetRoot(st.root)
                 if let c = Builder.baseConfig(idir) {  // what the image's config sets carries on, but its ONBUILD
                     for e in (c["Env"] as? [Any])?.compactMap({ $0 as? String }) ?? [] {
                         let kv = e.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
@@ -827,7 +915,7 @@ public enum Build {
             if let sh = st.shell { cfg["Shell"] = sh }
             let doc: [String: Any] = [
                 "architecture": "arm64", "os": "linux", "created": created, "config": cfg,
-                "rootfs": ["type": "layers", "diff_ids": [String]()],
+                "rootfs": ["type": "layers", "diff_ids": st.diffs],
             ]
             return try JSONSerialization.data(withJSONObject: doc, options: [.sortedKeys, .withoutEscapingSlashes])
         }
@@ -927,6 +1015,7 @@ public enum Build {
             defer {
                 for st in stages { Store.dropPathCache(root: st.root) }
                 Store.rmrf(dir)
+                Store.unpin("build")
             }
 
             var instrs = Builder.parse(text)
@@ -1002,7 +1091,7 @@ public enum Build {
                     Builder.keyNext(&st.key, sp)
                 case "WORKDIR":
                     st.workdir = Builder.cleanPath(exp, base: st.workdir.isEmpty ? "/" : st.workdir)
-                    if let host = Store.beneath(st.root, String(st.workdir.dropFirst())) { Builder.mkdirs(host) }
+                    guard Builder.layerDir(st, st.workdir) != nil else { throw Failure("WORKDIR \(st.workdir) is not a plain directory") }
                     Builder.keyNext(&st.key, "\(sp)|\(st.workdir)")  // (as expanded: it makes that directory in the root)
                 case "USER":
                     st.user = exp
@@ -1069,7 +1158,7 @@ public enum Build {
                         continue
                     }
                     let (vols, env, undo) = try prepareMounts(st, mounts, script: script)
-                    let stubs = (mounts.map(\.target) + (script != nil ? ["/dev/pipes"] : [])).flatMap { Builder.stubs(st.root, $0) }
+                    let stubs = (mounts.map(\.target) + (script != nil ? ["/dev/pipes"] : [])).flatMap { Builder.stubs(st.root, $0, lower: st.lower) }
                     defer { undo.reversed().forEach { $0() } }
                     do {
                         try run(st, argv, volumes: vols, env: env)
@@ -1078,7 +1167,7 @@ public enum Build {
                         throw error
                     }
                     if Builder.removeStubs(stubs) { Store.dropPathCache(root: st.root) }  // (removed behind the engines' backs)
-                    Builder.cacheStore(&st)
+                    try Builder.cacheStore(&st)
                 case "COPY", "ADD":
                     let w = Builder.execForm(exp) ?? Builder.words(exp)
                     var h = SHA256()
@@ -1090,7 +1179,7 @@ public enum Build {
                     }
                     var h2 = SHA256()
                     try copy(st, w, add: op == "ADD", dry: false, docs: ins.heredocs, &h2)
-                    Builder.cacheStore(&st)
+                    try Builder.cacheStore(&st)
                 default:
                     throw Failure("\(op) is not supported yet")
                 }
@@ -1100,8 +1189,9 @@ public enum Build {
                 guard let t = stages.firstIndex(where: { $0.name == target }) else { throw Failure("--target \(target): no such stage") }
                 last = t
             }
-            let id = try Store.registerImage(
-                rootfs: stages[last].root, config: try Builder.config(stages[last], created: Builder.created(stages[last], noCache: noCache)), tag: tag)
+            try Builder.commit(&stages[last])  // (what it did since its last layer: one more)
+            let cfgData = try Builder.config(stages[last], created: Builder.created(stages[last], noCache: noCache))
+            let id = try Store.registerLayers(chain: stages[last].lower, config: cfgData, tag: tag)
             print(id.prefix(12))
             return 0
         }

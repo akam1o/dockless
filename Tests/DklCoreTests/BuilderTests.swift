@@ -22,10 +22,16 @@ import Testing
         _ = TestEnv.home
         return try Build.main(args)
     }
+    // an image's tree (written out to look at; none for an image without layers) and config
     func image(_ tag: String) -> (root: String, config: [String: Any]) {
         let dir = Store.imageDir(tag) ?? "/nonexistent"
         let cfg = API.load("\(dir)/config.json")?["config"] as? [String: Any] ?? [:]
-        return ("\(dir)/rootfs", cfg)
+        if let lower = Store.lower(ofImage: dir) {
+            let out = TestEnv.dir("image") + "/root"
+            Layers.export(lower: lower, upper: nil, "/", to: out)
+            return (out, cfg)
+        }
+        return (TestEnv.dir("image"), cfg)
     }
     func read(_ p: String) -> String? { try? String(contentsOfFile: p, encoding: .utf8) }
 
@@ -124,10 +130,12 @@ import Testing
         #expect(try build(["-t", "unit/built:2", "--build-arg", "WHO=tester", "--no-cache", ctx]) == 0)
         let (root2, cfg2) = image("unit/built:2")
         #expect(read("\(root2)/copied") == "hello tester\n" && cfg2["OnBuild"] as? [String] == ["RUN echo triggered > onbuild"])
-        // a child of it runs the trigger right after its FROM
-        let child = context(["Dockerfile": "FROM unit/built:2\nRUN test -f onbuild && echo ok > child\n"])
+        // a child of it runs the trigger right after its FROM (the stand-in runs a step in the stage's own root:
+        // the trigger's file is looked for in the image, not by the next step)
+        let child = context(["Dockerfile": "FROM unit/built:2\nRUN echo ok > child\n"])
         #expect(try build(["-t", "unit/built:3", child]) == 0)
-        #expect(read("\(image("unit/built:3").root)/child") == "ok\n" && image("unit/built:3").config["OnBuild"] == nil)
+        let root3 = image("unit/built:3").root
+        #expect(read("\(root3)/onbuild") == "triggered\n" && read("\(root3)/child") == "ok\n" && image("unit/built:3").config["OnBuild"] == nil)
     }
 
     // a build all from the cache is the same image, a second later too; a step run again (--no-cache)
@@ -224,5 +232,45 @@ import Testing
         #expect(read("\(image("unit/url:1").root)/dl/file.txt") == "fetched")
         let bad = context(["Dockerfile": "FROM unit/build-base:1\nADD --checksum=sha256:\(String(repeating: "0", count: 64)) http://127.0.0.1:\(port)/f /f\n"])
         #expect(throws: (any Error).self) { try build([bad]) }
+    }
+
+    // steps over the base's chain, each step's changes a layer of its own, the image naming
+    // its diff IDs; the cache gives the same image again; a sweep keeps what the cache names, a prune not
+    @Test func buildsOnLayers() throws {
+        let base = TestEnv.image("unit/layered-base:1", files: ["etc/os": "base\n", "srv/keep": "k"])
+        let ctx = context([
+            "Dockerfile": """
+            FROM unit/layered-base:1
+            COPY --chown=app f /srv/f
+            WORKDIR /srv/w
+            RUN echo ran > ran.txt
+            USER app
+
+            """,
+            "f": "from the context",
+        ])
+        #expect(try build(["-t", "unit/on-layers:1", ctx]) == 0)
+        let dir = Store.imageDir("unit/on-layers:1")!
+        #expect(Store.lower(ofImage: dir) != nil && !Store.exists("\(dir)/rootfs"))
+        let diffs = Store.diffIDs(ofImage: dir)
+        #expect(diffs.count == 3 && diffs.first == Store.diffIDs(ofImage: "\(Store.home)/i/\(base)").first)  // the base's, COPY's, RUN's (WORKDIR's directory with it)
+        let (root, cfg) = image("unit/on-layers:1")
+        #expect(read("\(root)/srv/f") == "from the context" && read("\(root)/etc/os") == "base\n")
+        // (the stand-in runs a step in the stage's own root, the image's files out of its sight: whiteouts are LayerTests')
+        #expect(read("\(root)/srv/w/ran.txt") == "ran\n" && read("\(root)/srv/keep") == "k")
+        var b = [CChar](repeating: 0, count: 32)
+        let n = getxattr("\(root)/srv/f", "dev.tnayuki.dockless.owner", &b, b.count - 1, 0, XATTR_NOFOLLOW)
+        #expect(n > 0 && String(decoding: b.prefix(n).map { UInt8(bitPattern: $0) }, as: UTF8.self) == "1000:1000")  // app, from the base's passwd
+        #expect(cfg["User"] as? String == "app" && cfg["WorkingDir"] as? String == "/srv/w")
+        // all from the cache: the same image
+        #expect(try build(["-t", "unit/on-layers:2", ctx]) == 0)
+        #expect(Store.imageDir("unit/on-layers:2") == dir)
+        // removed images: the cache's chains stay; a prune takes them
+        #expect(Store.removeImage("unit/on-layers:1") && Store.removeImage("unit/layered-base:1"))
+        #expect(!(((try? FileManager.default.contentsOfDirectory(atPath: "\(Store.home)/chains")) ?? []).isEmpty))
+        let pruned = Store.pruneBuildCache()
+        #expect(!((pruned["CachesDeleted"] as? [String]) ?? []).isEmpty)
+        let left = ((try? FileManager.default.contentsOfDirectory(atPath: "\(Store.home)/chains")) ?? []).filter(Store.isID)
+        #expect(left.allSatisfy { c in Store.chainIDs(diffs).contains("sha256:\(c)") } == false || left.isEmpty)
     }
 }

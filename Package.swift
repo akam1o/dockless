@@ -15,11 +15,11 @@ let package = Package(
         .target(
             name: "CDockless", dependencies: ["CZstd"], publicHeadersPath: "include",
             cSettings: [.unsafeFlags(["-Wno-unused-function", "-fno-common"])],
-            linkerSettings: [.linkedFramework("Hypervisor"), .linkedFramework("CoreServices")]),
+            linkerSettings: [.linkedFramework("Hypervisor"), .linkedFramework("CoreServices"), .linkedLibrary("z")]),
         // the server (API/), the image store, pulls and builds
-        .target(name: "DklCore"),
+        .target(name: "DklCore", dependencies: ["CDockless"]),
         .executableTarget(name: "dockless", dependencies: ["CDockless", "DklCore"]),
-        .testTarget(name: "DklCoreTests", dependencies: ["DklCore"]),
+        .testTarget(name: "DklCoreTests", dependencies: ["DklCore", "CDockless"]),
         // the engine without a VM (include/dockless_testing.h): system calls, paths, conversions, memory
         .testTarget(name: "CDocklessTests", dependencies: ["CDockless"]),
         // dockless itself, on Linux programs: needs bin/dockless (make) and zig; make integration

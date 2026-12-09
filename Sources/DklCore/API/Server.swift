@@ -160,6 +160,7 @@ extension API {
         case (_, "exec", _): return try execRoute(r, conn, p)
         case (_, "images", _): return try imageRoute(r, conn, p)
         case ("POST", "build", 1): return try build(r, conn)
+        case ("POST", "build", 2) where p[1] == "prune": return ok(Store.pruneBuildCache())
         case (_, "networks", _): return try networkRoute(r, conn, p)
         case (_, "volumes", _): return try volumeRoute(r, conn, p)
         case ("GET", "distribution", _): throw APIError(404, "distribution inspection is not supported")

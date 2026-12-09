@@ -1,4 +1,4 @@
-// Pulling an image from a registry (OCI Distribution) and unpacking its layers (OCI Image Spec).
+// Pulling an image from a registry (OCI Distribution) and reading in its layers (OCI Image Spec).
 //
 // Everything fetched is checked before it is used: manifests against the digest that named them,
 // blobs against theirs, digests must be canonical SHA-256 ones (they become file names), only HTTPS
@@ -228,76 +228,6 @@ public enum Registry {
         }
     }
 
-    // ---- layers: whiteouts first (they delete what lower layers put there), then the files
-    static func applyLayer(_ blob: String, _ rootfs: String) throws {
-        let list = Store.lines("/usr/bin/tar", ["-tf", blob])
-        if list.status != 0 { throw Failure("layer refused (unreadable)") }
-        var names: [String] = []
-        for line in list.lines {
-            var name = Substring(line)
-            while name.hasPrefix("./") { name = name.dropFirst(2) }
-            names.append(String(name))
-            let base = name.split(separator: "/").last.map(String.init) ?? String(name)
-            guard base.hasPrefix(".wh.") else { continue }
-            let dir = name.dropLast(base.count)
-            let opaque = base == ".wh..wh..opq"
-            guard let target = Store.beneath(rootfs, dir + (opaque ? "." : String(base.dropFirst(4)))) else {
-                throw Failure("layer refused (a whiteout outside the root)")
-            }
-            var st = stat()
-            if opaque {  // the directory's lower contents go; find does not follow symlinks
-                if lstat(target, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR { Store.run("/usr/bin/find", [target, "-mindepth", "1", "-delete"], quiet: true) }
-            } else if lstat(target, &st) == 0 {
-                Store.rmrf(target)  // rm removes a symlink itself, not what it points at
-            }
-        }
-        // `tar -tvf` lines start with the entry's mode: devices (c, b) cannot be made without root
-        let verbose = Store.lines("/usr/bin/tar", ["-tvf", blob])
-        if verbose.status != 0 { throw Failure("layer refused (unreadable)") }
-        let devices = verbose.lines.filter { $0.hasPrefix("c") || $0.hasPrefix("b") }.compactMap { $0.split(separator: " ").last.map(String.init) }
-        var args = [
-            "-xpf", blob, "-C", rootfs, "--no-same-owner", "--exclude", ".wh.*", "--exclude", "*/.wh.*",
-        ]
-        for d in devices { args += ["--exclude", d] }
-        let r = Store.run("/usr/bin/tar", args)  // tar refuses entries escaping the root (absolute paths, "..", links)
-        // tar clears setuid and setgid bits it cannot give their owner, and a clone of the root would
-        // clear them anyway: they are read from the listing (in the same order as names)
-        let special: [Int: mode_t] =
-            verbose.lines.count == names.count
-            ? Dictionary(uniqueKeysWithValues: verbose.lines.enumerated().compactMap { i, l in Self.specialBits(l).map { (i, $0) } }) : [:]
-        // what this layer made unusable for the Mac user (a 0555 directory stops the next layer) is made
-        // usable, with the image's mode recorded for the guest (CDockless's sys/identity.c, guest_mode)
-        var last: [String: Int] = [:]  // a path the layer has twice is its last entry
-        for (i, n) in names.enumerated() { last[n] = i }
-        for (i, n) in names.enumerated() where last[n] == i {
-            guard let p = Store.beneath(rootfs, n) else { continue }
-            var st = stat()
-            guard lstat(p, &st) == 0, (st.st_mode & S_IFMT) != S_IFLNK else { continue }
-            let need: mode_t = (st.st_mode & S_IFMT) == S_IFDIR ? 0o700 : 0o600
-            let bits = special[i] ?? 0
-            if (st.st_mode & need) != need || bits != 0 {
-                let v = String((st.st_mode & 0o7777) | bits, radix: 8)
-                chmod(p, (st.st_mode & 0o1777) | need)  // first: an attribute takes write permission to set (set-ID bits tar kept: the guest's only)
-                setxattr(p, "dev.tnayuki.dockless.mode", v, v.utf8.count, 0, XATTR_NOFOLLOW)
-            } else if (st.st_mode & S_IFMT) == S_IFDIR {
-                // a directory a lower layer had is updated in place, attributes and all (a file is made
-                // anew): a mode recorded for it then is not this layer's
-                removexattr(p, "dev.tnayuki.dockless.mode", XATTR_NOFOLLOW)
-            }
-        }
-        if r != 0 { throw Failure("layer extraction failed (tar exit \(r))") }
-    }
-
-    // the setuid and setgid bits of a `tar -tv` line ("-rwsr-xr-x ..."), when it has any
-    static func specialBits(_ line: String) -> mode_t? {
-        let c = Array(line.prefix(10))
-        guard c.count == 10, c[0] != "l" else { return nil }
-        var m: mode_t = 0
-        if c[3] == "s" || c[3] == "S" { m |= mode_t(S_ISUID) }
-        if c[6] == "s" || c[6] == "S" { m |= mode_t(S_ISGID) }
-        return m == 0 ? nil : m
-    }
-
     // a descriptor's declared size, when it has a sane one
     static func size(_ desc: [String: Any]?) -> UInt64? {
         guard let n = desc?["size"] as? NSNumber, n.int64Value > 0 else { return nil }
@@ -358,29 +288,62 @@ public enum Registry {
         guard digests.allSatisfy(Store.validDigest) else { throw Failure("\(refstr): bad layer digest") }
         let id = String(cfg.dropFirst(7))
         let dir = "\(Store.home)/i/\(id)"
-        if !Store.exists("\(dir)/config.json") {
-            let cfgBlob = try c.blob(cfg, size: Registry.size(cfgDesc))
-            let tmp = "\(dir).tmp.\(getpid())"
-            Store.rmrf(tmp)
-            Store.mkdirs("\(tmp)/rootfs")
-            chmod("\(tmp)/rootfs", 0o755)  // the image's / (mkdirs makes private directories)
-            do {
-                for (i, d) in digests.enumerated() {
-                    warn("dockless: layer \(i + 1)/\(digests.count) \(d!.prefix(19))")
-                    let lb = try c.blob(d!, size: sizes[i])
-                    try applyLayer(lb, "\(tmp)/rootfs")
-                    unlink(lb)  // unpacked: the compressed layer is not kept
-                }
-            } catch {
-                Store.rmrf(tmp)
-                throw error
+        // one pull of an image at a time (a build's pull is another process: its config's blob is the same
+        // file), and one that waited finds it there
+        try Store.withLock(id) {
+            guard !Store.isImage(dir) else { return }  // (0.1's, an unpacked tree, is replaced)
+            if digests.isEmpty {  // no layers: an empty chain
+                let cfgBlob = try c.blob(cfg, size: Registry.size(cfgDesc))
+                defer { unlink(cfgBlob) }
+                _ = try Store.registerLayers(chain: nil, config: try Data(contentsOf: URL(fileURLWithPath: cfgBlob)), tag: nil)
+            } else {
+                try pullLayers(c, dir: dir, cfg: cfg, cfgSize: Registry.size(cfgDesc), digests: digests.map { $0! }, sizes: sizes)
             }
-            try FileManager.default.copyItem(atPath: cfgBlob, toPath: "\(tmp)/config.json")
-            Store.rmrf(dir)
-            rename(tmp, dir)
         }
         Store.setRef(refstr, id)
         return id
+    }
+
+    // the image as layers (Layers, CDockless's sys/index.c): each layer read once as it is, its files'
+    // contents kept at layers/<diffID>, the tree up to it at chains/<chainID>; layers whose chain is
+    // here already (a base another image has) are neither fetched nor read
+    static func pullLayers(_ c: Client, dir: String, cfg: String, cfgSize: UInt64?, digests: [String], sizes: [UInt64?]) throws {
+        let cfgBlob = try c.blob(cfg, size: cfgSize)
+        guard let data = FileManager.default.contents(atPath: cfgBlob), let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let diffs = ((j["rootfs"] as? [String: Any])?["diff_ids"] as? [Any])?.compactMap({ $0 as? String }), diffs.count == digests.count,
+            diffs.allSatisfy(Store.validDigest)
+        else { throw Failure("the image's config does not name its layers") }
+        let chains = Store.chainIDs(diffs).map { String($0.dropFirst(7)) }
+        let op = "pull.\(String(cfg.dropFirst(7).prefix(16)))"
+        Store.withLayersLock(exclusive: false) { Store.pin(op, chains, layers: diffs) }  // (an image removed meanwhile does not sweep them away)
+        defer { Store.unpin(op) }
+        Store.mkdirs("\(Store.home)/chains")
+        Store.mkdirs("\(Store.home)/layers")
+        var parent = "-"
+        for (i, d) in digests.enumerated() {
+            let chain = "\(Store.home)/chains/\(chains[i])"
+            // a layer's blob is one file however many pull it: fetched, read in and removed under its lock (one
+            // that waited finds the chain made)
+            try Store.withLock(String(d.dropFirst(7))) {
+                if Store.exists(chain) { return }
+                warn("dockless: layer \(i + 1)/\(digests.count) \(d.prefix(19))")
+                let lb = try c.blob(d, size: sizes[i])
+                defer { unlink(lb) }  // read: the compressed layer is not kept
+                do { try Layers.importLayer(parent: parent == "-" ? nil : parent, blob: lb, diffID: diffs[i], out: chain) } catch { throw Failure("layer \(i + 1): \(error)") }
+            }
+            parent = chain
+        }
+        let tmp = "\(dir).tmp.\(getpid())"
+        Store.rmrf(tmp)
+        Store.mkdirs(tmp)
+        try "\(chains.last ?? "")\n".write(toFile: "\(tmp)/chain", atomically: true, encoding: .utf8)
+        try FileManager.default.copyItem(atPath: cfgBlob, toPath: "\(tmp)/config.json")
+        Store.rmrf(dir)
+        guard rename(tmp, dir) == 0 else {
+            let e = String(cString: strerror(errno))
+            Store.rmrf(tmp)
+            throw Failure("\(dir): \(e)")
+        }
     }
 
     // the image's directory, pulled first if it is not here

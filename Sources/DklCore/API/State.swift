@@ -201,6 +201,11 @@ final class Ctr: @unchecked Sendable {
     var short: String { String(id.prefix(12)) }
     var cdir: String { Store.containerDir(short) }
     var rootfs: String { "\(cdir)/rootfs" }
+    // its image's chain (nil: the image has no layers): rootfs is only what the container changed
+    var lower: String? {
+        let s = ((try? String(contentsOfFile: "\(cdir)/lower", encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return s.isEmpty ? nil : s
+    }
     var log: String { "\(cdir)/api.log" }
     var tty: Bool { config["Tty"] as? Bool ?? false }
     var labels: [String: String] { config["Labels"] as? [String: String] ?? [:] }
@@ -268,7 +273,8 @@ extension API {
     static func loadContainers() {
         let d = "\(dir)/containers"
         for f in (try? FileManager.default.contentsOfDirectory(atPath: d)) ?? [] where f.hasSuffix(".json") {
-            guard let r = load("\(d)/\(f)"), let c = Ctr.from(r), Store.isDir(c.rootfs) else { continue }
+            // (0.1's containers, clones of an unpacked image, have no lower: not read)
+            guard let r = load("\(d)/\(f)"), let c = Ctr.from(r), Store.isDir(c.rootfs), Store.exists("\(c.cdir)/lower") else { continue }
             containers[c.id] = c  // its monitor, if it runs, kept it going
             for m in (try? FileManager.default.contentsOfDirectory(atPath: c.cdir)) ?? [] where m.hasPrefix("exec-") && m.hasSuffix(".meta") {
                 if let e = Exec.load("\(c.cdir)/\(m)") { execs[e.id] = e }  // its execs too, for inspect and pause

@@ -75,29 +75,41 @@ enum TestEnv {
         return path
     }
 
-    // an image in the store: a root with the given files and an OCI config; its id
+    // an image in the store: one layer with these files (and a passwd and group), read in as a pulled
+    // one's is, and an OCI config; its id (the reference's too: two images of the same alike are two)
     @discardableResult
     static func image(_ ref: String, files: [String: String] = [:], config: [String: Any] = [:]) -> String {
         _ = home
-        let cfg: [String: Any] = [
-            "architecture": "arm64", "os": "linux", "created": "2026-01-02T03:04:05Z", "config": config,
-            "rootfs": ["type": "layers", "diff_ids": ["sha256:\(String(repeating: "a", count: 64))"]],
-        ]
-        let data = try! JSONSerialization.data(withJSONObject: cfg, options: [.sortedKeys])
-        let id = Store.sha256(data + Data(ref.utf8))
-        let dir = "\(Store.home)/i/\(id)"
-        Store.mkdirs("\(dir)/rootfs/etc")
-        chmod("\(dir)/rootfs", 0o755)
-        try! data.write(to: URL(fileURLWithPath: "\(dir)/config.json"))
+        let d = dir("layer")
         var all = ["etc/passwd": "root:x:0:0:root:/root:/bin/sh\napp:x:1000:1000:app:/home/app:/bin/sh\n", "etc/group": "root:x:0:\napp:x:1000:\n"]
         all.merge(files) { $1 }
         for (rel, text) in all {
-            let p = "\(dir)/rootfs/\(rel)"
-            Store.mkdirs((p as NSString).deletingLastPathComponent)
-            try! text.write(toFile: p, atomically: true, encoding: .utf8)
+            Store.mkdirs(("\(d)/\(rel)" as NSString).deletingLastPathComponent)
+            try! text.write(toFile: "\(d)/\(rel)", atomically: true, encoding: .utf8)
         }
-        Store.setRef(ref, id)
-        return id
+        let tar = "\(d).tar"
+        _ = Store.lines(
+            "/usr/bin/tar",
+            ["--format", "pax", "--no-mac-metadata", "--no-xattrs", "-cf", tar, "-C", d] + ((try? FileManager.default.contentsOfDirectory(atPath: d)) ?? []).sorted())
+        let diff = "sha256:" + Store.sha256(FileManager.default.contents(atPath: tar) ?? Data())
+        // read in and made an image in one hold of the lock, as a pull does: a sweep meanwhile (another
+        // suite's image removed) does not take the layer before the image names it
+        return Store.withLayersLock(exclusive: false) {
+            Store.mkdirs("\(Store.home)/chains")
+            try! Layers.importLayer(parent: nil, blob: tar, diffID: diff, out: "\(Store.home)/chains/\(diff.dropFirst(7))")
+            let cfg: [String: Any] = [
+                "architecture": "arm64", "os": "linux", "created": "2026-01-02T03:04:05Z", "config": config,
+                "rootfs": ["type": "layers", "diff_ids": [diff]],
+            ]
+            let data = try! JSONSerialization.data(withJSONObject: cfg, options: [.sortedKeys])
+            let id = Store.sha256(data + Data(ref.utf8))
+            let idir = "\(Store.home)/i/\(id)"
+            Store.mkdirs(idir)
+            try! "\(diff.dropFirst(7))\n".write(toFile: "\(idir)/chain", atomically: true, encoding: .utf8)
+            try! data.write(to: URL(fileURLWithPath: "\(idir)/config.json"))
+            Store.setRef(ref, id)
+            return id
+        }
     }
 
     // a fresh directory under the store

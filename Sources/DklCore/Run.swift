@@ -42,7 +42,12 @@ public enum Run {
     }
 
     // "name", "uid", "name:group" or "uid:gid" against the container's /etc/passwd and /etc/group
-    static func lookupUser(_ rootfs: String, _ spec: String) -> (uid: Int, gid: Int, home: String?) {
+    // a file of the container's root, as text: rootfs's, or (with lower, an image of layers) theirs together
+    static func rootFile(_ rootfs: String, lower: String?, _ path: String) -> String {
+        guard let lower else { return (try? String(contentsOfFile: "\(rootfs)\(path)", encoding: .utf8)) ?? "" }
+        return Layers.read(lower: lower, upper: rootfs, path)
+    }
+    static func lookupUser(_ rootfs: String, _ spec: String, lower: String? = nil) -> (uid: Int, gid: Int, home: String?) {
         let parts = spec.split(separator: ":", maxSplits: 1).map(String.init)
         let user = parts.first ?? ""
         let group = parts.count > 1 ? parts[1] : ""
@@ -50,7 +55,7 @@ public enum Run {
         var gid = 0
         var home: String?
         var found = false
-        for line in ((try? String(contentsOfFile: "\(rootfs)/etc/passwd", encoding: .utf8)) ?? "").split(separator: "\n") {
+        for line in rootFile(rootfs, lower: lower, "/etc/passwd").split(separator: "\n") {
             let f = line.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
             guard f.count > 2 else { continue }
             if f[0] == user || f[2] == user {
@@ -66,7 +71,7 @@ public enum Run {
             if let n = Int(group) {
                 gid = n
             } else {
-                for line in ((try? String(contentsOfFile: "\(rootfs)/etc/group", encoding: .utf8)) ?? "").split(separator: "\n") {
+                for line in rootFile(rootfs, lower: lower, "/etc/group").split(separator: "\n") {
                     let f = line.split(separator: ":", omittingEmptySubsequences: false)
                     if f.count > 2 && f[0] == group {
                         gid = Int(f[2]) ?? 0
@@ -164,7 +169,14 @@ public enum Run {
 
     // the working directory, inside the container: made component by component, refusing ".." and any
     // symlink on the way, so an image cannot have it created outside the root; its host path
-    static func workdir(_ rootfs: String, _ wd: String) throws -> String {
+    static func workdir(_ rootfs: String, _ wd: String, lower: String? = nil) throws -> String {
+        if let lower {  // over an image of layers: its directories on the way copied up (sys/index.c)
+            if wd.split(separator: "/").contains("..") { throw Failure("working directory \(wd) leaves the container") }
+            guard let h = Layers.up(lower: lower, upper: rootfs, wd.hasPrefix("/") ? wd : "/" + wd, mkdirs: true) else {
+                throw Failure("working directory \(wd) is not a plain directory")
+            }
+            return h
+        }
         var hostwd = rootfs
         for comp in wd.split(separator: "/") where comp != "." {
             if comp == ".." { throw Failure("working directory \(wd) leaves the container") }
@@ -181,7 +193,7 @@ public enum Run {
 
     // a -v source: a path (relative to startwd, or ~), or a named volume under ~/.dockless/volumes that
     // starts as a copy of what the image has at guest
-    static func volumeSource(_ src: String, guest: String, rootfs: String, startwd: String) throws -> String {
+    static func volumeSource(_ src: String, guest: String, rootfs: String, startwd: String, lower: String? = nil) throws -> String {
         if src.hasPrefix("/") || src.hasPrefix(".") || src.hasPrefix("~") {
             return src.hasPrefix("~") ? NSHomeDirectory() + src.dropFirst() : src.hasPrefix(".") ? "\(startwd)/\(src)" : src
         }
@@ -189,9 +201,13 @@ public enum Run {
         Store.mkdirs("\(Store.home)/volumes")
         let host = "\(Store.home)/volumes/\(src)"
         if mkdir(host, 0o755) == 0 {  // new: what the image has there
-            var ls = stat()
-            if let from = Store.beneath(rootfs, String(guest.drop(while: { $0 == "/" }))), lstat(from, &ls) == 0, (ls.st_mode & S_IFMT) == S_IFDIR {  // not a link to one
-                Store.run("/bin/cp", ["-c", "-R", "-p", "\(from)/.", "\(host)/"], quiet: true)
+            if let lower {  // (an image of layers: the container's tree there, both layers, written out)
+                Layers.export(lower: lower, upper: rootfs, guest, to: host)
+            } else {
+                var ls = stat()
+                if let from = Store.beneath(rootfs, String(guest.drop(while: { $0 == "/" }))), lstat(from, &ls) == 0, (ls.st_mode & S_IFMT) == S_IFDIR {  // not a link to one
+                    Store.run("/bin/cp", ["-c", "-R", "-p", "\(from)/.", "\(host)/"], quiet: true)
+                }
             }
         }
         return host

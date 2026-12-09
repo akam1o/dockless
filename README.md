@@ -22,8 +22,13 @@ docker build -t app .                 # DOCKER_BUILDKIT=0 in front if buildx is 
 M4, 32 GB; Docker Desktop 4.101 as installed; memory is the resident size of all their processes.
 Nothing to boot, nothing to size in advance, and a stopped container's memory is the Mac's again.
 
-- **Disk is what your files use.** Containers are APFS clones of their image, so ten take the disk
-  of one, and there is no VM disk image that only grows.
+- **Disk is what your files use.** An image is kept as its layers, each layer's files once however
+  many images share it; a container starts as an empty directory over its image and holds only what
+  it changes, so ten take the disk of one, and there is no VM disk image that only grows.
+- **An image's files read where they are.** dockless maps a table of each image's tree and reads its
+  layers without unpacking them: a `stat` of a file of the image takes 2.4 µs (2.9 natively),
+  opening and reading one 7.4 µs (19 natively), listing a directory 23 µs (90), so `require`,
+  `import` and `node_modules` cost what they do on the Mac.
 - **Your files, not a copy.** `-v .:/app` is your directory itself (a single file works too), and
   inotify sees your editor's changes, so hot reload just works.
 - **Nothing running when nothing runs.** launchd starts the server when a client connects, and it
@@ -43,8 +48,8 @@ dockless is an early prototype, for development. A runtime with a real Linux ker
   io_uring.
 - **Isolation you can rely on.** dockless keeps containers in ([Security](#security)), but is no kernel:
   do not run untrusted images.
-- **Fast system calls.** Each one leaves the VM for dockless: a `stat` takes 6.2 µs against 1.3
-  natively. Computation runs at native speed.
+- **Fast system calls.** Each one leaves the VM for dockless: on what a container wrote and on mounted
+  files, a `stat` takes 6.8 µs against 1.5 natively. Computation runs at native speed.
 - **BuildKit.** dockless has the classic builder only: with buildx installed, set `DOCKER_BUILDKIT=0`
   (and `COMPOSE_BAKE=false` for compose).
 
@@ -80,12 +85,13 @@ docker compose up -d && docker compose logs -f
 docker build -t app .
 ```
 
-- Images come from any OCI registry, linux/arm64 only, into `~/.dockless` (`$DOCKLESS_HOME`): blobs,
-  unpacked images, and containers, each an APFS clone of its image. The path is kept short because a
-  container's unix sockets become host paths, which macOS caps at 104 bytes.
+- Images come from any OCI registry, linux/arm64 only (layers gzip- or zstd-compressed), into
+  `~/.dockless` (`$DOCKLESS_HOME`): each layer's files once (`layers/`), the tree up to each layer as a
+  table (`chains/`), and containers, each a directory of what it changed over its image. The path is kept
+  short because a container's unix sockets become host paths, which macOS caps at 104 bytes.
 - `-v HOST:GUEST` shows a Mac directory or a single file at GUEST (`:ro` makes writes fail with
   EROFS); a named volume is a directory in `~/.dockless/volumes`, which starts as a copy of what the
-  image has where it is mounted. Both are the Mac's own files, not a copy.
+  container has where it is mounted. Both are the Mac's own files, not a copy.
 - `-p 15432:5432` publishes on the Mac's `127.0.0.1:15432`; an unpublished port stays on loopback
   under another number, so two containers can both listen on 5432.
 - A network is a set of names: every container shares one virtual network, 10.89.0.0/16, and a
@@ -111,8 +117,9 @@ Builds take Dockerfiles as BuildKit reads them: stages, `ARG` scoping (`TARGETAR
 heredocs, `COPY --from`/`--chown`/`--chmod`/`--parents`/`--exclude`, `.dockerignore` with `!` and
 `**`, `ADD` of local archives and of URLs (`--checksum`), `HEALTHCHECK`, `ONBUILD`, and `RUN
 --mount` with `type=cache` (kept between builds), `type=bind`, `type=secret` (from `docker build
---secret`; never in the image or the cache) and `type=tmpfs`. Each step's result is an APFS clone
-kept in a cache keyed by the steps before it and, for copies, the files' contents. Clients that
+--secret`; never in the image or the cache) and `type=tmpfs`. Each step's result is a layer of what
+it changed, kept in a cache keyed by the steps before it and, for copies, the files' contents;
+`docker builder prune` empties the cache. Clients that
 want BuildKit itself (`docker buildx`, compose's bake) are given the classic builder:
 `DOCKER_BUILDKIT=0` and `COMPOSE_BAKE=false` say so where a client does not fall back on its own.
 Compose's classic builder never sends a `dockerfile_inline`: it builds the context's Dockerfile
@@ -144,19 +151,22 @@ dockless. Still, do not run untrusted images: dockless is young, unaudited and a
   stay on loopback. Outgoing IP connections (including to the Mac at 10.89.255.254) are not confined.
 - The server's socket (`~/.dockless/docker.sock`) is your user's alone (mode 0600): whoever can
   connect to it can run anything as you, as with Docker's.
-- Pulling verifies every manifest, config and layer digest, accepts only canonical SHA-256 digests,
+- Pulling verifies every manifest, config and layer digest (a layer's uncompressed one too, against
+  the config's diff ID), accepts only canonical SHA-256 digests,
   talks HTTPS only (redirects too, and the registry's token is not carried to another host; a
   registry on loopback that does not answer HTTPS is spoken to over HTTP, as Docker allows), reads
-  no more than a descriptor declares, refuses whiteouts that would leave the root, excludes device
-  nodes and fails on any extraction error.
+  no more than a descriptor declares, refuses paths and whiteouts that would leave the root, and
+  fails on any error reading a layer. A layer's device nodes are kept for the guest to see; the Mac
+  never has them.
 
 ## How it works
 
 Each container gets one Hypervisor.framework VM with no kernel in it: its programs run natively at
 EL0, and the dockless process is their kernel. Every exception (a system call, a page fault) leaves the VM
 for dockless, which keeps the page tables, schedules the threads and answers Linux system calls with
-Darwin ones. Files are the Mac's own files and sockets the Mac's own sockets, which is where the
-start, the memory and the file sharing above come from. The command is `dockless`; the library is
+Darwin ones. An image's files are read from its layers where they are; what a container writes, and
+what it mounts, are the Mac's own files, and sockets the Mac's own sockets, which is where the start,
+the memory and the file sharing above come from. The command is `dockless`; the library is
 `libdockless`.
 
 - **The VM** (`Sources/CDockless/vm`). One Hypervisor.framework VM per container. Its EL1 holds only
@@ -179,7 +189,19 @@ start, the memory and the file sharing above come from. The command is `dockless
   converted; paths are resolved inside the root like a chroot would; epoll runs on kqueue, eventfd on
   a pipe, timerfd on dispatch timers, inotify on FSEvents (so it sees changes the Mac makes to
   mounted directories too).
-- **Lookups.** Resolving a path costs a readlink per component; in a root only dockless changes (a
+- **Images** (`Sources/CDockless/sys/index.c`, `overlay.c`, `vfd.c`). A pull reads each layer's tar
+  once (gzip and zstd as it streams; its digest checked against the config's diff ID): the files'
+  contents go to `layers/<diffID>`, the tree up to that layer to a table at `chains/<chainID>`
+  (canonical path → the stat Linux gives, a link's target, a directory's children, where a file's
+  bytes are). A container's root is its own directory over that table: a path is looked up in the
+  directory, then in the table, which dockless maps (a whiteout, an empty file flagged `UF_OPAQUE`, hides
+  the image's entry; a directory so flagged hides the image's below it), and what the directory
+  lacks is remembered until it changes. An image's file opened to read needs no host fd: its guest
+  fd stands for a range of the layer's file, read with `pread` (mmap and exec too). Writing to one,
+  or changing its metadata, copies it into the container's directory first; removing one leaves a
+  whiteout. A build step's changes become a layer the same way back: its directory as a tar.
+- **Lookups.** Outside the image's table (a container's own files, mounts) resolving a path costs a
+  readlink per component; in a root only dockless changes (a
   container's, a build stage's) directories proven to be no symlink are remembered until anything is
   removed or renamed (in any engine on that root), and whether a file carries dockless's attributes is
   remembered against its ctime. A guest that swaps an ancestor directory away and back in the instant
@@ -227,6 +249,9 @@ Not yet:
   and in memory) is its process's alone and agrees with nothing until then. Two threads reading or
   writing through one shared file offset at the same moment can have a write reach the mapping at
   the other's offset.
+- A lock on an image's file open to read does not see a lock on the same file once a write copied
+  it into the container. `COPY --from` a
+  stage or an image writes that tree out once per build.
 - In the API: BuildKit itself (`docker buildx`, compose's bake); network and block I/O numbers in
   stats; networks keep names apart, not addresses (a container that knows another's address
   reaches it); events only while a server runs.

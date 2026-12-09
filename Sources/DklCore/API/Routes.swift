@@ -344,6 +344,13 @@ extension API {
     // ---- archives: a path in the container's root (not through its mounts)
     static func containerPath(_ c: Ctr, _ path: String) throws -> String {
         guard path.hasPrefix("/") else { throw APIError(400, "path must be absolute") }
+        if let lw = c.lower {  // over an image of layers (to extract into): its directories copied up into the root first
+            guard !path.split(separator: "/").contains(".."), let h = Layers.up(lower: lw, upper: c.rootfs, path) else {
+                throw APIError(404, "Could not find the file \(path) in container \(c.name)")
+            }
+            Layers.touch(c.rootfs)  // (its engines see it)
+            return h
+        }
         let rel = String(path.drop(while: { $0 == "/" }))
         if rel.isEmpty { return c.rootfs }
         guard let h = Store.beneath(c.rootfs, rel) else { throw APIError(404, "Could not find the file \(path) in container \(c.name)") }
@@ -353,6 +360,9 @@ extension API {
         var st = stat()
         guard lstat(host, &st) == 0 else { return nil }
         var mode = Int(st.st_mode & 0o777)
+        var b = [CChar](repeating: 0, count: 16)  // the guest's mode, where dockless recorded one (the Mac's file kept usable)
+        let n = getxattr(host, "dev.tnayuki.dockless.mode", &b, b.count - 1, 0, XATTR_NOFOLLOW)
+        if n > 0, let m = Int(String(decoding: b.prefix(n).map { UInt8(bitPattern: $0) }, as: UTF8.self), radix: 8) { mode = m & 0o777 }
         if (st.st_mode & S_IFMT) == S_IFDIR { mode |= 1 << 31 }
         if (st.st_mode & S_IFMT) == S_IFLNK { mode |= 1 << 27 }
         let link = (st.st_mode & S_IFMT) == S_IFLNK ? ((try? FileManager.default.destinationOfSymbolicLink(atPath: host)) ?? "") : ""
@@ -380,6 +390,7 @@ extension API {
         defer { unlink(tarFile) }
         guard Store.run("/usr/bin/tar", ["-xpf", tarFile, "-C", dst], quiet: true) == 0 else { throw APIError(400, "extracting the archive failed") }
         Store.dropPathCache(root: c.rootfs)
+        if c.lower != nil { Layers.touch(c.rootfs) }
         conn.respond(200, Data(), type: "text/plain")
         return true
     }
@@ -392,7 +403,21 @@ extension API {
         }
         lock.unlock()
         let path = r.q("path") ?? "/"
-        let host = try containerPath(c, path)
+        var host: String
+        var out = ""  // over an image of layers: the tree there, both layers, written out to read from
+        defer { if !out.isEmpty { Store.rmrf(out) } }
+        if let lw = c.lower {
+            guard path.hasPrefix("/"), !path.split(separator: "/").contains("..") else { throw APIError(400, "path must be absolute") }
+            out = "\(c.cdir)/get-\(newID().prefix(8))"
+            Store.mkdirs(out)
+            let base = (path as NSString).lastPathComponent
+            host = "\(out)/\(base.isEmpty || base == "/" ? "root" : base)"
+            guard Layers.export(lower: lw, upper: c.rootfs, path, to: host, depth0: r.method == "HEAD") else {
+                throw APIError(404, "Could not find the file \(path) in container \(c.name)")
+            }
+        } else {
+            host = try containerPath(c, path)
+        }
         guard let st = pathStat(host, path) else { throw APIError(404, "Could not find the file \(path) in container \(c.name)") }
         if r.method == "HEAD" {
             conn.respond(200, Data(), type: "application/x-tar", headers: ["X-Docker-Container-Path-Stat": st])
