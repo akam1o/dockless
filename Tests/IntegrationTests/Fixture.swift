@@ -19,7 +19,7 @@ enum Fixture {
             let guest = "\(repo)/Tests/IntegrationTests/Guest"
             let pie = ["cc", "-O2", "-fPIE", "-static-pie", "-target", "aarch64-linux-musl"]
             try check(run(zig, pie + ["-nostdlib", "-o", "\(out)/hello", "\(guest)/hello.c"]), "building hello")
-            for p in ["signals", "boundary", "waitid", "calls", "vcpus", "wakeups", "mremap", "unixconnect", "setuid"] {
+            for p in ["signals", "boundary", "waitid", "calls", "vcpus", "wakeups", "mremap", "unixconnect", "setuid", "pollfile"] {
                 try check(run(zig, pie + ["-o", "\(out)/\(p)", "\(guest)/\(p).c"]), "building \(p)")
             }
             try check(run(zig, ["cc", "-O1", "-target", "aarch64-linux-musl", "-static", "-no-pie", "-o", "\(out)/nopie", "\(guest)/nopie.c"]), "building nopie")

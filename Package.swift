@@ -13,7 +13,7 @@ let package = Package(
             name: "CZstd", exclude: ["LICENSE", "README.md"], publicHeadersPath: "include",
             cSettings: [.define("ZSTD_DISABLE_ASM", to: "1"), .define("ZSTD_LEGACY_SUPPORT", to: "0"), .define("DEBUGLEVEL", to: "0")]),
         .target(
-            name: "CDockless", publicHeadersPath: "include",
+            name: "CDockless", dependencies: ["CZstd"], publicHeadersPath: "include",
             cSettings: [.unsafeFlags(["-Wno-unused-function", "-fno-common"])],
             linkerSettings: [.linkedFramework("Hypervisor"), .linkedFramework("CoreServices")]),
         // the server (API/), the image store, pulls and builds
@@ -23,7 +23,7 @@ let package = Package(
         // the engine without a VM (include/dockless_testing.h): system calls, paths, conversions, memory
         .testTarget(name: "CDocklessTests", dependencies: ["CDockless"]),
         // dockless itself, on Linux programs: needs bin/dockless (make) and zig; make integration
-        .testTarget(name: "IntegrationTests", exclude: ["Guest"]),
+        .testTarget(name: "IntegrationTests", dependencies: ["CDockless"], exclude: ["Guest"]),
     ],
     cLanguageStandard: .gnu11
 )

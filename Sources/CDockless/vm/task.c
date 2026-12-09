@@ -199,7 +199,7 @@ int64_t vm_mmap(mm_t *m, uint64_t addr, uint64_t len, int prot, int lflags, int 
   uint64_t filesz = 0;
   if (!anon) {
     struct stat st;
-    if (fstat(fd, &st)) return -sys_lerr(errno);
+    if (sys_fd_fstat(fd, &st)) return -sys_lerr(errno);
     filesz = (uint64_t)st.st_size > off ? st.st_size - off : 0;
     if (filesz > len) filesz = len;
   }
@@ -453,7 +453,7 @@ int vm_start(const char *path, char **argv, char **envp) {
   char hc[4096], gc[4096];
   if (!getcwd(hc, sizeof hc)) strlcpy(hc, "/", sizeof hc);
   sys_host_to_guest(hc, gc, sizeof gc);
-  if (sys_resolve(gc, p->cwd, 1)) strlcpy(p->cwd, hc, sizeof p->cwd);
+  if (sys_chdir_path(gc, p->cwd)) strlcpy(p->cwd, hc, sizeof p->cwd);
   p->ids = *sys_ids();
   init_proc = p;
   host_signals(dkl_tty_path() != NULL);

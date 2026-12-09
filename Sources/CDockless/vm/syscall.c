@@ -103,12 +103,12 @@ static int prefault_args(mm_t *m, int nr, const uint64_t *a) {
 // whether a call through sys/ may wait (a has host fds by now): then it goes without its vCPU
 static int fd_waits(int h, short ev) {
   if (h < 0) return 0;
-  if (h < MAXHOSTFD && !hkind[h]) {
+  if (h < HREF_MAX && !hkind[h]) {
     struct stat st;
     int never = fstat(h, &st) || S_ISREG(st.st_mode) || S_ISDIR(st.st_mode) || (S_ISCHR(st.st_mode) && !isatty(h));
     hkind[h] = never ? 1 : 2;
   }
-  if (h < MAXHOSTFD && hkind[h] == 1) return 0;
+  if (h < HREF_MAX && hkind[h] == 1) return 0;
   struct pollfd pf = {h, ev, 0};
   return poll(&pf, 1, 0) == 0;
 }
@@ -371,11 +371,13 @@ int vm_syscall(vtask_t *t) {
     }
     case 49: case 50: {  // chdir, fchdir
       char h[4096];
-      if (nr == 49) { int e = sys_resolve((char *)gx(a[0]), h, 1); if (e) { r = e; break; } }
-      else { pthread_mutex_lock(&proc_lock); int hf = fd_host(p, (int)a[0]); pthread_mutex_unlock(&proc_lock); if (hf < 0 || fcntl(hf, F_GETPATH, h) < 0) { r = -9; break; } }
-      struct stat st;
-      if (fstatat(AT_FDCWD, h, &st, AT_SYMLINK_NOFOLLOW_ANY)) { r = -2; break; }
-      if (!S_ISDIR(st.st_mode)) { r = -20; break; }
+      if (nr == 49) { int e = sys_chdir_path((char *)gx(a[0]), h); if (e) { r = e; break; } }
+      else {
+        pthread_mutex_lock(&proc_lock); int hf = fd_host(p, (int)a[0]); pthread_mutex_unlock(&proc_lock);
+        struct stat st;
+        if (hf < 0 || sys_fd_path(hf, h) < 0 || sys_fd_fstat(hf, &st)) { r = -9; break; }
+        if (!S_ISDIR(st.st_mode)) { r = -20; break; }
+      }
       strlcpy(p->cwd, h, sizeof p->cwd);
       r = 0; break;
     }
@@ -595,7 +597,7 @@ int vm_syscall(vtask_t *t) {
         interrupted = pend || __atomic_load_n(&t->dead, __ATOMIC_RELAXED);
       }
       if (interrupted) c->x[0] = (uint64_t)-4;  // EINTR, as the host call would have returned
-      else sys_dispatch(c);
+      else sys_dispatch_fds(c, nr >= 0 && nr < 460 ? fdargs[nr] : 0);
       if (parked) unpark(t);
       t->busy_start = t->busy_end = 0;
       r = (int64_t)c->x[0];

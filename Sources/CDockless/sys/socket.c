@@ -15,7 +15,7 @@ int64_t sockaddr_l2d(const void *la, socklen_t len, struct sockaddr_storage *ss,
     char host[4096];
     const char *p = (const char *)la + 2;
     if (p[0]) {
-      int e = sys_resolve(p, host, 0);
+      int e = sys_resolve_w(p, host, 0);  // (bind makes the socket's file)
       if (e) return e;  // (the caller passes it on: nothing was written to host)
       struct sockaddr_un *u = (void *)ss;
       if (strlcpy(u->sun_path, host, sizeof u->sun_path) >= sizeof u->sun_path) return -36;  // ENAMETOOLONG: not a shorter path's socket

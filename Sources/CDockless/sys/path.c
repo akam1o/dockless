@@ -30,6 +30,7 @@ int sys_mount(const char *host, const char *guest, int ro) {
 }
 int sys_mount_count(void) { return nmnt; }
 const char *sys_mount_host(int i, int *ro) { if (ro) *ro = mnts[i].ro; return mnts[i].host; }
+const char *sys_mount_guest(int i) { return mnts[i].guest; }
 
 static int under(const char *path, const char *dir) {
   size_t n = strlen(dir);
@@ -185,14 +186,32 @@ int resolve_at(const char *base_host, const char *guest, char *out, int follow, 
 __thread const char *dkl_cwd;  // in a VM: the host path of the current process's working directory
 
 int sys_resolve(const char *guest, char *out, int follow) {
+  if (sys_ov_on()) { int r = ov_host_path(-100, guest, follow, 0, out); if (r != 1) return r; }
   char cwd[4096];
   if (dkl_cwd) strlcpy(cwd, dkl_cwd, sizeof cwd);
   else if (!getcwd(cwd, sizeof cwd)) strcpy(cwd, root);
   return resolve_at(cwd, guest, out, follow, 0);
 }
 
+int sys_resolve_w(const char *guest, char *out, int follow) {
+  if (sys_ov_on()) { int r = ov_host_path(-100, guest, follow, 1, out); if (r != 1) return r; }
+  return sys_resolve(guest, out, follow);
+}
+
 // For *at calls: AT_FDCWD or absolute → resolve; relative to a dirfd → resolve against that dir's path.
+// With the layers (sys/overlay.c): what the image has there copied up first.
+static int at_path_ov(int dirfd, const char *guest, char *out, int follow, int write) {
+  int r = ov_host_path(dirfd, guest, follow, write, out);
+  if (r != 1) return r;
+  if (vfd_is(dirfd)) {  // (a relative path from an image's directory into a mount)
+    char g[4096];
+    snprintf(g, sizeof g, "%s/%s", vfd_canon(dirfd), guest);
+    return sys_resolve(g, out, follow);
+  }
+  return 2;
+}
 int at_path(int dirfd, const char *guest, char *out, int follow) {
+  if (sys_ov_on()) { int r = at_path_ov(dirfd, guest, out, follow, 0); if (r != 2) return r; }
   if (guest[0] == '/' || dirfd == -100) return sys_resolve(guest, out, follow);
   char base[4096];
   struct stat st;
@@ -236,7 +255,8 @@ int fd_read_only(int fd) {
 }
 // the same, for a call that changes what it names: EROFS inside a read-only mount
 int at_path_w(int dirfd, const char *guest, char *out, int follow) {
-  int r = at_path(dirfd, guest, out, follow);
+  int r = sys_ov_on() ? at_path_ov(dirfd, guest, out, follow, 1) : 2;
+  if (r == 2) r = at_path(dirfd, guest, out, follow);
   return r ? r : read_only(out) ? -30 : 0;
 }
 

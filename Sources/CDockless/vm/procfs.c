@@ -23,7 +23,7 @@ static void maps_lines(FILE *f, proc_t *p, int smaps) {
   pthread_mutex_lock(&m->lock);
   for (vma_t *v = m->vmas; v; v = v->next) {
     char path[4096] = "";
-    if (v->fd >= 0) { char h[4096]; if (fcntl(v->fd, F_GETPATH, h) >= 0) sys_host_to_guest(h, path, sizeof path); }
+    if (v->fd >= 0) { char h[4096]; if (sys_fd_path(v->fd, h) >= 0) sys_host_to_guest(h, path, sizeof path); }
     else if (v->start <= STACK_TOP - 1 && v->end >= STACK_TOP) strcpy(path, "[stack]");
     else if (v->start >= m->brk_base && v->start < PG_ROUND(m->brk_cur) + PG) strcpy(path, "[heap]");
     else if (v->tramp) strcpy(path, "[vdso]");
@@ -125,7 +125,7 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
       if (h < 0) continue;
       char hp[4096], target[4096];
       struct stat st;
-      if (fcntl(h, F_GETPATH, hp) >= 0) sys_host_to_guest(hp, target, sizeof target);
+      if (sys_fd_path(h, hp) >= 0) sys_host_to_guest(hp, target, sizeof target);
       else snprintf(target, sizeof target, "%s:[%d]", !fstat(h, &st) && S_ISSOCK(st.st_mode) ? "socket" : "pipe", h);
       snprintf(x, sizeof x, "%s/%d", d, g);
       if (symlink(target, x)) {}

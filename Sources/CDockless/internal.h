@@ -46,6 +46,25 @@ int sys_net_hosts(const char *name);  // --hosts: which file of the network dire
 void sys_prepare_resolv(void);  // "ruid:euid:suid:rgid:egid:sgid"
 void sys_dispatch(ctx_t *c);
 int64_t sys_close(int fd);  // close and forget what sys/ kept for the fd
+struct stat;
+// The image as a lower layer (sys/overlay.c). Its open files are numbers past the host's
+// fds (sys/vfd.c); vm/ holds them in its tables as host fds and uses these on them.
+#define VFD_BASE 65536
+void sys_set_lower(const char *path);
+const char *sys_lower_path(void);
+const char *sys_lower_layers(void);
+void sys_dispatch_fds(ctx_t *c, uint8_t mask);  // sys_dispatch, mask: which of x[0..5] are fds
+int sys_fd_dup(int h);
+int sys_fd_close(int h);
+ssize_t sys_fd_pread(int h, void *buf, size_t n, off_t off);
+int sys_fd_fstat(int h, struct stat *st);
+int sys_fd_getfl(int h);
+int sys_fd_cloexec(int h);
+int sys_fd_path(int h, char *out);
+int sys_exec_open(const char *guest, int *fd, uint32_t *mode, uint32_t *uid, uint32_t *gid, int need_x);
+int sys_chdir_path(const char *g, char *out);
+int sys_ov_on(void);
+int ov_mount_point(const char *guest, int dir);
 struct dkl_ids { uint32_t r_uid, e_uid, s_uid, r_gid, e_gid, s_gid, no_new_privs; };  // (inherited and kept across exec)
 extern __thread struct dkl_ids *dkl_ids_cur;  // a VM process's identities while its task runs
 struct dkl_ids *sys_ids(void);  // the container's starting identities

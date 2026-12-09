@@ -82,6 +82,17 @@ void enter_sandbox(const char *root, const char *self) {
     if (rn < 0 || rn >= (int)sizeof rule) sandbox_fail("rule too long");
     if (strlcat(prof, rule, sizeof prof) >= sizeof prof) sandbox_fail("profile too long");
   }
+  if (sys_lower_path()) {  // the image read as a layer (sys/overlay.c)
+    char q[2100], rule[2300];
+    sbpl_quote(q, sizeof q, sys_lower_path());
+    snprintf(rule, sizeof rule, "(allow file-read* (literal %s))", q);
+    if (strlcat(prof, rule, sizeof prof) >= sizeof prof) sandbox_fail("profile too long");
+    if (sys_lower_layers()) {  // its layers' data files
+      sbpl_quote(q, sizeof q, sys_lower_layers());
+      snprintf(rule, sizeof rule, "(allow file-read* (subpath %s))", q);
+      if (strlcat(prof, rule, sizeof prof) >= sizeof prof) sandbox_fail("profile too long");
+    }
+  }
   if (dkl_tty_path()) {  // -t: the terminal dockless was started in
     char q[2100], rule[2300];
     sbpl_quote(q, sizeof q, dkl_tty_path());

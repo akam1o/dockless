@@ -62,6 +62,7 @@ struct lstat {
 #define OWNER_XATTR "dev.tnayuki.dockless.owner"
 #define XC_SIZE 16384
 #define MODE_XATTR "dev.tnayuki.dockless.mode"
+#define ORIGIN_XATTR "dev.tnayuki.dockless.origin"  // a file copied up: the image's entry it came from (its inode, hex)
 #define MAXEFD 64
 
 struct lutsname { char s[6][65]; };
@@ -166,3 +167,53 @@ void nl_answer(int i, const char *req, size_t n);
 int64_t do_msg(int fd, struct lmsghdr *lm, int flags, int send);
 int64_t do_epoll_ctl(int ep, int op, int fd, struct lepoll_event *ev);
 int64_t do_epoll_wait(int ep, struct lepoll_event *out, int max, int ms);
+// the image as a lower layer (index.c), the layers (overlay.c), its open files (vfd.c)
+struct idx_hdr { uint64_t magic; uint32_t nbuckets, nentries; uint64_t entries_off, buckets_off, children_off, strings_off, data_off, size, blobs_off; uint32_t nchildren, nblobs; };
+struct idx_blob { char name[72]; };  // a layer's data file in layers/ (its diff id); "": the table's own
+struct idx_ent { uint64_t hash; uint32_t path_off, path_len, link_off, link_len, child_start, child_count, name_off, blob; uint64_t data; struct lstat st; };
+int idx_setup(void);
+int idx_on(void);
+const char *sys_lower_path(void);
+const char *sys_lower_layers(void);
+const struct idx_ent *idx_find(const char *p, size_t n);
+const struct idx_ent *idx_find_h(const char *p, size_t n, uint64_t st);
+uint64_t idx_hash_more(uint64_t st, const char *s, size_t n);
+#define IDX_HASH0 1469598103934665603ull
+void idx_stat(const struct idx_ent *e, struct lstat *out);
+uint32_t idx_mode(const struct idx_ent *e);
+const char *idx_link(const struct idx_ent *e, size_t *n);
+const char *idx_name(const struct idx_ent *e, size_t *n);
+uint32_t idx_nchildren(const struct idx_ent *e);
+const struct idx_ent *idx_child(const struct idx_ent *e, uint32_t i);
+ssize_t idx_pread(const struct idx_ent *e, void *buf, size_t n, uint64_t off);
+struct ovr { int where; const struct idx_ent *e; int lower_vis; struct stat ust; char canon[4096]; size_t cl; };  // where: 0 missing, 1 root, 2 image
+struct ov_dent { char name[256]; uint8_t type; uint64_t ino; };
+void ov_setup(void);
+int sys_ov_on(void);
+void ov_bump(void);
+uint32_t ov_gen(void);
+void ov_settle(void);
+extern __thread int ov_pending;
+int up_get(const char *c, size_t n, struct stat *st);
+int ov_resolve(const char *guest, int follow, struct ovr *o);
+int ov_at(int dirfd, const char *guest, int follow, struct ovr *o);
+int ov_copy_up(const char *c, size_t n);
+int ov_whiteout(const char *c, size_t n);
+int ov_host_path(int dirfd, const char *guest, int follow, int write, char *out);
+void ov_made_dir(const char *h);
+int ov_list(const char *c, size_t n, struct ov_dent **out, int *count);
+int ov_lower_visible(const char *c, size_t n);
+void ov_merged_stat(const char *c, size_t n, const struct stat *ust, struct lstat *l);
+int ov_unlink(int dirfd, const char *guest, int dir);
+int ov_rename(int fd1, const char *g1, int fd2, const char *g2, unsigned fl);
+int ov_mount_point(const char *guest, int dir);
+const char *sys_mount_guest(int i);
+extern __thread const char *dkl_cwd;
+int vfd_is(int h);
+int vfd_is_dir(int h);
+const char *vfd_canon(int h);
+int vfd_open(const struct ovr *o, int lflags);
+int vfd_close(int h);
+void vfd_lstat(int h, struct lstat *l);
+void statx_lstat(uint8_t *o, const struct lstat *l);
+int sys_resolve_w(const char *guest, char *out, int follow);

@@ -45,16 +45,16 @@ int nfile_sobjs;  // objects of files: while there are none, reads and writes sk
 
 sobj_t *sobj_file(int fd) {
   struct stat st;
-  if (fstat(fd, &st)) return NULL;
+  if (sys_fd_fstat(fd, &st)) return NULL;
   pthread_mutex_lock(&sobj_lock);
   sobj_t *o;
   for (o = sobjs; o; o = o->next) if (o->ino && o->dev == (uint64_t)st.st_dev && o->ino == st.st_ino) break;
   if (o) {
     o->refs++;
     // writeback needs a writable fd: a read-only one that made the object gives way to one that can
-    int acc = fcntl(fd, F_GETFL) & O_ACCMODE, have = o->fd >= 0 ? fcntl(o->fd, F_GETFL) & O_ACCMODE : -1;
-    if (acc != O_RDONLY && have == O_RDONLY && o->fd_old < 0) { int d = dup(fd); if (d >= 0) { o->fd_old = o->fd; __atomic_store_n(&o->fd, d, __ATOMIC_RELEASE); } }
-  } else { o = calloc(1, sizeof *o); o->refs = 1; o->dev = st.st_dev; o->ino = st.st_ino; o->fd = dup(fd); o->fd_old = -1; o->next = sobjs; sobjs = o; __atomic_add_fetch(&nfile_sobjs, 1, __ATOMIC_RELAXED); }
+    int acc = sys_fd_getfl(fd) & O_ACCMODE, have = o->fd >= 0 ? sys_fd_getfl(o->fd) & O_ACCMODE : -1;
+    if (acc != O_RDONLY && have == O_RDONLY && o->fd_old < 0) { int d = sys_fd_dup(fd); if (d >= 0) { o->fd_old = o->fd; __atomic_store_n(&o->fd, d, __ATOMIC_RELEASE); } }
+  } else { o = calloc(1, sizeof *o); o->refs = 1; o->dev = st.st_dev; o->ino = st.st_ino; o->fd = sys_fd_dup(fd); o->fd_old = -1; o->next = sobjs; sobjs = o; __atomic_add_fetch(&nfile_sobjs, 1, __ATOMIC_RELAXED); }
   pthread_mutex_unlock(&sobj_lock);
   return o;
 }
@@ -73,8 +73,8 @@ void sobj_put(sobj_t *o) {
   if (o->ino) __atomic_sub_fetch(&nfile_sobjs, 1, __ATOMIC_RELAXED);
   pthread_mutex_unlock(&sobj_lock);
   for (size_t k = 0; k < o->nchunks; k++) if (o->chunks[k]) chunk_put(o->chunks[k]);
-  if (o->fd >= 0) close(o->fd);
-  if (o->fd_old >= 0) close(o->fd_old);
+  if (o->fd >= 0) sys_fd_close(o->fd);
+  if (o->fd_old >= 0) sys_fd_close(o->fd_old);
   free(o->chunks);
   free(o);
 }
@@ -89,7 +89,7 @@ uint64_t sobj_chunk(sobj_t *o, size_t i) {
   }
   if (!o->chunks[i]) {
     uint64_t pa = chunk_alloc();
-    if (o->fd >= 0 && pread(o->fd, pa_host(pa), CH, (off_t)(i * CH)) < 0) {}
+    if (o->fd >= 0 && sys_fd_pread(o->fd, pa_host(pa), CH, (off_t)(i * CH)) < 0) {}
     o->chunks[i] = pa;
   }
   uint64_t pa = o->chunks[i];
@@ -102,7 +102,7 @@ uint64_t sobj_chunk(sobj_t *o, size_t i) {
 // as in the file. fileoff..+len of the file against guest memory at va; to_guest for a read.
 void sobj_io(int hfd, uint64_t fileoff, uint64_t va, uint64_t len, int to_guest) {
   struct stat st;
-  if (!len || fstat(hfd, &st)) return;
+  if (!len || sys_fd_fstat(hfd, &st)) return;
   // a write's bytes, copied out before any chunk changes: the source may be this very mapping
   uint8_t *src = NULL;
   pthread_mutex_lock(&sobj_lock);
@@ -128,7 +128,7 @@ void sobj_io(int hfd, uint64_t fileoff, uint64_t va, uint64_t len, int to_guest)
 // them after. Only those ranges, so nothing else of the file is touched.
 void sobj_sync(int hfd, uint64_t off, uint64_t len, int reload) {
   struct stat st;
-  if (hfd < 0 || !len || fstat(hfd, &st) || !S_ISREG(st.st_mode)) return;
+  if (hfd < 0 || !len || sys_fd_fstat(hfd, &st) || !S_ISREG(st.st_mode)) return;
   pthread_mutex_lock(&sobj_lock);
   for (sobj_t *o = sobjs; o; o = o->next) {
     if (!o->ino || o->dev != (uint64_t)st.st_dev || o->ino != st.st_ino) continue;
@@ -138,7 +138,7 @@ void sobj_sync(int hfd, uint64_t off, uint64_t len, int reload) {
       uint64_t i = at / CH, in = at % CH, n = CH - in < end - at ? CH - in : end - at;
       if (o->chunks[i]) {
         uint8_t *c = (uint8_t *)pa_host(o->chunks[i]) + in;
-        if (reload) { ssize_t got = pread(o->fd, c, n, (off_t)at); if (got >= 0 && (uint64_t)got < n) memset(c + got, 0, n - got); }
+        if (reload) { ssize_t got = sys_fd_pread(o->fd, c, n, (off_t)at); if (got >= 0 && (uint64_t)got < n) memset(c + got, 0, n - got); }
         else if (at < (uint64_t)st.st_size && pwrite(o->fd, c, at + n > (uint64_t)st.st_size ? st.st_size - at : n, (off_t)at) < 0) {}
       }
       at += n;
@@ -162,11 +162,11 @@ void sobj_truncate_st(const struct stat *stp, uint64_t size) {
   pthread_mutex_unlock(&sobj_lock);
 }
 
-void sobj_truncate(int hfd, uint64_t size) { struct stat st; if (!fstat(hfd, &st)) sobj_truncate_st(&st, size); }
+void sobj_truncate(int hfd, uint64_t size) { struct stat st; if (!sys_fd_fstat(hfd, &st)) sobj_truncate_st(&st, size); }
 
 // what an area holds besides its range: the fd (private file mappings) and the object
-void vma_hold(vma_t *v) { if (v->fd >= 0) v->fd = dup(v->fd); sobj_get(v->obj); }
-void vma_release(vma_t *v) { if (v->fd >= 0) close(v->fd); sobj_put(v->obj); }
+void vma_hold(vma_t *v) { if (v->fd >= 0) v->fd = sys_fd_dup(v->fd); sobj_get(v->obj); }
+void vma_release(vma_t *v) { if (v->fd >= 0) sys_fd_close(v->fd); sobj_put(v->obj); }
 
 // The window holds the regions in use, not the whole 48-bit space: a region gets a slot when the host
 // first needs it, next to its neighbours' slots where it can so buffers across a 1 GB edge stay

@@ -54,6 +54,11 @@ int dkl_exec(const dkl_options *o, const char *path, char *const argv[]) {
     struct stat hs;
     if (stat(spec, &hs)) { char cmd[2200]; snprintf(cmd, sizeof cmd, "mkdir -p '%s'", spec); if (system(cmd) || stat(spec, &hs)) { fprintf(stderr, "dockless: -v %s: %s\n", o->mounts[k], strerror(errno)); return -2; } }
     if (!realpath(spec, host)) return -2;
+    if (sys_ov_on()) {  // with the image as a layer: made in root, the image's directories copied up
+      if (ov_mount_point(g, S_ISDIR(hs.st_mode))) { fprintf(stderr, "dockless: -v %s: cannot make its place\n", o->mounts[k]); return -22; }
+      sys_mount(host, g, ro);
+      continue;
+    }
     // the mount point inside root, made component by component without following links
     strlcpy(at, rootbuf, sizeof at);
     char gp[PATH_MAX]; strlcpy(gp, g, sizeof gp);
@@ -127,6 +132,7 @@ int dkl_main(int argc, char **argv) {
     if (!strcmp(a, "--hostname")) { sys_set_hostname(v); i += 2; continue; }
     if (!strcmp(a, "--control-fd")) { dkl_control_fd = atoi(v); i += 2; continue; }
     if (!strcmp(a, "--path-cache")) { sys_path_cache(atoi(v)); i += 2; continue; }  // a root only dockless changes (see sys/path.c)
+    if (!strcmp(a, "--lower")) { sys_set_lower(v); i += 2; continue; }  // the image, under ROOT (sys/overlay.c)
     if (!strcmp(a, "--env-fd")) {  // the environment, NUL-separated, from an inherited fd: values stay off the command line
       int fd = atoi(v);
       size_t cap = 1 << 16, n = 0;

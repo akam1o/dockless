@@ -5,8 +5,8 @@ static void fd_grow(files_t *f, int n);
 static files_t *files_dup(files_t *o);
 static int64_t do_wait(vtask_t *t, int kind, int id, int *status, int options, int exits);
 
-int hrefs[MAXHOSTFD];
-uint8_t hkind[MAXHOSTFD];  // 0: not looked at, 1: never makes a call wait (files, /dev/null...), 2: may
+int hrefs[HREF_MAX];
+uint8_t hkind[HREF_MAX];  // 0: not looked at, 1: never makes a call wait (files, /dev/null...), 2: may
 
 // signalfd: a host pipe that holds a byte while one of its signals is pending; a read takes the
 // signals themselves from the process
@@ -59,9 +59,9 @@ int proc_add(proc_t *p) {
 }
 
 // fd table (callers hold proc_lock)
-void href_get(int h) { if (h >= 0 && h < MAXHOSTFD) hrefs[h]++; }
+void href_get(int h) { if (h >= 0 && h < HREF_MAX) hrefs[h]++; }
 void href_put(int h) {
-  if (h < 0 || h >= MAXHOSTFD || --hrefs[h] > 0) return;
+  if (h < 0 || h >= HREF_MAX || --hrefs[h] > 0) return;
   hrefs[h] = 0;
   hkind[h] = 0;
   int i = vsfd_of(h);
@@ -119,8 +119,8 @@ void fd_drop(proc_t *p, int g) {
 }
 // a host fd sys/ just made: its first guest number
 int fd_adopt(proc_t *p, int h, int min) {
-  if (h < 0 || h >= MAXHOSTFD) { if (h >= 0) close(h); return h < 0 ? -9 : -24; }
-  int g = fd_install(p, h, min, (fcntl(h, F_GETFD) & FD_CLOEXEC) != 0);
+  if (h < 0 || (h >= MAXHOSTFD && !(h >= VFD_BASE && h < HREF_MAX))) { if (h >= 0) close(h); return h < 0 ? -9 : -24; }
+  int g = fd_install(p, h, min, sys_fd_cloexec(h));
   if (g < 0) { sys_close(h); return g; }
   hrefs[h] = 1;
   return g;

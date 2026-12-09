@@ -160,6 +160,7 @@ typedef struct { uint64_t bias, entry, phdr; int phnum; } image_t;
 // streams) stays with it. Close-on-exec belongs to the guest fd.
 typedef struct files { int users, n; int *host; uint8_t *cloexec; } files_t;  // -1: free
 #define MAXHOSTFD 65536
+#define HREF_MAX (MAXHOSTFD + 65536)  // host fds, then the image's open files (sys/vfd.c, VFD_BASE)
 #define MAXSFD 128
 #define MAXINO 64
 #define MAXWATCH 4096
@@ -259,8 +260,8 @@ extern int vm_log;
 extern int vm_stats;
 extern uint64_t kernel_root, vectors_pa;
 extern int vcpu_demand;
-extern int hrefs[MAXHOSTFD];
-extern uint8_t hkind[MAXHOSTFD];
+extern int hrefs[HREF_MAX];
+extern uint8_t hkind[HREF_MAX];
 struct vsfds_entry { int used, rfd, wfd, nonblock; proc_t *p; uint64_t mask; };
 extern struct vsfds_entry vsfds[MAXSFD];
 extern vino_t vinos[MAXINO];

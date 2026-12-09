@@ -64,7 +64,7 @@ static void page_init(vma_t *v, uint64_t va, uint64_t pa) {
     uint64_t rel = va - v->start;
     if (rel < v->filesz) {
       size_t n = v->filesz - rel < PG ? v->filesz - rel : PG;
-      if (pread(v->fd, pa_host(pa), n, v->off + rel) < 0) DBG("vm: page read failed: %s\n", strerror(errno));
+      if (sys_fd_pread(v->fd, pa_host(pa), n, v->off + rel) < 0) DBG("vm: page read failed: %s\n", strerror(errno));
     }
   }
   if (v->tramp) { uint32_t *c = pa_host(pa); c[0] = 0xD2801168; c[1] = 0xD4000001; }  // mov x8, #139; svc #0
@@ -103,7 +103,7 @@ void writeback(mm_t *m, uint64_t start, uint64_t end) {
   for (vma_t *v = m->vmas; v; v = v->next) {
     if (v->obj && v->obj->fd >= 0 && v->end > start && v->start < end) {  // a shared file: its chunks, to its size
       struct stat st;
-      if (fstat(v->obj->fd, &st)) continue;
+      if (sys_fd_fstat(v->obj->fd, &st)) continue;
       uint64_t s0 = v->start > start ? v->start : start, e0 = v->end < end ? v->end : end;
       for (uint64_t va = PG_TRUNC(s0); va < e0; va += PG) {
         uint64_t off = v->obj_off + (va - v->start);
@@ -182,7 +182,7 @@ void vma_add(mm_t *m, uint64_t start, uint64_t end, int prot, int flags, int fd,
   unmap_range(m, start, end);
   vma_t *v = calloc(1, sizeof *v);
   v->start = start; v->end = end; v->prot = prot; v->flags = flags;
-  v->fd = fd >= 0 ? dup(fd) : -1; v->off = off; v->filesz = filesz;
+  v->fd = fd >= 0 ? sys_fd_dup(fd) : -1; v->off = off; v->filesz = filesz;
   vma_insert(m, v);
   // a chunk at either edge may be mapped already: the new pages in it get their contents now
   uint64_t edges[2] = {CH_TRUNC(start), CH_TRUNC(end - 1)};
@@ -219,7 +219,7 @@ int64_t vm_mremap(mm_t *m, uint64_t old, uint64_t olen, uint64_t nlen, int flags
   }
   int prot = v->prot, vflags = v->flags;
   uint64_t off = v->off + (old - v->start), filesz = v->filesz > old - v->start ? v->filesz - (old - v->start) : 0;
-  int fd = v->fd >= 0 ? dup(v->fd) : -1;  // v goes with the old range
+  int fd = v->fd >= 0 ? sys_fd_dup(v->fd) : -1;  // v goes with the old range
   uint64_t r;
   int clash = 0;
   for (vma_t *o = m->vmas; o && !clash; o = o->next) if (o->start < old + nlen && o->end > old + olen) clash = 1;
@@ -248,7 +248,7 @@ int64_t vm_mremap(mm_t *m, uint64_t old, uint64_t olen, uint64_t nlen, int flags
     r = dst;
   }
 out:
-  if (fd >= 0) close(fd);
+  if (fd >= 0) sys_fd_close(fd);
   return (int64_t)r;
 }
 

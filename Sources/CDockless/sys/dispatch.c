@@ -15,6 +15,7 @@ void sys_init(const char *r, const char *self) {
   while (rootlen > 1 && root[rootlen - 1] == '/') root[--rootlen] = 0;
   strlcpy(self_exe, self, sizeof self_exe);
   if (dc_wanted) dc_setup();
+  ov_setup();
 }
 
 void sys_dispatch(ctx_t *c) {
@@ -89,8 +90,9 @@ void sys_dispatch(ctx_t *c) {
       if (!r) owned_by_creator(p1, -1);
       break;
     }
-    case 34: if (!(r = at_path_w((int)A0, PTR(A1), p1, 0)) && !(r = R(mkdir_nfa(p1, (mode_t)A2)))) owned_by_creator(p1, -1); break;
-    case 35: if (!(r = at_path_w((int)A0, PTR(A1), p1, 0))) r = R(unlinkat(AT_FDCWD, p1, ((A2 & 0x200) ? AT_REMOVEDIR : 0) | NFA));
+    case 34: if (!(r = at_path_w((int)A0, PTR(A1), p1, 0)) && !(r = R(mkdir_nfa(p1, (mode_t)A2)))) { owned_by_creator(p1, -1); if (sys_ov_on()) ov_made_dir(p1); } break;
+    case 35: if (sys_ov_on() && (r = ov_unlink((int)A0, PTR(A1), (A2 & 0x200) != 0)) != 1) break;
+      if (!(r = at_path_w((int)A0, PTR(A1), p1, 0))) r = R(unlinkat(AT_FDCWD, p1, ((A2 & 0x200) ? AT_REMOVEDIR : 0) | NFA));
       if (!r && (A2 & 0x200)) sys_dc_invalidate();  // a directory gone: its name may be a symlink next (after, never before)
       break;
     case 36: if (!(r = at_path_w((int)A1, PTR(A2), p1, 0)) && !(r = R(symlink_nfa(PTR(A0), p1)))) owned_by_creator(p1, -1); break;
@@ -98,6 +100,7 @@ void sys_dispatch(ctx_t *c) {
     case 38: case 276: {
       unsigned fl = nr == 276 ? (unsigned)A4 : 0;
       if (fl & ~3u) { r = -22; break; }
+      if (sys_ov_on() && (r = ov_rename((int)A0, PTR(A1), (int)A2, PTR(A3), fl)) != 1) break;
       if ((r = at_path_w((int)A0, PTR(A1), p1, 0)) || (r = at_path_w((int)A2, PTR(A3), p2, 0))) break;
       r = R(renameatx_np(AT_FDCWD, p1, AT_FDCWD, p2, (fl ? ((fl & 1) ? RENAME_EXCL : RENAME_SWAP) : 0) | RENAME_NOFOLLOW_ANY));
       if (!r) sys_dc_invalidate();  // a directory may have moved off its name
@@ -105,7 +108,15 @@ void sys_dispatch(ctx_t *c) {
     }
     case 32: r = R(flock((int)A0, (int)A1)); break;
     case 43: case 44: { struct statfs sf; int rr;
-      if (nr == 43) { if ((r = sys_resolve(PTR(A0), p1, 1))) break; rr = statfs(p1, &sf); } else rr = fstatfs((int)A0, &sf);
+      if (nr == 43 && sys_ov_on()) {
+        struct ovr o;
+        int ir = ov_resolve(PTR(A0), 1, &o);
+        if (ir < 0) { r = ir; break; }
+        if (ir == 0 && o.where == 0) { r = -2; break; }
+        if (ir == 0) strlcpy(p1, root, sizeof p1);
+        else if ((r = sys_resolve(PTR(A0), p1, 1))) break;
+        rr = statfs(p1, &sf);
+      } else if (nr == 43) { if ((r = sys_resolve(PTR(A0), p1, 1))) break; rr = statfs(p1, &sf); } else rr = fstatfs((int)A0, &sf);
       if (rr < 0) { r = R(-1); break; }
       uint64_t *o = PTR(A1); memset(o, 0, 120);
       o[0] = 0xEF53; o[1] = sf.f_bsize; o[2] = sf.f_blocks; o[3] = sf.f_bfree; o[4] = sf.f_bavail; o[5] = sf.f_files; o[6] = sf.f_ffree;
@@ -113,6 +124,19 @@ void sys_dispatch(ctx_t *c) {
     case 45: if (!(r = sys_resolve(PTR(A0), p1, 1)) && !(r = R(truncate_nfa(p1, (off_t)A1)))) setid_truncated(p1); break;
     case 46: r = R(ftruncate((int)A0, A1)); break;
     case 48: case 439: {  // faccessat: X_OK from the mode bits (the sandbox treats an X_OK probe as an exec)
+      if (sys_ov_on()) {
+        struct ovr o;
+        int ir = ov_at((int)A0, PTR(A1), 1, &o);
+        if (ir < 0) { r = ir; break; }
+        if (ir == 0 && o.where == 0) { r = -2; break; }
+        if (ir == 0 && o.where == 2) {  // the image's: from its mode (writable too: a write copies it up)
+          struct lstat l; idx_stat(o.e, &l);
+          int want = (int)A2 & 7, have;
+          if (!euid) have = 6 | ((S_ISDIR(l.mode) || (l.mode & 0111)) ? 1 : 0);
+          else have = (int)((euid == l.uid ? l.mode >> 6 : egid == l.gid ? l.mode >> 3 : l.mode) & 7);
+          r = (want & ~have) ? -13 : 0; break;
+        }
+      }
       if ((r = at_path((int)A0, PTR(A1), p1, 1))) break;
       int mode = (int)A2;
       if (mode & 1) { struct stat xs; if (fstatat(AT_FDCWD, p1, &xs, NFA) < 0) { r = R(-1); break; } if (!S_ISDIR(xs.st_mode) && !(xs.st_mode & 0111)) { r = -13; break; } }
@@ -130,7 +154,23 @@ void sys_dispatch(ctx_t *c) {
     case 55: r = fd_read_only((int)A0) ? -30 : R(set_owner(NULL, (int)A0, (int32_t)A1, (int32_t)A2)); break;
     case 56: { // openat
       DBG("open %s\n", (char *)PTR(A1));
-      if ((r = at_path((int)A0, PTR(A1), p1, !(A2 & 0100000)))) break;
+      if (sys_ov_on()) {  // the layers: what only the image has, and is opened to read, is a vfd
+        const char *gp = PTR(A1);
+        int follow = !(A2 & 0100000) && !((A2 & 0300) == 0300), wr = (A2 & 3) || (A2 & 01100);
+        struct ovr o;
+        int ir = ov_at((int)A0, gp, follow, &o);
+        if (ir < 0) { r = ir; break; }
+        if (ir == 0) {
+          if (o.where == 0 && !(A2 & 0100)) { r = -2; break; }
+          if (o.where && (A2 & 0300) == 0300) { r = -17; break; }
+          uint32_t m = o.where == 1 ? o.ust.st_mode : o.where == 2 ? idx_mode(o.e) : 0;
+          if (o.where && (A2 & 040000) && !S_ISDIR(m)) { r = -20; break; }
+          if (o.where && S_ISLNK(m) && !(A2 & 010000000)) { r = -40; break; }  // O_NOFOLLOW on a symlink
+          int merged = o.where == 1 && S_ISDIR(m) && o.e && S_ISDIR(idx_mode(o.e)) && !(o.ust.st_flags & UF_OPAQUE) && ov_lower_visible(o.canon, o.cl);
+          if (!wr && ((o.where == 2 && (S_ISREG(m) || S_ISDIR(m) || S_ISLNK(m))) || merged)) { r = vfd_open(&o, (int)A2); break; }
+          if ((r = ov_host_path((int)A0, gp, follow, wr, p1))) break;
+        } else if ((r = at_path((int)A0, gp, p1, !(A2 & 0100000)))) break;
+      } else if ((r = at_path((int)A0, PTR(A1), p1, !(A2 & 0100000)))) break;
       if (!dkl_tty_path() && !strcmp(p1, "/dev/tty")) { r = -6; break; }  // no controlling terminal: ENXIO (sys/path.c)
       if ((A2 & 3) && read_only(p1)) { r = -30; break; }  // EROFS
       int fl = (oflags_l2d((int)A2) & ~O_NOFOLLOW) | O_NOFOLLOW_ANY, created = 0;  // (ANY covers the last too; both together is EINVAL)
@@ -202,8 +242,27 @@ void sys_dispatch(ctx_t *c) {
       struct timespec *lt = PTR(A2);
       int ms = lt ? (int)(lt->tv_sec * 1000 + lt->tv_nsec / 1000000) : -1;
       struct pollfd *pf = sys_pollfds ? sys_pollfds : PTR(A0);  // vm/'s copy, host fds in it
+      // an image's open file (sys/vfd.c) is a regular file: always ready, as Linux has it. The host's poll
+      // leaves it out (-1), and does not wait when one asks for what it has
+      int nv = 0;
+      for (nfds_t k = 0; k < (nfds_t)A1; k++) nv += vfd_is(pf[k].fd);
+      int *vat = nv ? malloc((size_t)nv * 2 * sizeof *vat) : NULL;
+      if (nv && !vat) { r = -12; break; }
+      for (nfds_t k = 0, i = 0; nv && k < (nfds_t)A1; k++)
+        if (vfd_is(pf[k].fd)) {
+          vat[2 * i] = (int)k; vat[2 * i + 1] = pf[k].fd; i++; pf[k].fd = -1;
+          if (pf[k].events & (POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM)) ms = 0;
+        }
       // Linux POLLRDHUP etc. differ; the common bits are shared
-      r = R(poll(pf, (nfds_t)A1, ms)); break;
+      r = R(poll(pf, (nfds_t)A1, ms));
+      for (int i = 0; i < nv; i++) {
+        struct pollfd *q = &pf[vat[2 * i]];
+        q->fd = vat[2 * i + 1];
+        q->revents = (short)(q->events & (POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM));
+        if (r >= 0 && q->revents) r++;
+      }
+      free(vat);
+      break;
     }
     case 78: { // readlinkat
       if (!dkl_proc_hook && (!strcmp(PTR(A1), "/proc/self/exe") || !strncmp(PTR(A1), "/proc/self/fd/", 14))) {
@@ -211,6 +270,18 @@ void sys_dispatch(ctx_t *c) {
         if (((char *)PTR(A1))[11] == 'e') strlcpy(tgt, dkl_exe_guest, sizeof tgt);
         else { int fd = atoi((char *)PTR(A1) + 14); if (fcntl(fd, F_GETPATH, p2) < 0) { r = -2; break; } host_to_guest(p2, tgt, sizeof tgt); }
         size_t n = strlen(tgt); if (n > A3) n = A3; memcpy(PTR(A2), tgt, n); r = n; break;
+      }
+      if (sys_ov_on()) {
+        struct ovr o;
+        int ir = ov_at((int)A0, PTR(A1), 0, &o);
+        if (ir < 0) { r = ir; break; }
+        if (ir == 0 && o.where == 0) { r = -2; break; }
+        if (ir == 0 && o.where == 2) {
+          if (!S_ISLNK(idx_mode(o.e))) { r = -22; break; }
+          size_t n; const char *t = idx_link(o.e, &n);
+          if (n > A3) n = A3;
+          memcpy(PTR(A2), t, n); r = (int64_t)n; break;
+        }
       }
       if ((r = at_path((int)A0, PTR(A1), p1, 0))) break;
       ssize_t n = readlink_nfa(p1, p2, sizeof p2 - 1);
@@ -222,6 +293,13 @@ void sys_dispatch(ctx_t *c) {
       struct stat s; int rr;
       const char *gp = PTR(A1);
       if (!gp) { r = -14; break; }
+      if (sys_ov_on() && gp[0]) {
+        struct ovr o;
+        int ir = ov_at((int)A0, gp, !(A3 & 0x100), &o);
+        if (ir < 0) { r = ir; break; }
+        if (ir == 0 && o.where != 1) { if (o.where == 2) idx_stat(o.e, PTR(A2)); r = o.where == 2 ? 0 : -2; break; }
+        if (ir == 0) { snprintf(p1, sizeof p1, "%s%s", root, o.cl > 1 ? o.canon : ""); stat_d2l(&o.ust, PTR(A2), p1, -1); ov_merged_stat(o.canon, o.cl, &o.ust, PTR(A2)); r = 0; break; }
+      }
       if (!gp[0] && (A3 & 0x1000)) rr = fstat((int)A0, &s);
       else { if ((r = at_path((int)A0, gp, p1, !(A3 & 0x100)))) break; rr = fstatat(AT_FDCWD, p1, &s, NFA); }  // (a followed link is resolved already)
       if (rr < 0) { r = R(-1); break; }
@@ -435,6 +513,14 @@ void sys_dispatch(ctx_t *c) {
       const char *gp = PTR(A1);
       if (!gp || !A4) { r = -14; break; }
       struct stat st; int rr; int byfd = !gp[0] && (A2 & 0x1000);
+      if (sys_ov_on() && !byfd && gp[0]) {
+        struct ovr o;
+        int ir = ov_at((int)A0, gp, !(A2 & 0x100), &o);
+        if (ir < 0) { r = ir; break; }
+        if (ir == 0 && o.where == 0) { r = -2; break; }
+        if (ir == 0 && o.where == 2) { struct lstat l; idx_stat(o.e, &l); statx_lstat(PTR(A4), &l); r = 0; break; }
+        if (ir == 0) { struct lstat l; snprintf(p1, sizeof p1, "%s%s", root, o.cl > 1 ? o.canon : ""); stat_d2l(&o.ust, &l, p1, -1); ov_merged_stat(o.canon, o.cl, &o.ust, &l); statx_lstat(PTR(A4), &l); r = 0; break; }
+      }
       if (byfd) rr = fstat((int)A0, &st);
       else { if ((r = at_path((int)A0, gp, p1, !(A2 & 0x100)))) break; rr = fstatat(AT_FDCWD, p1, &st, NFA); }
       if (rr < 0) { r = R(-1); break; }

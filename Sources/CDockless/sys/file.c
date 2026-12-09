@@ -52,6 +52,7 @@ int64_t do_ioctl(int fd, unsigned long req, uint64_t arg) {
 // close an fd along with whatever this layer keeps for it (directory streams, eventfd and signalfd
 // pipes, netlink peers)
 int64_t sys_close(int fd) {
+  if (vfd_is(fd)) return vfd_close(fd);
   fd_closed(fd);
   int ei = nefd ? efd_index(fd) : -1;
   if (ei >= 0) {
