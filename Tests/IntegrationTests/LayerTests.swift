@@ -141,6 +141,33 @@ import Testing
         }
     }
 
+    // out of a mount to the image's directories: "..", from the mount and below it, and links in the mount,
+    // absolute and relative, come to the container's /, with all the image has in it (".." out of a mount
+    // many times over is no link followed; a link out of the mount and back into it, again and again, is
+    // ELOOP); ".." after a file is ENOTDIR; rmdir of a link with a trailing slash is ENOTDIR, its target
+    // left as it is; ".." from a directory mounted twice goes to the parent of the place walked
+    @Test func outOfAMount() throws {
+        let vol = upper("vol")
+        let r = try layered(
+            upper("out"),
+            [
+                "/bin/sh", "-c",
+                """
+                cd /m && ln -s /etc/os-release abs && ln -s ../etc/os-release rel && mkdir d && ls | wc -l
+                test "$(ls -a ..)" = "$(ls -a /)" && echo same-root
+                for p in ../etc/os-release abs rel d/../../etc/os-release; do head -1 $p | cut -c1-4; done
+                cd d && ls -d ../../bin && cat ../../etc/alpine-release >/dev/null && cd ../.. && pwd
+                p=; for i in $(seq 45); do p=$p/m/..; done; test -d $p/bin && echo no-loop
+                ln -s ../m/loop /m/loop; cat /m/loop 2>&1 | grep -q 'link loop' && echo loop-refused
+                echo x > /m/f; cat /m/f/../../etc/alpine-release 2>&1 | grep -q 'Not a directory' && echo notdir
+                /tmp/dockless-tests/trailslash /m
+                test -e /tmp/n/../n && echo own-parent
+                """,
+            ], options: ["-v", "\(vol):/m", "-v", "\(vol):/tmp/n"])
+        let want = "3 same-root NAME NAME NAME NAME ../../bin / no-loop loop-refused notdir rmdir Not a directory target-kept own-parent"
+        #expect(r.status == 0 && F.words(r.stdout) == want, "\(r.stdout) \(r.stderr.prefix(300))")
+    }
+
     // locks between processes on an image's file; a rename into a mount (EXDEV: copied and removed, the
     // image's file stays gone); a link to /proc in the image followed; a file open to read sees a write
     // through another open, which copied it up, but not a file put in its place; a rename that fails

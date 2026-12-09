@@ -172,11 +172,21 @@ static void ov_proc_link(char *path, int follow) {
   strcpy(path, t);
 }
 
+// (ov_resolve) a path in a mount, looked up: not the layers', the caller acts on its host path h
+static int ov_in_mount(struct ovr *o, const char *cur, const char *r, const char *h) {
+  snprintf(o->canon, sizeof o->canon, "%s%s", cur, r);
+  strlcpy(o->host, h, sizeof o->host);
+  return 1;
+}
+
 int ov_resolve(const char *guest, int follow, struct ovr *o) {
   if (guest[0] != '/') return -2;
+  o->host[0] = 0;
   char path[4096];
   if (strlcpy(path, guest, sizeof path) >= sizeof path) return -36;
   int nmnt = sys_mount_count(), links = 0;
+  char vok[4096];  // in a mount: the directories this lookup found no link already (after a link, walked
+  size_t vl = 0;   // again from the root: not asked again)
 restart:;
   ov_proc_link(path, follow);
   if (ov_special(path)) { strlcpy(o->canon, path, sizeof o->canon); return 1; }
@@ -253,10 +263,38 @@ restart:;
     cl += n;
     cur[cl] = 0;
     r += n;
-    if (nmnt && ov_mounted(cur, cl)) { snprintf(o->canon, sizeof o->canon, "%s%s", cur, r); return 1; }
     struct stat st;
-    int us = !up_alive ? 0 : last ? up_get(cur, cl, &st) : up_get_dir(cur, cl, &st);
-    const struct idx_ent *le = low_alive ? idx_find_h(cur, cl, hs) : NULL;
+    // in a mount: the Mac's own files, looked up as they are; ".." and links as in the layers (out of the
+    // mount again by them). Not the layers' (1): the caller acts on o->host. Each entry on the way by
+    // readlink, the cheapest look there is (one that is no link: a directory, as the next entry's lookup
+    // proves, ENOTDIR else; looked at when ".." or a trailing slash comes after it); the last, when it is
+    // not followed (a trailing slash or not), the call's own to find
+    char mh[4096], ml[4096];
+    ssize_t mk = -1;
+    int inm = nmnt && ov_mounted(cur, cl);
+    if (inm) {
+      int e = sys_mount_path(cur, mh);
+      if (e) return e;
+      if (!last && vl >= cl && !memcmp(vok, cur, cl) && (vl == cl || vok[cl] == '/')) st.st_mode = S_IFDIR;
+      else {
+        if (last && !follow) return ov_in_mount(o, cur, r, mh);  // (with a trailing slash too: rmdir, rename and unlink act on the entry, never a link's target)
+        mk = readlink(mh, ml, sizeof ml - 1);
+        if (mk < 0 && errno == ENOENT && last) return ov_in_mount(o, cur, r, mh);
+        if (mk < 0 && errno != EINVAL) return -lerr(errno);
+        st.st_mode = mk >= 0 ? S_IFLNK : S_IFDIR;
+        size_t pl = cl;  // proven a directory: the one this entry was found in, or this one, by fstatat
+        while (pl && cur[pl - 1] != '/') pl--;
+        if (pl) pl--;
+        int dotdot = rest[0] == '.' && rest[1] == '.' && (rest[2] == '/' || !rest[2]);
+        if (mk < 0 && ((last && trail) || (!last && dotdot))) {
+          if (fstatat(AT_FDCWD, mh, &st, AT_SYMLINK_NOFOLLOW)) return -lerr(errno);
+          if (S_ISDIR(st.st_mode)) pl = cl;
+        }
+        if (pl) { memcpy(vok, cur, pl); vok[pl] = 0; vl = pl; }
+      }
+    }
+    int us = inm ? 1 : !up_alive ? 0 : last ? up_get(cur, cl, &st) : up_get_dir(cur, cl, &st);
+    const struct idx_ent *le = !inm && low_alive ? idx_find_h(cur, cl, hs) : NULL;
     int exists = us == 1 || (us == 0 && le);
     if (!exists) {
       if (!last) return -2;
@@ -271,8 +309,9 @@ restart:;
       size_t tl;
       if (us == 1) {
         char h[8192];
-        up_host(cur, cl, h);
-        ssize_t k = readlink(h, t, sizeof t - 1);
+        ssize_t k;
+        if (inm) memcpy(t, ml, (size_t)(k = mk));  // (read already)
+        else { up_host(cur, cl, h); k = readlink(h, t, sizeof t - 1); }
         if (k < 0) return -lerr(errno);
         tl = (size_t)k;
       } else {
@@ -292,6 +331,10 @@ restart:;
       goto restart;
     }
     if (!S_ISDIR(mode) && (!last || trail)) return -20;
+    if (inm) {
+      if (!last) continue;
+      return ov_in_mount(o, cur, r, mh);
+    }
     if (us == 1) {
       up_alive = S_ISDIR(st.st_mode);
       if (is_opaque(&st)) low_alive = 0;
@@ -334,7 +377,7 @@ int ov_at(int dirfd, const char *guest, int follow, struct ovr *o) {
     if (!S_ISDIR(st.st_mode)) return -20;
     host_to_guest(h, base, sizeof base);
   }
-  if (base[0] != '/') { o->canon[0] = 0; return 1; }  // (outside root and the mounts: dockless's own directories)
+  if (base[0] != '/') { o->canon[0] = o->host[0] = 0; return 1; }  // (outside root and the mounts: dockless's own directories)
   int k = snprintf(g, sizeof g, "%s/%s", strcmp(base, "/") ? base : "", guest);
   if (k < 0 || (size_t)k >= sizeof g) return -36;
   return ov_resolve(g, follow, o);
@@ -474,6 +517,7 @@ static void ov_unwhite(const char *c, size_t n) {
 int ov_host_path(int dirfd, const char *guest, int follow, int write, char *out) {
   struct ovr o;
   int r = ov_at(dirfd, guest, follow, &o);
+  if (r == 1 && o.host[0]) { strlcpy(out, o.host, 4096); return 0; }  // (in a mount, walked already)
   if (r == 1 && o.canon[0] == '/') return resolve_at(root, o.canon, out, follow, 0);
   if (r) return r;
   if (o.where == 2 && (r = ov_copy_up(o.canon, o.cl))) return r;

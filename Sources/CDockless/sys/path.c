@@ -183,6 +183,15 @@ int resolve_at(const char *base_host, const char *guest, char *out, int follow, 
   return 0;
 }
 
+// a guest path in a mount (canonical: no link, "." or ".." in it): its host path, the innermost mount's
+int sys_mount_path(const char *g, char *out) {
+  int b = -1;
+  for (int k = 0; k < nmnt; k++) if (under(g, mnts[k].guest) && (b < 0 || strlen(mnts[k].guest) > strlen(mnts[b].guest))) b = k;
+  if (b < 0) return -2;
+  int n = snprintf(out, 4096, "%s%s", mnts[b].host, g + strlen(mnts[b].guest));
+  return n < 0 || n >= 4096 ? -36 : 0;
+}
+
 __thread const char *dkl_cwd;  // in a VM: the host path of the current process's working directory
 
 int sys_resolve(const char *guest, char *out, int follow) {

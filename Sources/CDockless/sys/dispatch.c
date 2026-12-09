@@ -122,6 +122,7 @@ void sys_dispatch(ctx_t *c) {
         if (ir < 0) { r = ir; break; }
         if (ir == 0 && o.where == 0) { r = -2; break; }
         if (ir == 0) strlcpy(p1, root, sizeof p1);
+        else if (o.host[0]) strlcpy(p1, o.host, sizeof p1);  // (in a mount, walked already)
         else if ((r = sys_resolve(PTR(A0), p1, 1))) break;
         rr = statfs(p1, &sf);
       } else if (nr == 43) { if ((r = sys_resolve(PTR(A0), p1, 1))) break; rr = statfs(p1, &sf); } else rr = fstatfs((int)A0, &sf);
@@ -132,10 +133,12 @@ void sys_dispatch(ctx_t *c) {
     case 45: if (!(r = sys_resolve(PTR(A0), p1, 1)) && !(r = R(truncate_nfa(p1, (off_t)A1)))) setid_truncated(p1); break;
     case 46: r = R(ftruncate((int)A0, A1)); break;
     case 48: case 439: {  // faccessat: X_OK from the mode bits (the sandbox treats an X_OK probe as an exec)
+      int walked = 0;  // (in a mount: p1 found by the layers' lookup already)
       if (sys_ov_on()) {
         struct ovr o;
         int ir = ov_at((int)A0, PTR(A1), 1, &o);
         if (ir < 0) { r = ir; break; }
+        if (ir == 1 && o.host[0]) { strlcpy(p1, o.host, sizeof p1); walked = 1; }
         if (ir == 0 && o.where == 0) { r = -2; break; }
         if (ir == 0 && o.where == 2) {  // the image's: from its mode (writable too: a write copies it up)
           struct lstat l; idx_stat(o.e, &l);
@@ -145,7 +148,7 @@ void sys_dispatch(ctx_t *c) {
           r = (want & ~have) ? -13 : 0; break;
         }
       }
-      if ((r = at_path((int)A0, PTR(A1), p1, 1))) break;
+      if (!walked && (r = at_path((int)A0, PTR(A1), p1, 1))) break;
       int mode = (int)A2;
       if (mode & 1) { struct stat xs; if (fstatat(AT_FDCWD, p1, &xs, NFA) < 0) { r = R(-1); break; } if (!S_ISDIR(xs.st_mode) && !(xs.st_mode & 0111)) { r = -13; break; } }
       r = R(faccessat(AT_FDCWD, p1, mode & ~1, NFA));
@@ -177,7 +180,8 @@ void sys_dispatch(ctx_t *c) {
           int merged = o.where == 1 && S_ISDIR(m) && o.e && S_ISDIR(idx_mode(o.e)) && !(o.ust.st_flags & UF_OPAQUE) && ov_lower_visible(o.canon, o.cl);
           if (!wr && ((o.where == 2 && (S_ISREG(m) || S_ISDIR(m) || S_ISLNK(m))) || merged)) { r = vfd_open(&o, (int)A2); break; }
           if ((r = ov_host_path((int)A0, gp, follow, wr, p1))) break;
-        } else if ((r = at_path((int)A0, gp, p1, !(A2 & 0100000)))) break;
+        } else if (o.host[0]) strlcpy(p1, o.host, sizeof p1);  // (in a mount, walked already; O_CREAT|O_EXCL: a link itself, as Linux)
+        else if ((r = at_path((int)A0, gp, p1, !(A2 & 0100000)))) break;
       } else if ((r = at_path((int)A0, PTR(A1), p1, !(A2 & 0100000)))) break;
       if (!dkl_tty_path() && !strcmp(p1, "/dev/tty")) { r = -6; break; }  // no controlling terminal: ENXIO (sys/path.c)
       if ((A2 & 3) && read_only(p1)) { r = -30; break; }  // EROFS
@@ -279,10 +283,12 @@ void sys_dispatch(ctx_t *c) {
         else { int fd = atoi((char *)PTR(A1) + 14); if (fcntl(fd, F_GETPATH, p2) < 0) { r = -2; break; } host_to_guest(p2, tgt, sizeof tgt); }
         size_t n = strlen(tgt); if (n > A3) n = A3; memcpy(PTR(A2), tgt, n); r = n; break;
       }
+      int walked = 0;  // (in a mount: p1 found by the layers' lookup already)
       if (sys_ov_on()) {
         struct ovr o;
         int ir = ov_at((int)A0, PTR(A1), 0, &o);
         if (ir < 0) { r = ir; break; }
+        if (ir == 1 && o.host[0]) { strlcpy(p1, o.host, sizeof p1); walked = 1; }
         if (ir == 0 && o.where == 0) { r = -2; break; }
         if (ir == 0 && o.where == 2) {
           if (!S_ISLNK(idx_mode(o.e))) { r = -22; break; }
@@ -291,7 +297,7 @@ void sys_dispatch(ctx_t *c) {
           memcpy(PTR(A2), t, n); r = (int64_t)n; break;
         }
       }
-      if ((r = at_path((int)A0, PTR(A1), p1, 0))) break;
+      if (!walked && (r = at_path((int)A0, PTR(A1), p1, 0))) break;
       ssize_t n = readlink_nfa(p1, p2, sizeof p2 - 1);
       if (n < 0) { r = R(-1); break; }
       if ((size_t)n > A3) n = A3;
@@ -301,15 +307,17 @@ void sys_dispatch(ctx_t *c) {
       struct stat s; int rr;
       const char *gp = PTR(A1);
       if (!gp) { r = -14; break; }
+      int walked = 0;  // (in a mount: p1 found by the layers' lookup already)
       if (sys_ov_on() && gp[0]) {
         struct ovr o;
         int ir = ov_at((int)A0, gp, !(A3 & 0x100), &o);
         if (ir < 0) { r = ir; break; }
+        if (ir == 1 && o.host[0]) { strlcpy(p1, o.host, sizeof p1); walked = 1; }
         if (ir == 0 && o.where != 1) { if (o.where == 2) idx_stat(o.e, PTR(A2)); r = o.where == 2 ? 0 : -2; break; }
         if (ir == 0) { snprintf(p1, sizeof p1, "%s%s", root, o.cl > 1 ? o.canon : ""); stat_d2l(&o.ust, PTR(A2), p1, -1); ov_merged_stat(o.canon, o.cl, &o.ust, PTR(A2)); r = 0; break; }
       }
       if (!gp[0] && (A3 & 0x1000)) rr = fstat((int)A0, &s);
-      else { if ((r = at_path((int)A0, gp, p1, !(A3 & 0x100)))) break; rr = fstatat(AT_FDCWD, p1, &s, NFA); }  // (a followed link is resolved already)
+      else { if (!walked && (r = at_path((int)A0, gp, p1, !(A3 & 0x100)))) break; rr = fstatat(AT_FDCWD, p1, &s, NFA); }  // (a followed link is resolved already)
       if (rr < 0) { r = R(-1); break; }
       if (!gp[0] && (A3 & 0x1000)) stat_d2l(&s, PTR(A2), NULL, (int)A0); else stat_d2l(&s, PTR(A2), p1, -1);
       r = 0; break;
@@ -533,16 +541,18 @@ void sys_dispatch(ctx_t *c) {
       const char *gp = PTR(A1);
       if (!gp || !A4) { r = -14; break; }
       struct stat st; int rr; int byfd = !gp[0] && (A2 & 0x1000);
+      int walked = 0;  // (in a mount: p1 found by the layers' lookup already)
       if (sys_ov_on() && !byfd && gp[0]) {
         struct ovr o;
         int ir = ov_at((int)A0, gp, !(A2 & 0x100), &o);
         if (ir < 0) { r = ir; break; }
+        if (ir == 1 && o.host[0]) { strlcpy(p1, o.host, sizeof p1); walked = 1; }
         if (ir == 0 && o.where == 0) { r = -2; break; }
         if (ir == 0 && o.where == 2) { struct lstat l; idx_stat(o.e, &l); statx_lstat(PTR(A4), &l); r = 0; break; }
         if (ir == 0) { struct lstat l; snprintf(p1, sizeof p1, "%s%s", root, o.cl > 1 ? o.canon : ""); stat_d2l(&o.ust, &l, p1, -1); ov_merged_stat(o.canon, o.cl, &o.ust, &l); statx_lstat(PTR(A4), &l); r = 0; break; }
       }
       if (byfd) rr = fstat((int)A0, &st);
-      else { if ((r = at_path((int)A0, gp, p1, !(A2 & 0x100)))) break; rr = fstatat(AT_FDCWD, p1, &st, NFA); }
+      else { if (!walked && (r = at_path((int)A0, gp, p1, !(A2 & 0x100)))) break; rr = fstatat(AT_FDCWD, p1, &st, NFA); }
       if (rr < 0) { r = R(-1); break; }
       uint32_t ou, og;
       guest_owner(&st, byfd ? NULL : p1, byfd ? (int)A0 : -1, &ou, &og);

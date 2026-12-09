@@ -438,6 +438,7 @@ int sys_exec_open(const char *guest, int *fd, uint32_t *mode, uint32_t *uid, uin
     return 0;
   }
   if (r == 0) snprintf(host, sizeof host, "%s%s", root, o.cl > 1 ? o.canon : "");
+  else if (sys_ov_on() && o.host[0]) strlcpy(host, o.host, sizeof host);  // (in a mount, walked already)
   else if ((r = sys_resolve(guest, host, 1))) return r;
   // (stat'ed first: a FIFO or a device is refused without being opened; O_NONBLOCK for one put there since)
   struct stat st;
@@ -457,7 +458,8 @@ int sys_chdir_path(const char *g, char *out) {
   int r = sys_ov_on() ? ov_at(-100, g, 1, &o) : 1;  // (a relative path from the working directory)
   if (r < 0) return r;
   if (r == 1) {
-    if ((r = sys_resolve(g, out, 1))) return r;
+    if (sys_ov_on() && o.host[0]) strlcpy(out, o.host, 4096);  // (in a mount, walked already)
+    else if ((r = sys_resolve(g, out, 1))) return r;
     struct stat st;
     if (fstatat(AT_FDCWD, out, &st, AT_SYMLINK_NOFOLLOW_ANY)) return -2;
     return S_ISDIR(st.st_mode) ? 0 : -20;
