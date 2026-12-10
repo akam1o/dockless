@@ -255,6 +255,16 @@ import Testing
             ], options: ["-v", "\(m):/m"])
         // (/proc/mounts: dockless's says overlay)
         #expect(F.words(r.stdout) == "locked-out moved overla added Welcome still-gone keys-gone keys-left=0 from the image 1 null-ok")
+        // an image's directory and file open, each replaced by a rename: the directory's descriptor a deleted
+        // one's (nothing below it, renamed on or not), the file's reading what it had
+        #expect(
+            try layered(upper("repl"), ["/tmp/dockless-tests/replaced", "/srv", "/etc/issue", "/srv2", "/mnt", "/mnt2", "/etc/motd"]).stdout
+                == "nothing-below\n/srv (deleted)\nnothing-below\nfile-kept\n/etc/issue (deleted)\nremoved-stays\ncopy-read no-link\n")
+        // an image's directory and a file in it open, the directory renamed: a lookup from its descriptor finds
+        // what is below it, and /proc/self/fd says where both are now
+        #expect(
+            try layered(upper("rendir"), ["/tmp/dockless-tests/renamedir", "/etc/apk", "world", "/etc/apk2"]).stdout
+                == "found\nread\n/etc/apk2\n/etc/apk2/world\n")
         // paths relative to the working directory, an image's directory: chdir, statfs, a program run (and the
         // unpacked root's, for the program's /proc/self/exe)
         #expect(try layered(upper("rel"), ["/tmp/dockless-tests/relpaths"]).stdout == "/usr/lib\n/usr/../bin/busybox\n")

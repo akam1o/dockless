@@ -21,7 +21,7 @@ enum Fixture {
             try check(run(zig, pie + ["-nostdlib", "-o", "\(out)/hello", "\(guest)/hello.c"]), "building hello")
             for p in [
                 "signals", "boundary", "waitid", "calls", "vcpus", "wakeups", "mremap", "unixconnect", "sunpath", "setuid", "pollfile", "seqpacket", "relpaths",
-                "trailslash", "execat", "nonblock", "dirplace", "eaccess", "sigstatus", "peercred", "ifioctl", "dumpio", "peertids",
+                "trailslash", "execat", "nonblock", "dirplace", "eaccess", "sigstatus", "peercred", "ifioctl", "dumpio", "renamedir", "replaced", "peertids",
             ] {
                 try check(run(zig, pie + ["-o", "\(out)/\(p)", "\(guest)/\(p).c"]), "building \(p)")
             }

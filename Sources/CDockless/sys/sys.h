@@ -241,7 +241,12 @@ const char *sys_mount_guest(int i);
 extern __thread const char *dkl_cwd, *dkl_gcwd;
 int vfd_is(int h);
 int vfd_is_dir(int h);
-const char *vfd_canon(int h);
+int vfd_canon(int h, char *out);  // its path now (4096 bytes): 0, -1 if h is none
+void vfd_renamed(const char *from, const char *to, int swap, int replaced);
+void vfd_removed(const char *path);
+void vfd_pin(const char *path);
+void ov_names_lock(int write);  // a rename's or removal's move and its open files' bookkeeping (write), against a lookup and the vfd it makes (read)
+void ov_names_unlock(void);
 int vfd_entry(int h, struct ovr *o);  // an image's file h has open, as ov_resolve's entry: 1; its copy in root, o->host: 2 (-ENOENT, gone from there); 0 not one
 int vfd_open(const struct ovr *o, int lflags);
 int vfd_close(int h);

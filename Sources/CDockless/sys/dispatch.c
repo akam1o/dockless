@@ -188,16 +188,26 @@ void sys_dispatch(ctx_t *c) {
         const char *gp = PTR(A1);
         int follow = !(A2 & 0100000) && !((A2 & 0300) == 0300), wr = (A2 & 3) || (A2 & 01100);
         struct ovr o;
-        int ir = ov_at((int)A0, gp, follow, &o);
-        if (ir < 0) { r = ir; break; }
-        if (ir == 0) {
-          if (o.where == 0 && !(A2 & 0100)) { r = -2; break; }
-          if (o.where && (A2 & 0300) == 0300) { r = -17; break; }
+        // the lookup and the image's open file it makes, between no rename's (or removal's) move and its
+        // bookkeeping of open files (ov_names_lock): an open file is at the name it was found by
+        ov_names_lock(0);
+        int ir = ov_at((int)A0, gp, follow, &o), early = 0;
+        if (ir < 0) early = ir;
+        else if (ir == 0) {
           uint32_t m = o.where == 1 ? o.ust.st_mode : o.where == 2 ? idx_mode(o.e) : 0;
-          if (o.where && (A2 & 040000) && !S_ISDIR(m)) { r = -20; break; }
-          if (o.where && S_ISLNK(m) && !(A2 & 010000000)) { r = -40; break; }  // O_NOFOLLOW on a symlink
-          int merged = o.where == 1 && S_ISDIR(m) && o.e && S_ISDIR(idx_mode(o.e)) && !(o.ust.st_flags & UF_OPAQUE) && ov_lower_visible(o.canon, o.cl);
-          if (!wr && ((o.where == 2 && (S_ISREG(m) || S_ISDIR(m) || S_ISLNK(m))) || merged)) { r = vfd_open(&o, (int)A2); break; }
+          if (o.where == 0 && !(A2 & 0100)) early = -2;
+          else if (o.where && (A2 & 0300) == 0300) early = -17;
+          else if (o.where && (A2 & 040000) && !S_ISDIR(m)) early = -20;
+          else if (o.where && S_ISLNK(m) && !(A2 & 010000000)) early = -40;  // O_NOFOLLOW on a symlink
+          else {
+            int merged = o.where == 1 && S_ISDIR(m) && o.e && S_ISDIR(idx_mode(o.e)) && !(o.ust.st_flags & UF_OPAQUE) && ov_lower_visible(o.canon, o.cl);
+            if (!wr && ((o.where == 2 && (S_ISREG(m) || S_ISDIR(m) || S_ISLNK(m))) || merged)) { r = vfd_open(&o, (int)A2); early = 1; }
+          }
+        }
+        ov_names_unlock();
+        if (early == 1) break;  // (the vfd)
+        if (early) { r = early; break; }
+        if (ir == 0) {
           if ((r = ov_host_path((int)A0, gp, follow, wr, p1))) break;
           if (o.held == 1) { held = 1; held_ino = o.e->st.ino; }
         } else if (o.host[0]) {  // (in a mount, walked already; O_CREAT|O_EXCL: a link itself, as Linux)

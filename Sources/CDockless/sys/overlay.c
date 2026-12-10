@@ -406,7 +406,7 @@ int ov_at(int dirfd, const char *guest, int follow, struct ovr *o) {
     host_to_guest(cwd, base, sizeof base);
   } else if (vfd_is(dirfd)) {
     if (!vfd_is_dir(dirfd)) return -20;
-    strlcpy(base, vfd_canon(dirfd), sizeof base);
+    if (vfd_canon(dirfd, base)) return -2;  // (its entry replaced: nothing below it, as a deleted one)
   } else {
     char h[4096];
     struct stat st;
@@ -571,7 +571,7 @@ int ov_host_path(int dirfd, const char *guest, int follow, int write, char *out)
   if (r == 1 && o.host[0]) { strlcpy(out, o.host, 4096); return 0; }  // (in a mount, walked already)
   if (r == 1 && o.canon[0] == '/') return resolve_at(root, o.canon, out, follow, 0);
   if (r) return r;
-  if (o.held && !ov_still(&o)) return -2;  // (an image's file reopened by its descriptor, gone from its path)
+  if (o.held == 3 || (o.held && !ov_still(&o))) return -2;  // (gone: no path to write it at)  // (an image's file reopened by its descriptor, gone from its path)
   if (o.where == 2 && (r = ov_copy_up(o.canon, o.cl))) return r;
   if (o.where == 0) {
     struct stat st;
@@ -681,6 +681,10 @@ int ov_lower_visible(const char *c, size_t n) {
   return 1;
 }
 
+static pthread_rwlock_t ov_names = PTHREAD_RWLOCK_INITIALIZER;
+void ov_names_lock(int write) { if (write) pthread_rwlock_wrlock(&ov_names); else pthread_rwlock_rdlock(&ov_names); }
+void ov_names_unlock(void) { pthread_rwlock_unlock(&ov_names); }
+
 // ---- removing: rmdir and unlink of what the image has leave a whiteout
 int ov_unlink(int dirfd, const char *guest, int dir) {
   struct ovr o;
@@ -699,16 +703,20 @@ int ov_unlink(int dirfd, const char *guest, int dir) {
   }
   char h[8192];
   up_host(o.canon, o.cl, h);
+  ov_names_lock(1);  // (the removal and its open files' bookkeeping: no lookup's vfd between them)
+  vfd_pin(o.canon);  // (an open file copied up meanwhile: reading that copy still)
   if (o.where == 1) {
     if (dir) {  // its whiteouts first: the directory is empty as the guest sees it
       DIR *d = opendir(h);
       if (d) { remove_whiteouts(d, h); closedir(d); }
     }
-    if (unlinkat(AT_FDCWD, h, (dir ? AT_REMOVEDIR : 0) | NFA)) { r = -lerr(errno); ov_bump(); return r; }
+    if (unlinkat(AT_FDCWD, h, (dir ? AT_REMOVEDIR : 0) | NFA)) { r = -lerr(errno); ov_bump(); ov_names_unlock(); return r; }
   }
   if (o.lower_vis && ov_lower_visible(o.canon, o.cl)) r = ov_whiteout(o.canon, o.cl);
-  ov_bump();
+  if (!r) vfd_removed(o.canon);  // (the image's open files of it: at no path now)
+  ov_bump();  // (before the lock goes: no lookup after it finds what was here)
   if (dir) sys_dc_invalidate();
+  ov_names_unlock();
   return r;
 }
 
@@ -756,7 +764,12 @@ int ov_rename(int fd1, const char *g1, int fd2, const char *g2, unsigned fl) {
   char h1[8192], h2[8192];
   up_host(a.canon, a.cl, h1);
   up_host(b.canon, b.cl, h2);
+  ov_names_lock(1);  // (the move and its open files' bookkeeping: no lookup's vfd between them)
+  struct ovr now;  // (what is at the destination now, under the lock: another rename may have put it there)
+  int replaced = !(fl & 2) && !ov_at(fd2, g2, OV_ENTRY, &now) && now.where != 0;
+  if (replaced) vfd_pin(b.canon);
   if (renameatx_np(AT_FDCWD, h1, AT_FDCWD, h2, (fl ? ((fl & 1) ? RENAME_EXCL : RENAME_SWAP) : 0) | RENAME_NOFOLLOW_ANY)) {
+    ov_names_unlock();
     r = -lerr(errno);
     if (b_whiteout) ov_whiteout(b.canon, b.cl);
     if (ngone) put_whiteouts_back(h2, gone, ngone);
@@ -772,8 +785,10 @@ int ov_rename(int fd1, const char *g1, int fd2, const char *g2, unsigned fl) {
   if (S_ISDIR(am) && idx_find(b.canon, b.cl)) lchflags(h2, WH_FLAG);
   if ((fl & 2) && b.where && S_ISDIR(b.where == 1 ? b.ust.st_mode : idx_mode(b.e)) && idx_find(a.canon, a.cl)) lchflags(h1, WH_FLAG);
   if (!(fl & 2) && a.lower_vis && ov_lower_visible(a.canon, a.cl)) r = ov_whiteout(a.canon, a.cl);
-  ov_bump();
+  vfd_renamed(a.canon, b.canon, (fl & 2) != 0, replaced);  // (the image's open files below what moved: there now)
+  ov_bump();  // (before the lock goes: no lookup after it finds what was there)
   sys_dc_invalidate();
+  ov_names_unlock();
   return r;
 }
 

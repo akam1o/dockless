@@ -450,7 +450,9 @@ static int at_path_ov(int dirfd, const char *guest, char *out, int follow, int w
   if (r != 1) return r;
   if (vfd_is(dirfd)) {  // (a relative path from an image's directory into a mount)
     char g[4096];
-    snprintf(g, sizeof g, "%s/%s", vfd_canon(dirfd), guest);
+    char vc[4096];
+    if (vfd_canon(dirfd, vc)) return -2;
+    snprintf(g, sizeof g, "%s/%s", vc, guest);
     return sys_resolve(g, out, follow);
   }
   return 2;

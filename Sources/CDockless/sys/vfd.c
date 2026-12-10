@@ -14,30 +14,47 @@ struct vfile {
   pthread_mutex_t mu;  // the position and the listing: one call at a time, as Linux's f_pos lock
   const struct idx_ent *e;
   uint64_t pos;
-  char *canon;
+  char *canon;    // where it is now (a rename moves it: vfd_renamed); read by vf_canon, under vf_lock
+  int gone;       // its entry replaced by a rename (vf_lock): at no path now, as Linux's deleted one
+  struct vfile *lnext, *lprev;  // the open ones, for vfd_renamed (vf_lock)
+  int slot;                     // its place in vft
   struct ov_dent *list;
   int nlist;
 };
-static struct vfile *vft[MAXVFD];
+static struct vfile *vft[MAXVFD], *vf_live;
 static int vf_next;
 static os_unfair_lock vf_lock = OS_UNFAIR_LOCK_INIT;
 
 static struct vfile *vf_get(int h) { return h >= VFD_BASE && h < VFD_BASE + MAXVFD ? vft[h - VFD_BASE] : NULL; }
 int vfd_is(int h) { return vf_get(h) != NULL; }
 int vfd_is_dir(int h) { struct vfile *v = vf_get(h); return v && v->dir; }
-const char *vfd_canon(int h) { struct vfile *v = vf_get(h); return v ? v->canon : NULL; }
+// its path as it is now, one consistent copy (a rename may move it meanwhile): -1 if its entry is at
+// none (replaced by a rename: the path it had in out)
+static int vf_canon(struct vfile *v, char *out) {
+  os_unfair_lock_lock(&vf_lock);
+  strlcpy(out, v->canon, 4096);
+  int gone = v->gone;
+  os_unfair_lock_unlock(&vf_lock);
+  return gone ? -1 : 0;
+}
+int vfd_canon(int h, char *out) {
+  struct vfile *v = vf_get(h);
+  return v ? vf_canon(v, out) : -1;
+}
 
 static int vf_upfd(struct vfile *v);
+static void vf_put(struct vfile *v);
 // the image's file h has open (not a directory), as ov_resolve gives an entry of the image's: that very
-// file opened anew, whatever has its path now (1; o->held: a write must find it still there, or its
-// copy); copied into root since (written through another open), that copy by its host path (2, in
-// o->host, as for a mount's, o->held 2 and o->ust what it is; ENOENT once that path is not the copy's:
-// unlinked, or another file put there, which is never opened in its place); 0 if not one. The open
-// that follows checks what it opened (sys/dispatch.c), so neither is a file put there meanwhile
+// file opened anew, whatever has its path now (1; o->held 1: a write must find it still there, or its
+// copy; 3: gone, replaced or removed, read only, as a deleted file reopened); copied into root since
+// (written through another open), that copy by its host path (2, in o->host, as for a mount's, o->held
+// 2 and o->ust what it is; ENOENT once that path is not the copy's: unlinked, or another file put
+// there, which is never opened in its place); 0 if not one. The open that follows checks what it
+// opened (sys/dispatch.c), so neither is a file put there meanwhile
 int vfd_entry(int h, struct ovr *o) {
   struct vfile *v = vf_get(h);
   if (!v || v->dir || !v->e) return 0;
-  strlcpy(o->canon, v->canon, sizeof o->canon);
+  int gone = vf_canon(v, o->canon);  // (gone: replaced or removed, at no path now)
   o->cl = strlen(o->canon);
   int u = vf_upfd(v);
   if (u >= 0) {
@@ -46,7 +63,7 @@ int vfd_entry(int h, struct ovr *o) {
     o->held = 2; o->ust = a;  // (the copy itself: the open checks it is what it opened)
     return 2;
   }
-  o->where = 2; o->e = v->e; o->lower_vis = 1; o->host[0] = 0; o->held = 1;
+  o->where = 2; o->e = v->e; o->lower_vis = 1; o->host[0] = 0; o->held = gone ? 3 : 1;  // (3: read only, as a deleted file's)
   return 1;
 }
 
@@ -61,7 +78,10 @@ int vfd_open(const struct ovr *o, int lflags) {
   os_unfair_lock_lock(&vf_lock);
   int i = -1;
   for (int k = 0; k < MAXVFD; k++) { int j = (vf_next + k) % MAXVFD; if (!vft[j]) { i = j; break; } }
-  if (i >= 0) { vft[i] = v; vf_next = i + 1; }
+  if (i >= 0) {
+    vft[i] = v; vf_next = i + 1; v->slot = i;
+    v->lnext = vf_live; if (vf_live) vf_live->lprev = v; vf_live = v;
+  }
   os_unfair_lock_unlock(&vf_lock);
   if (i < 0) { free(v->canon); free(v); return -23; }  // ENFILE
   return VFD_BASE + i;
@@ -73,6 +93,63 @@ static void vf_free(struct vfile *v) {
   pthread_mutex_destroy(&v->mu);
   free(v->list); free(v->canon); free(v);
 }
+
+// A rename in the layers: open files of the image's at from or below it are at to now, and with swap
+// (RENAME_EXCHANGE) those at to or below it at from: a directory's descriptor goes on finding what is
+// below it, /proc/self/fd/N says where it is, as Linux's (the old name freed at once: it is only read
+// under vf_lock, copied)
+static size_t below(const char *c, const char *dir) {  // c at dir or below it: dir's length, else 0
+  size_t n = strlen(dir);
+  if (n == 1) return c[0] == '/' ? 1 : 0;
+  return !strncmp(c, dir, n) && (c[n] == 0 || c[n] == '/') ? n : 0;
+}
+// an entry about to be removed or replaced (ov_names held for writing): the image's open files at path
+// or below it, copied into root since (written through another open), keep that copy open, so they read
+// what was written still once the copy has no name
+void vfd_pin(const char *path) {
+  struct vfile **pin = NULL;
+  int n = 0, cap = 0;
+  os_unfair_lock_lock(&vf_lock);
+  for (struct vfile *v = vf_live; v; v = v->lnext) {
+    if (v->dir || v->gone || !v->canon || !below(v->canon, path) || __atomic_load_n(&v->upfd, __ATOMIC_ACQUIRE) >= 0) continue;
+    if (n == cap) { struct vfile **m = realloc(pin, (size_t)(cap = cap ? 2 * cap : 16) * sizeof *m); if (!m) break; pin = m; }
+    __atomic_add_fetch(&v->refs, 1, __ATOMIC_ACQ_REL);  // (held while looked at, outside vf_lock)
+    pin[n++] = v;
+  }
+  os_unfair_lock_unlock(&vf_lock);
+  for (int k = 0; k < n; k++) {
+    __atomic_store_n(&pin[k]->seen, ov_gen() - 1, __ATOMIC_RELEASE);  // (looked for now, whatever was seen before)
+    vf_upfd(pin[k]);
+    vf_put(pin[k]);
+  }
+  free(pin);
+}
+// an entry removed (unlink, rmdir): its open files are at no path now, never a later one's of that name
+void vfd_removed(const char *path) {
+  os_unfair_lock_lock(&vf_lock);
+  for (struct vfile *v = vf_live; v; v = v->lnext) if (!v->gone && v->canon && below(v->canon, path)) v->gone = 1;
+  os_unfair_lock_unlock(&vf_lock);
+}
+void vfd_renamed(const char *from, const char *to, int swap, int replaced) {
+  os_unfair_lock_lock(&vf_lock);
+  // what was at to, replaced (not exchanged): its open files are at no path now, never the newcomer's
+  for (struct vfile *v = vf_live; replaced && !swap && v; v = v->lnext) if (!v->gone && v->canon && below(v->canon, to)) v->gone = 1;
+  for (struct vfile *v = vf_live; v; v = v->lnext) {
+    if (v->gone) continue;
+    if (!v->canon) continue;
+    size_t n = below(v->canon, from);
+    const char *head = to;
+    if (!n && swap && (n = below(v->canon, to))) head = from;
+    if (!n || (n == 1 && strcmp(from, "/"))) continue;
+    char g[4096];
+    if (snprintf(g, sizeof g, "%s%s", head, v->canon + n) >= (int)sizeof g) continue;
+    char *c = strdup(g);
+    if (!c) continue;
+    free(v->canon);
+    v->canon = c;
+  }
+  os_unfair_lock_unlock(&vf_lock);
+}
 // the fd's references: vm/'s tables hold one (through sys_close), its mappings their own
 int sys_fd_dup(int h) {
   struct vfile *v = vf_get(h);
@@ -80,12 +157,23 @@ int sys_fd_dup(int h) {
   __atomic_add_fetch(&v->refs, 1, __ATOMIC_ACQ_REL);
   return h;
 }
+static void vf_put(struct vfile *v) {
+  if (__atomic_sub_fetch(&v->refs, 1, __ATOMIC_ACQ_REL)) return;
+  os_unfair_lock_lock(&vf_lock);
+  if (vft[v->slot] == v) vft[v->slot] = NULL;
+  if (v->lprev) v->lprev->lnext = v->lnext; else vf_live = v->lnext;
+  if (v->lnext) v->lnext->lprev = v->lprev;
+  os_unfair_lock_unlock(&vf_lock);
+  vf_free(v);
+}
 int sys_fd_close(int h) {
   struct vfile *v = vf_get(h);
   if (!v) { sys_fd_place_clear(h); return close(h); }
   if (__atomic_sub_fetch(&v->refs, 1, __ATOMIC_ACQ_REL) == 0) {
     os_unfair_lock_lock(&vf_lock);
     vft[h - VFD_BASE] = NULL;
+    if (v->lprev) v->lprev->lnext = v->lnext; else vf_live = v->lnext;
+    if (v->lnext) v->lnext->lprev = v->lprev;
     os_unfair_lock_unlock(&vf_lock);
     vf_free(v);
   }
@@ -101,9 +189,11 @@ static int vf_upfd(struct vfile *v) {
   if (__atomic_load_n(&v->seen, __ATOMIC_ACQUIRE) == g) return -1;
   __atomic_store_n(&v->seen, g, __ATOMIC_RELEASE);
   struct stat st;
-  if (up_get(v->canon, strlen(v->canon), &st) != 1 || !S_ISREG(st.st_mode)) return -1;
+  char vc[4096];
+  if (vf_canon(v, vc)) return -1;  // (at no path: the image's as it was)
+  if (up_get(vc, strlen(vc), &st) != 1 || !S_ISREG(st.st_mode)) return -1;
   char p[8192];
-  snprintf(p, sizeof p, "%s%s", root, v->canon);
+  snprintf(p, sizeof p, "%s%s", root, vc);
   int nfd = open(p, O_RDONLY | O_NOFOLLOW_ANY | O_CLOEXEC);
   if (nfd < 0) return -1;
   char o[24] = "", want[24];  // (a copy of this entry, not a file put in its place)
@@ -145,28 +235,33 @@ int sys_fd_cloexec(int h) { struct vfile *v = vf_get(h); return v ? v->cloexec :
 int sys_fd_path(int h, char *out) {
   struct vfile *v = vf_get(h);
   if (!v) return fcntl(h, F_GETPATH, out) < 0 ? -1 : 0;
-  snprintf(out, 4096, "%s%s", root, strcmp(v->canon, "/") ? v->canon : "");
+  char vc[4096];
+  int gone = vf_canon(v, vc);
+  snprintf(out, 4096, "%s%s%s", root, strcmp(vc, "/") ? vc : "", gone ? " (deleted)" : "");
   return 0;
 }
 void vfd_lstat(int h, struct lstat *l) {
   struct vfile *v = vf_get(h);
   struct stat st;
   int u = vf_upfd(v);
+  char vc[4096];
+  int gone = vf_canon(v, vc);
   if (u >= 0 && !fstat(u, &st)) {  // (copied up: root's file, as it is now)
     char p[8192];
-    snprintf(p, sizeof p, "%s%s", root, v->canon);
+    snprintf(p, sizeof p, "%s%s", root, vc);
     stat_d2l(&st, l, p, -1);
     return;
   }
-  if (v->dir && up_get(v->canon, strlen(v->canon), &st) == 1) {  // a directory root has too: root's
+  if (v->dir && !gone && up_get(vc, strlen(vc), &st) == 1) {  // a directory root has too: root's
     char p[8192];
-    snprintf(p, sizeof p, "%s%s", root, strcmp(v->canon, "/") ? v->canon : "");
+    snprintf(p, sizeof p, "%s%s", root, strcmp(vc, "/") ? vc : "");
     stat_d2l(&st, l, p, -1);
-    ov_merged_stat(v->canon, strlen(v->canon), &st, l);
+    ov_merged_stat(vc, strlen(vc), &st, l);
     return;
   }
   if (v->e) idx_stat(v->e, l);
   else memset(l, 0, sizeof *l);
+  if (gone) l->nlink = 0;  // (at no path: no link, as a deleted one's)
 }
 
 // the lock file of the vfd's entry: in dockless's private directory, named after the root and the entry
@@ -189,10 +284,12 @@ static int vf_host(struct vfile *v) {
   if (v->host >= 0) return v->host;
   int fd = -1;
   if (v->dir) {
-    size_t n = strlen(v->canon);
-    if (ov_copy_up(v->canon, n)) return -1;
+    char vc[4096];
+    if (vf_canon(v, vc)) return -1;  // (at no path: none to open)
+    size_t n = strlen(vc);
+    if (ov_copy_up(vc, n)) return -1;
     char p[8192];
-    snprintf(p, sizeof p, "%s%s", root, strcmp(v->canon, "/") ? v->canon : "");
+    snprintf(p, sizeof p, "%s%s", root, strcmp(vc, "/") ? vc : "");
     fd = open(p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC);
   } else {
     char p[1100];
@@ -261,7 +358,8 @@ static int64_t vf_getdents(struct vfile *v, char *buf, size_t n) {
   if (!v->dir) return -20;
   if (!v->list) {
     struct ov_dent *l; int k;
-    int r = ov_list(v->canon, strlen(v->canon), &l, &k);
+    char vc[4096];
+    int r = vf_canon(v, vc) ? (k = 0, l = NULL, 0) : ov_list(vc, strlen(vc), &l, &k);  // (at no path: empty, as a deleted one)
     if (r) return r;
     v->list = malloc((k + 2) * sizeof *l);
     memset(&v->list[0], 0, 2 * sizeof *l);
@@ -317,9 +415,11 @@ static int at_call_path(int nr, const uint64_t *x, int k) {  // the vfd in x[k] 
   return 0;
 }
 static int vf_meta_path(struct vfile *v, char *p) {  // fchmod and the like: the entry copied up, its path
-  int r = ov_copy_up(v->canon, strlen(v->canon));
+  char vc[4096];
+  if (vf_canon(v, vc)) return -2;  // (at no path: ENOENT)
+  int r = ov_copy_up(vc, strlen(vc));
   if (r) return r;
-  snprintf(p, 8192, "%s%s", root, strcmp(v->canon, "/") ? v->canon : "");
+  snprintf(p, 8192, "%s%s", root, strcmp(vc, "/") ? vc : "");
   ov_bump();
   return 0;
 }
@@ -486,7 +586,8 @@ int sys_same_file(int h, const char *guest) {
   struct ovr o;
   int ir = sys_ov_on() ? ov_at(-100, guest, 1, &o) : 1;
   if (ir < 0 || (ir == 0 && o.where == 0)) return 0;
-  if (vfd_is(h)) return ir == 0 && vfd_canon(h) && !strcmp(vfd_canon(h), o.cl > 1 ? o.canon : "/");
+  char vc[4096];
+  if (vfd_is(h)) return ir == 0 && !vfd_canon(h, vc) && !strcmp(vc, o.cl > 1 ? o.canon : "/");
   if (ir == 0 && o.where == 2) return 0;  // (the image's entry, h a host file)
   if (ir == 0) snprintf(host, sizeof host, "%s%s", root, o.cl > 1 ? o.canon : "");
   else if (sys_ov_on() && o.host[0]) strlcpy(host, o.host, sizeof host);  // (in a mount, walked already)
