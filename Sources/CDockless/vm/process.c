@@ -43,9 +43,12 @@ static void exe_path(const char *cwd, const char *exe, char *out, size_t n) {
   out[o] = 0;
 }
 
-void proc_set_args(proc_t *p, const char *exe, char **av, char **ev) { proc_set_args_cwd(p, p->cwd, exe, av, ev); }
-void proc_set_args_cwd(proc_t *p, const char *cwd, const char *exe, char **av, char **ev) {
+void proc_set_args(proc_t *p, const char *exe, char **av, char **ev) { proc_set_args_cwd(p, p->cwd, exe, exe, av, ev); }
+// exe: the program loaded; given: the file exec was given (a script, for one), whose last part names the process
+void proc_set_args_cwd(proc_t *p, const char *cwd, const char *exe, const char *given, char **av, char **ev) {
   exe_path(cwd, exe, p->exe, sizeof p->exe);
+  const char *slash = strrchr(given, '/');
+  strlcpy(p->name, slash ? slash + 1 : given, sizeof p->name);
   free(p->cmdline); free(p->environ);
   size_t n = 0, m = 0;
   for (int k = 0; av && av[k]; k++) n += strlen(av[k]) + 1;
@@ -186,6 +189,7 @@ int64_t do_clone(vtask_t *t, uint64_t flags, uint64_t newsp, uint64_t ptid, uint
     memcpy(np->act, p->act, sizeof np->act);
     np->ids = p->ids;
     strlcpy(np->exe, p->exe, sizeof np->exe);
+    strlcpy(np->name, p->name, sizeof np->name);
     if (p->cmdline) { np->cmdline = malloc(p->cmdlen + 1); memcpy(np->cmdline, p->cmdline, p->cmdlen); np->cmdlen = p->cmdlen; }
     if (p->environ) { np->environ = malloc(p->envlen + 1); memcpy(np->environ, p->environ, p->envlen); np->envlen = p->envlen; }
     np->start_ns = mono_ns();
@@ -238,9 +242,10 @@ int64_t do_execve(vtask_t *t, uint64_t gpath, uint64_t gargv, uint64_t genv) {
   strlcpy(cwd, t->proc->cwd, sizeof cwd);
   const char *was_cwd = dkl_cwd;
   dkl_cwd = cwd;
-  int r = setup_exec(m, path, av, ev, &entry, &sp, &ids);
+  char ran[4096];  // what was loaded (for a script, its interpreter), whole until /proc normalizes it
+  int r = setup_exec(m, path, av, ev, &entry, &sp, &ids, ran, sizeof ran);
   dkl_cwd = was_cwd;
-  if (!r) { pthread_mutex_lock(&proc_lock); proc_set_args_cwd(t->proc, cwd, path, av, ev); pthread_mutex_unlock(&proc_lock); }
+  if (!r) { pthread_mutex_lock(&proc_lock); proc_set_args_cwd(t->proc, cwd, ran, path, av, ev); pthread_mutex_unlock(&proc_lock); }
   for (int k = 0; av[k]; k++) free(av[k]);
   for (int k = 0; k < ne; k++) free(ev[k]);
   free(av); free(ev);

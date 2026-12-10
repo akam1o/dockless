@@ -462,12 +462,13 @@ int vm_start(const char *path, char **argv, char **envp) {
   p->mm = m;
   dkl_cwd = p->cwd;
   uint64_t entry, sp;
-  int r = setup_exec(m, path, argv, envp, &entry, &sp, &p->ids);
+  char ran[4096];  // what was loaded (for a script, its interpreter), whole until /proc normalizes it
+  int r = setup_exec(m, path, argv, envp, &entry, &sp, &p->ids, ran, sizeof ran);
   if (r) { fprintf(stderr, "dockless: %s: %s\n", path, strerror(r == -2 ? ENOENT : r == -13 ? EACCES : r == -8 ? ENOEXEC : r == -40 ? ELOOP : -r)); return 127; }
   regs_t *start = calloc(1, sizeof *start);
   start->sp = sp; start->pc = entry;
   pthread_mutex_lock(&proc_lock);
-  proc_set_args(p, path, argv, envp);
+  proc_set_args_cwd(p, p->cwd, ran, path, argv, envp);
   p->start_ns = mono_ns();
   vtask_t *t = task_new(p, m, start);  // m's first reference stays with the process
   t->tid = p->pid;

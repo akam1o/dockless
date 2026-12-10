@@ -96,7 +96,7 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
   for (size_t l = strlen(name); l && name[l - 1] == '/'; l--) name[l - 1] = 0;
   int r = 0;
   FILE *f = NULL;
-  const char *comm = strrchr(p->exe, '/') ? strrchr(p->exe, '/') + 1 : p->exe;
+  const char *comm = p->name;
   int nth = p->ntasks, ppid = p->parent ? p->parent->pid : 0;
   if (!name[0]) {  // the process's directory
     snprintf(out, 4096, "%s/%d", dir, pid);

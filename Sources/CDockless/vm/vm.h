@@ -195,6 +195,7 @@ struct proc {
   int itimer[3];        // setitimer's three timers: their slots in vtimers, +1
   struct dkl_ids ids;   // uid and gid, real, effective and saved (sys/ reads them through dkl_ids_cur)
   char exe[1024];       // for /proc: the program (guest path), its arguments and environment (NUL-separated)
+  char name[256];       // and its name (comm, stat, status): the file exec was given, a script's own for a script
   char *cmdline, *environ;
   size_t cmdlen, envlen;
   uint64_t start_ns;
@@ -309,7 +310,7 @@ int call_dup_locked(int h);
 void call_fds_close(void);
 int setup_process(mm_t *m, const char *path, char **argv, char **envp, uint64_t *entry, uint64_t *sp_out);
 // the same for a process with identities ids, which a setuid or setgid program changes (on success only)
-int setup_exec(mm_t *m, const char *path, char **argv, char **envp, uint64_t *entry, uint64_t *sp_out, struct dkl_ids *ids);
+int setup_exec(mm_t *m, const char *path, char **argv, char **envp, uint64_t *entry, uint64_t *sp_out, struct dkl_ids *ids, char *ran, size_t rn);
 void park(vtask_t *t);
 void park_keep(vtask_t *t);
 void vcpu_yield(vtask_t *t);
@@ -325,7 +326,7 @@ void regs_set(hv_vcpu_t c, const regs_t *r);
 int vsfd_of(int h);
 int vino_of(int h);
 void proc_set_args(proc_t *p, const char *exe, char **av, char **ev);
-void proc_set_args_cwd(proc_t *p, const char *cwd, const char *exe, char **av, char **ev);  // (exe relative: from cwd)
+void proc_set_args_cwd(proc_t *p, const char *cwd, const char *exe, const char *given, char **av, char **ev);  // (exe relative: from cwd)
 int alloc_pid(void);
 proc_t *proc_by_pid(int pid);
 int proc_add(proc_t *p);

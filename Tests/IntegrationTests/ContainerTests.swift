@@ -24,6 +24,15 @@ import Testing
         #expect(try F.dockless(["/bin/sh", "-c", "exit 7"]).status == 7)
     }
 
+    // a script's /proc/<pid>/exe is its interpreter, as Linux has it (uutils' coreutils check it against
+    // the utility asked for, so #!/usr/bin/env bash failed on the script's path); its name stays the script's
+    @Test func scriptExeIsItsInterpreter() throws {
+        let r = try F.dockless([
+            "/bin/sh", "-c", "printf '#!/bin/busybox sh\\nreadlink /proc/$$/exe; cat /proc/$$/comm; cut -d\" \" -f2 /proc/$$/stat\\n' >/tmp/s; chmod +x /tmp/s; /tmp/s",
+        ])
+        #expect(r.stdout == "/bin/busybox\ns\n(s)\n", "\(r.stderr)")
+    }
+
     // children that run code their parent already ran, a few times over
     @Test func manyForksWithPipes() throws {
         for _ in 0..<5 {

@@ -3,7 +3,8 @@
 
 static int load_elf(mm_t *m, const char *guest, uint64_t want_base, image_t *im, char *interp, size_t ilen);
 static int load_elf_fd(mm_t *m, int fd, uint64_t want_base, image_t *im, char *interp, size_t ilen);
-static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint64_t *entry, uint64_t *sp_out, int depth, struct dkl_ids *ids);
+static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint64_t *entry, uint64_t *sp_out, int depth, struct dkl_ids *ids,
+                       char *ran, size_t rn);
 
 static int load_elf(mm_t *m, const char *guest, uint64_t want_base, image_t *im, char *interp, size_t ilen) {
   int fd; uint32_t mode, u, g;
@@ -52,7 +53,9 @@ static int load_elf_fd(mm_t *m, int fd, uint64_t want_base, image_t *im, char *i
   return 0;
 }
 
-static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint64_t *entry, uint64_t *sp_out, int depth, struct dkl_ids *ids) {
+// ran (when given): the program loaded, a script's interpreter for a script, as /proc/<pid>/exe names it
+static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint64_t *entry, uint64_t *sp_out, int depth, struct dkl_ids *ids,
+                       char *ran, size_t rn) {
   char interp[512];
   // one open file for all exec looks at (its kind, its set-ID bits and owner, its first bytes) and loads:
   // a file put in its place meanwhile is never run with another's credentials (sys/vfd.c)
@@ -77,7 +80,7 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
     if (*arg) nv[k++] = arg;
     nv[k++] = (char *)path;
     for (int i = 1; i < argc; i++) nv[k++] = argv[i];
-    r = setup_depth(m, ip, nv, envp, entry, sp_out, depth + 1, ids);
+    r = setup_depth(m, ip, nv, envp, entry, sp_out, depth + 1, ids, ran, rn);
     free(nv);
     return r;
   }
@@ -90,6 +93,7 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
     if (sg) ids->e_gid = fg;
   }
   ids->s_uid = ids->e_uid; ids->s_gid = ids->e_gid;
+  if (ran) strlcpy(ran, path, rn);
   image_t exe, ld = {0};
   vma_add(m, STACK_TOP - STACK_SIZE, STACK_TOP, PROT_READ | PROT_WRITE, MAP_PRIVATE, -1, 0, 0);
   vma_add(m, TRAMP_VA, TRAMP_VA + PG, PROT_READ | PROT_EXEC, MAP_PRIVATE, -1, 0, 0);
@@ -139,15 +143,15 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
   return 0;
 }
 
-int setup_exec(mm_t *m, const char *path, char **argv, char **envp, uint64_t *entry, uint64_t *sp_out, struct dkl_ids *ids) {
+int setup_exec(mm_t *m, const char *path, char **argv, char **envp, uint64_t *entry, uint64_t *sp_out, struct dkl_ids *ids, char *ran, size_t rn) {
   struct dkl_ids n = *ids;
-  int r = setup_depth(m, path, argv, envp, entry, sp_out, 0, &n);
+  int r = setup_depth(m, path, argv, envp, entry, sp_out, 0, &n, ran, rn);
   if (!r) *ids = n;
   return r;
 }
 int setup_process(mm_t *m, const char *path, char **argv, char **envp, uint64_t *entry, uint64_t *sp_out) {
   struct dkl_ids n = *sys_ids();
-  return setup_exec(m, path, argv, envp, entry, sp_out, &n);
+  return setup_exec(m, path, argv, envp, entry, sp_out, &n, NULL, 0);
 }
 
 uint64_t kernel_root, vectors_pa;
