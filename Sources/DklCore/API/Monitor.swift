@@ -217,7 +217,11 @@ final class Monitor: @unchecked Sendable {
         finished = true
         cond.broadcast()
         cond.unlock()
-        if !spec.removeOnExit.isEmpty { for p in spec.removeOnExit { Store.rmrf(p) } }
+        if !spec.removeOnExit.isEmpty {
+            // what its engines shared outside its directory too, as Store.removeContainer takes it
+            if !spec.rootfs.isEmpty { Store.dropPathCache(root: spec.rootfs) }
+            for p in spec.removeOnExit { Store.rmrf(p) }
+        }
         cond.lock()
         for w in watchers {
             w.drain()

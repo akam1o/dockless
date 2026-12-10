@@ -283,6 +283,26 @@ import Testing
         }
         let run = docker(["run", "--rm", "alpine:3.22", "sh", "-c", "echo from-cli; exit 3"])
         #expect(run.stdout.contains("from-cli") && run.status == 3)
+        // the engine's path-cache generation (POSIX shared memory named after the root: sys/path.c) goes with the
+        // container: docker rm's, or --rm's when it ends
+        func pathCache(_ cidfile: String) -> String {
+            let id = ((try? String(contentsOfFile: cidfile, encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            var h: UInt64 = 1_469_598_103_934_665_603
+            for b in "\(Self.home)/c/\(id.prefix(12))/rootfs".utf8 { h = (h ^ UInt64(b)) &* 1_099_511_628_211 }
+            return String(format: "/dkl.%016llx", h)
+        }
+        let kept = "\(project)/kept.cid"
+        let removed = "\(project)/removed.cid"
+        unlink(kept)
+        unlink(removed)
+        #expect(docker(["run", "--cidfile", kept, "--name", "shm-kept", "alpine:3.22", "true"]).status == 0)
+        #expect(shm_unlink(pathCache(kept)) == 0)  // (there while the container is: the check's own control)
+        #expect(docker(["rm", "shm-kept"]).status == 0)
+        #expect(docker(["run", "--rm", "--cidfile", removed, "alpine:3.22", "true"]).status == 0)
+        // (its monitor removes it after docker run has its exit code: its directory, gone last)
+        let rid = ((try? String(contentsOfFile: removed, encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        for _ in 0..<100 where FileManager.default.fileExists(atPath: "\(Self.home)/c/\(rid.prefix(12))") { usleep(50_000) }
+        #expect(shm_unlink(pathCache(removed)) != 0 && errno == ENOENT)
         let up = docker(["compose", "up", "-d"])  // the client starts once web is healthy
         #expect(up.status == 0, "\(up.stdout)")
         let ps = docker(["compose", "ps", "--format", "{{.Service}} {{.Status}}"])
