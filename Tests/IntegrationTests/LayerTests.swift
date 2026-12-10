@@ -149,6 +149,12 @@ import Testing
     // ELOOP); ".." after a file is ENOTDIR; rmdir of a link with a trailing slash is ENOTDIR, its target
     // left as it is, and rename of one ENOTDIR too, though stat follows it; ".." from a directory mounted
     // twice goes to the parent of the place walked, and of the place the working directory is in
+    // access asks as the real ids, faccessat2's AT_EACCESS as the effective (fs) ones, of the image's files (whose
+    // owners and modes dockless has): root with only its effective uid another's (eaccess.c)
+    @Test func accessAsTheRealIds() throws {
+        #expect(try layered(upper("eaccess"), ["/tmp/dockless-tests/eaccess"]).stdout == "access=0 eaccess=-13 x=-13 other=0 back=0\n")
+    }
+
     @Test func outOfAMount() throws {
         let vol = upper("vol")
         let r = try layered(

@@ -145,10 +145,16 @@ void sys_dispatch(ctx_t *c) {
         if (ir == 1 && o.host[0]) { strlcpy(p1, o.host, sizeof p1); walked = 1; }
         if (ir == 0 && o.where == 0) { r = -2; break; }
         if (ir == 0 && o.where == 2) {  // the image's: from its mode (writable too: a write copies it up)
+          // as which: the real ids, as access asks; with faccessat2's AT_EACCESS, the ones files are reached as
+          // (the fs ids, the effective ones' but by setfsuid). Root (0 among them) has all but an x no bit gives.
+          pthread_mutex_lock(&dkl_ids_mu);
+          int eff = nr == 439 && (A3 & 0x200);
+          uint32_t u = eff ? fsuid : ruid, g = eff ? fsgid : rgid;
+          pthread_mutex_unlock(&dkl_ids_mu);
           struct lstat l; idx_stat(o.e, &l);
           int want = (int)A2 & 7, have;
-          if (!euid) have = 6 | ((S_ISDIR(l.mode) || (l.mode & 0111)) ? 1 : 0);
-          else have = (int)((euid == l.uid ? l.mode >> 6 : egid == l.gid ? l.mode >> 3 : l.mode) & 7);
+          if (!u) have = 6 | ((S_ISDIR(l.mode) || (l.mode & 0111)) ? 1 : 0);
+          else have = (int)((u == l.uid ? l.mode >> 6 : g == l.gid ? l.mode >> 3 : l.mode) & 7);
           r = (want & ~have) ? -13 : 0; break;
         }
       }
