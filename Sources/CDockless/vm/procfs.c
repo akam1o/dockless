@@ -4,8 +4,140 @@
 static FILE *proc_file(const char *dir, int pid, const char *name, char *out);
 static void maps_lines(FILE *f, proc_t *p, int smaps);
 static uint64_t proc_rss_pages(proc_t *p);
+static proc_t *dump_target(int h);
 
-static const char *proc_entries[] = {"cmdline", "comm", "environ", "maps", "smaps", "stat", "statm", "status", "cgroup", "mountinfo", "mounts", "oom_score_adj", "limits", NULL};
+static const char *proc_entries[] = {"cmdline", "comm", "environ", "maps", "smaps", "stat", "statm", "status", "cgroup", "mountinfo", "mounts", "oom_score_adj", "limits", "coredump_filter", NULL};
+static const char *proc_root;  // the directory vm_proc writes into, once it has
+
+// coredump_filter's writes, as Linux takes one (kstrtouint_from_user, base 0): up to 66 bytes, an optional
+// +, digits (0x hex, 0 octal), one optional trailing newline; 0 and the value, or -EINVAL, -ERANGE
+int dump_filter_parse(const char *buf, size_t n, uint32_t *out) {
+  char b[67];
+  if (n > sizeof b - 1) n = sizeof b - 1;
+  memcpy(b, buf, n);
+  b[n] = 0;
+  const char *s = b[0] == '+' ? b + 1 : b;
+  unsigned base = 10;
+  int prefixed = s[0] == '0' && (s[1] == 'x' || s[1] == 'X');  // (s[2] then is a byte of the write, or its end)
+  if (prefixed && ((s[2] >= '0' && s[2] <= '9') || (s[2] >= 'a' && s[2] <= 'f') || (s[2] >= 'A' && s[2] <= 'F'))) { base = 16; s += 2; }
+  else if (s[0] == '0') base = 8;
+  unsigned long long v = 0;
+  const char *d = s;
+  for (; *d; d++) {
+    unsigned c = *d >= '0' && *d <= '9' ? (unsigned)(*d - '0') : *d >= 'a' && *d <= 'f' ? (unsigned)(*d - 'a' + 10) : *d >= 'A' && *d <= 'F' ? (unsigned)(*d - 'A' + 10) : 99;
+    if (c >= base) break;
+    if (v > (0xffffffffull - c) / base) return -ERANGE;
+    v = v * base + c;
+  }
+  if (d == s) return -EINVAL;
+  if (*d == '\n') d++;
+  if (*d) return -EINVAL;
+  *out = (uint32_t)v;
+  return 0;
+}
+
+// host fds open on a process's coredump_filter: that process's pid, so their writes set its filter as Linux
+// does on each write (the file, written out fresh on each lookup, only shows it); proc_lock held
+int proc_dump_fd[HREF_MAX];
+static int8_t dump_fd_mode[HREF_MAX];  // what the guest opened it for (O_ACCMODE + 1; 0: the host fd's own)
+static uint64_t dump_fd_start[HREF_MAX];  // and that process's start: one with its pid again later is another
+int proc_dump_fds;  // how many there are (atomic): none, and a write need not look
+static __thread int dump_looked;  // this thread's lookups went through a coredump_filter since it was cleared
+int proc_dump_looked(int clear) { int was = dump_looked; if (clear) dump_looked = 0; return was; }
+// /dev/fd/N of a coredump_filter: its file opened anew for the call (the open of /dev/fd/<that> then a
+// description of its own, not N's), the open noted as one of it; -2 for another fd. proc_lock held.
+int proc_dump_reopen(int h) {
+  // (an open's lookup only: an fd sent in SCM_RIGHTS, say, goes as itself)
+  if (h < 0 || h >= HREF_MAX || !proc_dump_fd[h] || !proc_root || !self || self->last_nr != 56) return -2;
+  if (!dump_target(h)) return -2;  // its process gone: the fd itself (it answers ESRCH), not another's with that pid
+  char path[4096];
+  snprintf(path, sizeof path, "%s/%d/coredump_filter", proc_root, proc_dump_fd[h]);
+  // with the access the open asks for (it is that open's lookup): what the guest opened it for is the host's
+  // too, kept wherever the fd goes (SCM_RIGHTS)
+  int acc = (int)(self->ctx.x[2] & 3);
+  int d = open(path, (acc == 1 ? O_WRONLY : acc == 0 ? O_RDONLY : O_RDWR) | O_NOFOLLOW | O_CLOEXEC);
+  if (d < 0) return -2;
+  int c = call_dup_locked(d);  // (closed when the call ends)
+  close(d);
+  dump_looked = 1;
+  return c;
+}
+int proc_noted_open(int h) {  // its process's pid, 0 when h is not one
+  char path[PATH_MAX], want[PATH_MAX];
+  int pid;
+  if (h < 0 || h >= HREF_MAX || !proc_root || fcntl(h, F_GETPATH, path) < 0) return 0;
+  size_t l = strlen(proc_root);
+  if (strncmp(path, proc_root, l) || path[l] != '/' || sscanf(path + l + 1, "%d/", &pid) != 1 || pid <= 0) return 0;
+  snprintf(want, sizeof want, "%s/%d/coredump_filter", proc_root, pid);
+  if (strcmp(path, want)) return 0;
+  proc_t *p = proc_by_pid(pid);
+  if (!p) return 0;
+  if (!proc_dump_fd[h]) __atomic_add_fetch(&proc_dump_fds, 1, __ATOMIC_RELAXED);
+  proc_dump_fd[h] = pid;
+  dump_fd_start[h] = p->start_ns;
+  return pid;
+}
+
+// coredump_filter's file: written in place, and only when the value changes, so it keeps its inode (an fd being
+// opened on it is still the file vm_proc's path names, for proc_noted_open)
+static int dump_filter_file(proc_t *p, const char *dir, char *out) {
+  char want[16], now[16];
+  int l = snprintf(want, sizeof want, "%08x\n", p->dump_filter);
+  snprintf(out, 4096, "%s/%d", dir, p->pid);
+  mkdir(out, 0700);
+  snprintf(out, 4096, "%s/%d/coredump_filter", dir, p->pid);
+  int fd = open(out, O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
+  if (fd < 0) return -2;
+  ssize_t n = read(fd, now, sizeof now);
+  if (n != l || memcmp(now, want, (size_t)l)) {
+    if (ftruncate(fd, 0) || pwrite(fd, want, (size_t)l, 0) != l) { close(fd); return -2; }
+  }
+  close(fd);
+  return 0;
+}
+int proc_under_root(int h) {  // h is a directory of /proc's (an open /proc/<pid>, say)
+  char path[PATH_MAX];
+  size_t l = proc_root ? strlen(proc_root) : 0;
+  return l && fcntl(h, F_GETPATH, path) >= 0 && !strncmp(path, proc_root, l) && (path[l] == '/' || !path[l]);
+}
+void proc_dump_mode(int h, int mode) { if (h >= 0 && h < HREF_MAX && proc_dump_fd[h]) dump_fd_mode[h] = (int8_t)(mode + 1); }
+static int dump_mode_of(int h) { return dump_fd_mode[h] ? dump_fd_mode[h] - 1 : fcntl(h, F_GETFL) & O_ACCMODE; }
+void proc_closed_fd(int h) {
+  if (h >= 0 && h < HREF_MAX) dump_fd_mode[h] = 0;
+  if (h >= 0 && h < HREF_MAX && proc_dump_fd[h]) { proc_dump_fd[h] = 0; __atomic_sub_fetch(&proc_dump_fds, 1, __ATOMIC_RELAXED); }
+}
+// the process h's coredump_filter is of, if it is still there (not another with its pid since)
+static proc_t *dump_target(int h) {
+  proc_t *p = proc_by_pid(proc_dump_fd[h]);
+  return p && p->start_ns == dump_fd_start[h] ? p : NULL;
+}
+// a read of up to n bytes from offset off of h, if h is a coredump_filter: 1, with its result in *r (its
+// process's filter as it is now, not the file as it was written out)
+int proc_dump_read(int h, uint64_t off, char *buf, size_t n, int64_t *r) {
+  if (h < 0 || h >= HREF_MAX || !proc_dump_fd[h]) return 0;
+  if (dump_mode_of(h) == O_WRONLY) { *r = -EBADF; return 1; }  // not open for reading
+  proc_t *p = dump_target(h);
+  if (!p) { *r = -ESRCH; return 1; }
+  char now[16];
+  int l = snprintf(now, sizeof now, "%08x\n", p->dump_filter);
+  size_t got = off < (uint64_t)l ? (size_t)l - (size_t)off : 0;
+  if (got > n) got = n;
+  memcpy(buf, now + off * (off < (uint64_t)l), got);
+  *r = (int64_t)got;
+  return 1;
+}
+// a write of n bytes at buf to h, if h is a coredump_filter: 1, with its result in *r
+int proc_dump_write(int h, const char *buf, size_t n, int64_t *r) {
+  if (h < 0 || h >= HREF_MAX || !proc_dump_fd[h]) return 0;
+  if (dump_mode_of(h) == O_RDONLY) { *r = -EBADF; return 1; }  // not open for writing
+  proc_t *p = dump_target(h);
+  uint32_t v;
+  int e = dump_filter_parse(buf, n, &v);
+  if (e) *r = e;
+  else if (!p) *r = -ESRCH;  // the process is gone
+  else { p->dump_filter = v & 0x1ff; *r = (int64_t)n; }
+  return 1;
+}
 // /proc/thread-self/status: a file of the calling thread's own, so a sibling thread's lookup does not
 // replace it before it is opened; beside the /proc directory (dir-threads/<tid>-status), not in it, where
 // it would make a partial /proc/<pid>/task. Threads gone have theirs removed. proc_lock held.
@@ -191,12 +323,16 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
   int r = 0;
   FILE *f = NULL;
   const char *comm = p->name;
+  proc_root = dir;
+  if (!strcmp(name, "coredump_filter")) dump_looked = 1;  // an open of it, by whatever name (a link to it too), is noted
   int nth = p->ntasks, ppid = p->parent ? p->parent->pid : 0;
   if (!name[0]) {  // the process's directory
     snprintf(out, 4096, "%s/%d", dir, pid);
     mkdir(out, 0700);
     static const char *files[] = {"cmdline", "comm", "environ", "maps", "smaps", "stat", "statm", "status", "cgroup", "mountinfo", "mounts"};
     for (unsigned k = 0; k < sizeof files / sizeof *files; k++) { char x[4096]; snprintf(x, sizeof x, "%s/%s", out, files[k]); int fd = open(x, O_CREAT | O_WRONLY, 0600); if (fd >= 0) close(fd); }
+    char cf[4096];
+    dump_filter_file(p, dir, cf);  // coredump_filter with its value: an open of it relative to this directory finds it
   } else if (!strcmp(name, "exe") || !strcmp(name, "cwd") || !strcmp(name, "root")) {
     char target[4096];
     if (name[0] == 'e') strlcpy(target, p->exe, sizeof target);
@@ -228,9 +364,17 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
     if (name[2] == '/') {
       int g = strspn(name + 3, "0123456789") == strlen(name + 3) && name[3] ? atoi(name + 3) : -1, h = fd_host(p, g);
       if (h < 0) r = -2;
-      else if (follow) { int d = call_dup_locked(h); if (d < 0) r = -24; else snprintf(out, 4096, "/dev/fd/%d", d); }  // the open file itself, wherever it lives (even outside the root)
+      else if (follow && h < HREF_MAX && proc_dump_fd[h] && dump_target(h)) {  // a coredump_filter: its file opened anew (an offset and mode of its own)
+        snprintf(out, 4096, "%s/%d/coredump_filter", dir, proc_dump_fd[h]);
+        dump_looked = 1;
+      } else if (follow) {  // the open file itself, wherever it lives (even outside the root)
+        int d = call_dup_locked(h);
+        if (d < 0) r = -24; else snprintf(out, 4096, "/dev/fd/%d", d);
+      }
       else snprintf(out, 4096, "%s/%d", d, g);
     } else strlcpy(out, d, 4096);
+  } else if (!strcmp(name, "coredump_filter")) {
+    r = dump_filter_file(p, dir, out);
   } else if ((f = thread && !strcmp(name, "status") ? thread_file(dir, thread->tid, out) : proc_file(dir, pid, name, out))) {
     if (!strcmp(name, "cmdline")) fwrite(p->cmdline ? p->cmdline : "", 1, p->cmdline ? p->cmdlen : 0, f);
     else if (!strcmp(name, "environ")) fwrite(p->environ ? p->environ : "", 1, p->environ ? p->envlen : 0, f);
@@ -277,6 +421,7 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
       fprintf(f, "CapInh:\t%016llx\nCapPrm:\t%016llx\nCapEff:\t%016llx\nCapBnd:\t%016llx\nCapAmb:\t%016llx\n", ci, cp, ce, CAP_ALL, 0ull);
     } else if (!fixed_file(f, name)) { fclose(f); f = NULL; unlink(out); r = -2; }
     if (f) fclose(f);
+
   } else r = -2;
   pthread_mutex_unlock(&proc_lock);
   return r;

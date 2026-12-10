@@ -106,6 +106,53 @@ int user_str(mm_t *m, uint64_t va, char *buf, size_t n) {
 }
 // the small structures sys/ reads and writes directly for these calls: present (and writable where
 // written), or EFAULT before anything happens
+// a read or write on a coredump_filter's host fd h (vm/procfs.c answers each piece): a vector one a piece per
+// segment, as Linux does a file with only .read and .write; a read from the fd's offset (or the one given)
+// moves it as Linux's would; a write leaves it. proc_lock held.
+static int64_t dump_io(mm_t *m, int h, int nr, const uint64_t *a) {
+  int vec = nr == 65 || nr == 66 || nr == 69 || nr == 70 || nr == 286 || nr == 287, rd = nr == 63 || nr == 65 || nr == 67 || nr == 69 || nr == 286;
+  if ((nr == 69 || nr == 70) && (int64_t)a[3] < 0) return -EINVAL;  // (-1, the fd's offset, is preadv2's and pwritev2's only)
+  int at = nr == 67 || nr == 68 || nr == 69 || nr == 70 || ((nr == 286 || nr == 287) && (int64_t)a[3] != -1);
+  if (vec && a[2] > 1024) return -EINVAL;
+  if (vec && a[2] && user_rw(m, a[1], a[2] * 16, 0)) return -EFAULT;
+  uint64_t *iov = vec && a[2] ? malloc(a[2] * 16) : NULL;  // the array as it was when the call came (a read may land on it)
+  if (vec && a[2] && !iov) return -ENOMEM;
+  if (iov) memcpy(iov, (void *)gx(a[1]), a[2] * 16);
+  // preadv2's and pwritev2's flags, as Linux 6.8 takes them for this file (a .read and .write one, its vectors
+  // gone through one by one): HIPRI alone; any other EOPNOTSUPP, before anything is read or written, after the
+  // vectors (EINVAL, EFAULT) and an empty transfer (0, the file not reached), as Linux checks them
+  if (nr == 286 || nr == 287) {
+    uint64_t total = 0;
+    for (uint64_t k = 0; k < a[2]; k++) total += iov[2 * k + 1];
+    if (!total) { free(iov); return 0; }
+    if (a[5] & ~1ull) { free(iov); return -95; }  // (Linux's EOPNOTSUPP)
+  }
+  int64_t off = at ? (int64_t)a[3] : rd ? lseek(h, 0, SEEK_CUR) : 0, done = 0;
+  if (off < 0) { free(iov); return -EINVAL; }
+  uint64_t nseg = vec ? a[2] : 1;
+  for (uint64_t k = 0; k < nseg; k++) {
+    uint64_t base = vec ? iov[2 * k] : a[1], len = vec ? iov[2 * k + 1] : a[2];
+    if (vec && !len) continue;
+    int64_t one;
+    if (rd) {
+      char tmp[16];  // (9 bytes at most to read; only what is read checked as the guest's to write)
+      proc_dump_read(h, (uint64_t)off, tmp, (size_t)(len < 16 ? len : 16), &one);
+      if (one > 0 && user_rw(m, base, (uint64_t)one, 1)) one = -EFAULT;
+      else if (one > 0) memcpy((void *)gx(base), tmp, (size_t)one);
+    } else {
+      uint64_t n = len < 66 ? len : 66;  // (no more than 66 bytes read, as Linux)
+      if (n && user_rw(m, base, n, 0)) one = -EFAULT;
+      else proc_dump_write(h, n ? (const char *)gx(base) : "", (size_t)len, &one);
+    }
+    if (one < 0) { if (!done) { free(iov); return one; } break; }
+    done += one;
+    if (rd) { off += one; if ((uint64_t)one < len) break; }
+  }
+  free(iov);
+  if (rd && !at) lseek(h, off, SEEK_SET);
+  return done;
+}
+
 static int strict_args(mm_t *m, int nr, const uint64_t *a) {
   switch (nr) {
     case 86: return user_rw(m, a[2], 32, 0) || (a[3] && user_rw(m, a[3], 32, 1)) ? -EFAULT : 0;  // timerfd_settime
@@ -636,14 +683,14 @@ int vm_syscall(vtask_t *t) {
       pthread_mutex_unlock(&proc_lock);
       r = 0; break;
     }
-    case 65: if ((r = vm_tty_read_check(t, (int)a[0]))) break; goto through;  // readv
+    case 65: if ((r = vm_tty_read_check(t, (int)a[0]))) break; goto dumpio;  // readv
     case 63: {  // read: a signalfd's records come from the pending signals; the terminal's stop a background group
       if ((r = vm_tty_read_check(t, (int)a[0]))) break;
       pthread_mutex_lock(&proc_lock);
       int ino = vino_of(fd_host(p, (int)a[0]));
       if (ino >= 0) { pthread_mutex_unlock(&proc_lock); r = ino_read(t, ino, a[1], a[2]); break; }
       int i = vsfd_of(fd_host(p, (int)a[0]));
-      if (i < 0) { pthread_mutex_unlock(&proc_lock); goto through; }
+      if (i < 0) { pthread_mutex_unlock(&proc_lock); goto dumpio; }
       if (a[2] < 128) { pthread_mutex_unlock(&proc_lock); r = -EINVAL; break; }
       for (;;) {
         uint64_t hit = (t->pending | p->pending) & vsfds[i].mask;
@@ -740,6 +787,18 @@ int vm_syscall(vtask_t *t) {
         if (fl) break;
       }
       goto through;  // (not into getsockopt's case below)
+    // reads and writes on a coredump_filter: its process's filter as it is now read, and set by each write, as
+    // Linux's are (read, write, readv, writev, pread64, pwrite64, preadv, pwritev, preadv2, pwritev2)
+    case 64: case 66: case 67: case 68: case 69: case 70: case 286: case 287:  // (read and readv come here from theirs)
+    dumpio:
+      if (__atomic_load_n(&proc_dump_fds, __ATOMIC_RELAXED)) {
+        pthread_mutex_lock(&proc_lock);
+        int h = fd_host(p, (int)a[0]), handled = h >= 0 && h < HREF_MAX && proc_dump_fd[h];
+        if (handled) r = dump_io(m, h, nr, a);
+        pthread_mutex_unlock(&proc_lock);
+        if (handled) break;
+      }
+      goto through;
     case 209:  // getsockopt(SOL_SOCKET, SO_PEERCRED): the peer's credentials as dockless noted them (vm/peercred.c)
       if (a[1] == 1 && a[2] == 17) {
         if (user_rw(m, a[4], 4, 1)) { r = -EFAULT; break; }
@@ -818,9 +877,11 @@ int vm_syscall(vtask_t *t) {
         break;
       }
       int parked = may_wait(nr, a);
+      if (nr == 56) proc_dump_looked(1);  // (cleared: what this open's lookups go through, noted afresh)
       // SO_PEERCRED: the connecting end's process, before an accept can look (its address read only if it is there)
       if (nr == 203 && a[2] >= 3 && a[2] <= 128 && !user_rw(m, a[1], a[2], 0)) peercred_connecting((int)a[0], p, (const void *)gx(a[1]), a[2]);
       if (nr == 201) peercred_listening((int)a[0], p);  // the listener's, before a connect on another vCPU can reach it
+      int in_proc = nr == 56 && (int)a[0] >= 0 && proc_under_root((int)a[0]);  // openat relative to an open /proc/<pid>
       if (parked) park(t);
       int hfd0 = (int)a[0];  // the host fd, before the result takes x[0]
       int coherent = __atomic_load_n(&nfile_sobjs, __ATOMIC_RELAXED) != 0;
@@ -906,7 +967,23 @@ int vm_syscall(vtask_t *t) {
         if (hpf != hpf_s) free(hpf);
       }
       if (npin) { pthread_mutex_lock(&proc_lock); while (npin) href_put(pinned[--npin]); pthread_mutex_unlock(&proc_lock); }
-      if (r >= 0 && nr < 460 && newfd[nr]) { pthread_mutex_lock(&proc_lock); r = fd_adopt(p, (int)r, 0); pthread_mutex_unlock(&proc_lock); }
+      // the open went through a coredump_filter, or was relative to a directory of /proc's: it may be one
+      int dump_open = nr == 56 && (proc_dump_looked(1) | in_proc) && r >= 0;
+      if (dump_open) {
+        pthread_mutex_lock(&proc_lock);
+        proc_t *to = proc_by_pid(proc_noted_open((int)r));
+        if (to) proc_dump_mode((int)r, (int)(saved[2] & 3));  // (what the guest opened it for: the host fd may be read-write)
+        // to write it: its process's owner, or root (Linux's 0644, its owner the process's)
+        if (to && (saved[2] & 3) && p->ids.e_uid && p->ids.e_uid != to->ids.e_uid) { proc_closed_fd((int)r); close((int)r); r = -EACCES; }
+        pthread_mutex_unlock(&proc_lock);
+      }
+      if (r >= 0 && nr < 460 && newfd[nr]) {
+        int hr = (int)r;
+        pthread_mutex_lock(&proc_lock);
+        r = fd_adopt(p, hr, 0);
+        if (r < 0 && dump_open) proc_closed_fd(hr);  // (closed by the failed adoption: its number may be another's next)
+        pthread_mutex_unlock(&proc_lock);
+      }
       if (nr == 74 && r >= 0 && (int)saved[0] >= 0) r = (int)saved[0];  // signalfd4 on an existing fd
       if (r == -32 && (nr == 64 || nr == 66 || nr == 68 || nr == 70 || nr == 206 || nr == 211 || nr == 269 || nr == 287 || nr == 71)) {
         pthread_mutex_lock(&proc_lock); signal_task_locked(t, 13); pthread_mutex_unlock(&proc_lock);

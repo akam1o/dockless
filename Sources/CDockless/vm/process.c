@@ -98,6 +98,7 @@ void href_put(int h) {
   if (h < 0 || h >= HREF_MAX || --hrefs[h] > 0) return;
   hrefs[h] = 0;
   hkind[h] = 0;
+  proc_closed_fd(h);
   int i = vsfd_of(h);
   if (i >= 0) { close(vsfds[i].wfd); vsfds[i].used = 0; }
   int n = vino_of(h);
@@ -198,6 +199,7 @@ int64_t do_clone(vtask_t *t, uint64_t flags, uint64_t newsp, uint64_t ptid, uint
     pthread_mutex_lock(&dkl_ids_mu); np->ids = p->ids; pthread_mutex_unlock(&dkl_ids_mu);  // (one state of them: another thread may be changing them)
     strlcpy(np->exe, p->exe, sizeof np->exe);
     strlcpy(np->name, p->name, sizeof np->name);
+    np->dump_filter = p->dump_filter;
     if (p->cmdline) { np->cmdline = malloc(p->cmdlen + 1); memcpy(np->cmdline, p->cmdline, p->cmdlen); np->cmdlen = p->cmdlen; }
     if (p->environ) { np->environ = malloc(p->envlen + 1); memcpy(np->environ, p->environ, p->envlen); np->envlen = p->envlen; }
     np->start_ns = mono_ns();
@@ -521,6 +523,7 @@ int vm_adopt(const int *h, int n, int *g) {
     for (int j = 0; j < k; j++) fd_drop(self->proc, g[j]);
     for (int j = k + 1; j < n; j++) close(hs[j]);
   }
+  for (int j = 0; !r && j < n; j++) proc_noted_open(hs[j]);  // one received on a coredump_filter is one still (SCM_RIGHTS)
   // a socketpair's ends: this process's, each the other's peer (SO_PEERCRED), noted before the guest sees them
   for (int j = 0; !r && j < n && self->last_nr == 199; j++) peercred_made(hs[j], self->proc, 1);
   pthread_mutex_unlock(&proc_lock);
@@ -531,7 +534,8 @@ int vm_adopt(const int *h, int n, int *g) {
 int vm_fd(int g) {
   if (!self) return g;
   pthread_mutex_lock(&proc_lock);
-  int h = call_dup_locked(fd_host(self->proc, g));
+  int h = proc_dump_reopen(fd_host(self->proc, g));  // a coredump_filter's: opened anew, an offset of its own
+  if (h == -2) h = call_dup_locked(fd_host(self->proc, g));
   pthread_mutex_unlock(&proc_lock);
   return h;
 }

@@ -110,6 +110,30 @@ import Testing
         #expect(r.stdout == "need=80 got=2\n" + lo + eth0 + tail, "\(r.stderr)")
     }
 
+    // coredump_filter: Linux's default, read again unchanged; each write taken as Linux takes one, also one
+    // not truncating the file, one through an fd opened before other lookups, one through a link to it; a bad
+    // one refused, one through an fd open only to read too; a fork's from its parent
+    @Test func coredumpFilter() throws {
+        let r = try F.dockless([
+            "/bin/sh", "-c",
+            """
+            cat /proc/$$/coredump_filter; cat /proc/$$/coredump_filter; echo 0x23 > /proc/self/coredump_filter; cat /proc/self/coredump_filter
+            exec 3<>/proc/$$/coredump_filter; cat /proc/$$/coredump_filter >/dev/null; printf 1 >&3; cat /proc/self/coredump_filter
+            echo -1 > /proc/self/coredump_filter 2>/dev/null || echo refused; cat /proc/self/coredump_filter
+            ln -sf /proc/$$/coredump_filter /tmp/cdf; echo 3 > /tmp/cdf; rm /tmp/cdf; cat /proc/self/coredump_filter
+            exec 4</proc/$$/coredump_filter; printf 7 >&4 2>/dev/null || echo read-only; cat /proc/self/coredump_filter
+            """,
+        ])
+        #expect(r.stdout == "00000033\n00000033\n00000023\n00000001\nrefused\n00000001\n00000003\nread-only\n00000003\n", "\(r.stderr)")
+    }
+
+    // coredump_filter read and written through one fd: the value written read back, pwritev and preadv
+    @Test func coredumpFilterIO() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/dumpio"])
+        let want = "first=9 write=5 read=9,00000011 again=0 pwritev=4 preadv=9,00000002 pread=3 relative=00000005 passed=00000006 "
+        #expect(r.stdout == want + "via-fd=00000009 dev-fd=0000000a preadv-1=EINVAL wronly=EBADF reopen=9,1,9,4,1 rwf=1,1,1,1,4 other=rAo\n", "\(r.stderr)")
+    }
+
     // a script's /proc/<pid>/exe is its interpreter, as Linux has it (uutils' coreutils check it against
     // the utility asked for, so #!/usr/bin/env bash failed on the script's path); its name stays the script's
     @Test func scriptExeIsItsInterpreter() throws {

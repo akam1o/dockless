@@ -87,6 +87,7 @@ int dkl_test_pte(mm_t *m, uint64_t va, uint32_t *rc, int *valid, int *writable, 
 proc_t *dkl_test_proc_new(int pid, int pgid, int sid, proc_t *parent, mm_t *m) {
   proc_t *p = calloc(1, sizeof *p);
   p->pid = pid; p->pgid = pgid; p->sid = sid; p->parent = parent; p->mm = m;
+  p->dump_filter = 0x33;
   p->files = calloc(1, sizeof *p->files);
   p->files->users = 1;
   pthread_mutex_lock(&proc_lock);

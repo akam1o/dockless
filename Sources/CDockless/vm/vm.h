@@ -200,6 +200,7 @@ struct proc {
   struct dkl_ids ids;   // uid and gid, real, effective and saved (sys/ reads them through dkl_ids_cur)
   char exe[1024];       // for /proc: the program (guest path), its arguments and environment (NUL-separated)
   char name[256];       // and its name (comm, stat, status): the file exec was given, a script's own for a script
+  uint32_t dump_filter;  // /proc/<pid>/coredump_filter's bits (Linux's 9): kept across exec, a fork's from its parent
   char *cmdline, *environ;
   size_t cmdlen, envlen;
   uint64_t start_ns;
@@ -336,6 +337,16 @@ void regs_set(hv_vcpu_t c, const regs_t *r);
 int vsfd_of(int h);
 int vino_of(int h);
 void proc_set_args(proc_t *p, const char *exe, char **av, char **ev);
+// coredump_filter's writes (vm/procfs.c; proc_lock held): a host fd opened on one noted, closed, written
+extern int proc_dump_fds, proc_dump_fd[HREF_MAX];
+int proc_noted_open(int h);  // its process's pid, 0 when h is not one
+int proc_dump_looked(int clear);  // this thread's lookups went through one (since cleared)
+int proc_dump_reopen(int h);  // /dev/fd/N of a coredump_filter: its file opened anew for the call; -2 for another
+void proc_closed_fd(int h);
+void proc_dump_mode(int h, int mode);  // the O_ACCMODE the guest opened it with
+int proc_under_root(int h);  // h is a directory of /proc's
+int proc_dump_read(int h, uint64_t off, char *buf, size_t n, int64_t *r);
+int proc_dump_write(int h, const char *buf, size_t n, int64_t *r);
 // SO_PEERCRED (vm/peercred.c): a unix socket end's process and its peer's, noted as they are made so
 void peercred_made(int h, proc_t *p, int pair);
 void peercred_bound(int h, proc_t *p);

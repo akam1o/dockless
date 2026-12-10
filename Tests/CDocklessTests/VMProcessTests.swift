@@ -175,6 +175,23 @@ extension Engine {
             #expect(file("mountinfo")?.contains("overlay") == true)
             #expect(file("mounts") == "overlay / overlay rw 0 0\n")
             #expect(file("oom_score_adj") == "0\n")
+            // coredump_filter: Linux's default; a write is taken as Linux takes one (kstrtouint, base 0)
+            #expect(file("coredump_filter") == "00000033\n")
+            #expect(file("coredump_filter") == "00000033\n")
+            func parsed(_ s: String) -> Int64 {
+                var v: UInt32 = 0
+                let r = s.withCString { dump_filter_parse($0, strlen($0), &v) }
+                return r == 0 ? Int64(v) : Int64(r)
+            }
+            #expect(parsed("0x23\n") == 0x23)
+            #expect(parsed("35") == 35)
+            #expect(parsed("017\n") == 0o17)
+            #expect(parsed("+5") == 5)
+            #expect(parsed("0") == 0)
+            #expect(parsed("0xfff") == 0xfff)  // (its 9 bits are what the process keeps)
+            #expect(parsed("4294967295") == 4_294_967_295)
+            #expect(parsed("4294967296") == -34)  // ERANGE
+            for bad in ["-1\n", " 3", "0x33\n\n", "", "\n", "08", "0x", "12a"] { #expect(parsed(bad) == -22, "\(bad)") }
             #expect(file("limits")?.contains("Max open files") == true)
             #expect(file("nonsense") == nil)
             #expect(vm_proc("/proc/4242", &out, 1, dir) == 0 && str(out) == dir + "/4242")
