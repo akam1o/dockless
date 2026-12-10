@@ -3,6 +3,7 @@
 #include "sys.h"
 #include <dockless_testing.h>
 #include <libproc.h>
+#include <sys/file.h>
 
 static int is_vnet(uint32_t a);
 static const char *sock_proto(int fd);
@@ -11,7 +12,8 @@ static void reg_write(const char *path, const char *val);
 static int reg_read(const char *path, char *buf, size_t n);
 static void reg_put(const char *proto, uint32_t vip, uint32_t baddr, int vport, int hport);
 static int reg_get(const char *proto, uint32_t vip, int vport);
-static int reg_rev(const char *proto, int hport, uint32_t *addr, int *vport);
+static int reg_rev(const char *proto, int hport, uint32_t *addr, int *vport, uint32_t *vip);
+static int peer_asked(int fd, int tport, uint8_t out[16]);
 static void nl_put(char *buf, size_t *off, uint16_t type, uint16_t flags, uint32_t seq, const void *body, size_t blen);
 static size_t rta(unsigned char *b, size_t off, uint16_t type, const void *data, size_t n);
 
@@ -44,6 +46,7 @@ void sys_net_config(const char *dir, const char *ip, char **publish, int n) {
   char p[1100]; snprintf(p, sizeof p, "%s/ports", net_dir); mkdir(p, 0755);
   snprintf(p, sizeof p, "%s/rev", dir); mkdir(p, 0755);
   snprintf(p, sizeof p, "%s/engines", net_dir); mkdir(p, 0755);
+  snprintf(p, sizeof p, "%s/peers", net_dir); mkdir(p, 0755);
 }
 static int is_vnet(uint32_t a) { return (a >> 16) == 0x0A59; }
 static const char *sock_proto(int fd) { int t = 0; socklen_t l = sizeof t; getsockopt(fd, SOL_SOCKET, SO_TYPE, &t, &l); return t == SOCK_DGRAM ? "udp" : "tcp"; }
@@ -60,18 +63,19 @@ static int reg_read(const char *path, char *buf, size_t n) {
 static void reg_put(const char *proto, uint32_t vip, uint32_t baddr, int vport, int hport) {
   char ip[16], p[1200], v[64]; ipstr(vip, ip);
   snprintf(p, sizeof p, "%s/ports/%s-%s-%d", net_dir, proto, ip, vport); snprintf(v, sizeof v, "%d\n", hport); reg_write(p, v);
-  snprintf(p, sizeof p, "%s/rev/%s-%d", net_dir, proto, hport); snprintf(v, sizeof v, "%u %d\n", baddr, vport); reg_write(p, v);
+  snprintf(p, sizeof p, "%s/rev/%s-%d", net_dir, proto, hport); snprintf(v, sizeof v, "%u %d %u\n", baddr, vport, vip); reg_write(p, v);
 }
 static int reg_get(const char *proto, uint32_t vip, int vport) {
   char ip[16], p[1200], v[64]; ipstr(vip, ip);
   snprintf(p, sizeof p, "%s/ports/%s-%s-%d", net_dir, proto, ip, vport);
   return reg_read(p, v, sizeof v) ? -1 : atoi(v);
 }
-static int reg_rev(const char *proto, int hport, uint32_t *addr, int *vport) {
+// (vip, if asked for: the address of the container the socket is in; 0 in a record an older dockless wrote)
+static int reg_rev(const char *proto, int hport, uint32_t *addr, int *vport, uint32_t *vip) {
   char p[1200], v[64]; snprintf(p, sizeof p, "%s/rev/%s-%d", net_dir, proto, hport);
   if (reg_read(p, v, sizeof v)) return -1;
-  unsigned a; int vp; if (sscanf(v, "%u %d", &a, &vp) != 2) return -1;
-  *addr = a; *vport = vp; return 0;
+  unsigned a, ip = 0; int vp; if (sscanf(v, "%u %d %u", &a, &vp, &ip) < 2) return -1;
+  *addr = a; *vport = vp; if (vip) *vip = ip; return 0;
 }
 // rewrite an outgoing destination; returns 0, or -errno (Linux) when nothing listens there
 int net_dest(int fd, struct sockaddr_storage *ss) {
@@ -206,7 +210,7 @@ static void engine_rows(FILE *f, int v6, pid_t pid, int *sl) {
     // virtual network, or a wildcard port 0 it leaves as asked) the socket's own
     int placed = net_dir[0] && (v6 ? w[0] == 0 && w[1] == 0 && w[2] == htonl(0xffff) && w[3] == htonl(0x7f000001) : w[0] == htonl(0x7f000001));
     int was_asked = (si.psi.soi_options & SO_USELOOPBACK) != 0;  // (net_asked)
-    if (placed && !reg_rev("tcp", hp, &ra, &vp)) {
+    if (placed && !reg_rev("tcp", hp, &ra, &vp, NULL)) {
       memset(w, 0, sizeof w);
       if (!v6) w[0] = htonl(ra); else if (was_asked) w[3] = htonl(1);  // "::1"
     }
@@ -262,20 +266,122 @@ void net_view(int fd, struct sockaddr_storage *ss, int local) {
     if (ss->ss_family == AF_INET6 && IN6_IS_ADDR_LOOPBACK(&((struct sockaddr_in6 *)ss)->sin6_addr)) ((struct sockaddr_in6 *)ss)->sin6_addr = in6addr_any;
     return;
   }
+  // a peer, as Linux has it: the address the connect asked for (net_connected); else the container
+  // listening there (its address in the record; an older one's: where the socket listening there is bound)
+  int peer_fam = 0;
+  uint8_t peer[16];
   if (ss->ss_family == AF_INET6) {
     struct sockaddr_in6 *s6 = (void *)ss;
     if (!IN6_IS_ADDR_V4MAPPED(&s6->sin6_addr) || s6->sin6_addr.s6_addr[12] != 127) return;
-    uint32_t a; int vp;
-    if (reg_rev(sock_proto(fd), ntohs(s6->sin6_port), &a, &vp)) return;
+    uint32_t a, vip; int vp;
+    if (reg_rev(sock_proto(fd), ntohs(s6->sin6_port), &a, &vp, &vip)) return;
+    if (!local) peer_fam = peer_asked(fd, ntohs(s6->sin6_port), peer);
     memset(&s6->sin6_addr, 0, 16); s6->sin6_port = htons(vp);
-    if (local && asked(fd)) s6->sin6_addr.s6_addr[15] = 1;  // bound to "::1" (net_asked)
+    if (local) { if (asked(fd)) s6->sin6_addr.s6_addr[15] = 1; }  // bound to "::1" (net_asked)
+    else if (peer_fam == AF_INET6) memcpy(&s6->sin6_addr, peer, 16);
+    else if (vip) { s6->sin6_addr.s6_addr[10] = s6->sin6_addr.s6_addr[11] = 0xff; uint32_t n = htonl(vip); memcpy(&s6->sin6_addr.s6_addr[12], &n, 4); }
     return;
   }
   if (ss->ss_family != AF_INET) return;
   struct sockaddr_in *s = (void *)ss;
   if (ntohl(s->sin_addr.s_addr) != 0x7f000001) return;
-  uint32_t a; int vp;
-  if (!reg_rev(sock_proto(fd), ntohs(s->sin_port), &a, &vp)) { s->sin_addr.s_addr = htonl(a); s->sin_port = htons(vp); }
+  uint32_t a, vip; int vp;
+  if (reg_rev(sock_proto(fd), ntohs(s->sin_port), &a, &vp, &vip)) return;
+  if (!local) peer_fam = peer_asked(fd, ntohs(s->sin_port), peer);
+  s->sin_port = htons(vp);
+  if (!local && peer_fam == AF_INET) memcpy(&s->sin_addr, peer, 4);
+  else s->sin_addr.s_addr = htonl(local || !vip ? a : vip);
+}
+// connected (or connecting) to an address of the virtual network's: the address the guest asked for,
+// for its peer to be told as Linux tells it (net_view), the unspecified one being loopback there.
+// Recorded in the network's directory by the connection's host ports, its own and the one it goes to
+// (to: where net_dest put it): a file for its own port, peers/<proto>-<port>, with a line for the other
+// one, the newest PEER_LINES kept. The two are the connection's alone while it is (two sockets sharing
+// a port with SO_REUSEPORT go to two lines), so the record goes with the socket wherever it is (dup'd,
+// sent in SCM_RIGHTS, in another engine), a connect between those ports after it says its own, and
+// there are no more files than ports. (Two UDP sockets on one port connected to one place are one
+// connection to the host: told apart by nothing, the last's. A port connecting to more places than
+// PEER_LINES since has its oldest forgotten: told as if not known.)
+#define PEER_LINES 8
+// a file read, changed and written again by one at a time: this engine's threads by a mutex, every engine
+// on the network by flock on peers/lock taken inside it. Returns the lock file's descriptor, or -1 when
+// the flock is not had (the file not to be opened, or flock refused): this engine's threads one at a time
+// still, others' not
+static pthread_mutex_t peer_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int peer_lock(void) {
+  pthread_mutex_lock(&peer_mutex);
+  char p[1200];
+  snprintf(p, sizeof p, "%s/peers/lock", net_dir);
+  int fd = open(p, O_RDWR | O_CREAT | O_CLOEXEC, 0644), r = -1;
+  if (fd >= 0) while ((r = flock(fd, LOCK_EX)) < 0 && errno == EINTR) {}
+  if (fd >= 0 && r < 0) { close(fd); fd = -1; }  // opened, not locked: not had
+  return fd;
+}
+static void peer_unlock(int fd) {
+  if (fd >= 0) close(fd);  // (the flock goes with it)
+  pthread_mutex_unlock(&peer_mutex);
+}
+static void peer_path(char *p, size_t n, int fd, const struct sockaddr_storage *me) {
+  int port = me->ss_family == AF_INET6 ? ntohs(((const struct sockaddr_in6 *)me)->sin6_port) : ntohs(((const struct sockaddr_in *)me)->sin_port);
+  snprintf(p, n, "%s/peers/%s-%d", net_dir, sock_proto(fd), port);
+}
+void net_connected(int fd, const struct sockaddr_storage *asked_to, const struct sockaddr_storage *to) {
+  char addr[INET6_ADDRSTRLEN] = "";
+  // only where net_dest puts a connection on loopback: loopback, the unspecified address, the virtual
+  // network (v4-mapped too) but the Mac
+  uint32_t v4 = 0x7f000001;  // ("::1", "::")
+  if (asked_to->ss_family == AF_INET) v4 = ntohl(((const struct sockaddr_in *)asked_to)->sin_addr.s_addr);
+  else if (asked_to->ss_family == AF_INET6) {
+    const struct in6_addr *a6 = &((const struct sockaddr_in6 *)asked_to)->sin6_addr;
+    if (IN6_IS_ADDR_V4MAPPED(a6)) { memcpy(&v4, &a6->s6_addr[12], 4); v4 = ntohl(v4); }
+    else if (!IN6_IS_ADDR_LOOPBACK(a6) && !IN6_IS_ADDR_UNSPECIFIED(a6)) return;
+  }
+  if (v4 == HOST_GATEWAY || !(v4 == 0 || (v4 >> 24) == 127 || is_vnet(v4))) return;
+  if (asked_to->ss_family == AF_INET) {
+    struct in_addr a = ((const struct sockaddr_in *)asked_to)->sin_addr;
+    if (!a.s_addr) a.s_addr = htonl(INADDR_LOOPBACK);
+    inet_ntop(AF_INET, &a, addr, sizeof addr);
+  } else if (asked_to->ss_family == AF_INET6) {
+    struct in6_addr a = ((const struct sockaddr_in6 *)asked_to)->sin6_addr;
+    if (IN6_IS_ADDR_UNSPECIFIED(&a)) a = in6addr_loopback;
+    else if (IN6_IS_ADDR_V4MAPPED(&a) && !memcmp(&a.s6_addr[12], "\0\0\0\0", 4)) a.s6_addr[12] = 127, a.s6_addr[15] = 1;
+    inet_ntop(AF_INET6, &a, addr, sizeof addr);
+  } else return;
+  struct sockaddr_storage me;
+  socklen_t ml = sizeof me;
+  if (getsockname(fd, (void *)&me, &ml)) return;
+  int tport = to->ss_family == AF_INET6 ? ntohs(((const struct sockaddr_in6 *)to)->sin6_port) : ntohs(((const struct sockaddr_in *)to)->sin_port);
+  char p[1200], old[1024], out[1024];
+  peer_path(p, sizeof p, fd, &me);
+  int lk = peer_lock();
+  // this one first, then the others' (another port's) as they were, newest first
+  int o = snprintf(out, sizeof out, "%d %d %s\n", tport, asked_to->ss_family == AF_INET6 ? 6 : 4, addr), kept = 1;
+  if (!reg_read(p, old, sizeof old))
+    for (char *save, *line = strtok_r(old, "\n", &save); line && kept < PEER_LINES; line = strtok_r(NULL, "\n", &save)) {
+      if (atoi(line) == tport || o + strlen(line) + 2 > sizeof out) continue;
+      o += snprintf(out + o, sizeof out - o, "%s\n", line);
+      kept++;
+    }
+  reg_write(p, out);
+  peer_unlock(lk);
+}
+// the address fd's connect asked for (net_connected), its peer being at host port tport: its family, the
+// address in out; 0 if not known
+static int peer_asked(int fd, int tport, uint8_t out[16]) {
+  struct sockaddr_storage me;
+  socklen_t ml = sizeof me;
+  if (getsockname(fd, (void *)&me, &ml) || (me.ss_family != AF_INET && me.ss_family != AF_INET6)) return 0;
+  char p[1200], v[1024], addr[INET6_ADDRSTRLEN];
+  peer_path(p, sizeof p, fd, &me);
+  if (reg_read(p, v, sizeof v)) return 0;
+  for (char *save, *line = strtok_r(v, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+    int tp, f;
+    if (sscanf(line, "%d %d %45s", &tp, &f, addr) != 3 || tp != tport) continue;
+    if (f == 4 && me.ss_family == AF_INET && inet_pton(AF_INET, addr, out) == 1) return AF_INET;
+    if (f == 6 && me.ss_family == AF_INET6 && inet_pton(AF_INET6, addr, out) == 1) return AF_INET6;
+    return 0;
+  }
+  return 0;
 }
 struct nls_entry nls[MAXNL];
 int nnl;

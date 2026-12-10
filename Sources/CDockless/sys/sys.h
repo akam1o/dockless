@@ -116,6 +116,7 @@ int64_t net_bind(int fd, struct sockaddr_storage *ss, socklen_t dl);
 void net_view(int fd, struct sockaddr_storage *ss, int local);
 void net_listening(int fd);
 void net_asked(int fd, int on);
+void net_connected(int fd, const struct sockaddr_storage *asked_to, const struct sockaddr_storage *to);
 void net_tcp(FILE *f, int v6);
 const char *sys_private_dir(void);
 int proc_dir_ready(void);

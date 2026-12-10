@@ -620,6 +620,7 @@ void sys_dispatch(ctx_t *c) {
         if (ss.ss_family == AF_INET) { struct sockaddr_in *s4 = (void *)&ss; if (s4->sin_addr.s_addr == htonl(INADDR_ANY) && s4->sin_port) { s4->sin_addr.s_addr = htonl(INADDR_LOOPBACK); wild = 1; } }
         if (ss.ss_family == AF_INET6) { struct sockaddr_in6 *s6 = (void *)&ss; if (IN6_IS_ADDR_UNSPECIFIED(&s6->sin6_addr) && s6->sin6_port) { s6->sin6_addr = in6addr_loopback; wild = 1; } }
       }
+      struct sockaddr_storage asked_to = ss;  // (the guest's, for its peer's address: net_connected)
       if (nr == 203 && (r = net_dest((int)A0, &ss))) break;
       int un = ss.ss_family == AF_UNIX && ((struct sockaddr_un *)&ss)->sun_path[0];  // a socket's file: SEQPACKET or not (seqpacket.c)
       if (nr == 203 && un && (r = sp_connecting((int)A0, ((struct sockaddr_un *)&ss)->sun_path))) break;
@@ -629,6 +630,7 @@ void sys_dispatch(ctx_t *c) {
       // a TCP connection under way has its own address, peer or not yet (or no more), as an accepted one does
       int st = 0; socklen_t sl = sizeof st;
       if (nr == 203 && (!r || r == -115) && !net_dir[0] && (ss.ss_family == AF_INET || ss.ss_family == AF_INET6) && !getsockopt((int)A0, SOL_SOCKET, SO_TYPE, &st, &sl) && st == SOCK_STREAM) net_asked((int)A0, 0);
+      if (nr == 203 && (!r || r == -115) && net_dir[0]) net_connected((int)A0, &asked_to, &ss);
       break; }
     case 201: r = R(listen((int)A0, (int)A1)); if (!r) net_listening((int)A0); break;
     case 202: case 242: { struct sockaddr_storage ss; socklen_t dl = sizeof ss;

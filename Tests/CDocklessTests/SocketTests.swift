@@ -345,7 +345,7 @@ extension Engine {
             #expect(sys(201, reg(s), 4) == 0)
             let actual = hostPort(s)
             #expect(b.text(net + "/ports/tcp-10.89.0.5-80") == "\(actual)\n")
-            #expect(b.text(net + "/rev/tcp-\(actual)") == "0 80\n")
+            #expect(b.text(net + "/rev/tcp-\(actual)") == "0 80 \(0x0A59_0005)\n")  // (and the container's address)
             let name = b.buf(16)
             #expect(sys(204, reg(s), addr(name), b.u32(16)) == 0)
             #expect(port(name) == 80)  // the guest's own view
@@ -357,6 +357,37 @@ extension Engine {
             let c2 = socketFd(2, 1)
             #expect(sys(203, reg(c2), b.sin("127.0.0.1", 80), 16) == 0)
             #expect(sys(203, reg(socketFd(2, 1)), b.sin("10.89.0.5", 81), 16) == -111)  // nothing there: ECONNREFUSED
+            // the peer where the connect went, as Linux has it: the address asked for, loopback for the
+            // wildcard (the listener's own being the wildcard), another container's address
+            let c3 = socketFd(2, 1)
+            #expect(sys(203, reg(c3), b.sin("0.0.0.0", 80), 16) == 0)
+            let other = socket(AF_INET, SOCK_STREAM, 0)
+            var at = sockaddr_in()
+            at.sin_len = 16
+            at.sin_family = sa_family_t(AF_INET)
+            at.sin_addr.s_addr = UInt32(0x7f00_0001).bigEndian
+            _ = withUnsafePointer(to: &at) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(other, $0, 16) } }
+            listen(other, 4)
+            #expect(FileManager.default.createFile(atPath: net + "/ports/tcp-10.89.0.7-90", contents: Data("\(hostPort(other))\n".utf8)))
+            #expect(FileManager.default.createFile(atPath: net + "/rev/tcp-\(hostPort(other))", contents: Data("0 90 \(0x0A59_0007)\n".utf8)))
+            let c4 = socketFd(2, 1)
+            #expect(sys(203, reg(c4), b.sin("10.89.0.7", 90), 16) == 0)
+            let c5 = socketFd(2, 1)  // another loopback address: that one
+            #expect(sys(203, reg(c5), b.sin("127.0.0.2", 80), 16) == 0)
+            let c6 = dup(c)  // the same socket by another descriptor
+            defer { for fd in [c5, c6] { sys_close(fd) } }
+            let peers: [(Int32, String, UInt16)] = [
+                (c, "10.89.0.5", 80), (c2, "127.0.0.1", 80), (c3, "127.0.0.1", 80), (c4, "10.89.0.7", 90), (c5, "127.0.0.2", 80), (c6, "10.89.0.5", 80),
+            ]
+            for (fd, ip, vport) in peers {
+                let peer = b.buf(16)
+                #expect(sys(205, reg(fd), addr(peer), b.u32(16)) == 0)
+                var text = [CChar](repeating: 0, count: 32)
+                inet_ntop(AF_INET, peer.advanced(by: 4), &text, 32)
+                #expect(str(text) == ip && port(peer) == vport, "\(ip)")
+            }
+            for fd in [c3, c4] { sys_close(fd) }
+            close(other)
             // a published port is the host port asked for
             let p = socketFd(2, 1)
             #expect(sys(200, reg(p), b.sin("0.0.0.0", 8080), 16) == 0)
@@ -399,6 +430,74 @@ extension Engine {
             for fd in [s, c, c2, p, q, w] { sys_close(fd) }
         }
 
+        // two UDP sockets on one published port (SO_REUSEPORT), connected to two places: each its own peer
+        @Test func aPeerIsTheConnections() throws {
+            let b = Box()
+            let net = b.base + "/net"
+            mkdir(net, 0o755)
+            // a UDP port free on the host, taken by the two first (the listeners after them take others)
+            let probe = socket(AF_INET, SOCK_DGRAM, 0)
+            var at = sockaddr_in()
+            at.sin_len = 16
+            at.sin_family = sa_family_t(AF_INET)
+            at.sin_addr.s_addr = UInt32(0x7f00_0001).bigEndian
+            _ = withUnsafePointer(to: &at) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(probe, $0, 16) } }
+            let pub = hostPort(probe)
+            close(probe)
+            var publish: [UnsafeMutablePointer<CChar>?] = [strdup("7000:\(pub)")]
+            sys_net_config(net, "10.89.0.5", &publish, 1)
+            for p in publish { free(p) }
+            defer { dkl_test_net_reset() }
+            let u1 = socketFd(2, 2)
+            let u2 = socketFd(2, 2)
+            let l1 = socketFd(2, 2)
+            let l2 = socketFd(2, 2)
+            defer { for fd in [l1, l2, u1, u2] { sys_close(fd) } }
+            var one: Int32 = 1
+            for fd in [u1, u2] { setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, 4) }
+            #expect(sys(200, reg(u1), b.sin("0.0.0.0", 7000), 16) == 0 && sys(200, reg(u2), b.sin("0.0.0.0", 7000), 16) == 0)
+            try #require(hostPort(u1) == pub && hostPort(u2) == pub)  // (one host port both)
+            #expect(sys(200, reg(l1), b.sin("0.0.0.0", 9001), 16) == 0 && sys(200, reg(l2), b.sin("0.0.0.0", 9002), 16) == 0)
+            #expect(sys(203, reg(u1), b.sin("127.0.0.2", 9001), 16) == 0)
+            #expect(sys(203, reg(u2), b.sin("10.89.0.5", 9002), 16) == 0)
+            for (fd, ip, vport) in [(u1, "127.0.0.2", UInt16(9001)), (u2, "10.89.0.5", 9002)] {
+                let peer = b.buf(16)
+                #expect(sys(205, reg(fd), addr(peer), b.u32(16)) == 0)
+                var text = [CChar](repeating: 0, count: 32)
+                inet_ntop(AF_INET, peer.advanced(by: 4), &text, 32)
+                #expect(str(text) == ip && port(peer) == vport, "\(ip)")
+            }
+            // connected again and again from the one port: one file for it, its newest lines alone
+            for k in 0..<12 { _ = sys(203, reg(u2), b.sin("10.89.0.5", UInt16(9100 + k)), 16) }
+            let files = (try? FileManager.default.contentsOfDirectory(atPath: net + "/peers")) ?? []
+            #expect(files.filter { $0.hasPrefix("udp-\(pub)") } == ["udp-\(pub)"])
+            #expect((b.text(net + "/peers/udp-\(pub)") ?? "").split(separator: "\n").count == 8)
+            // the record changed by one at a time, of any engine (flock on peers/lock): a connect waits for
+            // the lock another holds
+            let held = open(net + "/peers/lock", O_RDWR | O_CREAT, 0o644)
+            try #require(held >= 0 && flock(held, LOCK_EX) == 0)
+            let done = DispatchSemaphore(value: 0)
+            DispatchQueue.global().async {
+                _ = sys(203, reg(u1), b.sin("127.0.0.2", 9001), 16)
+                done.signal()
+            }
+            #expect(done.wait(timeout: .now() + 0.2) == .timedOut)  // (waiting)
+            close(held)
+            #expect(done.wait(timeout: .now() + 5) == .success)
+            #expect((b.text(net + "/peers/udp-\(pub)") ?? "").hasPrefix("\(hostPort(l1)) 4 127.0.0.2\n"))  // (then written)
+            // the lock file not to be had (a directory there): this engine's threads one at a time still, each
+            // connect's line kept
+            unlink(net + "/peers/lock")
+            mkdir(net + "/peers/lock", 0o755)
+            // (the addresses made first: Box is not to be used by two threads at once)
+            let to = [(u1, b.sin("127.0.0.2", 9001)), (u2, b.sin("10.89.0.5", 9002))]
+            DispatchQueue.concurrentPerform(iterations: 2) { k in
+                for _ in 0..<50 { _ = sys(203, reg(to[k].0), to[k].1, 16) }
+            }
+            let lines = (b.text(net + "/peers/udp-\(pub)") ?? "").split(separator: "\n")
+            #expect(lines.contains("\(hostPort(l1)) 4 127.0.0.2"[...]) && lines.contains("\(hostPort(l2)) 4 10.89.0.5"[...]))
+        }
+
         @Test func theVirtualNetworkOnIPv6() {
             let b = Box()
             let net = b.base + "/net"
@@ -418,8 +517,30 @@ extension Engine {
             #expect(sys(203, reg(c4), b.sin6("::ffff:10.89.0.5", 82), 28) == 0)
             #expect(sys(203, reg(socketFd(10, 1)), b.sin6("::1", 83), 28) == -111)
             #expect(sys(200, reg(socketFd(10, 1)), b.sin6("2001:db8::1", 83), 28) == -99)
+            // the peer where the connect went, as Linux has it ("::" is "::1" there), not "::"
+            let cu = socketFd(10, 1)
+            #expect(sys(203, reg(cu), b.sin6("::", 82), 28) == 0)
+            let cm = socketFd(10, 1)  // v4-mapped loopback: that one, not "::1"
+            #expect(sys(203, reg(cm), b.sin6("::ffff:127.0.0.1", 82), 28) == 0)
+            defer { sys_close(cm) }
+            for (fd, ip) in [(c, "::1"), (c4, "::ffff:10.89.0.5"), (cu, "::1"), (cm, "::ffff:127.0.0.1")] {
+                let peer = b.buf(28)
+                #expect(sys(205, reg(fd), addr(peer), b.u32(28)) == 0)
+                var text = [CChar](repeating: 0, count: 64)
+                inet_ntop(AF_INET6, peer.advanced(by: 8), &text, 64)
+                #expect(str(text) == ip && port(peer) == 82, "\(ip)")
+            }
+            sys_close(cu)
             let w = socketFd(10, 2)
             #expect(sys(200, reg(w), b.sin6("::", 0), 28) == 0)  // a client's socket
+            // bound to "::1", then connected (v4-mapped, to the container's address): its own still "::1"
+            let u = socketFd(10, 2)
+            defer { sys_close(u) }
+            #expect(sys(200, reg(u), b.sin6("::1", 5353), 28) == 0)
+            #expect(sys(203, reg(u), b.sin6("::ffff:10.89.0.5", 82), 28) == 0)
+            let own = b.buf(28)
+            #expect(sys(204, reg(u), addr(own), b.u32(28)) == 0)
+            #expect(port(own) == 5353 && own.load(fromByteOffset: 8 + 15, as: UInt8.self) == 1 && own.load(fromByteOffset: 8, as: UInt64.self) == 0)
             func dest(_ ip: String) -> (Int32, String) {
                 let fd = socket(AF_INET6, SOCK_STREAM, 0)
                 defer { close(fd) }
