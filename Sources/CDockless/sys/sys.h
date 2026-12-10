@@ -92,6 +92,7 @@ extern __thread struct dkl_ids *dkl_ids_cur;
 extern char dkl_exe_guest[4096];
 extern char proc_dir[256];
 extern int (*dkl_proc_hook)(const char *guest, char *out, int follow, const char *dir);
+extern void (*dkl_rights_hook)(int via, const char *to, const int *h, int n, int sent);
 extern int dc_wanted;
 extern DIR *dirs[4096];
 struct efds_entry {

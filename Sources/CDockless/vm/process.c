@@ -512,13 +512,17 @@ int64_t do_tkill(vtask_t *by, int tgid, int tid, int sig) {
 // or none: on failure every one of them is closed and -errno returned.
 int vm_adopt(const int *h, int n, int *g) {
   if (!self) { memcpy(g, h, n * sizeof *g); return 0; }
+  int hs[n > 0 ? n : 1];  // (g may be h itself: recvmsg's rights are made guest fds in place)
+  memcpy(hs, h, (size_t)n * sizeof *hs);
   pthread_mutex_lock(&proc_lock);
   int k, r = 0;
-  for (k = 0; k < n; k++) if ((g[k] = fd_adopt(self->proc, h[k], 0)) < 0) { r = g[k]; break; }  // (fd_adopt closes h[k])
+  for (k = 0; k < n; k++) if ((g[k] = fd_adopt(self->proc, hs[k], 0)) < 0) { r = g[k]; break; }  // (fd_adopt closes hs[k])
   if (r) {
     for (int j = 0; j < k; j++) fd_drop(self->proc, g[j]);
-    for (int j = k + 1; j < n; j++) close(h[j]);
+    for (int j = k + 1; j < n; j++) close(hs[j]);
   }
+  // a socketpair's ends: this process's, each the other's peer (SO_PEERCRED), noted before the guest sees them
+  for (int j = 0; !r && j < n && self->last_nr == 199; j++) peercred_made(hs[j], self->proc, 1);
   pthread_mutex_unlock(&proc_lock);
   return r;
 }

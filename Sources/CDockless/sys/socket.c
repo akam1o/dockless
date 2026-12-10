@@ -122,10 +122,19 @@ int64_t do_msg(int fd, struct lmsghdr *lm, int flags, int send) {
     }
     m.msg_control = cbuf; m.msg_controllen = (socklen_t)o;
   } else if (!send && lm->control) { m.msg_control = cbuf; m.msg_controllen = sizeof cbuf; }
+  // the fds it sends are on their way (SO_PEERCRED's notes keep theirs): said before the send, so a receiver
+  // cannot take them first, and taken back if it fails
+  #define RIGHTS(sent) \
+    if (send && dkl_rights_hook && m.msg_controllen) \
+      for (struct cmsghdr *h = CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m, h)) \
+        if (h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_RIGHTS) dkl_rights_hook(fd, to, (int *)CMSG_DATA(h), (int)((h->cmsg_len - CMSG_LEN(0)) / 4), sent)
+  const char *to = send && m.msg_name && ((struct sockaddr *)m.msg_name)->sa_family == AF_UNIX ? ((struct sockaddr_un *)m.msg_name)->sun_path : NULL;  // (a datagram's destination)
+  RIGHTS(1);
   int64_t n;
   if (sp_is(fd)) n = send ? sp_sendmsg(fd, &m, msgf_l2d(flags)) : sp_recvmsg(fd, &m, msgf_l2d(flags));  // a message whole (seqpacket.c)
   else n = R(send ? sendmsg(fd, &m, msgf_l2d(flags)) : recvmsg(fd, &m, msgf_l2d(flags)));
-  if (n < 0) return n;
+  if (n < 0) { RIGHTS(-1); return n; }
+  #undef RIGHTS
   if (!send) {
     if (lm->name) { uint32_t ll = lm->namelen; sockaddr_d2l(&ss, m.msg_namelen, (void *)gx(lm->name), &ll); lm->namelen = ll; }
     if (lm->control) {
@@ -133,6 +142,7 @@ int64_t do_msg(int fd, struct lmsghdr *lm, int flags, int send) {
       for (struct cmsghdr *h = CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m, h)) {
         size_t dlen = h->cmsg_len - CMSG_LEN(0);
         int rights = h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_RIGHTS;
+        if (rights && dkl_rights_hook) dkl_rights_hook(fd, NULL, (int *)CMSG_DATA(h), (int)(dlen / 4), 0);  // here now, taken or not
         if (o + 16 + dlen > lm->controllen) {
           if (rights) for (size_t k = 0; k < dlen / 4; k++) close(((int *)CMSG_DATA(h))[k]);
           m.msg_flags |= MSG_CTRUNC;

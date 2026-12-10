@@ -40,6 +40,19 @@ import Testing
                 + "ThreadSigBlk:\t0000000000004003\nThreadPid:\t1,1\nThreadRace:\t0\n")
     }
 
+    // SO_PEERCRED: the peer process's pid, uid and gid as of its connect, listen or socketpair (the JDK's
+    // attach listener checks them)
+    @Test func peerCredentials() throws {
+        let dir = "/tmp/dockless-pc-\(getpid())"  // (the socket files' host paths within macOS's 104 bytes)
+        try? FileManager.default.removeItem(atPath: dir)
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let r = try F.dockless(["/tmp/dockless-tests/peercred", "/run/pc"], options: ["-v", "\(dir):/run/pc"], env: ["DKL_PEERCRED_SWEEP": "1"])  // (a sweep at every note)
+        let want = "pair=1 listening=1 client=1,1 accepted=1,1000,1000 inherited=1,1000 kept=1,1000 again=1 relisten=1,2000 renamed=1 bindmove=1 early=1,1000 "
+        let sent = "passed=1 dgpair=1 dgconnect=0,-1,0 in-flight=1,1 two-ways=1 five-ways=1 named=1 "
+        #expect(r.stdout == want + sent + "unconnected=0,-1,-1 tcp=0,-1,-1 pipe=ENOTSOCK short=4,1\n", "\(r.stderr)")
+    }
+
     // tgkill and tkill from docker exec at a thread of the container's process but its first (a JVM's, a Go
     // runtime's), as Linux reaches it in the one pid namespace; at that tid as another process's, ESRCH
     @Test func threadsReachedAcrossEngines() throws {

@@ -4,6 +4,7 @@
 int (*dkl_proc_hook)(const char *guest, char *out, int follow, const char *dir);  // vm/procfs.c: a VM's processes
 int (*dkl_fd_hook)(int fd);  // vm/: the host fd behind a guest fd number
 int (*dkl_adopt_hook)(const int *h, int n, int *g);  // vm/: host fds made inside a call become the process's, all or none
+void (*dkl_rights_hook)(int via, const char *to, const int *h, int n, int sent);  // vm/: host fds sent in SCM_RIGHTS on via (sent), or received (not)
 __thread struct pollfd *sys_pollfds;  // set by vm/ around a ppoll
 int adopt(const int *h, int n, int *g) { if (dkl_adopt_hook) return dkl_adopt_hook(h, n, g); memcpy(g, h, n * sizeof *g); return 0; }
 int host_fd(int fd) { return dkl_fd_hook ? dkl_fd_hook(fd) : fd; }

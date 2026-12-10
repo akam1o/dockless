@@ -446,6 +446,7 @@ int vm_start(const char *path, char **argv, char **envp) {
   dkl_proc_hook = vm_proc;
   dkl_fd_hook = vm_fd;
   dkl_adopt_hook = vm_adopt;
+  dkl_rights_hook = peercred_rights;
   vm_init();
   futex_init();
   fd_tables_init();

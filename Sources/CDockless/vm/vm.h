@@ -255,6 +255,7 @@ extern int (*dkl_proc_hook)(const char *guest, char *out, int follow, const char
 
 extern int (*dkl_fd_hook)(int fd);
 extern int (*dkl_adopt_hook)(const int *h, int n, int *g);
+extern void (*dkl_rights_hook)(int via, const char *to, const int *h, int n, int sent);
 
 // shared between this module's files
 extern __thread struct mm *dkl_mm;
@@ -335,6 +336,16 @@ void regs_set(hv_vcpu_t c, const regs_t *r);
 int vsfd_of(int h);
 int vino_of(int h);
 void proc_set_args(proc_t *p, const char *exe, char **av, char **ev);
+// SO_PEERCRED (vm/peercred.c): a unix socket end's process and its peer's, noted as they are made so
+void peercred_made(int h, proc_t *p, int pair);
+void peercred_bound(int h, proc_t *p);
+void peercred_listening(int h, proc_t *p);
+void peercred_listened(int h, int ok);
+void peercred_connecting(int h, proc_t *p, const void *addr, uint64_t len);
+void peercred_connected(int h, proc_t *p);
+void peercred_accepted(int listener, int h);
+int peercred_get(int h, int32_t out[3]);
+void peercred_rights(int via, const char *to, const int *h, int n, int sent);  // sockets sent in SCM_RIGHTS on via, on their way until received
 void proc_set_args_cwd(proc_t *p, const char *cwd, const char *gcwd, const char *exe, const char *given, char **av, char **ev);  // (exe relative: from gcwd, else cwd)
 int alloc_pid(void);
 proc_t *proc_by_pid(int pid);
@@ -412,6 +423,11 @@ void peer_ready(void);
 void peer_gone(proc_t *p);
 int peer_find(int pid, struct peer_view *v);
 int peer_pids(int *out, int max);
+void peer_cred_put(uint32_t kind, uint64_t k1, uint64_t k2, int pid, uint32_t uid, uint32_t gid);
+void peer_cred_drop(uint32_t kind, uint64_t k1, uint64_t k2);
+int peer_cred_get(uint32_t kind, uint64_t k1, uint64_t k2, int *pid, uint32_t *uid, uint32_t *gid);
+int peer_cred_accept(uint64_t own, uint64_t conn, uint64_t lino, int *pid, uint32_t *uid, uint32_t *gid);
+void peer_cred_pending(uint64_t end, uint64_t mine, uint64_t lino, int pid, uint32_t uid, uint32_t gid);
 int64_t peer_kill(int pid, int sig, const struct dkl_ids *by, int kill, int thread, int tgid);
 int peer_tid_add(int tid, int tgid);
 void peer_tid_gone(int slot);

@@ -698,7 +698,25 @@ int vm_syscall(vtask_t *t) {
         pthread_mutex_unlock(&proc_lock);
         if (fl) break;
       }
-      // fall through
+      goto through;  // (not into getsockopt's case below)
+    case 209:  // getsockopt(SOL_SOCKET, SO_PEERCRED): the peer's credentials as dockless noted them (vm/peercred.c)
+      if (a[1] == 1 && a[2] == 17) {
+        if (user_rw(m, a[4], 4, 1)) { r = -EFAULT; break; }
+        int32_t len = *(int32_t *)gx(a[4]), cred[3];
+        if (len < 0) { r = -EINVAL; break; }
+        if (len > 12) len = 12;
+        if (len && user_rw(m, a[3], (uint64_t)len, 1)) { r = -EFAULT; break; }
+        pthread_mutex_lock(&proc_lock);
+        int h = fd_host(p, (int)a[0]);
+        if (h >= 0) href_get(h);
+        pthread_mutex_unlock(&proc_lock);
+        if (h < 0) { r = -EBADF; break; }
+        r = peercred_get(h, cred);
+        pthread_mutex_lock(&proc_lock); href_put(h); pthread_mutex_unlock(&proc_lock);
+        if (!r) { memcpy((void *)gx(a[3]), cred, (size_t)len); *(int32_t *)gx(a[4]) = len; }
+        break;
+      }
+      goto through;
     default: through: {
       uint64_t saved[6];
       memcpy(saved, a, sizeof saved);
@@ -759,6 +777,9 @@ int vm_syscall(vtask_t *t) {
         break;
       }
       int parked = may_wait(nr, a);
+      // SO_PEERCRED: the connecting end's process, before an accept can look (its address read only if it is there)
+      if (nr == 203 && a[2] >= 3 && a[2] <= 128 && !user_rw(m, a[1], a[2], 0)) peercred_connecting((int)a[0], p, (const void *)gx(a[1]), a[2]);
+      if (nr == 201) peercred_listening((int)a[0], p);  // the listener's, before a connect on another vCPU can reach it
       if (parked) park(t);
       int hfd0 = (int)a[0];  // the host fd, before the result takes x[0]
       int coherent = __atomic_load_n(&nfile_sobjs, __ATOMIC_RELAXED) != 0;
@@ -802,6 +823,12 @@ int vm_syscall(vtask_t *t) {
       if (parked) unpark(t);
       t->busy_start = t->busy_end = 0;
       r = (int64_t)c->x[0];
+      // SO_PEERCRED's notes: a unix socket end made, connected or listening is this process's (r and hfd0: host fds)
+      if (nr == 198 && r >= 0) peercred_made((int)r, p, 0);
+      if (nr == 203 && (r == 0 || r == -115)) peercred_connected(hfd0, p);
+      if (nr == 200 && r == 0) peercred_bound(hfd0, p);
+      if ((nr == 202 || nr == 242) && r >= 0) peercred_accepted(hfd0, (int)r);
+      if (nr == 201) peercred_listened(hfd0, r == 0);  // its peer its own once listening; not a listener after all if it failed
       if (moving && (int64_t)c->x[0] > 0 && dst_off >= 0) sobj_sync(dst, (uint64_t)dst_off, (uint64_t)c->x[0], 1);
       if (coherent && (r > 0 || ((nr == 46 || nr == 45) && r == 0) || (nr == 56 && r >= 0))) {  // shared file mappings: keep reads and writes in step
         switch (nr) {

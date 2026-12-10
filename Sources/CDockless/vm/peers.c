@@ -12,6 +12,7 @@
 
 #define PEER_ENGINES 64
 #define PEER_PROCS 4096
+#define PEER_CREDS 4096
 #define PEER_MAGIC 0x706c6b64u  // "dklp"
 struct peer_proc {
   uint32_t seq;  // odd while its engine writes it
@@ -41,6 +42,12 @@ struct peer_file {
 #define LOCK_ENGINE(i) (1 + (i))    // held by engine i while it runs
 
 static struct peer_file *pf;
+// SO_PEERCRED's across the engines (vm/peercred.c), in a file of their own beside the pids' (whose layout an
+// engine of a dockless before this one shares): a connecting socket's process by its PCB (kind 1), a
+// listening one's by its socket file (kind 2: dev, inode), the end a listener is to accept by its PCB and
+// the connecting one's (kind 3). Under the pids' file's lock; none shared if it cannot be made.
+struct peer_cred { uint32_t kind, epoch; uint64_t k1, k2, k3; int32_t pid; uint32_t uid, gid; int32_t engine; uint64_t token; };
+static struct peer_cred *pc;
 // a process's threads but its first (whose tid is its pid: its process's slot), in a file of their own too:
 // for another engine's tgkill and tkill, and for the counter to pass over them. Under the pids' file's lock.
 #define PEER_TIDS 16384
@@ -131,6 +138,14 @@ static void peer_try(void) {
   if (m == MAP_FAILED) { close(pfd); pfd = -1; return; }
   pf = m;
   char cpath[1120];
+  snprintf(cpath, sizeof cpath, "%s.creds", path);
+  int cfd = open(cpath, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+  size_t csize = PEER_CREDS * sizeof *pc;
+  if (cfd >= 0 && !fstat(cfd, &st) && ((size_t)st.st_size >= csize || !ftruncate(cfd, csize))) {
+    void *cm = mmap(NULL, csize, PROT_READ | PROT_WRITE, MAP_SHARED, cfd, 0);
+    if (cm != MAP_FAILED) pc = cm;
+  }
+  if (cfd >= 0) close(cfd);  // (the mapping stays; no lock is on this one: closing it lets go of none)
   snprintf(cpath, sizeof cpath, "%s.tids", path);
   int tfd = open(cpath, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
   size_t tsize = PEER_TIDS * sizeof *pt;
@@ -159,6 +174,7 @@ static void peer_try(void) {
   if (me < 0) { file_unlock(); munmap(pf, sizeof *pf); pf = NULL; close(pfd); pfd = -1; return; }
   if (dkl_shared_pids == 1) {  // the container's first engine: a namespace of its own, whatever an engine of its last run left
     for (int k = 0; k < PEER_PROCS; k++) if (pf->procs[k].pid || pf->procs[k].seq) memset(&pf->procs[k], 0, sizeof pf->procs[k]);  // (holes left holes)
+    for (int k = 0; pc && k < PEER_CREDS; k++) if (pc[k].kind) memset(&pc[k], 0, sizeof pc[k]);
     for (int k = 0; pt && k < PEER_TIDS; k++) if (pt[k].tid) memset(&pt[k], 0, sizeof pt[k]);
     pf->magic = PEER_MAGIC; pf->size = sizeof *pf;
     pf->next_pid = 1;
@@ -323,6 +339,96 @@ int peer_find(int pid, struct peer_view *v) {
     return 1;
   }
   return 0;
+}
+
+// SO_PEERCRED's record for the other engines on the root (vm/peercred.c): a socket's process (kind 1, k1 its
+// PCB) or a listening socket's (kind 2, k1 and k2 its socket file's dev and inode). The same key's last one
+// stands; one of a namespace before is none (the container started again: its sockets are gone).
+static uint64_t cred_slot(uint32_t kind, uint64_t k1, uint64_t k2) {
+  uint64_t h = (k1 ^ (k2 * 0x9E3779B97F4A7C15ull) ^ kind) * 0xff51afd7ed558ccdull;
+  return (h ^ (h >> 29)) % PEER_CREDS;
+}
+#define ANY (~0ull)  // (a key not asked about; a record's is never that)
+// (file lock held, and this engine still in the namespace: checked under it, as a new namespace is made
+// under it) the record of kind, keys k1, k2, k3; kind 3's place is by k1 alone (found without its peer's)
+static int cred_find_locked(uint32_t kind, uint64_t k1, uint64_t k2, uint64_t k3, int *pid, uint32_t *uid, uint32_t *gid, int take) {
+  uint64_t h = cred_slot(kind, k1, kind == 3 ? 0 : k2);
+  for (int k = 0; k < 32; k++) {
+    struct peer_cred *e = &pc[(h + k) % PEER_CREDS];
+    if (e->kind == kind && e->k1 == k1 && (k2 == ANY || e->k2 == k2) && (k3 == ANY || e->k3 == k3) && e->epoch == my_epoch) {
+      // (a listener's only while its engine runs: one that ended took its sockets with it)
+      if (kind == 2 && !(engine_alive(e->engine) && e->token == pf->engine_token[e->engine])) continue;
+      if (pid) { *pid = e->pid; *uid = e->uid; *gid = e->gid; }
+      if (take) e->kind = 0;
+      return 1;
+    }
+  }
+  return 0;
+}
+static void cred_put_locked(uint32_t kind, uint64_t k1, uint64_t k2, uint64_t k3, int pid, uint32_t uid, uint32_t gid) {
+  uint64_t h = cred_slot(kind, k1, kind == 3 ? 0 : k2);
+  int at = -1, free_at = -1, conn_at = -1;
+  for (int k = 0; k < 32 && at < 0; k++) {
+    int i = (int)((h + k) % PEER_CREDS);
+    if (pc[i].kind == kind && pc[i].k1 == k1 && pc[i].k2 == k2 && pc[i].k3 == k3) at = i;
+    else if (free_at < 0 && (!pc[i].kind || pc[i].epoch != my_epoch)) free_at = i;
+    else if (conn_at < 0 && pc[i].kind != 2) conn_at = i;
+  }
+  // none free there: a connection's gives way (an accept took it, most likely, long since), a listener's last
+  if (at < 0) at = free_at >= 0 ? free_at : conn_at >= 0 ? conn_at : (int)h;
+  pc[at].kind = kind; pc[at].epoch = my_epoch; pc[at].k1 = k1; pc[at].k2 = k2; pc[at].k3 = k3;
+  pc[at].pid = pid; pc[at].uid = uid; pc[at].gid = gid;
+  pc[at].engine = me; pc[at].token = pf->engine_token[me];
+}
+// the file lock, this engine still in the namespace under it (0: not, the lock not held)
+static int creds_lock(void) {
+  if (!pc || !peer_attached()) return 0;
+  file_lock();
+  if (peer_attached()) return 1;
+  file_unlock();
+  return 0;
+}
+void peer_cred_put(uint32_t kind, uint64_t k1, uint64_t k2, int pid, uint32_t uid, uint32_t gid) {
+  if (!creds_lock()) return;
+  cred_put_locked(kind, k1, k2, 0, pid, uid, gid);
+  file_unlock();
+}
+// this engine's record of kind, keys k1 and k2, gone (a listener that closed, or whose listen failed)
+void peer_cred_drop(uint32_t kind, uint64_t k1, uint64_t k2) {
+  if (!creds_lock()) return;
+  uint64_t h = cred_slot(kind, k1, k2);
+  for (int k = 0; k < 32; k++) {
+    struct peer_cred *e = &pc[(h + k) % PEER_CREDS];
+    if (e->kind == kind && e->k1 == k1 && e->k2 == k2 && e->engine == me && e->epoch == my_epoch) e->kind = 0;
+  }
+  file_unlock();
+}
+int peer_cred_get(uint32_t kind, uint64_t k1, uint64_t k2, int *pid, uint32_t *uid, uint32_t *gid) {
+  if (!creds_lock()) return 0;
+  int found = cred_find_locked(kind, k1, k2, ANY, pid, uid, gid, 0);
+  file_unlock();
+  return found;
+}
+// an accept, on a listener of socket file inode lino (0: none known), of another engine's connect: the end it
+// took (own) noted by the connecting process for that listener (kind 3), or that process by its own end
+// (conn, while it is open: kind 1); both taken at once, so a connect noting its end later finds its own gone
+// (peer_cred_pending) and notes none to outlive the connection. 1: found
+int peer_cred_accept(uint64_t own, uint64_t conn, uint64_t lino, int *pid, uint32_t *uid, uint32_t *gid) {
+  if (!creds_lock()) return 0;
+  int p3, p1; uint32_t u3, g3, u1, g1;
+  int by_end = cred_find_locked(3, own, conn ? conn : ANY, lino ? lino : ANY, &p3, &u3, &g3, 1);
+  int by_conn = conn && cred_find_locked(1, conn, 0, ANY, &p1, &u1, &g1, 1);
+  file_unlock();
+  if (by_end) { *pid = p3; *uid = u3; *gid = g3; } else if (by_conn) { *pid = p1; *uid = u1; *gid = g1; }
+  return by_end || by_conn;
+}
+// a connect to another engine's listener (its socket file inode lino): the end it is to accept (end) noted with
+// this process, while this one's own record (mine, kind 1) is still there: not yet taken by that accept. Tied
+// to that listener: an end of another one's, a reused PCB's, does not take it.
+void peer_cred_pending(uint64_t end, uint64_t mine, uint64_t lino, int pid, uint32_t uid, uint32_t gid) {
+  if (!creds_lock()) return;
+  if (cred_find_locked(1, mine, 0, ANY, NULL, NULL, NULL, 0)) cred_put_locked(3, end, mine, lino, pid, uid, gid);
+  file_unlock();
 }
 
 // the other engines' processes: their pids, up to max
