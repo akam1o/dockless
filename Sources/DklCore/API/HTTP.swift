@@ -90,6 +90,20 @@ final class Conn: @unchecked Sendable {
     }
     func sendChunkJSON(_ obj: Any) -> Bool { sendChunk(((try? JSONSerialization.data(withJSONObject: obj, options: [.withoutEscapingSlashes])) ?? Data()) + Data("\n".utf8)) }
     func drain() { queue.sync {} }  // what was sent, written
+    // what was sent, written within seconds; else the client (one that does not read) cut off, and what is left
+    // thrown away
+    func drain(within seconds: Double) {
+        let done = DispatchSemaphore(value: 0)
+        queue.async { done.signal() }
+        if done.wait(timeout: .now() + seconds) == .timedOut {
+            room.lock()
+            closed = true
+            room.broadcast()
+            room.unlock()
+            shutdown(fd, SHUT_RDWR)  // (a write blocked on it fails now)
+            done.wait()
+        }
+    }
 
     init(_ fd: Int32) {
         self.fd = fd

@@ -208,6 +208,30 @@ import Testing
         #expect(p.terminationStatus == 0)
     }
 
+    // a kill from docker exec's engine to the container's process: its siginfo names the sender (SI_USER, its pid),
+    // as Linux's in one pid namespace
+    @Test func aSignalFromAnotherEngineCarriesItsSender() throws {
+        try F.ready.get()
+        let dir = "\(F.data)/xkill-\(getpid())"
+        try? FileManager.default.removeItem(atPath: dir)
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: F.binary)
+        p.arguments = ["run", "--shared-pids", "-v", "\(dir):/run/xk", F.root, "/tmp/dockless-tests/xkill", "wait", "/run/xk/pid"]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try p.run()
+        let pid = p.processIdentifier
+        DispatchQueue.global().asyncAfter(deadline: .now() + 30) { if p.isRunning { kill(pid, SIGKILL) } }
+        defer { if p.isRunning { kill(pid, SIGKILL) } }
+        let c = try F.dockless(["/tmp/dockless-tests/xkill", "send", "/run/xk/pid"], options: ["--join-pids", "-v", "\(dir):/run/xk"], timeout: 30)
+        p.waitUntilExit()
+        let sender = c.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let got = (try? String(contentsOfFile: "\(dir)/pid.out", encoding: .utf8)) ?? ""
+        #expect(!sender.isEmpty && got == "0 \(sender)\n", "\(got) \(sender) \(c.stderr)")
+    }
+
     // capabilities in /proc/<pid>/status, as an exec gives them: root's every one, another uid's none
     @Test func capabilitiesInStatus() throws {
         let sh = ["/bin/sh", "-c", "grep -E '^Cap(Prm|Eff|Bnd)' /proc/self/status"]

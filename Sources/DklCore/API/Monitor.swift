@@ -216,10 +216,11 @@ final class Monitor: @unchecked Sendable {
             // attached clients end with the run (after the state: an exec's client reads its exit code next),
             // once what was sent to them is written: not under the lock (one that does not read holds up
             // only itself, not a stop waiting for the state), and waited for before the monitor ends
+            // (a client that does not read: cut off after 30 s, so that the monitor ends)
             for a in attached {
                 writing += 1
                 DispatchQueue.global().async {
-                    a.conn.drain()
+                    a.conn.drain(within: 30)
                     shutdown(a.conn.fd, SHUT_RDWR)
                     self.written()
                 }
@@ -252,12 +253,15 @@ final class Monitor: @unchecked Sendable {
             }
             for p in spec.removeOnExit { Store.rmrf(p) }
         }
+        // its watchers told all, outside the lock (one that does not read holds up nobody: cut off past 30 s)
         cond.lock()
-        for w in watchers {
-            w.drain()
+        let told = watchers
+        watchers.removeAll()
+        cond.unlock()
+        for w in told {
+            w.drain(within: 30)
             shutdown(w.fd, SHUT_RDWR)
         }
-        cond.unlock()
         // the last run over: no attach comes to this monitor any more (one waiting for the next start
         // goes to that one's); the connections already taken settled (an attach's log to write counted
         // then: a command not sent within 5 s is not waited for), and what was sent to its attached
@@ -393,7 +397,7 @@ final class Monitor: @unchecked Sendable {
             cond.broadcast()
             cond.unlock()
             if !live {
-                conn.drain()
+                conn.drain(within: 30)  // (one that does not read: cut off, the monitor not held up for ever)
                 written()
                 return
             }

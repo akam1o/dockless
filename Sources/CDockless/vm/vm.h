@@ -485,10 +485,10 @@ void peer_cred_drop(uint32_t kind, uint64_t k1, uint64_t k2);
 int peer_cred_get(uint32_t kind, uint64_t k1, uint64_t k2, int *pid, uint32_t *uid, uint32_t *gid);
 int peer_cred_accept(uint64_t own, uint64_t conn, uint64_t lino, int *pid, uint32_t *uid, uint32_t *gid);
 void peer_cred_pending(uint64_t end, uint64_t mine, uint64_t lino, int pid, uint32_t uid, uint32_t gid);
-int64_t peer_kill(int pid, int sig, const struct dkl_ids *by, int kill, int thread, int tgid);
+int64_t peer_kill(int pid, int sig, const struct dkl_ids *by, int kill, int thread, int tgid, int from);
 int peer_tid_add(int tid, int tgid);
 void peer_tid_gone(int slot);
-void kill_here(int pid, int tgid, int sig, int thread, uint32_t ruid, uint32_t euid, int kill);
+void kill_here(int pid, int tgid, int sig, int thread, uint32_t ruid, uint32_t euid, int kill, int from);
 
 static inline void *pa_host(uint64_t pa) { return ram + (pa - RAM_IPA); }
 static inline uint32_t *refs(uint64_t pa) { return &chunk_refs[(pa - RAM_IPA) / CH]; }

@@ -484,7 +484,7 @@ int peer_pids(int *out, int max) {
 // 0 once the signals are on their way; -ESRCH for no such process anywhere (or its engine just ended),
 // -EPERM, or -EAGAIN for a FIFO full. thread: for the thread pid alone (tkill, tgkill), of process tgid (0:
 // whichever it is of), as checked against the process
-int64_t peer_kill(int pid, int sig, const struct dkl_ids *by, int kill, int thread, int tgid) {
+int64_t peer_kill(int pid, int sig, const struct dkl_ids *by, int kill, int thread, int tgid, int from) {
   if (!peer_attached()) return -3;
   char alive[PEER_ENGINES];
   engines_alive(alive);
@@ -517,10 +517,11 @@ int64_t peer_kill(int pid, int sig, const struct dkl_ids *by, int kill, int thre
     // the sender's uids with it, for that engine to check against the process as it is when it comes
     // (a thread's process last: an engine before this one reads six and takes the thread for its first, which a
     // thread but the first is not, and drops it)
-    // (and whether the sender has CAP_KILL, last: an engine that reads fewer takes an effective uid of 0 for it)
+    // (and whether the sender has CAP_KILL: an engine that reads fewer takes an effective uid of 0 for it; then
+    // the sender's pid, for the siginfo, which an engine before this one does not read)
     char line[96];
-    int n = snprintf(line, sizeof line, "%d %d %llu %d %u %u %d %d\n", pid > 0 ? pid : s.pid, sig, (unsigned long long)s.token, thread ? 1 : 0, by->r_uid, by->e_uid, s.pid,
-                     kill);
+    int n = snprintf(line, sizeof line, "%d %d %llu %d %u %u %d %d %d\n", pid > 0 ? pid : s.pid, sig, (unsigned long long)s.token, thread ? 1 : 0, by->r_uid, by->e_uid, s.pid,
+                     kill, from);
     // (one short line: written whole or not at all. EPIPE: the engine ended since the open, its processes
     // with it; dockless ignores SIGPIPE: vm/task.c)
     ssize_t w = write(*fd, line, n);
@@ -642,16 +643,16 @@ static int peer_signals(void) {  // 0, or -1 for no FIFO
         if (peer_attached() && stoken == pf->engine_token[me]) state_answer(stid, sasked);
         continue;
       }
-      int pid, sig, thread, tgid, kill;
+      int pid, sig, thread, tgid, kill, from = 0;
       unsigned long long token;
       unsigned ruid, euid;
       // (for this engine: one that had its slot before sends nothing here, nor an engine out of the namespace;
       // an engine before this one's six: the process's pid first, its first thread's for a thread)
-      int got = sscanf(line, "%d %d %llu %d %u %u %d %d", &pid, &sig, &token, &thread, &ruid, &euid, &tgid, &kill);
+      int got = sscanf(line, "%d %d %llu %d %u %u %d %d %d", &pid, &sig, &token, &thread, &ruid, &euid, &tgid, &kill, &from);
       if (got < 6) continue;  // (not a signal's line: dropped, nothing of it read)
       if (got == 6) tgid = pid;
       if (got < 8) kill = euid == 0;
-      if (peer_attached() && token == pf->engine_token[me]) kill_here(pid, tgid, sig, thread, ruid, euid, kill);
+      if (peer_attached() && token == pf->engine_token[me]) kill_here(pid, tgid, sig, thread, ruid, euid, kill, from);
     }
   });
   dispatch_resume(src);

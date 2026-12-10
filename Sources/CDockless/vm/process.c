@@ -509,26 +509,27 @@ int64_t do_kill(vtask_t *t, int pid, int sig) {
   // the other engines' on the root (docker exec's, or the main one's): every process, for -1; a process or
   // a group not here (a group is one engine's: setpgid joins one of the caller's session only)
   if (pid == -1) {
-    int64_t pr = peer_kill(-1, sig, &t->proc->ids, dkl_cap(&t->caps, CAP_KILL), 0, 0);
+    int64_t pr = peer_kill(-1, sig, &t->proc->ids, dkl_cap(&t->caps, CAP_KILL), 0, 0, t->proc->pid);
     return !r || !pr ? 0 : pr == -11 ? -11 : r;  // (a FIFO full there: EAGAIN, not "none here")
   }
-  if (r == -3 && pid != 0) return peer_kill(pid, sig, &t->proc->ids, dkl_cap(&t->caps, CAP_KILL), 0, 0);
+  if (r == -3 && pid != 0) return peer_kill(pid, sig, &t->proc->ids, dkl_cap(&t->caps, CAP_KILL), 0, 0, t->proc->pid);
   return r;
 }
 // a kill another engine on the root passed on, for one of this engine's processes, or (thread) for the
 // thread pid of its process tgid, as tkill and tgkill reach it (vm/peers.c), by a process of real and effective
 // uids ruid and euid, CAP_KILL effective or not (kill): checked again against the process as it is now (its ids
 // may have changed since the sender looked; a session is one engine's, so no SIGCONT within one)
-void kill_here(int pid, int tgid, int sig, int thread, uint32_t ruid, uint32_t euid, int kill) {
+void kill_here(int pid, int tgid, int sig, int thread, uint32_t ruid, uint32_t euid, int kill, int from) {
   if (sig < 1 || sig > 64 || pid <= 0) return;
   pthread_mutex_lock(&proc_lock);
   proc_t *p = proc_by_pid(thread ? tgid : pid);
   if (p && !kill && ruid != p->ids.r_uid && ruid != p->ids.s_uid && euid != p->ids.r_uid && euid != p->ids.s_uid) p = NULL;
-  if (p && !p->zombie && !thread && !init_shielded(p, NULL, sig)) signal_proc_locked(p, sig);
+  struct sinfo si = {thread ? -6 : 0, from, (int32_t)ruid, 0, 0};  // SI_USER or SI_TKILL, from the sender there
+  if (p && !p->zombie && !thread && !init_shielded(p, NULL, sig)) signal_proc_from(p, sig, &si);
   if (p && !p->zombie && thread)
     for (vtask_t *t = p->tasks; t; t = t->next)
       if (t->tid == pid && !t->dead) {
-        if (!init_shielded(p, t, sig)) signal_task_locked(t, sig);
+        if (!init_shielded(p, t, sig)) signal_task_from(t, sig, &si);
         break;
       }
   pthread_mutex_unlock(&proc_lock);
@@ -547,7 +548,7 @@ int64_t do_tkill(vtask_t *by, int tgid, int tid, int sig) {
   struct sinfo si = {-6, by->proc->pid, (int32_t)by->proc->ids.r_uid, 0, 0};  // SI_TKILL
   if (!r && sig && !init_shielded(hit->proc, hit, sig)) signal_task_from(hit, sig, &si);
   pthread_mutex_unlock(&proc_lock);
-  if (r == -3) return peer_kill(tid, sig, &by->proc->ids, dkl_cap(&by->caps, CAP_KILL), 1, tgid);
+  if (r == -3) return peer_kill(tid, sig, &by->proc->ids, dkl_cap(&by->caps, CAP_KILL), 1, tgid, by->proc->pid);
   return r;
 }
 // rt_sigqueueinfo (tid 0: process tgid) and rt_tgsigqueueinfo: a signal with the siginfo the caller gives
