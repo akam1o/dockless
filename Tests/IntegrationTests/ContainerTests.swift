@@ -277,7 +277,7 @@ import Testing
 
     @Test func signalsWakeEveryHostWait() throws {
         let r = try F.dockless(["/tmp/dockless-tests/wakeups"], timeout: 30)
-        #expect(F.words(r.stdout) == "pselect=-1,1 eventfd=-1,1 fifo=-1,1 pause=-1,1")
+        #expect(F.words(r.stdout) == "pselect=-1,1 eventfd=-1,1 fifo=-1,1 pause=-1,1 futexwake0=1")
         #expect(r.status == 0)
     }
 }

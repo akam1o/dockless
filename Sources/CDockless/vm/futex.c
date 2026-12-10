@@ -72,6 +72,7 @@ int64_t futex_wake(mm_t *m, uint64_t va, int n, int shared, uint32_t bits) {
   futex_key(m, va, shared, &k1, &k2);
   unsigned b = fhash(k1, k2);
   int woke = 0;
+  if (n < 1) n = 1;  // Linux counts after waking: 0 or less wakes one
   pthread_mutex_lock(&fq[b].lock);
   for (fwaiter_t *w = fq[b].head; w && woke < n; w = w->next)
     if (!w->woken && w->key1 == k1 && w->key2 == k2 && (w->bits & bits)) { w->woken = 1; pthread_cond_signal(&w->cond); woke++; }
