@@ -472,7 +472,7 @@ int vm_syscall(vtask_t *t) {
         if (a[1] > 64) { r = -EINVAL; break; }
         pthread_mutex_lock(&proc_lock);
         t->pdeath_sig = (int)a[1];
-        pthread_mutex_lock(&dkl_ids_mu); t->pdeath_gen = p->ids.cred_gen; pthread_mutex_unlock(&dkl_ids_mu);  // (proc_lock, then this, as exec)
+        pthread_mutex_lock(&dkl_ids_mu); t->pdeath_gen = t->ids.cred_gen; pthread_mutex_unlock(&dkl_ids_mu);  // (proc_lock, then this, as exec)
         pthread_mutex_unlock(&proc_lock);
         r = 0;
         break;
@@ -572,14 +572,11 @@ int vm_syscall(vtask_t *t) {
       r = ids_capset(e, q, i);
       break;
     }
-    case 145: case 146: case 147: case 151: {  // setreuid, setuid, setresuid, setfsuid (sys/identity.c): the process's
-      // uids, as libc makes every thread's call; each other thread's capabilities follow as its own call would
-      // have left them (each thread its own, as Linux's), all under proc_lock (no thread made or gone meanwhile)
+    case 145: case 146: case 147: case 151: {  // setreuid, setuid, setresuid, setfsuid (sys/identity.c): this
+      // thread's uids and capabilities, as Linux's (libc makes every thread's call itself)
       uint32_t moved[8];
       pthread_mutex_lock(&proc_lock);
       r = ids_change(nr, a[0], a[1], a[2], moved);
-      if (nr == 151 || r >= 0)
-        for (vtask_t *o = p->tasks; o; o = o->next) if (o != t) caps_follow(&o->caps, nr == 151, moved);
       pthread_mutex_unlock(&proc_lock);
       break;
     }
@@ -1050,7 +1047,7 @@ int vm_syscall(vtask_t *t) {
         int *fl = ino >= 0 ? &vinos[ino].fl : sfd >= 0 ? &vsfds[sfd].fl : NULL;
         if (fl && a[1] == 3) r = __atomic_load_n(fl, __ATOMIC_RELAXED) | (sfd >= 0 ? 02 : 0);
         else if (fl && (a[2] & 0200000)) r = -EINVAL;
-        else if (fl && (a[2] & 01000000) && !(__atomic_load_n(fl, __ATOMIC_RELAXED) & 01000000) && p->ids.fs_uid) r = -EPERM;  // O_NOATIME added: the owner (root) or CAP_FOWNER only (the fs uid's, as Linux's)
+        else if (fl && (a[2] & 01000000) && !(__atomic_load_n(fl, __ATOMIC_RELAXED) & 01000000) && t->ids.fs_uid) r = -EPERM;  // O_NOATIME added: the owner (root) or CAP_FOWNER only (the fs uid's, as Linux's)
         else if (fl) { __atomic_store_n(fl, (int)(a[2] & (02000 | 01000000 | 04000)), __ATOMIC_RELAXED); r = 0; }
         pthread_mutex_unlock(&proc_lock);
         if (fl) break;
@@ -1272,7 +1269,7 @@ int vm_syscall(vtask_t *t) {
         proc_t *to = proc_by_pid(proc_noted_open((int)r));
         if (to) proc_dump_mode((int)r, (int)(saved[2] & 3));  // (what the guest opened it for: the host fd may be read-write)
         // to write it (O_TRUNC too): its process's owner, or root (Linux's 0644, its owner the process's)
-        if (to && ((saved[2] & 3) || (saved[2] & 01000)) && p->ids.e_uid && p->ids.e_uid != to->ids.e_uid) { proc_closed_fd((int)r); close((int)r); r = -EACCES; }
+        if (to && ((saved[2] & 3) || (saved[2] & 01000)) && t->ids.e_uid && t->ids.e_uid != to->ids.e_uid) { proc_closed_fd((int)r); close((int)r); r = -EACCES; }
         pthread_mutex_unlock(&proc_lock);
       }
       if (r >= 0 && nr < 460 && newfd[nr]) {
@@ -1310,6 +1307,11 @@ call_done:
   hv_vcpu_set_reg(t->vcpu, HV_REG_X0, (uint64_t)r);
   c->x[0] = (uint64_t)r;  // (read by nothing else: where tests, which have no vCPU, find the result)
   t->restartable = r != -4 ? 0 : never_restarted(nr, a) ? 2 : 1;
+  // the first thread's ids changed (setuid and its kin, setgroups, prctl's): its process's as the others see them
+  if (t->tid == p->pid && ((nr >= 143 && nr <= 152) || nr == 159 || nr == 167)) {
+    pthread_mutex_lock(&dkl_ids_mu); p->ids = t->ids; pthread_mutex_unlock(&dkl_ids_mu);
+    if (peers_on && nr != 167) { pthread_mutex_lock(&proc_lock); peer_publish(p); pthread_mutex_unlock(&proc_lock); }
+  }
   if (r != -4) t->reruns = 0;
   return 0;
 }

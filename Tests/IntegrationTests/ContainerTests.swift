@@ -958,6 +958,16 @@ import Testing
                 == "State:\tZ (zombie)\nThreads:\t2\ntasks 2\nState:\tZ (zombie)\ncapget-leader 0 some=1\nafter exec tid==pid 1\nThreads:\t1\n")
     }
 
+    // uids a thread's own (Docker's, the same): a raw setuid in one thread changes its own, the first thread's and
+    // the process's status not; libc's setuid every thread's, another one alive meanwhile too
+    @Test func uidsPerThread() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/threaduid"], timeout: 60)
+        #expect(
+            r.stdout
+                == "raw setuid=0 thread-euid=1000\nfirst-thread euid=0\nprocess status Uid 0\t0\t0\t0\nchanger status Uid 1000\t1000\t1000\t1000\n"
+                + "libc setuid=0 first-thread euid=1000 other Uid 1000\t1000\t1000\t1000\n")
+    }
+
     @Test func restartOnlyWhatLinuxRestarts() throws {
         let r = try F.dockless(["/tmp/dockless-tests/eintr"], timeout: 30)
         #expect(

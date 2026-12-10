@@ -581,10 +581,12 @@ extension Engine {
             #expect(caps(7600, from: t2) == (0, all & ~(1 << 5), all))
             #expect(caps(9999).0 == -3)  // no such thread: ESRCH
             #expect(caps(0x8000_0000).0 == -22)  // a negative pid: EINVAL
-            #expect(g.call(147, reg(-1), 1000, reg(-1)) == 0)  // seteuid(1000): every thread's effective ones go
-            #expect(caps(7601) == (0, 0, all))
-            #expect(g.call(147, reg(-1), 0, reg(-1)) == 0)  // back: each thread's permitted ones effective again
+            // seteuid(1000), the system call alone: the calling thread's effective ones go, the other's stay (each
+            // thread its own credentials, as Linux's; libc makes every thread's call)
+            #expect(g.call(147, reg(-1), 1000, reg(-1)) == 0)
+            #expect(caps(0) == (0, 0, all))
             #expect(caps(7601) == (0, all, all))
+            #expect(g.call(147, reg(-1), 0, reg(-1)) == 0)  // back: its permitted ones effective again
             #expect(caps(0) == (0, all, all))
         }
 

@@ -33,6 +33,15 @@ static void *changer(void *x) {
   return NULL;
 }
 
+static volatile long sleeper_tid;
+static volatile int done;
+static void *sleeper(void *x) {
+  (void)x;
+  sleeper_tid = syscall(SYS_gettid);
+  while (!done) usleep(1000);
+  return NULL;
+}
+
 int main(void) {
   setvbuf(stdout, NULL, _IONBF, 0);
   pthread_t t;
@@ -44,13 +53,15 @@ int main(void) {
   printf("process status Uid %s\n", u);
   step = 2;
   pthread_join(t, NULL);
-  // libc's: every thread
-  step = 0;
-  pthread_create(&t, NULL, changer, NULL);  // (a new thread: the first thread's uid 0, its own setuid 1000 again)
-  while (!step) usleep(1000);
-  step = 2;
-  pthread_join(t, NULL);
+  // libc's: every thread's call (another thread alive meanwhile: its own changes too)
+  pthread_create(&t, NULL, sleeper, NULL);
+  while (!sleeper_tid) usleep(1000);
   int r = setuid(1000);
-  printf("libc setuid=%d first-thread euid=%ld\n", r, euid());
+  char p[64];
+  snprintf(p, sizeof p, "/proc/self/task/%ld/status", sleeper_tid);
+  status_uid(p, u);
+  printf("libc setuid=%d first-thread euid=%ld other Uid %s\n", r, euid(), u);
+  done = 1;
+  pthread_join(t, NULL);
   return 0;
 }

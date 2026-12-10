@@ -218,7 +218,8 @@ int64_t do_clone(vtask_t *t, uint64_t flags, uint64_t newsp, uint64_t ptid, uint
     np->mm = m;  // the process's reference: the fork's own, or a new one on a shared address space
     if (flags & 0x100) __atomic_add_fetch(&m->users, 1, __ATOMIC_SEQ_CST);
     memcpy(np->act, p->act, sizeof np->act);
-    pthread_mutex_lock(&dkl_ids_mu); np->ids = p->ids; pthread_mutex_unlock(&dkl_ids_mu);  // (one state of them: another thread may be changing them)
+    pthread_mutex_lock(&dkl_ids_mu); np->ids = t->ids; pthread_mutex_unlock(&dkl_ids_mu);  // (the forking thread's: one state of them)
+    np->pflags = p->pflags;
     strlcpy(np->exe, p->exe, sizeof np->exe);
     strlcpy(np->name, t->comm[0] ? t->comm : p->name, sizeof np->name);  // (the calling thread's name, as Linux's comm)
     np->dump_filter = p->dump_filter;
@@ -248,6 +249,7 @@ int64_t do_clone(vtask_t *t, uint64_t flags, uint64_t newsp, uint64_t ptid, uint
   vtask_t *nt = task_new(np, m, r);  // the task's reference
   nt->tid = tid;
   nt->caps = t->caps;  // (its creator's capabilities, as Linux's: a thread's own from then on)
+  pthread_mutex_lock(&dkl_ids_mu); nt->ids = t->ids; pthread_mutex_unlock(&dkl_ids_mu);  // (its ids too)
   sched_fork(t, nt);   // (its scheduling and I/O priorities)
   nt->peer = tslot;
   nt->blocked = t->blocked;
@@ -316,7 +318,7 @@ int64_t do_execve_path(vtask_t *t, const char *gp, uint64_t gargv, uint64_t genv
   mm_t *m = mm_new();
   uint64_t entry, sp;
   struct dkl_ids ids;  // the new program's, in force once the old image's other threads are gone
-  pthread_mutex_lock(&dkl_ids_mu); ids = t->proc->ids; pthread_mutex_unlock(&dkl_ids_mu);
+  pthread_mutex_lock(&dkl_ids_mu); ids = t->ids; pthread_mutex_unlock(&dkl_ids_mu);
   uint32_t gen0 = ids.cred_gen;  // (another thread's setuid meanwhile: a generation after it, not before)
   // one working directory for the program looked up and for /proc's path to it (another thread's chdir
   // meanwhile changes neither)
@@ -351,11 +353,11 @@ int64_t do_execve_path(vtask_t *t, const char *gp, uint64_t gargv, uint64_t genv
   p->leader_gone = 0;
   // (dumpable again, but after a set-ID exec; the thread's name the program's)
   pthread_mutex_lock(&dkl_ids_mu);
-  ids.undumpable = exec_took_setid() != 0;
+  p->pflags.undumpable = exec_took_setid() != 0;
   // ids changed by another thread while this exec read the program (setuid and its kin): their generation
   // never turned back (PR_SET_PDEATHSIG set since would count as set under the ids exec started with)
-  if (p->ids.cred_gen != gen0) ids.cred_gen = (ids.cred_gen > p->ids.cred_gen ? ids.cred_gen : p->ids.cred_gen) + 1;
-  p->ids = ids; ids_exec_caps(&ids, &t->caps);
+  if (t->ids.cred_gen != gen0) ids.cred_gen = (ids.cred_gen > t->ids.cred_gen ? ids.cred_gen : t->ids.cred_gen) + 1;
+  p->ids = ids; t->ids = ids; ids_exec_caps(&ids, &t->caps);  // (the exec's thread the first now: the process's too)
   pthread_mutex_unlock(&dkl_ids_mu);
   t->comm[0] = 0;
   peer_publish(p);  // the new program and its ids, together (vm/peers.c)
@@ -516,10 +518,10 @@ int64_t do_kill(vtask_t *t, int pid, int sig) {
   // the other engines' on the root (docker exec's, or the main one's): every process, for -1; a process or
   // a group not here (a group is one engine's: setpgid joins one of the caller's session only)
   if (pid == -1) {
-    int64_t pr = peer_kill(-1, sig, &t->proc->ids, dkl_cap(&t->caps, CAP_KILL), 0, 0, t->proc->pid);
+    int64_t pr = peer_kill(-1, sig, &t->ids, dkl_cap(&t->caps, CAP_KILL), 0, 0, t->proc->pid);
     return !r || !pr ? 0 : pr == -11 ? -11 : r;  // (a FIFO full there: EAGAIN, not "none here")
   }
-  if (r == -3 && pid != 0) return peer_kill(pid, sig, &t->proc->ids, dkl_cap(&t->caps, CAP_KILL), 0, 0, t->proc->pid);
+  if (r == -3 && pid != 0) return peer_kill(pid, sig, &t->ids, dkl_cap(&t->caps, CAP_KILL), 0, 0, t->proc->pid);
   return r;
 }
 // a kill another engine on the root passed on, for one of this engine's processes, or (thread) for the
@@ -555,7 +557,7 @@ int64_t do_tkill(vtask_t *by, int tgid, int tid, int sig) {
   struct sinfo si = {-6, by->proc->pid, (int32_t)by->proc->ids.r_uid, 0, 0};  // SI_TKILL
   if (!r && sig && !init_shielded(hit->proc, hit, sig)) signal_task_from(hit, sig, &si);
   pthread_mutex_unlock(&proc_lock);
-  if (r == -3) return peer_kill(tid, sig, &by->proc->ids, dkl_cap(&by->caps, CAP_KILL), 1, tgid, by->proc->pid);
+  if (r == -3) return peer_kill(tid, sig, &by->ids, dkl_cap(&by->caps, CAP_KILL), 1, tgid, by->proc->pid);
   return r;
 }
 // rt_sigqueueinfo (tid 0: process tgid) and rt_tgsigqueueinfo: a signal with the siginfo the caller gives

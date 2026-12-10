@@ -45,7 +45,7 @@ int64_t dkl_test_vm_syscall(vtask_t *t, int nr, uint64_t a0, uint64_t a1, uint64
   const char *was_cwd = dkl_cwd, *was_gcwd = dkl_gcwd;
   int (*was_proc)(const char *, char *, int, const char *) = dkl_proc_hook, (*was_fd)(int) = dkl_fd_hook, (*was_adopt)(const int *, int, int *) = dkl_adopt_hook;
   struct dkl_caps *was_caps = dkl_caps_cur;
-  self = t; dkl_mm = t->mm; dkl_ids_cur = &t->proc->ids; dkl_caps_cur = &t->caps; dkl_cwd = t->proc->cwd; dkl_gcwd = t->proc->gcwd;
+  self = t; dkl_mm = t->mm; dkl_ids_cur = &t->ids; dkl_pflags_cur = &t->proc->pflags; dkl_caps_cur = &t->caps; dkl_cwd = t->proc->cwd; dkl_gcwd = t->proc->gcwd;
   void (*was_rights)(int, const char *, const int *, int, int) = dkl_rights_hook;
   dkl_proc_hook = vm_proc; dkl_fd_hook = vm_fd; dkl_adopt_hook = vm_adopt; dkl_rights_hook = peercred_rights;
   memset(t->ctx.x, 0, sizeof t->ctx.x);

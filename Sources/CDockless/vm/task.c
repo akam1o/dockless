@@ -271,7 +271,7 @@ static int container_status = -1;
 // it, after proc_lock as exec takes them), as Linux's commit_creds clears it (proc_lock held)
 int pdeath_live_locked(vtask_t *u) {
   pthread_mutex_lock(&dkl_ids_mu);
-  uint32_t gen = u->proc->ids.cred_gen;
+  uint32_t gen = u->ids.cred_gen;  // (its own: a thread's credentials, as Linux's)
   pthread_mutex_unlock(&dkl_ids_mu);
   if (u->pdeath_sig && u->pdeath_gen != gen) u->pdeath_sig = 0;
   return u->pdeath_sig;
@@ -366,7 +366,8 @@ static void task_run(vtask_t *t) {
     dkl_mm = t->mm;
     dkl_cwd = t->proc->cwd;
     dkl_gcwd = t->proc->gcwd;
-    dkl_ids_cur = &t->proc->ids;
+    dkl_ids_cur = &t->ids;
+    dkl_pflags_cur = &t->proc->pflags;
     dkl_caps_cur = &t->caps;
     if (t->dead) return;
     uint64_t g0 = vm_stats ? now_ns() : 0;
@@ -546,6 +547,7 @@ int vm_start(const char *path, char **argv, char **envp) {
   p->start_ns = mono_ns();
   vtask_t *t = task_new(p, m, start);  // m's first reference stays with the process
   t->tid = p->pid;
+  t->ids = p->ids;
   ids_exec_caps(&p->ids, &t->caps);  // (as an exec gives them)
   sched_init(t);
   if (peer_publish(p)) {  // the container's table of processes full: an exec as a fork would be, refused (vm/peers.c)

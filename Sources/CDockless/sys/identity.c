@@ -18,6 +18,9 @@ static struct dkl_caps caps_global;  // (sys/ without a VM: the one thread's)
 __thread struct dkl_caps *dkl_caps_cur;
 #define CAPS (dkl_caps_cur ? dkl_caps_cur : &caps_global)
 struct dkl_ids *sys_ids(void) { return &ids_global; }
+static struct dkl_pflags pflags_global;
+__thread struct dkl_pflags *dkl_pflags_cur;
+struct dkl_pflags *ids_pflags(void) { return dkl_pflags_cur ? dkl_pflags_cur : &pflags_global; }
 struct dkl_caps *ids_caps_cur(void) { return CAPS; }  // the calling thread's (sys/ without a VM: its own)
 // whether the calling thread has a capability effective
 int ids_cap(int cap) {
@@ -30,6 +33,7 @@ int ids_cap(int cap) {
 void sys_set_ids(const char *spec) {
   sscanf(spec, "%u:%u:%u:%u:%u:%u", &ruid, &euid, &suid, &rgid, &egid, &sgid);
   fsuid = euid; fsgid = egid;
+  ids_pflags()->undumpable = 0;  // (dumpable again, as after an exec)
   ids_exec_caps(IDS, CAPS);  // (the first process's, as an exec gives them)
 }
 // Capabilities, as Linux's root has them (no file capabilities, no securebits): an exec gives a program
@@ -114,13 +118,6 @@ int64_t ids_prctl_caps(int option, uint64_t a2, uint64_t a3, uint64_t a4, uint64
   pthread_mutex_unlock(&dkl_ids_mu);
   return r;
 }
-// another thread of the process whose uids just moved (as the calling thread's did): its capabilities as its
-// own change of them would have left them, as Linux's are when libc makes every thread's call
-void caps_follow(struct dkl_caps *c, int fs_only, const uint32_t moved[8]) {
-  pthread_mutex_lock(&dkl_ids_mu);
-  caps_fix(c, fs_only, moved);
-  pthread_mutex_unlock(&dkl_ids_mu);
-}
 // capget (a thread's: c, or the calling one's) and capset (the calling thread's, as Linux lets a thread change
 // its own: none permitted that was not, none effective that is not permitted, none inheritable that was
 // neither, but with CAP_SETPCAP effective)
@@ -204,9 +201,9 @@ int64_t ids_change(int nr, uint64_t a0, uint64_t a1, uint64_t a2, uint32_t moved
       break;
     case 159: r = root ? 0 : -1; break;  // setgroups: root's (CAP_SETGID) only
   }
-  if (*ef != ef0 || *fs != fsb) { IDS->cred_gen++; IDS->undumpable = 1; }  // (PR_SET_PDEATHSIG's: gone with them, vm/task.c; not dumpable, as Linux's suid_dumpable 0)
+  if (*ef != ef0 || *fs != fsb) { IDS->cred_gen++; ids_pflags()->undumpable = 1; }  // (PR_SET_PDEATHSIG's: gone with them, vm/task.c; not dumpable, as Linux's suid_dumpable 0)
   uint32_t m[8] = {r0, e0, s0, fs0, ruid, euid, suid, fsuid};
-  if (u && (nr == 151 || r >= 0)) caps_fix(CAPS, nr == 151, m);  // (the calling thread's; the others', caps_follow)
+  if (u && (nr == 151 || r >= 0)) caps_fix(CAPS, nr == 151, m);  // (the calling thread's own: each thread its own, as Linux's)
   if (moved) memcpy(moved, m, sizeof m);
   pthread_mutex_unlock(mu);
   return r;

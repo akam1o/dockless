@@ -136,6 +136,8 @@ typedef struct vtask {
   struct vtask *next;  // in its process
   int peer;            // a thread but its process's first: its slot in the root's shared table of them (vm/peers.c), +1
   struct dkl_caps caps;  // its capabilities (sys/identity.c), its own as Linux's (a new one its creator's)
+  struct dkl_ids ids;    // its uids and gids, its own as Linux's: sys/'s while it runs (dkl_ids_cur); the first
+                         // thread's are its process's too (proc_t's ids, kept the same: ids_sync)
   int sched_policy, sched_prio, ioprio;  // its scheduling policy (with SCHED_RESET_ON_FORK) and priority, its I/O priority (vm/sched.c)
   int nice, uclamp_min, uclamp_max;      // its nice, and its utilization clamps (sched_setattr's), its own as Linux's
   pthread_t host;
@@ -209,7 +211,8 @@ struct proc {
   int parent_tid;       // the parent's thread that made it (fork's caller; 0: CLONE_PARENT's, the parent's process only)
   struct sinfo si[65];  // what each signal pending on it carries (the first, while it stays pending; proc_lock)
   int itimer[3];        // setitimer's three timers: their slots in vtimers, +1
-  struct dkl_ids ids;   // uid and gid, real, effective and saved (sys/ reads them through dkl_ids_cur)
+  struct dkl_ids ids;   // uid and gid, real, effective and saved: its first thread's, as /proc and the others see it
+  struct dkl_pflags pflags;  // what prctl keeps of it (dumpable, THP)
   char exe[1024];       // for /proc: the program (guest path), its arguments and environment (NUL-separated)
   char name[256];       // and its name (comm, stat, status): the file exec was given, a script's own for a script
   uint32_t dump_filter;  // /proc/<pid>/coredump_filter's bits (Linux's 9): kept across exec, a fork's from its parent

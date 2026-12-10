@@ -539,7 +539,7 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
     else if (file[3] == 't' && file[4] == 0) stat_line(tf, task_tid, tcomm, ts, ppid, p->pgid, p->sid, nth, p->start_ns, 0, 0);
     else {
       pthread_mutex_lock(&dkl_ids_mu);
-      struct dkl_ids id = p->ids;
+      struct dkl_ids id = u ? u->ids : p->ids;  // (the thread's own)
       pthread_mutex_unlock(&dkl_ids_mu);
       uint32_t uu[4] = {id.r_uid, id.e_uid, id.s_uid, id.fs_uid}, gg[4] = {id.r_gid, id.e_gid, id.s_gid, id.fs_gid};
       status_lines(tf, pid, task_tid, tcomm, ts, ppid, uu, gg, u ? proc_rss_pages(p) * 4 : 0, nth);
@@ -624,8 +624,8 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
       for (vma_t *v = p->mm ? p->mm->vmas : NULL; v; v = v->next) vsize += v->end - v->start;
       fprintf(f, "%llu %llu 0 0 0 0 0\n", vsize / PG, rss);
     } else if (!strcmp(name, "status")) {
-      pthread_mutex_lock(&dkl_ids_mu);  // (one state of its ids: a thread of it may be changing them)
-      struct dkl_ids id = p->ids;
+      pthread_mutex_lock(&dkl_ids_mu);  // (one state of its ids: a thread of it may be changing them; thread-self's its own)
+      struct dkl_ids id = thread ? thread->ids : p->ids;
       pthread_mutex_unlock(&dkl_ids_mu);
       uint32_t u[4] = {id.r_uid, id.e_uid, id.s_uid, id.fs_uid}, g[4] = {id.r_gid, id.e_gid, id.s_gid, id.fs_gid};
       status_lines(f, pid, thread ? thread->tid : pid, comm, thread ? (p->stopped ? 'T' : 'S') : pstate, ppid, u, g, proc_rss_pages(p) * 4, nth);

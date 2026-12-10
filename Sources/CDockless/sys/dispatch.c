@@ -108,8 +108,8 @@ static int64_t sys_prctl(const uint64_t *x) {
   switch (o) {
     case 1: return A1 > 64 ? -22 : 0;  // PR_SET_PDEATHSIG, PR_GET_PDEATHSIG: vm/'s (sys/ alone: no parent to lose)
     case 2: if (!A1) return -14; *(int32_t *)PTR(A1) = 0; return 0;
-    case 3: return !IDS->undumpable;  // PR_GET_DUMPABLE
-    case 4: if (A1 > 1) return -22; IDS->undumpable = !A1; return 0;
+    case 3: return !ids_pflags()->undumpable;  // PR_GET_DUMPABLE
+    case 4: if (A1 > 1) return -22; ids_pflags()->undumpable = !A1; return 0;
     case 7: case 8: case 27: case 28: case 23: case 24: case 47: return ids_prctl_caps(o, A1, A2, A3, A4);  // (sys/identity.c)
     case 13: return 0;  // PR_GET_TIMING: statistical
     case 14: return A1 ? -22 : 0;
@@ -133,8 +133,8 @@ static int64_t sys_prctl(const uint64_t *x) {
     case 38: if (A1 != 1 || A2 || A3 || A4) return -22; IDS->no_new_privs = 1; return 0;  // PR_SET_NO_NEW_PRIVS: no set-ID exec from now on
     case 39: return IDS->no_new_privs;
     case 40: if (!A1) return -14; *(uint64_t *)PTR(A1) = 0; return 0;  // PR_GET_TID_ADDRESS: vm/'s
-    case 41: if (A2 || A3 || A4) return -22; IDS->thp_disable = A1 != 0; return 0;  // PR_SET_THP_DISABLE
-    case 42: if (A1 || A2 || A3 || A4) return -22; return IDS->thp_disable;
+    case 41: if (A2 || A3 || A4) return -22; ids_pflags()->thp_disable = A1 != 0; return 0;  // PR_SET_THP_DISABLE
+    case 42: if (A1 || A2 || A3 || A4) return -22; return ids_pflags()->thp_disable;
     case 52: return A1 == 0 ? 2 : -19;  // PR_GET_SPECULATION_CTRL: store bypass on and not to be changed (PR_SPEC_ENABLE); others ENODEV
     case 53: return A1 == 0 ? -6 : -19;  // PR_SET_SPECULATION_CTRL: ENXIO, not controllable
     case 57: case 58: {  // PR_SET_IO_FLUSHER, PR_GET_IO_FLUSHER: CAP_SYS_RESOURCE's

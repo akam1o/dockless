@@ -115,8 +115,12 @@ int ov_mount_point(const char *guest, int dir);
 // (inherited and kept across exec; fs_*: the ids files are reached as, the effective ones' but by setfsuid and setfsgid)
 // (capabilities: those not permitted and not effective, so that all zero is root's every one; the inheritable held)
 // (cred_gen: moved by each change of the effective or fs ids, under dkl_ids_mu: PR_SET_PDEATHSIG's, vm/task.c)
-// (and what prctl keeps of a process: PR_SET_DUMPABLE's 0, PR_SET_THP_DISABLE's)
-struct dkl_ids { uint32_t r_uid, e_uid, s_uid, r_gid, e_gid, s_gid, no_new_privs, fs_uid, fs_gid, cred_gen, undumpable, thp_disable; };
+// (a thread's own, as Linux's credentials are: a new one its creator's; the process's as /proc shows it, its
+// first thread's)
+struct dkl_ids { uint32_t r_uid, e_uid, s_uid, r_gid, e_gid, s_gid, no_new_privs, fs_uid, fs_gid, cred_gen; };
+// what prctl keeps of a process (its memory's, on Linux): PR_SET_DUMPABLE's 0, PR_SET_THP_DISABLE's
+struct dkl_pflags { uint32_t undumpable, thp_disable; };
+extern __thread struct dkl_pflags *dkl_pflags_cur;  // a VM thread's process's (sys/identity.c's own else)
 // capabilities, a thread's own, as Linux keeps them (each thread its own, a new one its creator's): those not
 // permitted and not effective, so that all zero is root's every one; the inheritable held
 // (securebits: Linux's SECBIT_*, the thread's; nobnd: those the bounding set has not; amb: the ambient set). And
@@ -130,14 +134,13 @@ extern __thread struct dkl_caps *dkl_caps_cur;  // a VM thread's while its task 
 // whether ids have capability c effective
 static inline int dkl_cap(const struct dkl_caps *c, int cap) { return (int)(((CAP_ALL & ~c->noeff) >> cap) & 1); }
 // (sys/identity.c) an exec's, its ids decided; capget's (c, or the calling thread's for NULL); capset's (the
-// calling thread's: 0, or -EPERM); setuid and its kin (moved: the uids before and after, r, e, s and fs, for the
-// others of the calling thread's process to follow with caps_follow)
+// calling thread's: 0, or -EPERM); setuid and its kin, the calling thread's (moved: the uids before and after, r,
+// e, s and fs)
 void ids_exec_caps(const struct dkl_ids *id, struct dkl_caps *c);
 void ids_caps(const struct dkl_caps *c, uint64_t *eff, uint64_t *prm, uint64_t *inh);
 void ids_caps_bnd(const struct dkl_caps *c, uint64_t *nobnd, uint64_t *amb);  // (the bounding set's missing, the ambient)
 int64_t ids_capset(uint64_t eff, uint64_t prm, uint64_t inh);
 int64_t ids_change(int nr, uint64_t a0, uint64_t a1, uint64_t a2, uint32_t moved[8]);
-void caps_follow(struct dkl_caps *c, int fs_only, const uint32_t moved[8]);
 int64_t ids_prctl_caps(int option, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);  // prctl's PR_GET/SET_KEEPCAPS and PR_GET/SET_SECUREBITS (sys/identity.c)
 extern pthread_mutex_t dkl_ids_mu;  // sys/identity.c: held while a process's ids change, or are copied (one state of them)
 extern __thread struct dkl_ids *dkl_ids_cur;  // a VM process's identities while its task runs

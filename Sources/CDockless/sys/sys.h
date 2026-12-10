@@ -209,6 +209,7 @@ int so_ts(int fd);
 int so_kept(int fd, int lv, int o);
 int ids_cap(int cap);
 struct dkl_caps *ids_caps_cur(void);
+struct dkl_pflags *ids_pflags(void);
 int msgf_l2d(int f);
 struct iovec *iov_in(uint64_t p, int n, struct iovec *buf, int cap);
 int nl_index(int fd);
