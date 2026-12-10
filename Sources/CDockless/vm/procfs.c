@@ -106,6 +106,7 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
   } else if (!strcmp(name, "exe") || !strcmp(name, "cwd") || !strcmp(name, "root")) {
     char target[4096];
     if (name[0] == 'e') strlcpy(target, p->exe, sizeof target);
+    else if (name[0] == 'c' && p->gcwd[0] == '/') strlcpy(target, p->gcwd, sizeof target);
     else if (name[0] == 'c') sys_host_to_guest(p->cwd, target, sizeof target);
     else strcpy(target, "/");
     if (follow) { pthread_mutex_unlock(&proc_lock); return name[0] == 'c' ? (strlcpy(out, p->cwd, 4096), 0) : sys_resolve(target, out, 1); }
@@ -123,9 +124,9 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
     for (int g = 0; p->files && g < p->files->n; g++) {
       int h = p->files->host[g];
       if (h < 0) continue;
-      char hp[4096], target[4096];
+      char target[4096];
       struct stat st;
-      if (sys_fd_path(h, hp) >= 0) sys_host_to_guest(hp, target, sizeof target);
+      if (sys_fd_guest(h, target, sizeof target) >= 0) {}
       else snprintf(target, sizeof target, "%s:[%d]", !fstat(h, &st) && S_ISSOCK(st.st_mode) ? "socket" : "pipe", h);
       snprintf(x, sizeof x, "%s/%d", d, g);
       if (symlink(target, x)) {}

@@ -181,6 +181,9 @@ static int ov_in_mount(struct ovr *o, const char *cur, const char *r, const char
 
 int ov_resolve(const char *guest, int follow, struct ovr *o) {
   if (guest[0] != '/') return -2;
+  // (a trailing slash follows the last link, unless it is the entry acted on or made)
+  int entry = follow == OV_ENTRY, create = follow == OV_CREATE;
+  if (follow < 0) follow = 0;
   o->host[0] = 0;
   char path[4096];
   if (strlcpy(path, guest, sizeof path) >= sizeof path) return -36;
@@ -268,7 +271,7 @@ restart:;
     // mount again by them). Not the layers' (1): the caller acts on o->host. Each entry on the way by
     // readlink, the cheapest look there is (one that is no link: a directory, as the next entry's lookup
     // proves, ENOTDIR else; looked at when ".." or a trailing slash comes after it); the last, when it is
-    // not followed (a trailing slash or not), the call's own to find
+    // not followed (no trailing slash: one follows a link, as Linux's lookup does), the call's own to find
     char mh[4096], ml[4096];
     ssize_t mk = -1;
     int inm = nmnt && ov_mounted(cur, cl);
@@ -277,7 +280,7 @@ restart:;
       if (e) return e;
       if (!last && vl >= cl && !memcmp(vok, cur, cl) && (vl == cl || vok[cl] == '/')) st.st_mode = S_IFDIR;
       else {
-        if (last && !follow) return ov_in_mount(o, cur, r, mh);  // (with a trailing slash too: rmdir, rename and unlink act on the entry, never a link's target)
+        if (last && !follow && (!trail || create)) return ov_in_mount(o, cur, r, mh);
         mk = readlink(mh, ml, sizeof ml - 1);
         if (mk < 0 && errno == ENOENT && last) return ov_in_mount(o, cur, r, mh);
         if (mk < 0 && errno != EINVAL) return -lerr(errno);
@@ -303,7 +306,7 @@ restart:;
       return 0;
     }
     uint32_t mode = us == 1 ? st.st_mode : idx_mode(le);
-    if (S_ISLNK(mode) && (!last || follow || trail)) {
+    if (S_ISLNK(mode) && (!last || follow || (trail && !entry && !create))) {
       if (++links > 40) return -40;
       char t[4096];
       size_t tl;
@@ -330,7 +333,7 @@ restart:;
       strcpy(path, np);
       goto restart;
     }
-    if (!S_ISDIR(mode) && (!last || trail)) return -20;
+    if (!S_ISDIR(mode) && (!last || (trail && !create))) return -20;
     if (inm) {
       if (!last) continue;
       return ov_in_mount(o, cur, r, mh);
@@ -362,7 +365,8 @@ int ov_at(int dirfd, const char *guest, int follow, struct ovr *o) {
   if (!guest[0]) return -2;
   if (guest[0] == '/') return ov_resolve(guest, follow, o);
   char base[4096], g[4096];
-  if (dirfd == -100) {
+  if (dirfd == -100 && dkl_gcwd && dkl_gcwd[0] == '/') strlcpy(base, dkl_gcwd, sizeof base);
+  else if (dirfd == -100) {
     char cwd[4096];
     if (dkl_cwd) strlcpy(cwd, dkl_cwd, sizeof cwd);
     else if (!getcwd(cwd, sizeof cwd)) strcpy(cwd, root);
@@ -375,7 +379,7 @@ int ov_at(int dirfd, const char *guest, int follow, struct ovr *o) {
     struct stat st;
     if (fstat(dirfd, &st) || fcntl(dirfd, F_GETPATH, h) < 0) return -9;
     if (!S_ISDIR(st.st_mode)) return -20;
-    host_to_guest(h, base, sizeof base);
+    sys_fd_place(dirfd, h, base, sizeof base);
   }
   if (base[0] != '/') { o->canon[0] = o->host[0] = 0; return 1; }  // (outside root and the mounts: dockless's own directories)
   int k = snprintf(g, sizeof g, "%s/%s", strcmp(base, "/") ? base : "", guest);
@@ -632,7 +636,7 @@ int ov_lower_visible(const char *c, size_t n) {
 // ---- removing: rmdir and unlink of what the image has leave a whiteout
 int ov_unlink(int dirfd, const char *guest, int dir) {
   struct ovr o;
-  int r = ov_at(dirfd, guest, 0, &o);
+  int r = ov_at(dirfd, guest, OV_ENTRY, &o);
   if (r) return r;
   if (o.where == 0) return -2;
   uint32_t mode = o.where == 1 ? o.ust.st_mode : idx_mode(o.e);
@@ -664,7 +668,7 @@ int ov_unlink(int dirfd, const char *guest, int dir) {
 // has it, leaves a whiteout; a directory put where the image has one hides the image's
 int ov_rename(int fd1, const char *g1, int fd2, const char *g2, unsigned fl) {
   struct ovr a, b;
-  int r = ov_at(fd1, g1, 0, &a), r2 = ov_at(fd2, g2, 0, &b);
+  int r = ov_at(fd1, g1, OV_ENTRY, &a), r2 = ov_at(fd2, g2, OV_ENTRY, &b);
   if (r < 0) return r;
   if (r2 < 0) return r2;
   if (r != r2) return -18;  // EXDEV: one in the layers, one in a mount (or a special place), as across Linux mounts
@@ -674,6 +678,9 @@ int ov_rename(int fd1, const char *g1, int fd2, const char *g2, unsigned fl) {
   if ((fl & 1) && b.where != 0) return -17;
   if (a.cl == b.cl && !strcmp(a.canon, b.canon)) return 0;  // (the same entry: nothing to do)
   uint32_t am = a.where == 1 ? a.ust.st_mode : idx_mode(a.e);
+  size_t l2 = strlen(g2);
+  if (!(fl & 2) && l2 && g2[l2 - 1] == '/' && !S_ISDIR(am)) return -20;  // ENOTDIR: "x/" names a directory, what moves is none
+  // (an exchange's "x/" asks only that x be one: its lookup, OV_ENTRY, says so)
   if (b.where) {
     uint32_t bm = b.where == 1 ? b.ust.st_mode : idx_mode(b.e);
     if (!(fl & 2)) {

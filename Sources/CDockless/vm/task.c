@@ -22,9 +22,10 @@ int call_dup_locked(int h) {
   if (h < 0 || ncall_fds == CALL_FDS) return -1;
   int d = fcntl(h, F_DUPFD_CLOEXEC, 0);
   if (d >= 0) call_fds[ncall_fds++] = d;
+  if (d >= 0) sys_fd_place_copy(d, h);  // (the place it was opened through, for the call's lookups)
   return d;
 }
-void call_fds_close(void) { while (ncall_fds) close(call_fds[--ncall_fds]); }
+void call_fds_close(void) { while (ncall_fds) { int d = call_fds[--ncall_fds]; sys_fd_place_clear(d); close(d); } }
 int vm_log;  // DOCKLESS_VMLOG: the few lines worth having without the full trace
 
 // DOCKLESS_STATS=1: where a container's time went, printed when it ends (host nanoseconds, summed over threads)
@@ -306,6 +307,7 @@ static void task_run(vtask_t *t) {
   for (;;) {
     dkl_mm = t->mm;
     dkl_cwd = t->proc->cwd;
+    dkl_gcwd = t->proc->gcwd;
     dkl_ids_cur = &t->proc->ids;
     if (t->dead) return;
     uint64_t g0 = vm_stats ? now_ns() : 0;
@@ -453,7 +455,7 @@ int vm_start(const char *path, char **argv, char **envp) {
   char hc[4096], gc[4096];
   if (!getcwd(hc, sizeof hc)) strlcpy(hc, "/", sizeof hc);
   sys_host_to_guest(hc, gc, sizeof gc);
-  if (sys_chdir_path(gc, p->cwd)) strlcpy(p->cwd, hc, sizeof p->cwd);
+  if (sys_chdir_path(gc, p->cwd, p->gcwd)) { strlcpy(p->cwd, hc, sizeof p->cwd); strlcpy(p->gcwd, gc, sizeof p->gcwd); }
   p->ids = *sys_ids();
   init_proc = p;
   host_signals(dkl_tty_path() != NULL);
@@ -461,6 +463,7 @@ int vm_start(const char *path, char **argv, char **envp) {
   mm_t *m = mm_new();
   p->mm = m;
   dkl_cwd = p->cwd;
+  dkl_gcwd = p->gcwd;
   uint64_t entry, sp;
   char ran[4096];  // what was loaded (for a script, its interpreter), whole until /proc normalizes it
   int r = setup_exec(m, path, argv, envp, &entry, &sp, &p->ids, ran, sizeof ran);
@@ -468,7 +471,7 @@ int vm_start(const char *path, char **argv, char **envp) {
   regs_t *start = calloc(1, sizeof *start);
   start->sp = sp; start->pc = entry;
   pthread_mutex_lock(&proc_lock);
-  proc_set_args_cwd(p, p->cwd, ran, path, argv, envp);
+  proc_set_args_cwd(p, p->cwd, p->gcwd, ran, path, argv, envp);
   p->start_ns = mono_ns();
   vtask_t *t = task_new(p, m, start);  // m's first reference stays with the process
   t->tid = p->pid;

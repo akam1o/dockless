@@ -68,6 +68,7 @@ import Testing
         cd /usr/lib && pwd && ls | head -3; cd ..; ls -d lib/../bin
         md5sum /bin/busybox /etc/apk/world; find /etc/apk | sort | head; find / -xdev -path /tmp -prune -o -path /dev -prune -o -print | wc -l
         cat /usr/share/apk/keys/aarch64/*.pub | md5sum; readlink /proc/self/exe; md5sum /proc/self/exe | cut -c1-32
+        echo notdir-$(cat /etc/os-release/../os-release 2>&1 | grep -c 'Not a directory')-$(cat /etc/os-release/. 2>&1 | grep -c 'Not a directory')
         """
     static let writes = """
         set -e
@@ -96,6 +97,7 @@ import Testing
         let a = unpacked.stdout.split(separator: "\n")
         let b = r.stdout.split(separator: "\n")
         #expect(r.status == 0 && a == b, "\(zip(a, b).filter { $0 != $1 }.prefix(5)) \(a.count) \(b.count) \(r.stderr.prefix(300))")
+        #expect(a.contains("notdir-1-1"))  // (a file's /.. and /. : ENOTDIR, as Linux's, both ways)
         #expect(contents(up).isEmpty)
     }
 
@@ -145,7 +147,8 @@ import Testing
     // absolute and relative, come to the container's /, with all the image has in it (".." out of a mount
     // many times over is no link followed; a link out of the mount and back into it, again and again, is
     // ELOOP); ".." after a file is ENOTDIR; rmdir of a link with a trailing slash is ENOTDIR, its target
-    // left as it is; ".." from a directory mounted twice goes to the parent of the place walked
+    // left as it is, and rename of one ENOTDIR too, though stat follows it; ".." from a directory mounted
+    // twice goes to the parent of the place walked, and of the place the working directory is in
     @Test func outOfAMount() throws {
         let vol = upper("vol")
         let r = try layered(
@@ -162,9 +165,15 @@ import Testing
                 echo x > /m/f; cat /m/f/../../etc/alpine-release 2>&1 | grep -q 'Not a directory' && echo notdir
                 /tmp/dockless-tests/trailslash /m
                 test -e /tmp/n/../n && echo own-parent
+                cd /tmp/n && test -e ../n && /bin/pwd && cd /m && test -e ../m && /bin/pwd
+                mkdir /tmp/bd && cp /bin/busybox /tmp/bd/ && cd /tmp/n && ../bd/busybox sh -c 'readlink /proc/$$/exe; :' && cd /
+                mkdir /m/sd; ln -s ../m/sd /m/sl; stat -c %F /m/sl/; mv /m/sl/ /m/x 2>&1 | grep -c 'Not a directory'
                 """,
             ], options: ["-v", "\(vol):/m", "-v", "\(vol):/tmp/n"])
-        let want = "3 same-root NAME NAME NAME NAME ../../bin / no-loop loop-refused notdir rmdir Not a directory target-kept own-parent"
+        let want =
+            "3 same-root NAME NAME NAME NAME ../../bin / no-loop loop-refused notdir rmdir Not a directory target-kept mkdir File exists open Is a directory none-made open-missing No such file or directory"
+            + " open-file Is a directory open-loop Is a directory open-below-file Not a directory rename-file Not a directory rename-dir done own-parent"
+            + " /tmp/n /m /tmp/n/../bd/busybox directory 1"
         #expect(r.status == 0 && F.words(r.stdout) == want, "\(r.stdout) \(r.stderr.prefix(300))")
     }
 

@@ -182,6 +182,7 @@ struct proc {
   mm_t *mm;
   files_t *files;
   char cwd[4096];       // host path
+  char gcwd[4096];      // guest path (the place: a directory mounted twice has one host path)
   int zombie, reaped;
   int status;           // wait status
   int exiting;
@@ -326,7 +327,7 @@ void regs_set(hv_vcpu_t c, const regs_t *r);
 int vsfd_of(int h);
 int vino_of(int h);
 void proc_set_args(proc_t *p, const char *exe, char **av, char **ev);
-void proc_set_args_cwd(proc_t *p, const char *cwd, const char *exe, const char *given, char **av, char **ev);  // (exe relative: from cwd)
+void proc_set_args_cwd(proc_t *p, const char *cwd, const char *gcwd, const char *exe, const char *given, char **av, char **ev);  // (exe relative: from gcwd, else cwd)
 int alloc_pid(void);
 proc_t *proc_by_pid(int pid);
 int proc_add(proc_t *p);

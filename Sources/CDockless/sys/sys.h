@@ -121,6 +121,8 @@ void dc_setup(void);
 void sys_dc_invalidate(void);
 int resolve_at(const char *base_host, const char *guest, char *out, int follow, int depth);
 int sys_mount_path(const char *g, char *out);
+int sys_slash_entry(int dirfd, const char *guest);
+int sys_create_slash(int dirfd, const char *guest);
 int sys_resolve(const char *guest, char *out, int follow);
 int at_path(int dirfd, const char *guest, char *out, int follow);
 int parent_fd(const char *path, const char **base);
@@ -211,6 +213,10 @@ void ov_settle(void);
 extern __thread int ov_pending;
 int up_get(const char *c, size_t n, struct stat *st);
 int ov_resolve(const char *guest, int follow, struct ovr *o);
+#define OV_ENTRY (-1)   // follow: the entry itself, for unlink, rmdir and rename (its last link never followed; a trailing
+                       // slash: ENOTDIR unless a directory is there)
+#define OV_CREATE (-2)  // follow: an entry to make (mkdir, mknod, symlink, link): its last link never followed, a
+                       // trailing slash or not (one there: EEXIST, the host call's)
 int ov_at(int dirfd, const char *guest, int follow, struct ovr *o);
 int ov_copy_up(const char *c, size_t n);
 int ov_whiteout(const char *c, size_t n);
@@ -223,7 +229,7 @@ int ov_unlink(int dirfd, const char *guest, int dir);
 int ov_rename(int fd1, const char *g1, int fd2, const char *g2, unsigned fl);
 int ov_mount_point(const char *guest, int dir);
 const char *sys_mount_guest(int i);
-extern __thread const char *dkl_cwd;
+extern __thread const char *dkl_cwd, *dkl_gcwd;
 int vfd_is(int h);
 int vfd_is_dir(int h);
 const char *vfd_canon(int h);

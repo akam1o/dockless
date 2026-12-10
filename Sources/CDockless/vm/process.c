@@ -22,9 +22,10 @@ int vino_of(int h) { for (int i = 0; i < MAXINO; i++) if (vinos[i].used && vinos
 
 // the program's path as /proc shows it: absolute, a relative one from the working directory (. and
 // doubled slashes gone; .. kept, a symlink before it followed when the path is); too long, as given
-static void exe_path(const char *cwd, const char *exe, char *out, size_t n) {
+static void exe_path(const char *cwd, const char *gcwd, const char *exe, char *out, size_t n) {
   char g[4096] = "";
-  if (exe[0] != '/') sys_host_to_guest(cwd, g, sizeof g);
+  if (exe[0] != '/' && gcwd && gcwd[0] == '/') strlcpy(g, gcwd, sizeof g);  // (the place: a directory mounted twice)
+  else if (exe[0] != '/') sys_host_to_guest(cwd, g, sizeof g);
   strlcat(g, "/", sizeof g);
   if (strlcat(g, exe, sizeof g) >= sizeof g) { strlcpy(out, exe, n); return; }
   size_t o = 0;
@@ -43,10 +44,10 @@ static void exe_path(const char *cwd, const char *exe, char *out, size_t n) {
   out[o] = 0;
 }
 
-void proc_set_args(proc_t *p, const char *exe, char **av, char **ev) { proc_set_args_cwd(p, p->cwd, exe, exe, av, ev); }
+void proc_set_args(proc_t *p, const char *exe, char **av, char **ev) { proc_set_args_cwd(p, p->cwd, p->gcwd, exe, exe, av, ev); }
 // exe: the program loaded; given: the file exec was given (a script, for one), whose last part names the process
-void proc_set_args_cwd(proc_t *p, const char *cwd, const char *exe, const char *given, char **av, char **ev) {
-  exe_path(cwd, exe, p->exe, sizeof p->exe);
+void proc_set_args_cwd(proc_t *p, const char *cwd, const char *gcwd, const char *exe, const char *given, char **av, char **ev) {
+  exe_path(cwd, gcwd, exe, p->exe, sizeof p->exe);
   const char *slash = strrchr(given, '/');
   strlcpy(p->name, slash ? slash + 1 : given, sizeof p->name);
   free(p->cmdline); free(p->environ);
@@ -183,6 +184,7 @@ int64_t do_clone(vtask_t *t, uint64_t flags, uint64_t newsp, uint64_t ptid, uint
     np->parent = (flags & 0x8000) && p->parent ? p->parent : p;  // CLONE_PARENT
     np->pgid = p->pgid; np->sid = p->sid; np->nice = p->nice;
     strlcpy(np->cwd, p->cwd, sizeof np->cwd);
+    strlcpy(np->gcwd, p->gcwd, sizeof np->gcwd);
     if (flags & 0x400) { np->files = p->files; p->files->users++; } else np->files = files_dup(p->files);
     np->mm = m;  // the process's reference: the fork's own, or a new one on a shared address space
     if (flags & 0x100) __atomic_add_fetch(&m->users, 1, __ATOMIC_SEQ_CST);
@@ -238,14 +240,15 @@ int64_t do_execve(vtask_t *t, uint64_t gpath, uint64_t gargv, uint64_t genv) {
   struct dkl_ids ids = t->proc->ids;  // the new program's, in force once the old image's other threads are gone
   // one working directory for the program looked up and for /proc's path to it (another thread's chdir
   // meanwhile changes neither)
-  char cwd[sizeof t->proc->cwd];
+  char cwd[sizeof t->proc->cwd], gcwd[sizeof t->proc->gcwd];
   strlcpy(cwd, t->proc->cwd, sizeof cwd);
-  const char *was_cwd = dkl_cwd;
-  dkl_cwd = cwd;
+  strlcpy(gcwd, t->proc->gcwd, sizeof gcwd);
+  const char *was_cwd = dkl_cwd, *was_gcwd = dkl_gcwd;
+  dkl_cwd = cwd; dkl_gcwd = gcwd;
   char ran[4096];  // what was loaded (for a script, its interpreter), whole until /proc normalizes it
   int r = setup_exec(m, path, av, ev, &entry, &sp, &ids, ran, sizeof ran);
-  dkl_cwd = was_cwd;
-  if (!r) { pthread_mutex_lock(&proc_lock); proc_set_args_cwd(t->proc, cwd, ran, path, av, ev); pthread_mutex_unlock(&proc_lock); }
+  dkl_cwd = was_cwd; dkl_gcwd = was_gcwd;
+  if (!r) { pthread_mutex_lock(&proc_lock); proc_set_args_cwd(t->proc, cwd, gcwd, ran, path, av, ev); pthread_mutex_unlock(&proc_lock); }
   for (int k = 0; av[k]; k++) free(av[k]);
   for (int k = 0; k < ne; k++) free(ev[k]);
   free(av); free(ev);

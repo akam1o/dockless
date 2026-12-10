@@ -17,6 +17,8 @@ char self_exe[1024];
 uint64_t dkl_brk_start;
 static struct { char guest[1024], host[1024], inroot[2048]; int ro; } mnts[MAXMNT];
 static int nmnt;
+static int mount_alias_any;  // (below)
+static void place_mark(int h, const char *host, const char *g);
 
 int sys_mount(const char *host, const char *guest, int ro) {
   if (nmnt == MAXMNT || guest[0] != '/' || host[0] != '/') return -1;
@@ -25,6 +27,7 @@ int sys_mount(const char *host, const char *guest, int ro) {
   while (strlen(mnts[nmnt].guest) > 1 && mnts[nmnt].guest[strlen(mnts[nmnt].guest) - 1] == '/') mnts[nmnt].guest[strlen(mnts[nmnt].guest) - 1] = 0;
   snprintf(mnts[nmnt].inroot, sizeof mnts[nmnt].inroot, "%s%s", root, mnts[nmnt].guest);
   mnts[nmnt].ro = ro;
+  for (int k = 0; k < nmnt; k++) if (under(mnts[k].host, host) || under(host, mnts[k].host)) mount_alias_any = 1;
   nmnt++;
   return 0;
 }
@@ -89,8 +92,11 @@ void dkl_test_path_reset(void) {
 
 // Resolve a guest path to a host path inside root, following symlinks like a chroot would.
 static int in_any_mount(const char *host) { for (int k = 0; k < nmnt; k++) if (under(host, mnts[k].host)) return 1; return 0; }
+// the mount the last resolve_at's walk ended in (-1: none), for sys_resolved_place
+static __thread int ra_entered = -1, ra_enter_in = -1;
 int resolve_at(const char *base_host, const char *guest, char *out, int follow, int depth) {
   if (depth > 40) return -40;
+  if (follow < 0) follow = 0;  // (OV_ENTRY: the last link not followed, as here a trailing slash never follows one)
   if (!guest[0]) return -2;  // ENOENT: an empty path names nothing (AT_EMPTY_PATH is the caller's to handle)
   char cur[4096];
   if (guest[0] == '/') { memcpy(cur, root, rootlen + 1); }
@@ -119,16 +125,27 @@ int resolve_at(const char *base_host, const char *guest, char *out, int follow, 
   char buf[4096];
   strlcpy(buf, guest, sizeof buf);
   char *save, *p = strtok_r(buf, "/", &save);
+  // the mount the walk went into (a directory mounted twice: its own place to leave by, and the place it
+  // ends at); a relative link's walk goes on in the one its walk was in
+  int entered = ra_enter_in;
+  ra_enter_in = -1;
   int gone = 0;  // a component on the way is missing: nothing below it can be a symlink to follow
   uint64_t pend_h = 0;  // a component that answered as no symlink, until the next one proves it a directory
   uint32_t pend_gen = 0;
+  int named = 0;  // the walk added a name last: a . or .. after it needs it a directory (Linux's ENOTDIR else)
   while (p) {
     char *next = strtok_r(NULL, "/", &save);
+    if ((!strcmp(p, ".") || !strcmp(p, "..")) && named && !gone) {
+      struct stat ds;
+      if (!stat(cur, &ds) && !S_ISDIR(ds.st_mode)) return -20;  // (file/.. and file/. : ENOTDIR)
+      named = 0;
+    }
     if (!strcmp(p, ".")) { p = next; continue; }
     if (!strcmp(p, "..")) {
       if (gone) return -2;  // ENOENT: a missing directory has no parent to go back to, as Linux sees it
       int k;
-      for (k = 0; k < nmnt; k++) if (!strcmp(cur, mnts[k].host)) break;
+      if (entered >= 0 && !strcmp(cur, mnts[entered].host)) k = entered;
+      else for (k = 0; k < nmnt; k++) if (!strcmp(cur, mnts[k].host)) break;
       if (k < nmnt) {  // out of a mount: to the parent of its place in the container
         strlcpy(cur, mnts[k].inroot, sizeof cur);
         char *s = strrchr(cur, '/'); if (s && s - cur >= (long)rootlen) *s = 0; if (strlen(cur) < rootlen) cur[rootlen] = 0;
@@ -147,7 +164,8 @@ int resolve_at(const char *base_host, const char *guest, char *out, int follow, 
     if (l + 1 + strlen(p) >= sizeof cur) return -36;
     if (cur[l - 1] != '/') cur[l++] = '/';
     strcpy(cur + l, p);
-    for (int k = 0; k < nmnt; k++) if (!strcmp(cur, mnts[k].inroot)) { strlcpy(cur, mnts[k].host, sizeof cur); l = 0; break; }  // into a mount
+    named = 1;
+    for (int k = 0; k < nmnt; k++) if (!strcmp(cur, mnts[k].inroot)) { strlcpy(cur, mnts[k].host, sizeof cur); l = 0; entered = k; break; }  // into a mount
     uint64_t dh = 0;
     if (gone && l) { p = next; continue; }  // (".." still walks back above, by name, as before)
     if (next && l && dc_on && !(nmnt && in_any_mount(cur))) {  // a directory on the way: known to be none? (not
@@ -168,18 +186,143 @@ int resolve_at(const char *base_host, const char *guest, char *out, int follow, 
       if (n >= 0) {
         link[n] = 0;
         cur[l ? l - 1 : 0] = 0;  // parent
-        if (l - 1 < rootlen) strcpy(cur, root);
+        if (l - 1 < rootlen && !in_any_mount(cur)) strcpy(cur, root);  // (a link at a mount's top: the mount, its path shorter than root's or not)
         char rest[4096];
         strlcpy(rest, link, sizeof rest);
         // append the remaining components
         if (next) { strlcat(rest, "/", sizeof rest); strlcat(rest, next, sizeof rest);
           char *q; while ((q = strtok_r(NULL, "/", &save))) { strlcat(rest, "/", sizeof rest); strlcat(rest, q, sizeof rest); } }
+        ra_enter_in = rest[0] == '/' ? -1 : entered;  // (a relative link's walk goes on in the same mount)
         return resolve_at(cur, rest, out, follow, depth + 1);
       }
     }
     p = next;
   }
   strlcpy(out, cur, 4096);
+  ra_entered = entered;  // (the mount the walk ended in, for sys_resolved_place)
+  return 0;
+}
+
+// A directory mounted at more than one place has one host path, and a descriptor opened through one of
+// them says only that path: the place it was opened through is kept by its host number (for such a
+// directory only, with the path it had then: a descriptor whose path has changed since, or a number
+// used again for another file, goes by its path again)
+#define FDPLACES 65536  // host fds (vm/'s MAXHOSTFD)
+static struct { char *g, *h; } fdplace[FDPLACES];
+static os_unfair_lock fdplace_lock = OS_UNFAIR_LOCK_INIT;
+static int mount_aliased(const char *host) {
+  int n = 0;
+  for (int k = 0; k < nmnt; k++) n += under(host, mnts[k].host);
+  return n > 1;
+}
+int sys_mount_aliased(const char *host) { return nmnt > 1 && mount_aliased(host); }
+// Without the layers, the place the path just resolved to host path host is at, in a directory mounted
+// twice: the mount the walk went into, by the walk itself (its links and ".." as they were taken); 0 if
+// it ended in none (or host is not below it)
+int sys_resolved_place(const char *host, char *out, size_t n) {
+  int k = ra_entered;
+  if (k < 0 || k >= nmnt || !under(host, mnts[k].host)) return 0;
+  return snprintf(out, n, "%s%s", mnts[k].guest, host + strlen(mnts[k].host)) < (int)n;
+}
+static void place_set(int h, char *g, char *hp) {
+  os_unfair_lock_lock(&fdplace_lock);
+  char *og = fdplace[h].g, *oh = fdplace[h].h;
+  fdplace[h].g = g; fdplace[h].h = hp;
+  os_unfair_lock_unlock(&fdplace_lock);
+  free(og); free(oh);
+}
+void sys_fd_place_note(int h, const char *host, const char *g) {
+  if (h < 0 || h >= FDPLACES || !nmnt || !mount_aliased(host)) return;
+  char *gg = strdup(g);
+  size_t n = strlen(gg);
+  while (n > 1 && gg[n - 1] == '/') gg[--n] = 0;
+  place_set(h, gg, strdup(host));
+  place_mark(h, host, g);
+}
+void sys_fd_place_clear(int h) {
+  if (h >= 0 && h < FDPLACES && __atomic_load_n(&fdplace[h].g, __ATOMIC_RELAXED)) place_set(h, NULL, NULL);
+}
+void sys_fd_place_copy(int to, int from) {
+  if (to < 0 || to >= FDPLACES || from < 0 || from >= FDPLACES || !__atomic_load_n(&fdplace[from].g, __ATOMIC_RELAXED)) return;
+  os_unfair_lock_lock(&fdplace_lock);
+  char *g = fdplace[from].g ? strdup(fdplace[from].g) : NULL, *hp = fdplace[from].h ? strdup(fdplace[from].h) : NULL;
+  os_unfair_lock_unlock(&fdplace_lock);
+  place_set(to, g, hp);
+}
+// The place, as Linux keeps it, is the open file's own (its mount, struct file's f_path.mnt): dup, fork,
+// SCM_RIGHTS and another engine's process have it too. A directory's or a read-only regular file's open
+// file keeps it so: which of the mounts its host path is in (their order) it was had through, in status
+// flags that do nothing for one: O_ASYNC saying it is a mark (the guest's FIOASYNC never reaches such a
+// file: sys/file.c), O_FSYNC and O_DSYNC which mount (four of one directory: no other bit there is the
+// engine's alone), hidden from the guest's F_GETFL and kept through its F_SETFL (sys_fd_marks); O_APPEND
+// stays the guest's. One open for writing, one of another kind, one through a fifth mount, or one the
+// guest opened with O_SYNC or O_DSYNC (which its F_SETFL cannot change, as Linux's cannot) has its place
+// in the table above alone (this engine's, by number)
+#define MARKED O_ASYNC
+#define MARKS (O_FSYNC | O_DSYNC | MARKED)
+static int marks_of(int ord) { return MARKED | ((ord - 1) & 1 ? O_FSYNC : 0) | ((ord - 1) & 2 ? O_DSYNC : 0); }
+static int ord_of(int fl) { return !(fl & MARKED) ? 0 : 1 + (fl & O_FSYNC ? 1 : 0) + (fl & O_DSYNC ? 2 : 0); }
+static int markable(int h, int *fl) {
+  struct stat st;
+  *fl = fcntl(h, F_GETFL);
+  return *fl >= 0 && !fstat(h, &st) && (S_ISDIR(st.st_mode) || (S_ISREG(st.st_mode) && (*fl & O_ACCMODE) == O_RDONLY));
+}
+// (mount_alias_any: two mounts with one host directory, or one in another's: places to tell apart)
+// which of the mounts host is in, in their order, place g is at (1-based; 0: none)
+static int mount_ordinal(const char *host, const char *g) {
+  int ord = 0;
+  for (int k = 0; k < nmnt; k++) {
+    if (!under(host, mnts[k].host)) continue;
+    ord++;
+    char h[4096];
+    if (under(g, mnts[k].guest) && snprintf(h, sizeof h, "%s%s", mnts[k].host, g + strlen(mnts[k].guest)) < (int)sizeof h && !strcmp(h, host)) return ord;
+  }
+  return 0;
+}
+static void place_mark(int h, const char *host, const char *g) {
+  int fl, o;
+  // (the guest's own O_SYNC or O_DSYNC: those its, no mark)
+  if (h < 0 || !markable(h, &fl) || (fl & MARKS) || (o = mount_ordinal(host, g)) <= 0 || o > 4) return;
+  fcntl(h, F_SETFL, fl | marks_of(o));
+}
+// the status flags fd h's mark is in (to hide from the guest's F_GETFL, to keep through its F_SETFL): 0
+// unless mounts share a directory and h is one marked
+int sys_fd_marks(int h) {
+  int fl;
+  char hp[4096];
+  if (!mount_alias_any || !markable(h, &fl) || !(fl & MARKED) || fcntl(h, F_GETPATH, hp) < 0 || !mount_aliased(hp)) return 0;
+  return fl & MARKS;
+}
+// the guest's F_SETFL of fd h (host flags; O_APPEND and O_NONBLOCK alone): a mark kept, and the guest's
+// own O_SYNC or O_DSYNC, as Linux's F_SETFL leaves them
+int sys_fd_setfl(int h, int want) {
+  int fl = fcntl(h, F_GETFL);
+  if (fl < 0) return -1;
+  return fcntl(h, F_SETFL, want | (fl & (O_FSYNC | O_DSYNC)) | sys_fd_marks(h));  // (O_ASYNC otherwise off, as Linux's FASYNC)
+}
+
+// fd h's guest path, its host path hp (F_GETPATH's) given: the place it was opened through, else
+// hp's own
+void sys_fd_place(int h, const char *hp, char *out, size_t n) {
+  if (h >= 0 && h < FDPLACES && __atomic_load_n(&fdplace[h].g, __ATOMIC_RELAXED)) {  // (none: no lock taken)
+    os_unfair_lock_lock(&fdplace_lock);
+    int ok = fdplace[h].g && !strcmp(fdplace[h].h, hp);
+    if (ok) strlcpy(out, fdplace[h].g, n);
+    os_unfair_lock_unlock(&fdplace_lock);
+    if (ok) return;
+  }
+  int fl, o;
+  if (mount_alias_any && mount_aliased(hp) && markable(h, &fl) && (o = ord_of(fl))) {  // the open file's mark (dup'ed, passed by SCM_RIGHTS)
+    for (int k = 0; k < nmnt; k++)
+      if (under(hp, mnts[k].host) && !--o) { snprintf(out, n, "%s%s", mnts[k].guest, hp + strlen(mnts[k].host)); return; }
+  }
+  sys_host_to_guest(hp, out, n);  // (the terminal's own name inside too)
+}
+// the same from the fd alone: -1 if it has no path
+int sys_fd_guest(int h, char *out, size_t n) {
+  char hp[4096];
+  if (sys_fd_path(h, hp) < 0) return -1;
+  sys_fd_place(h, hp, out, n);
   return 0;
 }
 
@@ -192,13 +335,64 @@ int sys_mount_path(const char *g, char *out) {
   return n < 0 || n >= 4096 ? -36 : 0;
 }
 
+// A name with a trailing slash, for a call that acts on the entry itself (unlink, rmdir, rename), without
+// the layers (with them, OV_ENTRY's lookup says it): ENOTDIR when what is there is no directory, a link to
+// one too; 0 else, a missing entry too (the call's own to say)
+int sys_slash_entry(int dirfd, const char *guest) {
+  size_t n = strlen(guest);
+  if (sys_ov_on() || n < 2 || guest[n - 1] != '/') return 0;
+  char g[4096], h[4096];
+  if (n >= sizeof g) return 0;
+  memcpy(g, guest, n + 1);
+  while (n > 1 && g[n - 1] == '/') g[--n] = 0;
+  struct stat st;
+  if (sys_ov_on()) {
+    struct ovr o;
+    int r = ov_at(dirfd, g, 0, &o);
+    if (r < 0 || (r == 0 && !o.where)) return 0;
+    if (r == 0) return S_ISDIR(o.where == 1 ? o.ust.st_mode : idx_mode(o.e)) ? 0 : -20;
+    if (o.host[0]) return fstatat(AT_FDCWD, o.host, &st, AT_SYMLINK_NOFOLLOW) || S_ISDIR(st.st_mode) ? 0 : -20;
+  }
+  if (at_path(dirfd, g, h, 0) || fstatat(AT_FDCWD, h, &st, AT_SYMLINK_NOFOLLOW)) return 0;
+  return S_ISDIR(st.st_mode) ? 0 : -20;
+}
+
+// An open with O_CREAT of a name with a trailing slash: Linux walks to its parent, then refuses it, EISDIR,
+// whatever is there (nothing made, copied up or uncovered); an error on the way to the parent first
+int sys_create_slash(int dirfd, const char *guest) {
+  char g[4096], h[4096];
+  size_t n = strlcpy(g, guest, sizeof g);
+  if (n >= sizeof g) return -36;
+  while (n > 1 && g[n - 1] == '/') g[--n] = 0;
+  char *s = strrchr(g, '/');
+  if (!s) strcpy(g, ".");  // (the parent: dirfd's directory)
+  else s[s == g] = 0;
+  struct stat st;
+  if (sys_ov_on()) {
+    struct ovr o;
+    int r = ov_at(dirfd, g, 1, &o);
+    if (r < 0) return r;
+    if (r == 0) return !o.where ? -2 : S_ISDIR(o.where == 1 ? o.ust.st_mode : idx_mode(o.e)) ? -21 : -20;
+    if (o.host[0]) return stat(o.host, &st) ? -lerr(errno) : S_ISDIR(st.st_mode) ? -21 : -20;
+  }
+  int r = at_path(dirfd, g, h, 1);
+  if (r) return r;
+  return stat(h, &st) ? -lerr(errno) : S_ISDIR(st.st_mode) ? -21 : -20;
+}
+
 __thread const char *dkl_cwd;  // in a VM: the host path of the current process's working directory
+__thread const char *dkl_gcwd;  // and its guest path (a directory mounted twice: the place the process is in)
 
 int sys_resolve(const char *guest, char *out, int follow) {
   if (sys_ov_on()) { int r = ov_host_path(-100, guest, follow, 0, out); if (r != 1) return r; }
   char cwd[4096];
   if (dkl_cwd) strlcpy(cwd, dkl_cwd, sizeof cwd);
   else if (!getcwd(cwd, sizeof cwd)) strcpy(cwd, root);
+  if (!sys_ov_on() && guest[0] && guest[0] != '/' && dkl_gcwd && dkl_gcwd[0] == '/' && sys_mount_aliased(cwd)) {  // ("": ENOENT, resolve_at's)  // (a directory mounted
+    char g[4096];  // twice: from the place the process is in, the host path being both)
+    if (snprintf(g, sizeof g, "%s/%s", strcmp(dkl_gcwd, "/") ? dkl_gcwd : "", guest) >= (int)sizeof g) return -36;
+    return resolve_at(cwd, g, out, follow, 0);
+  }
   return resolve_at(cwd, guest, out, follow, 0);
 }
 
@@ -226,6 +420,11 @@ int at_path(int dirfd, const char *guest, char *out, int follow) {
   struct stat st;
   if (fstat(dirfd, &st) || fcntl(dirfd, F_GETPATH, base) < 0) return -9;
   if (!S_ISDIR(st.st_mode)) return -20;  // ENOTDIR, as Linux: a file's path is no base
+  if (guest[0] && sys_mount_aliased(base)) {  // a directory mounted twice: from the place the descriptor was opened through ("": resolve_at's ENOENT)
+    char g[4096], b[4096];
+    sys_fd_place(dirfd, base, b, sizeof b);
+    if (b[0] == '/' && snprintf(g, sizeof g, "%s/%s", strcmp(b, "/") ? b : "", guest) < (int)sizeof g) return resolve_at(base, g, out, follow, 0);
+  }
   return resolve_at(base, guest, out, follow, 0);
 }
 // The resolved path is checked once and used later by the host call: a guest thread could swap a

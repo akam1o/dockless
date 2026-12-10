@@ -24,6 +24,7 @@ extern int dkl_debug;
 // A guest address space is mirrored at a host window (vm/memory.c), 1 GB region by region: gx() turns a guest
 // address of the process the current thread serves into the host address of the same byte.
 extern __thread const char *dkl_cwd;  // the current process's working directory (host path)
+extern __thread const char *dkl_gcwd;  // the same, its guest path
 uint64_t vm_gx(uint64_t a);
 extern __thread struct pollfd *sys_pollfds;  // vm/: a ppoll's host copy
 static inline uint64_t gx(uint64_t a) { return a ? vm_gx(a) : 0; }
@@ -61,8 +62,18 @@ int sys_fd_fstat(int h, struct stat *st);
 int sys_fd_getfl(int h);
 int sys_fd_cloexec(int h);
 int sys_fd_path(int h, char *out);
+int sys_fd_guest(int h, char *out, size_t n);  // its guest path: the place it was opened through (a directory mounted twice)
+void sys_fd_place(int h, const char *hp, char *out, size_t n);  // the same, its host path hp given
+void sys_fd_place_note(int h, const char *host, const char *g);
+void sys_fd_place_copy(int to, int from);
+void sys_fd_place_clear(int h);
+int sys_fd_marks(int h);  // the status flags its place's mark is in (hidden from the guest's F_GETFL, kept through F_SETFL)
+int64_t sys_fioasync(int h, int on);  // FIOASYNC, its int copied by the VM (sys/file.c)
+int sys_fd_setfl(int h, int want);  // the guest's F_SETFL (host flags): a place's mark kept, unless O_APPEND is asked for
+int sys_mount_aliased(const char *host);
+int sys_resolved_place(const char *host, char *out, size_t n);  // without the layers: the place the last lookup reached
 int sys_exec_open(const char *guest, int *fd, uint32_t *mode, uint32_t *uid, uint32_t *gid, int need_x);
-int sys_chdir_path(const char *g, char *out);
+int sys_chdir_path(const char *g, char *out, char *gout);
 int sys_ov_on(void);
 int ov_mount_point(const char *guest, int dir);
 struct dkl_ids { uint32_t r_uid, e_uid, s_uid, r_gid, e_gid, s_gid, no_new_privs; };  // (inherited and kept across exec)

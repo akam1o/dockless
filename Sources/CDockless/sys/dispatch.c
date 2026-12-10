@@ -61,8 +61,8 @@ void sys_dispatch(ctx_t *c) {
         case 8: r = R(fcntl(fd, F_SETOWN, (int)A2)); break;   // F_SETOWN
         case 9: r = R(fcntl(fd, F_GETOWN)); break;            // F_GETOWN
         case 2: r = R(fcntl(fd, F_SETFD, (int)A2)); break;
-        case 3: r = fcntl(fd, F_GETFL); r = r < 0 ? R(-1) : oflags_d2l((int)r); break;
-        case 4: r = R(fcntl(fd, F_SETFL, oflags_l2d((int)A2) & (O_APPEND | O_NONBLOCK))); break;
+        case 3: r = fcntl(fd, F_GETFL); r = r < 0 ? R(-1) : oflags_d2l((int)r & ~sys_fd_marks(fd)); break;  // (a place's mark: not the guest's)
+        case 4: r = R(sys_fd_setfl(fd, oflags_l2d((int)A2) & (O_APPEND | O_NONBLOCK))); break;  // (a place's mark kept)
         case 5: case 6: case 7: case 36: case 37: case 38: {  // record locks; open-file-description ones as POSIX ones
           // Linux: short type, short whence, off_t start, off_t len, pid_t pid; types RD 0, WR 1, UN 2
           uint8_t *g = PTR(A2);
@@ -89,7 +89,7 @@ void sys_dispatch(ctx_t *c) {
     case 33: {  // mknodat: FIFOs and regular files; devices are not the container's to make
       unsigned mode = (unsigned)A2, type = mode & 0170000;
       if (type && type != 0010000 && type != 0100000) { r = -1; break; }  // EPERM
-      if ((r = at_path_w((int)A0, PTR(A1), p1, 0))) break;
+      if ((r = at_path_w((int)A0, PTR(A1), p1, OV_CREATE))) break;
       const char *b; int d = parent_fd(p1, &b);
       if (d < 0) { r = top_exists(p1) ? -17 : R(-1); break; }
       if (type == 0010000) r = R(mkfifoat(d, b, mode & 07777));
@@ -98,18 +98,22 @@ void sys_dispatch(ctx_t *c) {
       if (!r) owned_by_creator(p1, -1);
       break;
     }
-    case 34: if (!(r = at_path_w((int)A0, PTR(A1), p1, 0)) && !(r = R(mkdir_nfa(p1, (mode_t)A2)))) { owned_by_creator(p1, -1); if (sys_ov_on()) ov_made_dir(p1); } break;
-    case 35: if (sys_ov_on() && (r = ov_unlink((int)A0, PTR(A1), (A2 & 0x200) != 0)) != 1) break;
-      if (!(r = at_path_w((int)A0, PTR(A1), p1, 0))) r = R(unlinkat(AT_FDCWD, p1, ((A2 & 0x200) ? AT_REMOVEDIR : 0) | NFA));
+    case 34: if (!(r = at_path_w((int)A0, PTR(A1), p1, OV_CREATE)) && !(r = R(mkdir_nfa(p1, (mode_t)A2)))) { owned_by_creator(p1, -1); if (sys_ov_on()) ov_made_dir(p1); } break;
+    case 35: if ((r = sys_slash_entry((int)A0, PTR(A1)))) break;  // ("link/": ENOTDIR, the link's target left as it is)
+      if (sys_ov_on() && (r = ov_unlink((int)A0, PTR(A1), (A2 & 0x200) != 0)) != 1) break;
+      if (!(r = at_path_w((int)A0, PTR(A1), p1, OV_ENTRY))) r = R(unlinkat(AT_FDCWD, p1, ((A2 & 0x200) ? AT_REMOVEDIR : 0) | NFA));
       if (!r && (A2 & 0x200)) sys_dc_invalidate();  // a directory gone: its name may be a symlink next (after, never before)
       break;
-    case 36: if (!(r = at_path_w((int)A1, PTR(A2), p1, 0)) && !(r = R(symlink_nfa(PTR(A0), p1)))) owned_by_creator(p1, -1); break;
-    case 37: if (!(r = at_path((int)A0, PTR(A1), p1, 0)) && !(r = at_path_w((int)A2, PTR(A3), p2, 0))) r = R(linkat(AT_FDCWD, p1, AT_FDCWD, p2, NFA)); break;
+    case 36: if (!(r = at_path_w((int)A1, PTR(A2), p1, OV_CREATE)) && !(r = R(symlink_nfa(PTR(A0), p1)))) owned_by_creator(p1, -1); break;
+    case 37: if (!(r = at_path((int)A0, PTR(A1), p1, 0)) && !(r = at_path_w((int)A2, PTR(A3), p2, OV_CREATE))) r = R(linkat(AT_FDCWD, p1, AT_FDCWD, p2, NFA)); break;
     case 38: case 276: {
       unsigned fl = nr == 276 ? (unsigned)A4 : 0;
       if (fl & ~3u) { r = -22; break; }
+      if ((r = sys_slash_entry((int)A0, PTR(A1))) || (r = sys_slash_entry((int)A2, PTR(A3)))) break;  // ("link/": ENOTDIR)
       if (sys_ov_on() && (r = ov_rename((int)A0, PTR(A1), (int)A2, PTR(A3), fl)) != 1) break;
-      if ((r = at_path_w((int)A0, PTR(A1), p1, 0)) || (r = at_path_w((int)A2, PTR(A3), p2, 0))) break;
+      if ((r = at_path_w((int)A0, PTR(A1), p1, OV_ENTRY)) || (r = at_path_w((int)A2, PTR(A3), p2, OV_ENTRY))) break;
+      { const char *d = PTR(A3); size_t dl = strlen(d); struct stat ss;  // "x/" as a non-directory's new name: ENOTDIR
+        if (!(fl & 2) && dl && d[dl - 1] == '/' && !fstatat(AT_FDCWD, p1, &ss, NFA) && !S_ISDIR(ss.st_mode)) { r = -20; break; } }  // (an exchange's: x itself)
       r = R(renameatx_np(AT_FDCWD, p1, AT_FDCWD, p2, (fl ? ((fl & 1) ? RENAME_EXCL : RENAME_SWAP) : 0) | RENAME_NOFOLLOW_ANY));
       if (!r) sys_dc_invalidate();  // a directory may have moved off its name
       break;
@@ -165,6 +169,8 @@ void sys_dispatch(ctx_t *c) {
     case 55: r = fd_read_only((int)A0) ? -30 : R(set_owner(NULL, (int)A0, (int32_t)A1, (int32_t)A2)); break;
     case 56: { // openat
       DBG("open %s\n", (char *)PTR(A1));
+      { const char *gp = PTR(A1); size_t gl = strlen(gp); if ((A2 & 0100) && gl && gp[gl - 1] == '/') { r = sys_create_slash((int)A0, gp); break; } }
+      char place[4096] = "";  // (in a mount: the guest path it is opened by, for a directory mounted twice)
       if (sys_ov_on()) {  // the layers: what only the image has, and is opened to read, is a vfd
         const char *gp = PTR(A1);
         int follow = !(A2 & 0100000) && !((A2 & 0300) == 0300), wr = (A2 & 3) || (A2 & 01100);
@@ -180,9 +186,13 @@ void sys_dispatch(ctx_t *c) {
           int merged = o.where == 1 && S_ISDIR(m) && o.e && S_ISDIR(idx_mode(o.e)) && !(o.ust.st_flags & UF_OPAQUE) && ov_lower_visible(o.canon, o.cl);
           if (!wr && ((o.where == 2 && (S_ISREG(m) || S_ISDIR(m) || S_ISLNK(m))) || merged)) { r = vfd_open(&o, (int)A2); break; }
           if ((r = ov_host_path((int)A0, gp, follow, wr, p1))) break;
-        } else if (o.host[0]) strlcpy(p1, o.host, sizeof p1);  // (in a mount, walked already; O_CREAT|O_EXCL: a link itself, as Linux)
+        } else if (o.host[0]) {  // (in a mount, walked already; O_CREAT|O_EXCL: a link itself, as Linux)
+          strlcpy(p1, o.host, sizeof p1);
+          strlcpy(place, o.canon, sizeof place);
+        }
         else if ((r = at_path((int)A0, gp, p1, !(A2 & 0100000)))) break;
       } else if ((r = at_path((int)A0, PTR(A1), p1, !(A2 & 0100000)))) break;
+      if (!place[0] && !sys_ov_on() && sys_mount_aliased(p1) && !sys_resolved_place(p1, place, sizeof place)) place[0] = 0;  // (without the layers: the place reached)
       if (!dkl_tty_path() && !strcmp(p1, "/dev/tty")) { r = -6; break; }  // no controlling terminal: ENXIO (sys/path.c)
       if ((A2 & 3) && read_only(p1)) { r = -30; break; }  // EROFS
       int fl = (oflags_l2d((int)A2) & ~O_NOFOLLOW) | O_NOFOLLOW_ANY, created = 0;  // (ANY covers the last too; both together is EINVAL)
@@ -203,6 +213,7 @@ void sys_dispatch(ctx_t *c) {
       }
       if (r >= 0) {
         fd_closed((int)r);
+        if (place[0]) sys_fd_place_note((int)r, p1, place);
         if (created) { created_set_id((int)r, (mode_t)A3); owned_by_creator(NULL, (int)r); }
         else if (A2 & 3) setid_opened((int)r, (A2 & 01000) != 0);
       }

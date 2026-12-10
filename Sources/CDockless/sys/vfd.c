@@ -59,7 +59,7 @@ int sys_fd_dup(int h) {
 }
 int sys_fd_close(int h) {
   struct vfile *v = vf_get(h);
-  if (!v) return close(h);
+  if (!v) { sys_fd_place_clear(h); return close(h); }
   if (__atomic_sub_fetch(&v->refs, 1, __ATOMIC_ACQ_REL) == 0) {
     os_unfair_lock_lock(&vf_lock);
     vft[h - VFD_BASE] = NULL;
@@ -452,14 +452,22 @@ int sys_exec_open(const char *guest, int *fd, uint32_t *mode, uint32_t *uid, uin
   return 0;
 }
 // a working directory's host path for guest path g (with the layers, root and the guest's path: it
-// need not be in root)
-int sys_chdir_path(const char *g, char *out) {
+// need not be in root); gout: its guest path, canonical (the place named: a directory mounted twice has
+// one host path, two places)
+int sys_chdir_path(const char *g, char *out, char *gout) {
   struct ovr o;
   int r = sys_ov_on() ? ov_at(-100, g, 1, &o) : 1;  // (a relative path from the working directory)
   if (r < 0) return r;
   if (r == 1) {
-    if (sys_ov_on() && o.host[0]) strlcpy(out, o.host, 4096);  // (in a mount, walked already)
-    else if ((r = sys_resolve(g, out, 1))) return r;
+    if (sys_ov_on() && o.host[0]) {  // (in a mount, walked already)
+      strlcpy(out, o.host, 4096);
+      strlcpy(gout, o.canon, 4096);
+      size_t n = strlen(gout);
+      while (n > 1 && gout[n - 1] == '/') gout[--n] = 0;
+    } else {
+      if ((r = sys_resolve(g, out, 1))) return r;
+      if (!sys_mount_aliased(out) || !sys_resolved_place(out, gout, 4096)) host_to_guest(out, gout, 4096);  // (mounted twice: the place reached)
+    }
     struct stat st;
     if (fstatat(AT_FDCWD, out, &st, AT_SYMLINK_NOFOLLOW_ANY)) return -2;
     return S_ISDIR(st.st_mode) ? 0 : -20;
@@ -467,5 +475,6 @@ int sys_chdir_path(const char *g, char *out) {
   if (o.where == 0) return -2;
   if (!S_ISDIR(o.where == 1 ? o.ust.st_mode : idx_mode(o.e))) return -20;
   snprintf(out, 4096, "%s%s", root, o.cl > 1 ? o.canon : "");
+  strlcpy(gout, o.canon, 4096);
   return 0;
 }
