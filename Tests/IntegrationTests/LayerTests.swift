@@ -1,5 +1,6 @@
 // A container over an image of layers (dockless run --lower CHAIN ROOT): the Alpine root as one layer, read
-// in as a pulled one is (sys/index.c). What the guest sees, reads and writes, is what it sees on the
+// in as a pulled one is (sys/index.c), from its clone made before any test ran (Fixture.pristine: the other
+// suites' tests write in the root meanwhile). What the guest sees, reads and writes, is what it sees on the
 // root unpacked; the container's own directory holds only what it changed.
 import CDockless
 import CryptoKit
@@ -19,7 +20,7 @@ import Testing
             let tar = "\(store)/rootfs.tar"
             // (owned by root, as an image's files are; the root's own attributes are dockless's, not the layer's)
             try F.check(
-                F.run("/usr/bin/tar", ["--format", "pax", "--no-mac-metadata", "--no-xattrs", "--uid", "0", "--gid", "0", "-cf", tar, "-C", F.root, "."]),
+                F.run("/usr/bin/tar", ["--format", "pax", "--no-mac-metadata", "--no-xattrs", "--uid", "0", "--gid", "0", "-cf", tar, "-C", F.pristine, "."]),
                 "making the layer")
             let diff = SHA256.hash(data: try Data(contentsOf: URL(fileURLWithPath: tar))).map { String(format: "%02x", $0) }.joined()
             var err = [CChar](repeating: 0, count: 512)
@@ -92,7 +93,7 @@ import Testing
     // (a link's own mode and a directory's size left out: Linux's are 0777 and 4096, the unpacked root's the Mac's)
     @Test func readsAsUnpacked() throws {
         let up = upper("reads")
-        let unpacked = try F.dockless(["/bin/sh", "-c", Self.reads])
+        let unpacked = F.run(F.binary, ["run", F.pristine, "/bin/sh", "-c", Self.reads])
         let r = try layered(up, ["/bin/sh", "-c", Self.reads])
         let a = unpacked.stdout.split(separator: "\n")
         let b = r.stdout.split(separator: "\n")
@@ -105,7 +106,7 @@ import Testing
     @Test func writesAsUnpacked() throws {
         _ = try Self.chain.get()  // (first: making the chain makes its store anew)
         let clone = "\(F.data)/layers-store/clone-\(UUID().uuidString.prefix(8))"
-        try F.check(F.run("/bin/cp", ["-c", "-R", F.root, clone]), "cloning the root")
+        try F.check(F.run("/bin/cp", ["-c", "-R", F.pristine, clone]), "cloning the root")
         defer { try? FileManager.default.removeItem(atPath: clone) }
         let unpacked = F.run(F.binary, ["run", clone, "/bin/sh", "-c", Self.writes])
         let up = upper("writes")
@@ -130,7 +131,7 @@ import Testing
     @Test func readsBelowItsOwnDirectories() throws {
         _ = try Self.chain.get()  // (first: making the chain makes its store anew)
         let clone = "\(F.data)/layers-store/clone-\(UUID().uuidString.prefix(8))"
-        try F.check(F.run("/bin/cp", ["-c", "-R", F.root, clone]), "cloning the root")
+        try F.check(F.run("/bin/cp", ["-c", "-R", F.pristine, clone]), "cloning the root")
         defer { try? FileManager.default.removeItem(atPath: clone) }
         let up = upper("own")
         #expect(F.run(F.binary, ["run", clone, "/bin/sh", "-c", Self.ownDirs]).status == 0)

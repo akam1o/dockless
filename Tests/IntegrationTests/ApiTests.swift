@@ -187,29 +187,35 @@ import Testing
         #expect(try Self.call("POST", "/containers/create?name=sig", body).status == 201)
         #expect(try Self.call("POST", "/containers/sig/start").status == 204)
         func logs() throws -> String { Self.text(try Self.call("GET", "/containers/sig/logs?stdout=1").body) }
-        func wait(_ cond: () throws -> Bool) rethrows -> Bool {
-            for _ in 0..<100 where try !cond() { usleep(50_000) }
+        func wait(_ cond: () throws -> Bool) rethrows -> Bool {  // (up to 5 s; asked no more once it holds)
+            for _ in 0..<100 {
+                if try cond() { return true }
+                usleep(50_000)
+            }
             return try cond()
         }
-        usleep(300_000)
-        #expect(try Self.call("POST", "/containers/sig/kill?signal=SIGUSR2").status == 204)
-        #expect(try wait { try logs() == "usr2\n" })
-        #expect(try Self.call("POST", "/containers/sig/kill?signal=SIGRTMIN%2B6").status == 204)
-        #expect(try wait { try logs() == "usr2\nrt40\n" })
-        // paused: the counter stands still; unpaused: it goes on
         func counter() throws -> Int {
             let r = try Self.call("GET", "/containers/sig/archive?path=/n")
             let tar = "\(Fixture.data)/n.tar"
             try r.body.write(to: URL(fileURLWithPath: tar))
             return Int(Fixture.words(Fixture.run("/usr/bin/tar", ["-xOf", tar, "n"]).stdout)) ?? -1
         }
+        // (the loop counting: its traps set, however long the start took under load; a USR2 before would end it)
+        #expect(try wait { try counter() > 0 })
+        #expect(try Self.call("POST", "/containers/sig/kill?signal=SIGUSR2").status == 204)
+        #expect(try wait { try logs() == "usr2\n" })
+        #expect(try Self.call("POST", "/containers/sig/kill?signal=SIGRTMIN%2B6").status == 204)
+        #expect(try wait { try logs() == "usr2\nrt40\n" })
+        // paused: the counter stands still; unpaused: it goes on
         #expect(try Self.call("POST", "/containers/sig/pause").status == 204)
         #expect(try Self.json("GET", "/containers/sig/json")["State"].map { ($0 as? [String: Any])?["Paused"] as? Bool } == true)
         let a = try counter()
         usleep(500_000)
         #expect(try counter() == a)
         #expect(try Self.call("POST", "/containers/sig/unpause").status == 204)
-        #expect(try wait { try counter() > a })
+        let goes = try wait { try counter() > a }
+        let state = goes ? "" : "\(try counter()) \(try Self.json("GET", "/containers/sig/json")["State"] ?? "") \(try logs())"
+        #expect(goes, "paused at \(a), then \(state)")
         let st = try Self.json("GET", "/containers/sig/stats?stream=false&one-shot=true")
         #expect(((st["cpu_stats"] as? [String: Any])?["cpu_usage"] as? [String: Any])?["total_usage"] as? Int ?? 0 > 0)
         #expect((st["memory_stats"] as? [String: Any])?["usage"] as? Int ?? 0 > 1 << 20)

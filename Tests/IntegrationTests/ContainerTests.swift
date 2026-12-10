@@ -617,7 +617,10 @@ import Testing
                 .expect("# "), .send("tty\r"), .expect("/dev/pts/0"), .send("stat -c pty=%t,%T /dev/pts/0\r"), .expect("pty=88,0"),
                 .send("sleep 30\r"), .pause(0.5), .send("\u{1A}"), .expect("Stopped"), .send("fg\r"), .expect("sleep 30"), .pause(0.5), .send("\u{03}"),
                 .send("echo st=$?\r"), .expect("st=130"),
-                .send("cat &\r"), .pause(0.5), .send("\r"), .expect("Stopped (tty input)"), .send("kill -9 %1\r"), .send("\r"), .expect("Killed"),
+                // (killed: waited for until the shell has reaped it, which a prompt right after the kill may come before,
+                // as on Linux, and then says nothing of it)
+                .send("cat &\r"), .pause(0.5), .send("\r"), .expect("Stopped (tty input)"),
+                .send("kill -9 %1; while kill -0 $! 2>/dev/null; do sleep 0.1; done\r"), .send("\r"), .expect("Killed"),
                 .resize(rows: 40, cols: 100), .send("stty size\r"), .expect("40 100"),
                 .send("stty -echo; read x; stty echo; echo got-$x\r"), .pause(0.5), .send("secret\r"), .expect("got-secret"),
                 .send("exit 4\r"),

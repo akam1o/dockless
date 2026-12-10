@@ -6,6 +6,9 @@ enum Fixture {
     static let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().path
     static let data = "\(repo)/.test-data"
     static let root = "\(data)/rootfs"
+    // the root as it was once ready, before any test ran in it (a clone): for a test comparing a layer read
+    // in from it with it unpacked, which the tests running meanwhile on root would make differ
+    static let pristine = "\(data)/rootfs-pristine"
     static let binary = ProcessInfo.processInfo.environment["DOCKLESS"] ?? "\(repo)/bin/dockless"
 
     // fetched and built once per test process; a failure here is every test's
@@ -26,6 +29,29 @@ enum Fixture {
                 try check(run(zig, pie + ["-o", "\(out)/\(p)", "\(guest)/\(p).c"]), "building \(p)")
             }
             try check(run(zig, ["cc", "-O1", "-target", "aarch64-linux-musl", "-static", "-no-pie", "-o", "\(out)/nopie", "\(guest)/nopie.c"]), "building nopie")
+            // stackperm three ways: PT_GNU_STACK without X (as built), with X, none (its program header edited:
+            // zig's linker takes neither -z execstack nor -z nognustack)
+            try check(run(zig, pie + ["-o", "\(out)/stackperm", "\(guest)/stackperm.c"]), "building stackperm")
+            for (name, x) in [("stackperm-x", true), ("stackperm-none", false)] {
+                var elf = try Data(contentsOf: URL(fileURLWithPath: "\(out)/stackperm"))
+                let phoff = Int(elf.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0x20, as: UInt64.self) })
+                let phent = Int(elf.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0x36, as: UInt16.self) })
+                let phnum = Int(elf.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0x38, as: UInt16.self) })
+                for k in 0..<phnum where elf.withUnsafeBytes({ $0.loadUnaligned(fromByteOffset: phoff + k * phent, as: UInt32.self) }) == 0x6474_e551 {
+                    elf.withUnsafeMutableBytes { b in
+                        if x {
+                            b.storeBytes(of: UInt32(7), toByteOffset: phoff + k * phent + 4, as: UInt32.self)
+                        }  // p_flags RWX
+                        else {
+                            b.storeBytes(of: UInt32(0), toByteOffset: phoff + k * phent, as: UInt32.self)
+                        }  // p_type PT_NULL
+                    }
+                }
+                try elf.write(to: URL(fileURLWithPath: "\(out)/\(name)"))
+                chmod("\(out)/\(name)", 0o755)
+            }
+            try? FileManager.default.removeItem(atPath: pristine)
+            try check(run("/bin/cp", ["-c", "-R", root, pristine]), "cloning the root")
             return .success(())
         } catch {
             return .failure(error)
