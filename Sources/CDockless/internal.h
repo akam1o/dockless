@@ -27,6 +27,11 @@ extern __thread const char *dkl_cwd;  // the current process's working directory
 extern __thread const char *dkl_gcwd;  // the same, its guest path
 uint64_t vm_gx(uint64_t a);
 extern __thread struct pollfd *sys_pollfds;  // vm/: a ppoll's host copy
+// vm/: a read's or write's buffers as host iovecs, what of them is ready (vm/syscall.c, io_plan); sys/ hands
+// the host these and nothing else of the guest's buffers (NULL: none planned, the guest's as they are)
+extern __thread struct iovec *sys_io_iov;
+extern __thread int sys_io_n;
+int64_t vfd_left(int h, int64_t at);  // an image's file: what is left of it past at (-1: its position); -1 not one
 extern __thread int sys_poll_now;            // vm/: ppoll and epoll_pwait look without waiting (a signal pending)
 extern __thread int sys_poll_timed;          // vm/: ppoll's timeout read already: 1 none, 2 sys_poll_ts (0: not read)
 extern __thread int64_t sys_poll_ts[2];

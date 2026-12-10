@@ -834,6 +834,17 @@ import Testing
         )
     }
 
+    // reads and writes past 64 MB, into or from memory never touched (Guest/bigio2.expected: Docker's on arm64
+    // Linux, the same): whole for a regular file by each call, 0 and 100 at its end, past Linux's most and
+    // across 1 GB boundaries, what is there of a pipe or stream at once, a datagram across iovecs, devices
+    // whole, as far as a hole (EFAULT before it), one place while another thread seeks, two reads of one
+    // description apart, a pipe written more than 64 MB to a slow reader
+    @Test func largeReadsAndWrites() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/bigio2"], timeout: 180)
+        let want = try String(contentsOfFile: "\(F.repo)/Tests/IntegrationTests/Guest/bigio2.expected", encoding: .utf8)
+        #expect(r.stdout == want, "\(r.stderr.prefix(300))")
+    }
+
     @Test func restartOnlyWhatLinuxRestarts() throws {
         let r = try F.dockless(["/tmp/dockless-tests/eintr"], timeout: 30)
         #expect(

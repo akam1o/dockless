@@ -308,6 +308,15 @@ static int vf_host(struct vfile *v) {
   return fd;
 }
 
+int64_t vfd_left(int h, int64_t at) {
+  struct vfile *v = vf_get(h);
+  if (!v || v->dir) return -1;
+  pthread_mutex_lock(&v->mu);
+  uint64_t pos = at >= 0 ? (uint64_t)at : v->pos;
+  pthread_mutex_unlock(&v->mu);
+  int64_t sz = vf_size(v);
+  return sz > (int64_t)pos ? sz - (int64_t)pos : 0;
+}
 static int64_t vf_read(struct vfile *v, void *buf, size_t n, int64_t at) {
   if (v->dir) return -21;
   if (at >= 0) { ssize_t k = vf_pread(v, buf, n, (uint64_t)at); return k < 0 ? -5 : k; }
@@ -436,13 +445,14 @@ static int vf_call(ctx_t *c, uint8_t mask) {
   struct vfile *v = vf_get((int)x[0]);
   int64_t r;
   switch (nr) {
-    case 63: r = vf_read(v, GP(x[1]), x[2], -1); break;
-    case 67: r = vf_read(v, GP(x[1]), x[2], (int64_t)x[3]); break;
-    case 65: case 69: case 286: {
+    case 63: case 67: case 65: case 69: case 286: {  // (vm/'s plan of the buffers, if it made one)
       if (v->dir) { r = -21; break; }
+      int64_t at = nr == 63 || nr == 65 || (nr == 286 && (int64_t)x[3] == -1) ? -1 : (int64_t)x[3];
+      if (sys_io_iov) { r = vf_readv(v, sys_io_iov, sys_io_n, at); break; }
+      if (nr == 63 || nr == 67) { r = vf_read(v, GP(x[1]), x[2], at); break; }
       struct iovec iv[1024], *pv = iov_in(x[1], (int)x[2], iv, 1024);
       if (!pv) { r = -22; break; }
-      r = vf_readv(v, pv, (int)x[2], nr == 65 || (nr == 286 && (int64_t)x[3] == -1) ? -1 : (int64_t)x[3]);
+      r = vf_readv(v, pv, (int)x[2], at);
       break;
     }
     case 64: case 66: case 68: case 70: case 287: r = -9; break;  // EBADF: open for reading

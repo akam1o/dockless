@@ -1,6 +1,7 @@
 // The system call entry: guest buffers checked and prefaulted, fds translated, then the VM's own
 // calls handled here and the rest passed to sys/ (sys_dispatch).
 #include "vm.h"
+#include <sys/uio.h>
 
 static int span_ok(mm_t *m, uint64_t va, uint64_t len);
 static int prefault(mm_t *m, uint64_t va, uint64_t len, int write);
@@ -273,12 +274,10 @@ static int prefault_args(mm_t *m, int nr, const uint64_t *a) {
       dkl_call_name_set = !r;
       return r == -36 ? -EINVAL : r;
     }
-    case 63: case 67: return prefault(m, a[1], a[2], 1);            // read, pread64
-    case 64: case 68: return prefault(m, a[1], a[2], 0);            // write, pwrite64
-    case 65: case 69: case 286: return prefault_iov(m, a[1], a[2], 1);  // readv, preadv, preadv2
-    case 66: case 70: case 287: return prefault_iov(m, a[1], a[2], 0);
-    case 206: return prefault(m, a[1], a[2], 0) || prefault(m, a[4], a[5], 0) ? -EFAULT : 0;    // sendto
-    case 207: return prefault(m, a[1], a[2], 1) || (a[4] && (prefault(m, a[5], 4, 1) || prefault(m, a[4], 128, 1))) ? -EFAULT : 0;  // recvfrom
+    // (read, write, the vectored ones, pread and pwrite, preadv2 and pwritev2: io_plan; sendto's and recvfrom's
+    // buffer too, their addresses here)
+    case 206: return prefault(m, a[4], a[5], 0) ? -EFAULT : 0;    // sendto
+    case 207: return a[4] && (prefault(m, a[5], 4, 1) || prefault(m, a[4], 128, 1)) ? -EFAULT : 0;  // recvfrom
     case 211: return prefault_msg(m, a[1], 0);
     case 212: return prefault_msg(m, a[1], 1);
     case 269: {  // sendmmsg: the headers (msg_len written back), then each message
@@ -291,6 +290,79 @@ static int prefault_args(mm_t *m, int nr, const uint64_t *a) {
     case 78: return prefault(m, a[2], a[3], 1);                     // readlinkat
     case 71: return a[2] ? prefault(m, a[2], 8, 1) : 0;             // sendfile offset
   }
+  return 0;
+}
+
+// Reads and writes (read, write, readv, writev, pread64, pwrite64, preadv, pwritev, preadv2, pwritev2, sendto,
+// recvfrom), their buffers in one place: as host iovecs sys/ hands the host in one call (sys_io_iov), whatever
+// their size. A call is cut to Linux's most (0x7ffff000). Of a read's buffers, as much is made ready as it can
+// fill: all of them up to 64 MB; past that, what is left of a regular file (a page more, for one growing
+// meanwhile), all for a device that is no terminal (/dev/zero), 16 MB for a pipe or socket (more than either
+// holds at once). A write's are made ready whole. Pages are made ready in order to the first that cannot be:
+// the call is short there, as Linux's stops at a hole, and EFAULT if none could. Each piece lies in one window
+// region, so a buffer across regions whose slots are apart is one call still (a has host fds by now).
+#define IO_MAX 0x7ffff000ull
+static __thread struct iovec io_iov[1024];
+static int io_plan(mm_t *m, int nr, const uint64_t *a) {
+  int rd, vec;
+  switch (nr) {
+    case 63: case 67: case 207: rd = 1; vec = 0; break;
+    case 64: case 68: case 206: rd = 0; vec = 0; break;
+    case 65: case 69: case 286: rd = 1; vec = 1; break;
+    case 66: case 70: case 287: rd = 0; vec = 1; break;
+    default: return 0;
+  }
+  uint64_t gb[1024][2];
+  int ng = 1;
+  if (vec) {
+    if (a[2] > 1024) return 0;  // (sys/ answers EINVAL)
+    ng = (int)a[2];
+    if (ng && user_read(m, a[1], gb, (size_t)ng * 16)) return -EFAULT;
+  } else { gb[0][0] = a[1]; gb[0][1] = a[2]; }
+  uint64_t total = 0;
+  for (int i = 0; i < ng; i++) {
+    if ((int64_t)gb[i][1] < 0 || (total += gb[i][1]) > (uint64_t)INT64_MAX) return -EINVAL;  // (Linux's: past SSIZE_MAX)
+  }
+  if (!total) return 0;
+  uint64_t want = total < IO_MAX ? total : IO_MAX;
+  if (rd && want > (64ull << 20)) {
+    int h = (int)a[0];
+    int64_t at = nr == 67 || nr == 69 || (nr == 286 && (int64_t)a[3] != -1) ? (int64_t)a[3] : -1;
+    int64_t left = vfd_left(h, at);
+    int file = left >= 0;
+    struct stat st;
+    if (!file && !fstat(h, &st)) {
+      if (S_ISREG(st.st_mode)) {
+        int64_t pos = at >= 0 ? at : lseek(h, 0, SEEK_CUR);
+        left = pos >= 0 && st.st_size > pos ? st.st_size - pos : 0;
+        file = 1;
+      } else if (S_ISCHR(st.st_mode) && !isatty(h)) left = (int64_t)want;
+    }
+    if (left < 0) left = 16ll << 20;
+    if (file) left += (int64_t)PG;
+    if ((uint64_t)left < want) want = (uint64_t)left;
+  }
+  int n = 0, hole = 0;
+  uint64_t done = 0;
+  for (int i = 0; i < ng && done < want && !hole; i++) {
+    uint64_t va = gb[i][0], len = gb[i][1] < want - done ? gb[i][1] : want - done, end = va + len;
+    for (uint64_t p = va; p < end;) {
+      uint64_t pg = PG_TRUNC(p), stop = pg + PG < end ? pg + PG : end;
+      int ready = va_range_ok(pg, PG);
+      if (ready && rd) ready = !fault_in(m, pg, 1);
+      else if (ready) { uint64_t *e = pte_walk(m, m->root, pg, 0); ready = (e && (*e & PTE_VALID)) || !fault_in(m, pg, 0); }
+      if (!ready) { hole = 1; break; }
+      char *hp = (char *)WA(m, p);
+      if (n && (char *)io_iov[n - 1].iov_base + io_iov[n - 1].iov_len == hp) io_iov[n - 1].iov_len += stop - p;
+      else if (n == 1024) { hole = 1; break; }  // (the host's most iovecs: short there)
+      else { io_iov[n].iov_base = hp; io_iov[n].iov_len = stop - p; n++; }
+      done += stop - p;
+      p = stop;
+    }
+  }
+  if (!done) return hole ? -EFAULT : 0;
+  sys_io_iov = io_iov;
+  sys_io_n = n;
   return 0;
 }
 
@@ -1068,9 +1140,11 @@ int vm_syscall(vtask_t *t) {
         pthread_mutex_lock(&proc_lock); t->busy_start = a[1]; t->busy_end = a[1] + a[2]; pthread_mutex_unlock(&proc_lock);
       }
       int pe = prefault_args(m, nr, a);
+      if (!pe) pe = io_plan(m, nr, a);
       if (pe || strict_args(m, nr, a)) {
         t->busy_start = t->busy_end = 0;
-        r = pe == -EINVAL ? -EINVAL : -EFAULT;  // (EINVAL: memfd_create's name too long)
+        r = pe == -EINVAL ? -EINVAL : -EFAULT;  // (EINVAL: memfd_create's name too long, a read's length past SSIZE_MAX)
+        sys_io_iov = NULL;
         if (npin) { pthread_mutex_lock(&proc_lock); while (npin) href_put(pinned[--npin]); pthread_mutex_unlock(&proc_lock); }
         if (nr == 73) { sys_pollfds = NULL; pthread_mutex_lock(&proc_lock); for (int k = 0; k < npfd; k++) href_put(hpf[k].fd); pthread_mutex_unlock(&proc_lock); if (hpf != hpf_s) free(hpf); }
         break;
@@ -1133,6 +1207,7 @@ int vm_syscall(vtask_t *t) {
         if ((int64_t)c->x[0] == 0) c->x[0] = (uint64_t)-4;
       } else if (interrupted) c->x[0] = (uint64_t)-4;  // EINTR, as the host call would have returned
       else sys_dispatch_fds(c, nr >= 0 && nr < 460 ? fdargs[nr] : 0);
+      sys_io_iov = NULL;
       if (has_pts) w1 = mono_ns();  // (before unpark, which may wait for a vCPU: not the call's time)
       if (nr == 73) sys_poll_timed = 0;
       if (parked) unpark(t);

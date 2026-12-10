@@ -1,0 +1,22 @@
+write        300MB+0
+pwrite       300MB+0
+writev       300MB+0
+pwritev      300MB+0
+read         300MB+0 words=1
+pread        300MB+0 words=1
+readv        300MB+0 words=1
+preadv       300MB+0 words=1
+at-end       0MB+0
+end-100      0MB+100
+readv-4GB    300MB+0 words=1
+read-3GB     300MB+0 words=1
+pipe         readv 0MB+4096 read 0MB+1000
+stream       readv 0MB+4096 read 0MB+1000
+datagram     0MB+100 tail=1
+dev-zero     300MB+0 nonzero=0
+dev-urandom  300MB+0
+hole-100MB   100MB+0 words=1 pos=100
+hole-first   Bad address pos=0
+seeking      apart=0 zero=0
+shared       150MB+0 150MB+0 apart=1
+pipe-write   100MB+0 reader=1

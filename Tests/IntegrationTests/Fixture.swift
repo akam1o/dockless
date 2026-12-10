@@ -27,7 +27,7 @@ enum Fixture {
                 "trailslash", "execat", "nonblock", "dirplace", "eaccess", "sigstatus", "peercred", "ifioctl", "dumpio", "renamedir", "replaced", "procat", "crossfds", "peertids",
                 "keepcaps", "peerstate",
                 "pidcalls", "pidperms",
-                "eintr", "nocontrol", "pdeath", "opts", "sockmsg", "rightsdrop", "waitmask",
+                "eintr", "nocontrol", "pdeath", "opts", "sockmsg", "rightsdrop", "waitmask", "bigio2", "bigread",
             ] {
                 try check(run(zig, pie + ["-o", "\(out)/\(p)", "\(guest)/\(p).c"]), "building \(p)")
             }

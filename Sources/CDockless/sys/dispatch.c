@@ -9,6 +9,8 @@ __thread char dkl_open_host[4096];  // vm/: the host path the open in this call 
 int (*dkl_adopt_hook)(const int *h, int n, int *g);  // vm/: host fds made inside a call become the process's, all or none
 void (*dkl_rights_hook)(int via, const char *to, const int *h, int n, int sent);  // vm/: host fds sent in SCM_RIGHTS on via (sent), or received (not)
 __thread struct pollfd *sys_pollfds;  // set by vm/ around a ppoll
+__thread struct iovec *sys_io_iov;     // set by vm/ around a read or write (internal.h)
+__thread int sys_io_n;
 __thread int sys_poll_now;
 __thread int sys_poll_timed;
 __thread int64_t sys_poll_ts[2];
@@ -466,22 +468,34 @@ void sys_dispatch(ctx_t *c) {
     }
     case 61: r = do_getdents64((int)A0, PTR(A1), A2); break;
     case 62: r = R(lseek((int)A0, (off_t)A1, (int)A2)); if (r == 0 && A1 == 0 && A2 == 0 && A0 < 4096 && dirs[A0]) rewinddir(dirs[A0]); break;
+    // reads and writes: the guest's buffers, or vm/'s plan of them (sys_io_iov: what is ready of them, one host
+    // call whatever their size)
     case 63: { int ei = nefd ? efd_index((int)A0) : -1;
-      if (ei < 0 && so_unix((int)A0)) { struct iovec v = {PTR(A1), A2}; r = recv_plain((int)A0, &v, 1, 0, NULL, NULL); break; }  // (sys/socket.c)
-      r = ei >= 0 ? eventfd_read_on(ei, (int)A0, PTR(A1), A2) : R(read((int)A0, PTR(A1), A2)); break; }
-    case 64: { int ei = nefd ? efd_index((int)A0) : -1; r = ei >= 0 ? eventfd_write(ei, PTR(A1), A2) : R(write((int)A0, PTR(A1), A2)); break; }
-    case 65: { struct iovec v[1024], *pv = iov_in(A1, (int)A2, v, 1024);
-      r = !pv ? -22 : so_unix((int)A0) ? recv_plain((int)A0, pv, (int)A2, 0, NULL, NULL) : R(readv((int)A0, pv, (int)A2)); break; }
-    case 66: { struct iovec v[1024], *pv = iov_in(A1, (int)A2, v, 1024); r = pv ? R(writev((int)A0, pv, (int)A2)) : -22; break; }
-    case 67: r = R(pread((int)A0, PTR(A1), A2, A3)); break;
-    case 68: r = R(pwrite((int)A0, PTR(A1), A2, A3)); break;
-    case 69: { struct iovec v[1024], *pv = iov_in(A1, (int)A2, v, 1024); r = pv ? R(preadv((int)A0, pv, (int)A2, (off_t)A3)) : -22; break; }
-    case 70: { struct iovec v[1024], *pv = iov_in(A1, (int)A2, v, 1024); r = pv ? R(pwritev((int)A0, pv, (int)A2, (off_t)A3)) : -22; break; }
+      if (ei >= 0) { r = eventfd_read_on(ei, (int)A0, PTR(A1), A2); break; }
+      struct iovec v1 = {PTR(A1), A2}, *pv = sys_io_iov ? sys_io_iov : &v1;
+      int n = sys_io_iov ? sys_io_n : 1;
+      if (so_unix((int)A0)) { r = recv_plain((int)A0, pv, n, 0, NULL, NULL); break; }  // (sys/socket.c)
+      r = sys_io_iov ? R(readv((int)A0, pv, n)) : R(read((int)A0, PTR(A1), A2)); break; }
+    case 64: { int ei = nefd ? efd_index((int)A0) : -1;
+      if (ei >= 0) { r = eventfd_write(ei, PTR(A1), A2); break; }
+      r = sys_io_iov ? R(writev((int)A0, sys_io_iov, sys_io_n)) : R(write((int)A0, PTR(A1), A2)); break; }
+    case 65: { struct iovec v[1024], *pv = sys_io_iov ? sys_io_iov : iov_in(A1, (int)A2, v, 1024);
+      int n = sys_io_iov ? sys_io_n : (int)A2;
+      r = !pv ? -22 : so_unix((int)A0) ? recv_plain((int)A0, pv, n, 0, NULL, NULL) : R(readv((int)A0, pv, n)); break; }
+    case 66: { struct iovec v[1024], *pv = sys_io_iov ? sys_io_iov : iov_in(A1, (int)A2, v, 1024);
+      r = pv ? R(writev((int)A0, pv, sys_io_iov ? sys_io_n : (int)A2)) : -22; break; }
+    case 67: r = sys_io_iov ? R(preadv((int)A0, sys_io_iov, sys_io_n, (off_t)A3)) : R(pread((int)A0, PTR(A1), A2, A3)); break;
+    case 68: r = sys_io_iov ? R(pwritev((int)A0, sys_io_iov, sys_io_n, (off_t)A3)) : R(pwrite((int)A0, PTR(A1), A2, A3)); break;
+    case 69: { struct iovec v[1024], *pv = sys_io_iov ? sys_io_iov : iov_in(A1, (int)A2, v, 1024);
+      r = pv ? R(preadv((int)A0, pv, sys_io_iov ? sys_io_n : (int)A2, (off_t)A3)) : -22; break; }
+    case 70: { struct iovec v[1024], *pv = sys_io_iov ? sys_io_iov : iov_in(A1, (int)A2, v, 1024);
+      r = pv ? R(pwritev((int)A0, pv, sys_io_iov ? sys_io_n : (int)A2, (off_t)A3)) : -22; break; }
     case 286: case 287: {
-      struct iovec v[1024], *pv = iov_in(A1, (int)A2, v, 1024);
+      struct iovec v[1024], *pv = sys_io_iov ? sys_io_iov : iov_in(A1, (int)A2, v, 1024);
+      int n = sys_io_iov ? sys_io_n : (int)A2;
       if (!pv) { r = -22; break; }
-      if ((int64_t)A3 == -1) r = R(nr == 286 ? readv((int)A0, pv, (int)A2) : writev((int)A0, pv, (int)A2));
-      else r = R(nr == 286 ? preadv((int)A0, pv, (int)A2, (off_t)A3) : pwritev((int)A0, pv, (int)A2, (off_t)A3));
+      if ((int64_t)A3 == -1) r = R(nr == 286 ? readv((int)A0, pv, n) : writev((int)A0, pv, n));
+      else r = R(nr == 286 ? preadv((int)A0, pv, n, (off_t)A3) : pwritev((int)A0, pv, n, (off_t)A3));
       break;
     }
     case 47: { // fallocate: mode 0 only, by extending
@@ -793,11 +807,16 @@ void sys_dispatch(ctx_t *c) {
       int fo; if ((r = fastopen(c, (int)A0, (int)A3, A4, A5, &fo))) break;
       uint64_t to = fo ? 0 : A4;  // (connected now: sent without the address)
       struct sockaddr_storage ss; socklen_t dl = 0; if (to) { if ((r = sockaddr_l2d(PTR(to), (socklen_t)A5, &ss, &dl))) break; if (net_dest((int)A0, &ss)) { r = A2; break; } }
-      r = R(sendto((int)A0, PTR(A1), A2, msgf_l2d((int)A3), to ? (void *)&ss : NULL, dl)); break; }
+      if (sys_io_iov) {
+        struct msghdr mh = {.msg_name = to ? (void *)&ss : NULL, .msg_namelen = to ? dl : 0, .msg_iov = sys_io_iov, .msg_iovlen = sys_io_n};
+        r = R(sendmsg((int)A0, &mh, msgf_l2d((int)A3)));
+      } else r = R(sendto((int)A0, PTR(A1), A2, msgf_l2d((int)A3), to ? (void *)&ss : NULL, dl));
+      break; }
     case 207: { if (A3 & 0x2000) { r = -11; break; }  // MSG_ERRQUEUE: nothing is ever queued there (no IP_RECVERR's errors, no SO_ZEROCOPY's completions)
       if (nnl && nl_index((int)A0) >= 0) { r = R(recv((int)A0, PTR(A1), A2, msgf_l2d((int)A3))); if (A4) { memset(PTR(A4), 0, 12); *(uint16_t *)PTR(A4) = 16; *(uint32_t *)PTR(A5) = 12; } break; }
       struct sockaddr_storage ss; socklen_t dl = sizeof ss;
-      if (so_unix((int)A0)) { struct iovec v = {PTR(A1), A2}; r = recv_plain((int)A0, &v, 1, msgf_l2d((int)A3), A4 ? &ss : NULL, &dl); }
+      struct iovec v1 = {PTR(A1), A2};
+      if (so_unix((int)A0) || sys_io_iov) r = recv_plain((int)A0, sys_io_iov ? sys_io_iov : &v1, sys_io_iov ? sys_io_n : 1, msgf_l2d((int)A3), A4 ? &ss : NULL, &dl);
       else r = R(recvfrom((int)A0, PTR(A1), A2, msgf_l2d((int)A3), A4 ? (void *)&ss : NULL, A4 ? &dl : NULL));
       if (r >= 0 && A4) sockaddr_d2l(&ss, dl, PTR(A4), PTR(A5)); break; }
     case 208: case 209: {

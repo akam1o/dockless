@@ -317,4 +317,31 @@ import Testing
         #expect(
             try layered(upper("rewrite"), ["/bin/sh", "-c", rewrite]).stdout == "appended\nrefused\nrefused\nnew\nmore\ngone\ngone\nw1\n600\nw2\n1\nro 0\n0\n")
     }
+
+    // an image's file of 300 MB (a layer of its own over the chain), read whole by one read and one pread:
+    // as on Linux (it failed with EIO, the buffer prefaulted only 64 MB at once)
+    @Test func largeReadsOfAnImagesFile() throws {
+        let below = try Self.chain.get()
+        let store = "\(F.data)/layers-store"
+        let dir = "\(store)/big"
+        try? FileManager.default.removeItem(atPath: dir)
+        try FileManager.default.createDirectory(atPath: "\(dir)/srv", withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(atPath: dir)
+            try? FileManager.default.removeItem(atPath: "\(dir).tar")
+        }
+        var words = [UInt64](repeating: 0, count: 300 << 17)  // 300 MB, each word its own index
+        for i in words.indices { words[i] = UInt64(i) }
+        try words.withUnsafeBytes { try Data($0).write(to: URL(fileURLWithPath: "\(dir)/srv/big")) }
+        words = []
+        try F.check(
+            F.run("/usr/bin/tar", ["--format", "pax", "--no-mac-metadata", "--no-xattrs", "--uid", "0", "--gid", "0", "-cf", "\(dir).tar", "-C", dir, "srv"]),
+            "making the layer")
+        let diff = SHA256.hash(data: try Data(contentsOf: URL(fileURLWithPath: "\(dir).tar"))).map { String(format: "%02x", $0) }.joined()
+        let chain = "\(store)/chains/\(diff)-big"
+        var err = [CChar](repeating: 0, count: 512)
+        try #require(dkl_layer_import(below, "\(dir).tar", diff, chain, &err, err.count) == 0)
+        let r = F.run(F.binary, ["run", "--lower", chain, upper("big"), "/tmp/dockless-tests/bigread", "/srv/big"], timeout: 120)
+        #expect(r.stdout == "read 314572800 pread 314572800 ok\n", "\(r.stdout) \(r.stderr.prefix(300))")
+    }
 }
