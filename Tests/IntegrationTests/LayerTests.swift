@@ -167,14 +167,59 @@ import Testing
                 test -e /tmp/n/../n && echo own-parent
                 cd /tmp/n && test -e ../n && /bin/pwd && cd /m && test -e ../m && /bin/pwd
                 mkdir /tmp/bd && cp /bin/busybox /tmp/bd/ && cd /tmp/n && ../bd/busybox sh -c 'readlink /proc/$$/exe; :' && cd /
+                /tmp/dockless-tests/dirplace /tmp/n ../n ../bd/busybox /m
                 mkdir /m/sd; ln -s ../m/sd /m/sl; stat -c %F /m/sl/; mv /m/sl/ /m/x 2>&1 | grep -c 'Not a directory'
                 """,
             ], options: ["-v", "\(vol):/m", "-v", "\(vol):/tmp/n"])
         let want =
             "3 same-root NAME NAME NAME NAME ../../bin / no-loop loop-refused notdir rmdir Not a directory target-kept mkdir File exists open Is a directory none-made open-missing No such file or directory"
             + " open-file Is a directory open-loop Is a directory open-below-file Not a directory rename-file Not a directory rename-dir done own-parent"
-            + " /tmp/n /m /tmp/n/../bd/busybox directory 1"
+            + " /tmp/n /m /tmp/n/../bd/busybox /tmp/n found found /tmp/n /m found /tmp/n /m empty-ENOENT flags-own append-opened append-set async-ENOTTY file-async-ENOTTY /m /m /m /tmp/n after-dropped /tmp/n /tmp/n /tmp/bd/busybox directory 1"
         #expect(r.status == 0 && F.words(r.stdout) == want, "\(r.stdout) \(r.stderr.prefix(300))")
+    }
+
+    // a directory mounted twice without the layers (an unpacked root): "..", getcwd, a directory's descriptor and
+    // one received for it by SCM_RIGHTS, an execveat from it, of the place they were had through
+    @Test func mountedTwiceUnpacked() throws {
+        _ = try Self.chain.get()  // (first: making the chain makes its store anew)
+        let clone = "\(F.data)/layers-store/clone-\(UUID().uuidString.prefix(8))"
+        try F.check(F.run("/bin/cp", ["-c", "-R", F.root, clone]), "cloning the root")
+        defer { try? FileManager.default.removeItem(atPath: clone) }
+        let vol = upper("vol2")
+        let r = F.run(
+            F.binary,
+            [
+                "run", "-v", "\(vol):/m", "-v", "\(vol):/tmp/n", clone, "/bin/sh", "-c",
+                """
+                mkdir -p /tmp/bd /tmp/n/sub/child && cp /bin/busybox /tmp/bd/ && ln -s sub/child /tmp/n/link
+                cd -P /tmp/n/link/.. && /bin/pwd && test -d child && echo in-sub
+                cd /tmp/n && test -e ../n && /bin/pwd && /tmp/dockless-tests/dirplace /tmp/n ../n ../bd/busybox /m
+                """,
+            ])
+        let want =
+            "/tmp/n/sub in-sub /tmp/n /tmp/n found found /tmp/n /m found /tmp/n /m empty-ENOENT flags-own"
+            + " append-opened append-set async-ENOTTY file-async-ENOTTY /m /m /m /tmp/n after-dropped /tmp/n /tmp/n /tmp/bd/busybox"
+        #expect(F.words(r.stdout) == want, "\(r.stdout) \(r.stderr.prefix(300))")
+    }
+
+    // a directory mounted four times: descriptors of the fourth's and the first's, passed by SCM_RIGHTS, are
+    // of those places still (the open file's mark, read by the receiver)
+    @Test func mountedFourTimes() throws {
+        _ = try Self.chain.get()  // (first: making the chain makes its store anew)
+        let clone = "\(F.data)/layers-store/clone-\(UUID().uuidString.prefix(8))"
+        try F.check(F.run("/bin/cp", ["-c", "-R", F.root, clone]), "cloning the root")
+        defer { try? FileManager.default.removeItem(atPath: clone) }
+        let vol = upper("vol4")
+        let r = F.run(
+            F.binary,
+            [
+                "run", "-v", "\(vol):/m", "-v", "\(vol):/tmp/n", "-v", "\(vol):/a3", "-v", "\(vol):/a4", clone, "/bin/sh", "-c",
+                "mkdir -p /bd && cp /bin/busybox /bd/ && /tmp/dockless-tests/dirplace /a4 ../a4 ../bd/busybox /m",
+            ])
+        let want =
+            "/a4 found found /a4 /m found /a4 /m empty-ENOENT flags-own"
+            + " append-opened append-set async-ENOTTY file-async-ENOTTY /m /m /m /a4 after-dropped /a4 /a4 /bd/busybox"
+        #expect(F.words(r.stdout) == want, "\(r.stdout) \(r.stderr.prefix(300))")
     }
 
     // locks between processes on an image's file; a rename into a mount (EXDEV: copied and removed, the
@@ -212,7 +257,7 @@ import Testing
         // image's file opened; names below an image's directory's descriptor (unpacked, the same)
         let execat =
             "nofollow ELOOP\nfollow ran\nemptypath ran\nscript cloexec ENOENT\nscript open ran\ndir script ran\ndir script cloexec ENOENT\n"
-            + "dir program cloexec ran\nfile as dir ENOTDIR\nwritable ETXTBSY\nbelow root ok\nroot program ran\nnullpath EFAULT\nbadargv EFAULT\nbigargv E2BIG\nbelow file ENOTDIR\n"
+            + "dir program cloexec ran\nfile as dir ENOTDIR\nwritable ETXTBSY\nbelow root ok\nroot program ran\nexe by fd /bin/busybox\nexe below dir /bin/busybox\nnullpath EFAULT\nbadargv EFAULT\nbigargv E2BIG\nbelow file ENOTDIR\n"
         #expect(try layered(upper("execat"), ["/tmp/dockless-tests/execat"]).stdout == execat)
         #expect(F.run(F.binary, ["run", F.root, "/tmp/dockless-tests/execat"]).stdout == execat)
         // poll on an image's file opened 100 times (no host fd behind any): all ready at once, as a regular

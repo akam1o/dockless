@@ -1,7 +1,8 @@
 // execat: execve and execveat, on the Alpine root (its /bin/sh a link to busybox), each in a child
 // that says how it went: AT_SYMLINK_NOFOLLOW of a link is ELOOP; AT_EMPTY_PATH runs the open file; a
 // script by a close-on-exec descriptor is ENOENT, as its interpreter cannot open it; names below a
-// directory descriptor; a null pathname, argv nowhere, EFAULT; argv past what a stack takes, E2BIG.
+// directory descriptor, and /proc/self/exe for them the file's own path; a null pathname, argv nowhere,
+// EFAULT; argv past what a stack takes, E2BIG.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -23,6 +24,19 @@ static int child(const char *what, int dirfd, const char *path, int flags) {
   int x = WEXITSTATUS(st);
   printf("%s %s\n", what, x == 0 ? "ran" : x == 40 ? "ELOOP" : x == 2 ? "ENOENT" : x == 20 ? "ENOTDIR" : "failed");
   return 0;
+}
+
+// the program by descriptor or below one, its /proc/self/exe read back by itself (busybox readlink)
+static void exe(const char *what, int dirfd, const char *path, int flags) {
+  printf("%s ", what);
+  fflush(stdout);
+  pid_t p = fork();
+  if (!p) {
+    char *argv[] = {"busybox", "readlink", "/proc/self/exe", 0}, *envp[] = {0};
+    syscall(SYS_execveat, dirfd, path, argv, envp, flags);
+    _exit(1);
+  }
+  waitpid(p, 0, 0);
 }
 
 int main(void) {
@@ -62,6 +76,8 @@ int main(void) {
   snprintf(below_root, sizeof below_root, "/proc/self/fd/%d/etc/alpine-release", rootfd);
   printf("below root %s\n", access(below_root, R_OK) ? strerror(errno) : "ok");
   child("root program", rootfd, "bin/busybox", 0);
+  exe("exe by fd", fd, "", AT_EMPTY_PATH);
+  exe("exe below dir", bin, "busybox", 0);
   char *argv[] = {"x", 0}, *envp[] = {0};
   long r = syscall(SYS_execveat, AT_FDCWD, (char *)0, argv, envp, 0);
   printf("nullpath %s\n", r < 0 && errno == EFAULT ? "EFAULT" : "other");

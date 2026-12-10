@@ -125,7 +125,11 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
     if (sg) ids->e_gid = fg;
   }
   ids->s_uid = ids->e_uid; ids->s_gid = ids->e_gid;
-  if (ran) strlcpy(ran, path, rn);
+  // (a program exec had by a descriptor, or by /proc's or /dev/fd's name for one: the file's own path,
+  // as Linux has it, not a name that leads to it only through the descriptor)
+  if (ran && (byfd || !strncmp(path, "/proc/", 6) || !strncmp(path, "/dev/fd/", 8))) {
+    if (sys_fd_guest(fd, ran, rn) < 0) strlcpy(ran, path, rn);
+  } else if (ran) strlcpy(ran, path, rn);
   image_t exe, ld = {0};
   vma_add(m, STACK_TOP - STACK_SIZE, STACK_TOP, PROT_READ | PROT_WRITE, MAP_PRIVATE, -1, 0, 0);
   vma_add(m, TRAMP_VA, TRAMP_VA + PG, PROT_READ | PROT_EXEC, MAP_PRIVATE, -1, 0, 0);
