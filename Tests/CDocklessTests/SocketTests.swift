@@ -214,8 +214,10 @@ extension Engine {
             let loop = b.sun("/l1/sock")
             #expect(onTaskStack { sys(200, reg(d), loop, 110) } == -40)  // resolving failed: nothing bound
             #expect(sys(200, reg(d), b.sun("/missing/sock"), 110) == -2)
-            // a host path too long for sun_path: refused, rather than bound under a shorter name
-            #expect(sys(200, reg(d), b.sun("/" + String(repeating: "s", count: 100)), 110) == -36)
+            // a host path too long for Darwin's sun_path: bound at it all the same (by its name, under its directory)
+            let long = "/" + String(repeating: "s", count: 100)
+            #expect(sys(200, reg(d), b.sun(long), 110) == 0)
+            #expect(lstat(b.host(long), &st) == 0 && st.st_mode & S_IFMT == S_IFSOCK)
             for fd in [s, c, a, d] { sys_close(fd) }
         }
 

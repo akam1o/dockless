@@ -351,6 +351,19 @@ void sys_fd_place(int h, const char *hp, char *out, size_t n) {
 // (deleted)" (a /proc/self/fd link, an exec's /proc/self/exe): the name kept on the file itself (an xattr),
 // as long as it is, wherever its fds go (another engine's too)
 #define MEMFD_XATTR "dev.tnayuki.dockless.memfd"
+// memfds made with a path still (host fds): the path goes as the fd closes (fd_closed)
+static uint8_t memfd_linked[65536 / 8];
+void memfd_made(int fd) { if (fd >= 0 && fd < 65536) __atomic_or_fetch(&memfd_linked[fd / 8], (uint8_t)(1 << (fd % 8)), __ATOMIC_RELAXED); }
+void memfd_closing(int fd) {
+  if (fd < 0 || fd >= 65536 || !(__atomic_load_n(&memfd_linked[fd / 8], __ATOMIC_RELAXED) & (1 << (fd % 8)))) return;
+  __atomic_and_fetch(&memfd_linked[fd / 8], (uint8_t)~(1 << (fd % 8)), __ATOMIC_RELAXED);
+  // (only a memfd's own path: the number may be another file's by now, if it was closed some other way)
+  char p[PATH_MAX], dir[PATH_MAX], want[PATH_MAX + 8], name[8];
+  const char *pd = sys_private_dir();
+  if (!pd || !realpath(pd, dir)) return;
+  snprintf(want, sizeof want, "%s/memfd.", dir);  // (F_GETPATH's is the resolved path: /private/var)
+  if (fcntl(fd, F_GETPATH, p) >= 0 && !strncmp(p, want, strlen(want)) && fgetxattr(fd, MEMFD_XATTR, name, sizeof name, 0, 0) >= 0) unlink(p);
+}
 void memfd_named(int fd, const char *name) {
   size_t l = strnlen(name, 249);  // (Linux's longest; the VM checked it ends within: vm/syscall.c)
   fsetxattr(fd, MEMFD_XATTR, name, l, 0, 0);
@@ -358,7 +371,7 @@ void memfd_named(int fd, const char *name) {
 static int memfd_guest(int h, char *out, size_t n) {
   struct stat st;
   char name[256];
-  if (fstat(h, &st) || !S_ISREG(st.st_mode) || st.st_nlink) return -1;
+  if (fstat(h, &st) || !S_ISREG(st.st_mode)) return -1;  // (its path kept a while: memfd_made)
   ssize_t l = fgetxattr(h, MEMFD_XATTR, name, sizeof name - 1, 0, 0);
   if (l < 0) return -1;
   name[l] = 0;

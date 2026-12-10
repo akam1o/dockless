@@ -856,6 +856,28 @@ import Testing
         )
     }
 
+    // unix sockets at guest paths of 34 and 104 bytes, whose host paths are past Darwin's 104 under this
+    // store: bind, connect, a datagram sent by its path, and getsockname and getpeername giving back the guest
+    // path (Docker's, the same)
+    @Test func longUnixSocketPaths() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/longsun"], timeout: 60)
+        #expect(
+            r.stdout
+                == "bind 34 ok\ngetsockname same\nconnect ok\ngetpeername same\nstream hi\ndgram bind ok\nsendto 2\nrecvfrom yo\nbind 104 ok\ngetsockname same\nconnect ok\ngetpeername same\nstream hi\ndgram bind ok\nsendto 2\nrecvfrom yo\n"
+        )
+    }
+
+    // /proc/self/fd/N opened, as Linux opens it: a file anew (its own offset), a memfd too, a directory anew
+    // (its own place), a pipe's end the same pipe, a socket ENXIO. (A removed file: the descriptor duplicated
+    // still, its offset shared, where Linux reads it anew: the Mac opens no unlinked file but by root.)
+    @Test func procFdReopened() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/fdreopen"], timeout: 60)
+        #expect(
+            r.stdout
+                == "file ok read=ab f-at=6\nremoved ok read=- f-at=6\nmemfd ok read=memfd! m-at=6\ndir ok first=5 again=5\npipe ok read=pp\n"
+                + "socket No such device or address\n")
+    }
+
     @Test func restartOnlyWhatLinuxRestarts() throws {
         let r = try F.dockless(["/tmp/dockless-tests/eintr"], timeout: 30)
         #expect(

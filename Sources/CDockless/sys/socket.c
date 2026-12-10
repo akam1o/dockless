@@ -5,6 +5,49 @@
 
 static int msgf_d2l(int d);
 
+// A unix socket's host path longer than Darwin's sun_path (104 bytes, where Linux's guest path has 108: a
+// long DOCKLESS_HOME makes every one so): its directory made this thread's working directory (Darwin's
+// per-thread one) for the call, the address its name alone. sun_done puts the thread back after the call;
+// what such a name was is remembered, to give the guest its path back (getsockname, accept, recvfrom).
+extern int __pthread_fchdir(int fd);
+static __thread int sun_dirfd = -1;
+static __thread char sun_full[4096];
+static struct { char name[104], host[1024]; } sun_names[64];
+static int sun_next;
+static pthread_mutex_t sun_mu = PTHREAD_MUTEX_INITIALIZER;
+void sun_done(void) {
+  if (sun_dirfd < 0) return;
+  __pthread_fchdir(-1);
+  close(sun_dirfd);
+  sun_dirfd = -1;
+  sun_full[0] = 0;
+}
+// the host path of a unix address sockaddr_l2d made (its whole path, for a long one made short)
+const char *sun_host(const struct sockaddr_storage *ss) {
+  return sun_dirfd >= 0 && sun_full[0] ? sun_full : ((const struct sockaddr_un *)ss)->sun_path;
+}
+static int sun_short(const char *host, struct sockaddr_un *u) {
+  const char *slash = strrchr(host, '/');
+  if (!slash || strlen(slash + 1) >= sizeof u->sun_path || slash - host >= 4096) return -36;
+  char dir[4096];
+  memcpy(dir, host, (size_t)(slash - host));
+  dir[slash - host] = 0;
+  int fd = open(dir[0] ? dir : "/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (fd < 0) return -(int)lerr(errno);
+  sun_done();
+  if (__pthread_fchdir(fd)) { close(fd); return -36; }
+  sun_dirfd = fd;
+  strlcpy(sun_full, host, sizeof sun_full);
+  strlcpy(u->sun_path, slash + 1, sizeof u->sun_path);
+  pthread_mutex_lock(&sun_mu);
+  int k = sun_next++ % 64;
+  for (int i = 0; i < 64; i++) if (!strcmp(sun_names[i].name, u->sun_path)) { k = i; break; }
+  strlcpy(sun_names[k].name, u->sun_path, sizeof sun_names[k].name);
+  strlcpy(sun_names[k].host, host, sizeof sun_names[k].host);
+  pthread_mutex_unlock(&sun_mu);
+  return 0;
+}
+
 int64_t sockaddr_l2d(const void *la, socklen_t len, struct sockaddr_storage *ss, socklen_t *dl) {
   // the address copied once, zeros after it: a path is the bytes len gives, ended there as Linux ends it
   // (not read on as a string past them), and another thread changing it meanwhile changes nothing here
@@ -26,7 +69,10 @@ int64_t sockaddr_l2d(const void *la, socklen_t len, struct sockaddr_storage *ss,
       int e = sys_resolve_w(p, host, 0);  // (bind makes the socket's file)
       if (e) return e;  // (the caller passes it on: nothing was written to host)
       struct sockaddr_un *u = (void *)ss;
-      if (strlcpy(u->sun_path, host, sizeof u->sun_path) >= sizeof u->sun_path) return -36;  // ENAMETOOLONG: not a shorter path's socket
+      if (strlcpy(u->sun_path, host, sizeof u->sun_path) >= sizeof u->sun_path) {
+        int e = sun_short(host, u);
+        if (e) return e;
+      }
       len = sizeof *u; u->sun_len = len;
     }
   }
@@ -36,6 +82,34 @@ int64_t sockaddr_l2d(const void *la, socklen_t len, struct sockaddr_storage *ss,
 void sockaddr_d2l(struct sockaddr_storage *ss, socklen_t dl, void *la, uint32_t *llen) {
   if (!la || !llen) return;
   struct sockaddr *s = (void *)ss;
+  // a unix socket's file: its guest path, as Linux gives the one it was bound to (Darwin gives the host's)
+  struct sockaddr_storage g;
+  if (s->sa_family == AF_UNIX && dl > 2 && ((struct sockaddr_un *)ss)->sun_path[0]) {
+    struct sockaddr_un *u = (void *)ss;
+    char host[4096] = "", guest[4096];
+    size_t pl = strnlen(u->sun_path, dl - 2 < sizeof u->sun_path ? dl - 2 : sizeof u->sun_path);
+    memcpy(host, u->sun_path, pl);
+    host[pl] = 0;
+    if (host[0] != '/') {  // (one made short: sun_short's)
+      pthread_mutex_lock(&sun_mu);
+      for (int i = 0; i < 64; i++) if (sun_names[i].name[0] && !strcmp(sun_names[i].name, host)) { strlcpy(host, sun_names[i].host, sizeof host); break; }
+      pthread_mutex_unlock(&sun_mu);
+    }
+    if (host[0] == '/') {
+      host_to_guest(host, guest, sizeof guest);
+      size_t gl = strlen(guest);
+      // (its family, then the path and its NUL, as Linux counts them; one past 108 bytes cut there)
+      uint8_t lu[2 + 108 + 1] = {0};
+      lu[0] = 1;
+      if (gl > 108) gl = 108;
+      memcpy(lu + 2, guest, gl);
+      uint32_t n = (uint32_t)(2 + gl + (gl < 108)), w = n < *llen ? n : *llen;
+      memcpy(la, lu, w);
+      *llen = n;
+      (void)g;
+      return;
+    }
+  }
   uint16_t fam = s->sa_family == AF_INET6 ? 10 : s->sa_family;
   char tmp[sizeof *ss];
   memcpy(tmp, ss, dl);
@@ -191,7 +265,7 @@ int64_t do_msg(int fd, struct lmsghdr *lm, int flags, int send) {
     if (send && dkl_rights_hook && m.msg_controllen) \
       for (struct cmsghdr *h = CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m, h)) \
         if (h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_RIGHTS) dkl_rights_hook(fd, to, (int *)CMSG_DATA(h), (int)((h->cmsg_len - CMSG_LEN(0)) / 4), sent)
-  const char *to = send && m.msg_name && ((struct sockaddr *)m.msg_name)->sa_family == AF_UNIX ? ((struct sockaddr_un *)m.msg_name)->sun_path : NULL;  // (a datagram's destination)
+  const char *to = send && m.msg_name && ((struct sockaddr *)m.msg_name)->sa_family == AF_UNIX ? sun_host(&ss) : NULL;  // (a datagram's destination)
   RIGHTS(1);
   int64_t n;
   if (sp_is(fd)) n = send ? sp_sendmsg(fd, &m, msgf_l2d(flags)) : sp_recvmsg(fd, &m, msgf_l2d(flags));  // a message whole (seqpacket.c)

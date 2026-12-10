@@ -32,6 +32,7 @@ int64_t do_getdents64(int fd, char *buf, size_t n) {
   return off;
 }
 void fd_closed(int fd) {
+  memfd_closing(fd);
   if (fd >= 0 && fd < 4096 && dirs[fd]) { closedir(dirs[fd]); dirs[fd] = NULL; }
   sys_fd_place_clear(fd);
   so_forget(fd);

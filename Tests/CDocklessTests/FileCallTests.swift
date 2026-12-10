@@ -494,15 +494,18 @@ extension Engine {
             sys_close(d)
         }
 
-        @Test func memfdIsAnUnlinkedFile() {
+        // a memfd: a file in dockless's private directory while the fd that made it is open (so /proc/self/fd
+        // opens it anew), unlinked as it closes
+        @Test func memfdUnlinkedAsItCloses() {
             let b = Box()
             let fd = Int32(sys(279, b.c("buf"), 1))
             #expect(fd >= 0)
             #expect(fcntl(fd, F_GETFD) & FD_CLOEXEC != 0)
             #expect(sys(64, reg(fd), b.c("xyz"), 3) == 3)
             var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
-            #expect(fcntl(fd, F_GETPATH, &path) == -1 || !FileManager.default.fileExists(atPath: str(path)))
+            #expect(fcntl(fd, F_GETPATH, &path) == 0 && FileManager.default.fileExists(atPath: str(path)))
             sys_close(fd)
+            #expect(!FileManager.default.fileExists(atPath: str(path)))
         }
 
         @Test func fcntlInLinuxNumbers() {

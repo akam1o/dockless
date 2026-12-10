@@ -171,6 +171,7 @@ void sys_dispatch(ctx_t *c) {
 #define PTR(v) ((void *)gx(v))
   if (__atomic_load_n(&sp_count, __ATOMIC_RELAXED) && sp_call(c, &r)) {  // a call on a SEQPACKET socket (seqpacket.c)
     DBG("  -> %lld (seqpacket)\n", (long long)r);
+    sun_done();
     x[0] = (uint64_t)r;
     return;
   }
@@ -357,18 +358,20 @@ void sys_dispatch(ctx_t *c) {
       } else if ((r = at_path((int)A0, PTR(A1), p1, !(A2 & 0100000)))) break;
       if (!place[0] && !sys_ov_on() && sys_mount_aliased(p1) && !sys_resolved_place(p1, place, sizeof place)) place[0] = 0;  // (without the layers: the place reached)
       if (!dkl_tty_path() && !strcmp(p1, "/dev/tty")) { r = -6; break; }  // no controlling terminal: ENXIO (sys/path.c)
-      // /proc/self/fd/N (or /dev/fd/N) of a host file: the host's /dev/fd/N is a duplicate (its offset the
-      // descriptor's, writable only if the descriptor is), where Linux opens the file anew (an offset of its
-      // own; whatever the descriptor's mode, the file's own permissions, its mount's). The file by its own
-      // path then (its mount's read-only too), checked once open to be the same file; a file no longer
-      // there (removed, another put there) the duplicate still, as before
+      // /proc/self/fd/N (or /dev/fd/N) of a host file or directory: the host's /dev/fd/N is a duplicate (its
+      // offset the descriptor's, writable only if the descriptor is), where Linux opens the file anew (an
+      // offset of its own; whatever the descriptor's mode, the file's own permissions, its mount's). The file
+      // by its own path then (its mount's read-only too; a memfd's in dockless's private directory), checked
+      // once open to be the same file; a file no longer there (removed, another put there) the duplicate
+      // still. A socket's: ENXIO, as Linux's (none opens one)
       struct stat via_st;
       int via_fd = 0;
       char via_dev[24] = "";
       if (!strncmp(p1, "/dev/fd/", 8) && p1[8] && strspn(p1 + 8, "0123456789") == strlen(p1 + 8)) {
         int hn = atoi(p1 + 8);
         char real[PATH_MAX];
-        if (!fstat(hn, &via_st) && S_ISREG(via_st.st_mode) && fcntl(hn, F_GETPATH, real) >= 0) {
+        if (!fstat(hn, &via_st) && S_ISSOCK(via_st.st_mode)) { r = -6; break; }
+        if (!fstat(hn, &via_st) && (S_ISREG(via_st.st_mode) || S_ISDIR(via_st.st_mode)) && fcntl(hn, F_GETPATH, real) >= 0) {
           strlcpy(via_dev, p1, sizeof via_dev);
           strlcpy(p1, real, sizeof p1);
           via_fd = 1;
@@ -641,12 +644,13 @@ void sys_dispatch(ctx_t *c) {
     case 85: r = do_timerfd_create((int)A0, (int)A1); break;
     case 86: r = do_timerfd_settime((int)A0, (int)A1, PTR(A2), A3 ? PTR(A3) : NULL); break;
     case 87: r = do_timerfd_gettime((int)A0, PTR(A1)); break;
-    case 279: {  // memfd_create: an unlinked file in dockless's private directory
+    case 279: {  // memfd_create: a file in dockless's private directory, unlinked as the fd that made it closes
+      // (till then at a path, so /proc/self/fd/N opens it anew, as Linux's does: sys/path.c memfd_made)
       char path[1100];
       snprintf(path, sizeof path, "%s/memfd.XXXXXX", sys_private_dir());
       int fd = mkstemp(path);
       if (fd < 0) { r = R(-1); break; }
-      unlink(path);
+      memfd_made(fd);
       memfd_named(fd, dkl_call_name_set ? dkl_call_name : PTR(A0));  // (its name, as /proc shows it: path.c; the VM's copy)
       dkl_call_name_set = 0;
       if (A1 & 1) fcntl(fd, F_SETFD, FD_CLOEXEC);  // MFD_CLOEXEC
@@ -779,10 +783,11 @@ void sys_dispatch(ctx_t *c) {
       struct sockaddr_storage asked_to = ss;  // (the guest's, for its peer's address: net_connected)
       if (nr == 203 && (r = net_dest((int)A0, &ss))) break;
       int un = ss.ss_family == AF_UNIX && ((struct sockaddr_un *)&ss)->sun_path[0];  // a socket's file: SEQPACKET or not (seqpacket.c)
-      if (nr == 203 && un && (r = sp_connecting((int)A0, ((struct sockaddr_un *)&ss)->sun_path))) break;
+      const char *sun = un ? sun_host(&ss) : NULL;  // (its whole host path: sys/socket.c may have made it short)
+      if (nr == 203 && un && (r = sp_connecting((int)A0, sun))) break;
       r = R(nr == 200 ? bind((int)A0, (void *)&ss, dl) : connect((int)A0, (void *)&ss, dl));
-      if (nr == 200 && !r && un) sp_bound((int)A0, ((struct sockaddr_un *)&ss)->sun_path);
-      if (nr == 200 && !r && un && ((struct sockaddr_un *)&ss)->sun_path[0] == '/') owned_by_creator(((struct sockaddr_un *)&ss)->sun_path, -1);  // (its file the binder's)
+      if (nr == 200 && !r && un) sp_bound((int)A0, sun);
+      if (nr == 200 && !r && un && sun[0] == '/') owned_by_creator(sun, -1);  // (its file the binder's)
       if (nr == 200 && !r && !net_dir[0] && (ss.ss_family == AF_INET || ss.ss_family == AF_INET6)) net_asked((int)A0, wild);
       // a TCP connection under way has its own address, peer or not yet (or no more), as an accepted one does
       int st = 0; socklen_t sl = sizeof st;
@@ -926,6 +931,7 @@ void sys_dispatch(ctx_t *c) {
   // what changed a file's contents: a non-root guest's write takes its set-ID bits away (identity.c)
   if (r > 0 ? nr == 64 || nr == 66 || nr == 68 || nr == 70 || nr == 287 || nr == 71 || nr == 285 : r == 0 && (nr == 46 || nr == 47))
     setid_written((int)(nr == 285 ? A2 : A0));
+  sun_done();  // (a long unix path's directory: this thread's working directory no more)
   DBG("  -> %lld\n", (long long)r);
   x[0] = (uint64_t)r;
 }
