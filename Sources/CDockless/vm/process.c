@@ -396,7 +396,8 @@ static int may_signal(const proc_t *by, const proc_t *q, int sig) {
   if (!a->e_uid || (sig == 18 && by->sid == q->sid)) return 1;
   return a->r_uid == b->r_uid || a->r_uid == b->s_uid || a->e_uid == b->r_uid || a->e_uid == b->s_uid;
 }
-// 0, -EPERM for targets none of which the caller may signal, -ESRCH for none
+// 0, -EPERM for targets none of which the caller may signal, -ESRCH for none. -1: every process but pid 1
+// and the caller's own, 0 for any there (Linux's, EPERM or not)
 int64_t do_kill(vtask_t *t, int pid, int sig) {
   if (sig < 0 || sig > 64) return -EINVAL;
   pthread_mutex_lock(&proc_lock);
@@ -404,14 +405,14 @@ int64_t do_kill(vtask_t *t, int pid, int sig) {
   for (int i = 0; i < MAXPROC; i++) {
     proc_t *p = procs[i];
     if (!p || p->zombie) continue;
-    if (pid > 0 ? p->pid != pid : pid == 0 ? p->pgid != t->proc->pgid : pid == -1 ? p == init_proc : p->pgid != -pid) continue;
+    if (pid > 0 ? p->pid != pid : pid == 0 ? p->pgid != t->proc->pgid : pid == -1 ? p->pid == 1 || p == t->proc : p->pgid != -pid) continue;
     found = 1;
     if (!may_signal(t->proc, p, sig)) continue;
     sent = 1;
     if (sig) signal_proc_locked(p, sig);
   }
   pthread_mutex_unlock(&proc_lock);
-  return !found ? -3 : sent ? 0 : -1;
+  return !found ? -3 : sent || pid == -1 ? 0 : -1;
 }
 
 // tkill (tgid 0) and tgkill: the thread tid, of process tgid for tgkill, if by may signal it

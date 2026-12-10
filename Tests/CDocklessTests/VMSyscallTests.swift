@@ -115,6 +115,21 @@ extension Engine {
             #expect(root.call(130, 7301, 0) == 0)
         }
 
+        // kill(-1): every process but pid 1 and the caller's own (the suite is serialized: no other test's
+        // processes are in the table)
+        @Test func killEveryProcess() {
+            let b = Box()
+            let initp = GuestProcess(b, pid: 1)
+            let caller = GuestProcess(b, pid: 7400, parent: initp.p)
+            let other = GuestProcess(b, pid: 7401, parent: initp.p)
+            #expect(caller.call(129, reg(-1), 12) == 0)  // SIGUSR2
+            #expect(dkl_test_proc_pending(other.p) & bit(12) != 0)
+            #expect(dkl_test_proc_pending(caller.p) & bit(12) == 0)
+            #expect(dkl_test_proc_pending(initp.p) & bit(12) == 0)
+            #expect(other.call(146, 1000) == 0)  // (another uid: none it may signal but still 0, as Linux's)
+            #expect(other.call(129, reg(-1), 0) == 0)
+        }
+
         @Test func processIdentity() {
             let b = Box()
             let parent = GuestProcess(b, pid: 7100)
