@@ -40,6 +40,8 @@ static void proc_cleanup(void) {
   char sys[512];
   snprintf(sys, sizeof sys, "%s/sys", proc_dir);
   remove_tree(sys);
+  snprintf(sys, sizeof sys, "%s-threads", proc_dir);  // (vm/procfs.c's /proc/thread-self/status files, beside it)
+  remove_tree(sys);
   DIR *d = opendir(proc_dir);
   if (d) {
     struct dirent *e;

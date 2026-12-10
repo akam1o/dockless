@@ -31,6 +31,15 @@ import Testing
         #expect(r.stdout == "1\n/proc/sys/net/core/somaxconn\ndirectory\nsomaxconn\n", "\(r.stderr)")
     }
 
+    // /proc/self/status's signal lines (the JDK's attach checks SigCgt for SIGQUIT): pending on the thread and
+    // on the process (SigQ counting each queue's), blocked, ignored and caught; thread-self's the calling thread's
+    @Test func statusSignalMasks() throws {
+        #expect(
+            try F.dockless(["/tmp/dockless-tests/sigstatus"]).stdout
+                == "SigQ:\t3\nSigPnd:\t0000000000004001\nShdPnd:\t0000000000000001\nSigBlk:\t0000000000004001\nSigIgn:\t0000000000000200\nSigCgt:\t0000000000000804\n"
+                + "ThreadSigBlk:\t0000000000004003\nThreadPid:\t1,1\nThreadRace:\t0\n")
+    }
+
     // tgkill and tkill from docker exec at a thread of the container's process but its first (a JVM's, a Go
     // runtime's), as Linux reaches it in the one pid namespace; at that tid as another process's, ESRCH
     @Test func threadsReachedAcrossEngines() throws {

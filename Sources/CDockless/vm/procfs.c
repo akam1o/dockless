@@ -6,6 +6,28 @@ static void maps_lines(FILE *f, proc_t *p, int smaps);
 static uint64_t proc_rss_pages(proc_t *p);
 
 static const char *proc_entries[] = {"cmdline", "comm", "environ", "maps", "smaps", "stat", "statm", "status", "cgroup", "mountinfo", "mounts", "oom_score_adj", "limits", NULL};
+// /proc/thread-self/status: a file of the calling thread's own, so a sibling thread's lookup does not
+// replace it before it is opened; beside the /proc directory (dir-threads/<tid>-status), not in it, where
+// it would make a partial /proc/<pid>/task. Threads gone have theirs removed. proc_lock held.
+static FILE *thread_file(const char *dir, int tid, char *out) {
+  char d[4096];
+  snprintf(d, sizeof d, "%s-threads", dir);
+  mkdir(d, 0700);
+  DIR *dd = opendir(d);
+  struct dirent *de;
+  while (dd && (de = readdir(dd))) {
+    int t = atoi(de->d_name), live = 0;
+    if (t <= 0) continue;
+    for (int i = 0; !live && i < MAXPROC; i++) for (vtask_t *k = procs[i] ? procs[i]->tasks : NULL; k && !live; k = k->next) live = k->tid == t;
+    if (!live) { char x[4096]; snprintf(x, sizeof x, "%s/%s", d, de->d_name); unlink(x); }
+  }
+  if (dd) closedir(dd);
+  snprintf(out, 4096, "%s/%d-status", d, tid);
+  unlink(out);
+  int fd = open(out, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+  return fd < 0 ? NULL : fdopen(fd, "w");
+}
+
 static FILE *proc_file(const char *dir, int pid, const char *name, char *out) {
   int known = !strcmp(name, "x");
   for (int k = 0; !known && proc_entries[k]; k++) known = !strcmp(name, proc_entries[k]);
@@ -63,9 +85,9 @@ static void stat_line(FILE *f, int pid, const char *comm, char state, int ppid, 
   fprintf(f, "%d (%.15s) %c %d %d %d 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 %d 0 %llu %llu %llu 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
           pid, comm, state, ppid, pgid, sid, nth, start_ns / 10000000, vsize, rss);
 }
-static void status_lines(FILE *f, int pid, const char *comm, char state, int ppid, const uint32_t *u, const uint32_t *g, uint64_t rss_kb, int nth) {
+static void status_lines(FILE *f, int pid, int tid, const char *comm, char state, int ppid, const uint32_t *u, const uint32_t *g, uint64_t rss_kb, int nth) {
   fprintf(f, "Name:\t%.15s\nState:\t%s\nTgid:\t%d\nPid:\t%d\nPPid:\t%d\nUid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\nVmRSS:\t%llu kB\nThreads:\t%d\n",
-          comm, state == 'Z' ? "Z (zombie)" : state == 'T' ? "T (stopped)" : "S (sleeping)", pid, pid, ppid, u[0], u[1], u[2], u[3], g[0], g[1], g[2], g[3], rss_kb, nth);
+          comm, state == 'Z' ? "Z (zombie)" : state == 'T' ? "T (stopped)" : "S (sleeping)", pid, tid, ppid, u[0], u[1], u[2], u[3], g[0], g[1], g[2], g[3], rss_kb, nth);
 }
 // the files whose contents are the same for every process
 static int fixed_file(FILE *f, const char *name) {
@@ -110,7 +132,7 @@ static int peer_proc(const struct peer_view *v, const char *name, char *out, int
   else if (!strcmp(name, "statm")) fputs("0 0 0 0 0 0 0\n", f);
   else if (!strcmp(name, "status")) {  // (its fs ids not published: its effective ones, which they follow but by setfsuid)
     uint32_t u[4] = {v->uid[0], v->uid[1], v->uid[2], v->uid[1]}, g[4] = {v->gid[0], v->gid[1], v->gid[2], v->gid[1]};
-    status_lines(f, pid, v->comm, v->state, v->ppid, u, g, 0, v->nth);
+    status_lines(f, pid, pid, v->comm, v->state, v->ppid, u, g, 0, v->nth);
   }
   else if (!fixed_file(f, name)) { unlink(out); r = -2; }
   fclose(f);
@@ -151,8 +173,9 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
   }
   const char *rest;
   int pid;
+  vtask_t *thread = NULL;  // /proc/thread-self: the calling thread
   if (!strncmp(guest, "/proc/self", 10) && (!guest[10] || guest[10] == '/')) { pid = self ? self->proc->pid : 1; rest = guest + 10; }
-  else if (!strncmp(guest, "/proc/thread-self", 17) && (!guest[17] || guest[17] == '/')) { pid = self ? self->proc->pid : 1; rest = guest + 17; }
+  else if (!strncmp(guest, "/proc/thread-self", 17) && (!guest[17] || guest[17] == '/')) { pid = self ? self->proc->pid : 1; rest = guest + 17; thread = self; }
   else if (guest[6] >= '1' && guest[6] <= '9') { char *e; pid = (int)strtol(guest + 6, &e, 10); if (*e && *e != '/') return 1; rest = e; }
   else return 1;
   char name[256];
@@ -208,7 +231,7 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
       else if (follow) { int d = call_dup_locked(h); if (d < 0) r = -24; else snprintf(out, 4096, "/dev/fd/%d", d); }  // the open file itself, wherever it lives (even outside the root)
       else snprintf(out, 4096, "%s/%d", d, g);
     } else strlcpy(out, d, 4096);
-  } else if ((f = proc_file(dir, pid, name, out))) {
+  } else if ((f = thread && !strcmp(name, "status") ? thread_file(dir, thread->tid, out) : proc_file(dir, pid, name, out))) {
     if (!strcmp(name, "cmdline")) fwrite(p->cmdline ? p->cmdline : "", 1, p->cmdline ? p->cmdlen : 0, f);
     else if (!strcmp(name, "environ")) fwrite(p->environ ? p->environ : "", 1, p->environ ? p->envlen : 0, f);
     else if (!strcmp(name, "comm")) fprintf(f, "%.15s\n", comm);
@@ -226,11 +249,31 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
       struct dkl_ids id = p->ids;
       pthread_mutex_unlock(&dkl_ids_mu);
       uint32_t u[4] = {id.r_uid, id.e_uid, id.s_uid, id.fs_uid}, g[4] = {id.r_gid, id.e_gid, id.s_gid, id.fs_gid};
-      status_lines(f, pid, comm, p->zombie ? 'Z' : p->stopped ? 'T' : 'S', ppid, u, g, proc_rss_pages(p) * 4, nth);
+      status_lines(f, pid, thread ? thread->tid : pid, comm, p->zombie ? 'Z' : p->stopped ? 'T' : 'S', ppid, u, g, proc_rss_pages(p) * 4, nth);
+      // its signals, as Linux shows them after Threads: the first thread's pending and blocked, the
+      // process's pending, those ignored and those caught; SigQ the signals queued for its real user (each
+      // process's and each thread's, a signal once per queue), against RLIMIT_SIGPENDING (unlimited here)
+      vtask_t *lead = thread ? thread : p->tasks;  // (thread-self's: the calling thread's own)
+      for (vtask_t *k = p->tasks; k && !thread; k = k->next) if (k->tid == pid) { lead = k; break; }
+      uint64_t tpnd = lead ? __atomic_load_n(&lead->pending, __ATOMIC_RELAXED) : 0, blk = lead ? __atomic_load_n(&lead->blocked, __ATOMIC_RELAXED) : 0;
+      uint64_t shd = __atomic_load_n(&p->pending, __ATOMIC_RELAXED), ign = 0, cgt = 0;
+      for (int k = 1; k <= 64; k++) {
+        if (p->act[k].handler == 1) ign |= 1ull << (k - 1);  // SIG_IGN
+        else if (p->act[k].handler) cgt |= 1ull << (k - 1);  // a handler (not SIG_DFL)
+      }
+      int queued = 0;
+      for (int i = 0; i < MAXPROC; i++) {
+        proc_t *q = procs[i];
+        if (!q || q->reaped || __atomic_load_n(&q->ids.r_uid, __ATOMIC_RELAXED) != id.r_uid) continue;  // (one word of another's ids, read as it is)
+        queued += __builtin_popcountll(__atomic_load_n(&q->pending, __ATOMIC_RELAXED));
+        for (vtask_t *k = q->tasks; k; k = k->next) queued += __builtin_popcountll(__atomic_load_n(&k->pending, __ATOMIC_RELAXED));
+      }
+      fprintf(f, "SigQ:\t%d/18446744073709551615\nSigPnd:\t%016llx\nShdPnd:\t%016llx\nSigBlk:\t%016llx\nSigIgn:\t%016llx\nSigCgt:\t%016llx\n",
+              queued, tpnd, shd, blk, ign, cgt);
       // its capabilities, the thread's (the first one's for the process, as Linux shows them), as setuid and its
       // kin left them (sys/identity.c); every one bounded, none ambient
       uint64_t ce = 0, cp = 0, ci = 0;
-      if (p->tasks) ids_caps(&p->tasks->caps, &ce, &cp, &ci);
+      if (lead) ids_caps(&lead->caps, &ce, &cp, &ci);
       fprintf(f, "CapInh:\t%016llx\nCapPrm:\t%016llx\nCapEff:\t%016llx\nCapBnd:\t%016llx\nCapAmb:\t%016llx\n", ci, cp, ce, CAP_ALL, 0ull);
     } else if (!fixed_file(f, name)) { fclose(f); f = NULL; unlink(out); r = -2; }
     if (f) fclose(f);
