@@ -219,6 +219,37 @@ extension API {
         close(fd)
     }
     static func readLog(_ path: String) -> [(stream: UInt8, ns: UInt64, data: Data)] { parseLog(FileManager.default.contents(atPath: path) ?? Data()).records }
+    // the log's whole records from offset on, read a piece at a time (4 MB, or a record's length if more),
+    // each to visit (false: stop there); the offset past the last one visited
+    @discardableResult
+    static func eachLogRecord(_ path: String, from: UInt64 = 0, visit: (UInt8, UInt64, Data) -> Bool) -> UInt64 {
+        let fd = open(path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { return from }
+        defer { close(fd) }
+        var off = from
+        var buf = [UInt8]()
+        var want = 4 << 20
+        while true {
+            var piece = [UInt8](repeating: 0, count: want)
+            let n = piece.withUnsafeMutableBytes { pread(fd, $0.baseAddress, want, off_t(off) + off_t(buf.count)) }
+            if n <= 0 { return off }
+            buf += piece[0..<n]
+            var i = 0
+            while i + 13 <= buf.count {
+                let ns = buf[(i + 1)..<(i + 9)].reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
+                let len = Int(buf[(i + 9)..<(i + 13)].reduce(UInt32(0)) { $0 << 8 | UInt32($1) })
+                guard i + 13 + len <= buf.count else {
+                    want = max(4 << 20, 13 + len - (buf.count - i))  // (a record longer than a piece: read whole)
+                    break
+                }
+                if !visit(buf[i], ns, Data(buf[(i + 13)..<(i + 13 + len)])) { return off + UInt64(i + 13 + len) }
+                i += 13 + len
+            }
+            off += UInt64(i)
+            buf.removeFirst(i)
+            if n < piece.count && buf.isEmpty { return off }
+        }
+    }
     // the whole records in d, and the bytes they take (a record being written is left for later)
     static func parseLog(_ d: Data) -> (records: [(stream: UInt8, ns: UInt64, data: Data)], consumed: Int) {
         var out: [(UInt8, UInt64, Data)] = []

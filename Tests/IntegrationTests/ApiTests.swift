@@ -358,8 +358,8 @@ import Testing
 
     // an attached client that does not read holds the output up, not the container's stop; and one
     // attached with the log (logs=1) while the output goes on gets each line once, the log's then the rest
-    // an attach with the log (logs=1) by a client that does not read yet: up to 64 MB of the log wait for
-    // it, the client dropped past that, not the whole log held (80 MB here)
+    // an attach with the log (logs=1) by a client that does not read yet: the whole log, as Docker's, sent as
+    // it reads (80 MB here: never held whole, nor the client dropped)
     @Test func attachWithALargeLog() throws {
         let server = try Self.startServer()
         defer {
@@ -384,16 +384,15 @@ import Testing
         let state = try Self.json("GET", "/containers/biglog/json")["State"] as? [String: Any]
         try #require(state?["Running"] as? Bool == true)
         let (slow, h1) = try Self.attach("biglog", "logs=1&stream=0&stdout=1&stderr=1")
-        sleep(3)  // (the log sent meanwhile: what does not fit dropped)
+        sleep(3)  // (the log read a piece at a time, waiting for the client meanwhile)
         let late = Self.payload(h1 + Self.readAll(slow), chunked: false)
         close(slow)
-        #expect(late > 0 && late < size, "\(late)")
-        // one that reads at once: some of it, all of it when the writes keep up (the whole log is queued
-        // at once, so past 64 MB a reader too may be dropped under load; sent in pieces: 0.2.5)
+        #expect(late == size, "\(late)")
+        // one that reads at once: all of it too
         let (fast, h2) = try Self.attach("biglog", "logs=1&stream=0&stdout=1&stderr=1")
         let whole = Self.payload(h2 + Self.readAll(fast), chunked: false)
         close(fast)
-        #expect(whole > 0 && whole <= size, "\(whole)")
+        #expect(whole == size, "\(whole)")
     }
 
     @Test func stopWithAStuckClientAndAttachWithTheLog() throws {

@@ -231,10 +231,13 @@ void sys_dispatch(ctx_t *c) {
       if ((r = at_path_w((int)A0, PTR(A1), p1, OV_CREATE))) break;
       const char *b; int d = parent_fd(p1, &b);
       if (d < 0) { r = top_exists(p1) ? -17 : R(-1); break; }
-      if (type == 0010000) r = R(mkfifoat(d, b, mode & 07777));
-      else { int f = openat(d, b, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, mode & 07777); r = f < 0 ? R(-1) : (close(f), 0); }
+      // (the set-ID bits recorded after: the Mac makes no FIFO set-group-ID for a group its user is not in)
+      if (type == 0010000) r = R(mkfifoat(d, b, mode & 01777));
+      else { int f = openat(d, b, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, mode & 01777); r = f < 0 ? R(-1) : (close(f), 0); }
       close(d);
-      if (!r) owned_by_creator(p1, -1);
+      struct stat ms;
+      if (!r && (mode & 06000) && !fstatat(AT_FDCWD, p1, &ms, NFA)) set_mode(p1, -1, (ms.st_mode & 01777) | (mode & 06000));
+      if (!r) owned_by_creator_asked(p1, -1, (int)(mode & 07777));
       break;
     }
     case 34: if (!(r = at_path_w((int)A0, PTR(A1), p1, OV_CREATE)) && !(r = R(mkdir_nfa(p1, (mode_t)A2)))) { owned_by_creator(p1, -1); if (sys_ov_on()) ov_made_dir(p1); } break;

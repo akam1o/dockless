@@ -878,6 +878,22 @@ import Testing
                 + "socket No such device or address\n")
     }
 
+    // what a process of uid and gid 1000 makes is its own, by each way of making it, with the mode Linux gives
+    // (Docker's, the same): a symlink too (0777), a FIFO made set-group-ID (the Mac refuses it the bit), a
+    // socket bound by a relative path
+    @Test func ownersOfWhatIsMade() throws {
+        let dir = NSTemporaryDirectory() + "dockless-owners-\(getpid())"
+        try? FileManager.default.removeItem(atPath: dir)
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        chmod(dir, 0o1777)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let r = try F.dockless(["/tmp/dockless-tests/owners", "/tmp/ow-vol/ow"], options: ["--ids", "1000:1000:1000:1000:1000:1000", "-v", "\(dir):/tmp/ow-vol"], timeout: 60)
+        #expect(
+            r.stdout
+                == "open       1000:1000 644\nmkdir      1000:1000 755\nsymlink    1000:1000 777\nsymlinkat  1000:1000 777\nmkfifo     1000:1000 644\nmknod-sgid 1000:1000 2755\nmknod-suid 1000:1000 4755\nmknod-reg  1000:1000 640\nbind-abs   1000:1000 755\nbind-rel   1000:1000 755\nrenamed    1000:1000 600\nlink       1000:1000 644\nopenat     1000:1000 640\nmkdirat    1000:1000 700\n",
+            "\(r.stderr.prefix(300))")
+    }
+
     @Test func restartOnlyWhatLinuxRestarts() throws {
         let r = try F.dockless(["/tmp/dockless-tests/eintr"], timeout: 30)
         #expect(

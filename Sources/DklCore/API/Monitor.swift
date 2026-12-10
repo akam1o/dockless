@@ -74,6 +74,7 @@ final class Monitor: @unchecked Sendable {
     var child: API.Child?
     var stopping = false
     var attached: [(conn: Conn, out: Bool, err: Bool)] = []
+    var replaying: [Conn] = []  // attaching clients sent the log (cond)
     // before the monitor ends (under cond): the clients still being written to (the attached of runs
     // over, an attach to a run over), the connections taken whose command is not yet (an attach among
     // them is one of the first before it is settled), and whether connections are still taken
@@ -186,6 +187,7 @@ final class Monitor: @unchecked Sendable {
             // does not read (a pipe's worth at most; while it runs, its output waits for them)
             cond.lock()
             for a in attached { a.conn.stopWaiting() }
+            for c in replaying { c.stopWaiting() }  // (one still reading the log: its rest queued, not waited for)
             cond.unlock()
             g.wait()
             if !spec.exec && !spec.rootfs.isEmpty { Run.stopContainerProcesses(spec.rootfs) }  // what the container left (its execs' engines)
@@ -362,14 +364,28 @@ final class Monitor: @unchecked Sendable {
             let err = w.count > 2 && w[2] == "1"
             let input = w.count > 3 && w[3] == "1"
             let stream = w.count <= 5 || w[5] == "1"
-            cond.lock()
-            if w.count > 4 && w[4] == "1" {
-                // (under the lock: queued whole, before what comes next; a large log's copy held meanwhile)
-                // (up to 64 MB of it waiting for a slow client, which is dropped past that, as 8 MB did before)
-                for r in API.readLog(spec.log) where r.stream == 1 ? out : err {
-                    if !conn.send(Conn.frame(r.stream, r.data), slow: .queue) { break }
+            // the log first (LOGS): read a piece at a time and sent as the client takes it (waited for, not
+            // dropped, whatever its size), outside the lock; again while more came meanwhile than a little;
+            // the last of it under the lock, so that nothing comes between it and the frames that follow
+            var off: UInt64 = 0
+            var going = true
+            func replay(_ slow: Conn.Slow) -> UInt64 {
+                let from = off
+                off = API.eachLogRecord(spec.log, from: off) { s, _, d in
+                    going = !(s == 1 ? out : err) || conn.send(Conn.frame(s, d), slow: slow)
+                    return going
                 }
+                return off - from
             }
+            let logs = w.count > 4 && w[4] == "1"
+            cond.lock()
+            replaying.append(conn)  // (the run's end lets it go: stopWaiting)
+            if child == nil && st.generation > 0 { conn.stopWaiting() }
+            cond.unlock()
+            if logs { while going && replay(.wait) > 1 << 20 {} }
+            cond.lock()
+            replaying.removeAll { $0 === conn }
+            if logs && going { _ = replay(.queue) }
             let live = stream && (child != nil || st.generation == 0 || attaches < spec.waitAttach)
             if live { attached.append((conn, out, err)) } else { writing += 1 }  // (not live: its log written before the monitor ends)
             unsettled -= 1

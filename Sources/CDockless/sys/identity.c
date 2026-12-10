@@ -221,8 +221,26 @@ static void ids_spec(char *out, size_t n) { snprintf(out, n, "%u:%u:%u:%u:%u:%u"
 // part of a stat inside the sandbox (~3 us); most files are stat'ed again and again.
 static struct { uint64_t dev, ino; int64_t cs, cns; int have, used; } xcache[XC_SIZE];
 static os_unfair_lock xc_lock = OS_UNFAIR_LOCK_INIT;
+// A symlink's own attributes (its owner): read and written on the link itself, opened (O_SYMLINK) in its
+// directory, which is opened refusing a symlink anywhere on the way (the path calls' NOFOLLOW_ANY refuses the
+// link itself, the last part too). -1 for none
+static int link_fd(const char *path) {
+  const char *b;
+  int d = parent_fd(path, &b);
+  if (d < 0) return -1;
+  int f = openat(d, b, O_SYMLINK | O_RDONLY | O_CLOEXEC);
+  close(d);
+  struct stat st;
+  if (f >= 0 && (fstat(f, &st) || !S_ISLNK(st.st_mode))) { close(f); f = -1; }
+  return f;
+}
 static int dk_xattrs(const struct stat *st, const char *path, int fd) {
-  if (S_ISLNK(st->st_mode)) return 0;  // none on a symlink: dockless's calls refuse to set one there (NOFOLLOW_ANY)
+  if (S_ISLNK(st->st_mode)) {  // (a link's: few, and not cached)
+    int f = path ? link_fd(path) : -1;
+    int have = f >= 0 ? dk_xattrs_list(NULL, f) : 0;
+    if (f >= 0) close(f);
+    return have == 3 ? 0 : have;
+  }
   unsigned h = (unsigned)((st->st_ino * 0x9E3779B97F4A7C15ull ^ (uint64_t)st->st_dev) >> 50) & (XC_SIZE - 1);
   os_unfair_lock_lock(&xc_lock);
   int hit = xcache[h].used && xcache[h].ino == st->st_ino && xcache[h].dev == (uint64_t)st->st_dev &&
@@ -260,7 +278,11 @@ static gid_t me_g;
 static void host_ids_init(void) { me_u = getuid(); me_g = getgid(); }
 static void guest_owner_m(const struct stat *st, const char *path, int fd, uint32_t *u, uint32_t *g, int have) {
   char v[64];
-  ssize_t n = !(have & 1) ? -1 : path ? getxattr(path, OWNER_XATTR, v, sizeof v - 1, 0, XATTR_NOFOLLOW_ANY) : fgetxattr(fd, OWNER_XATTR, v, sizeof v - 1, 0, 0);
+  ssize_t n = -1;
+  if ((have & 1) && S_ISLNK(st->st_mode) && path) {
+    int f = link_fd(path);
+    if (f >= 0) { n = fgetxattr(f, OWNER_XATTR, v, sizeof v - 1, 0, 0); close(f); }
+  } else n = !(have & 1) ? -1 : path ? getxattr(path, OWNER_XATTR, v, sizeof v - 1, 0, XATTR_NOFOLLOW_ANY) : fgetxattr(fd, OWNER_XATTR, v, sizeof v - 1, 0, 0);
   if (n > 0) { v[n] = 0; if (sscanf(v, "%u:%u", u, g) == 2) return; }
   static pthread_once_t once = PTHREAD_ONCE_INIT;  // ours: asked once (a system call each time otherwise)
   pthread_once(&once, host_ids_init);
@@ -279,6 +301,13 @@ static int record_owner(const char *path, int fd, int64_t u, int64_t g, struct s
   if (g != -1 && (uint32_t)g != 0xffffffff) cg = (uint32_t)g;
   char v[64];
   snprintf(v, sizeof v, "%u:%u", cu, cg);
+  if (path && S_ISLNK(st->st_mode)) {  // a symlink's: on the link (link_fd)
+    int f = link_fd(path);
+    if (f < 0) return -1;
+    int r = cu == 0 && cg == 0 ? (fremovexattr(f, OWNER_XATTR, 0), 0) : fsetxattr(f, OWNER_XATTR, v, strlen(v), 0, 0);
+    close(f);
+    return r;
+  }
   if (cu == 0 && cg == 0) return path ? (removexattr(path, OWNER_XATTR, XATTR_NOFOLLOW_ANY), 0) : (fremovexattr(fd, OWNER_XATTR, 0), 0);
   return path ? setxattr(path, OWNER_XATTR, v, strlen(v), 0, XATTR_NOFOLLOW_ANY) : fsetxattr(fd, OWNER_XATTR, v, strlen(v), 0, 0);
 }
@@ -406,6 +435,7 @@ static int needs_record(mode_t m, int dir) { return (m & 06000) || (dir ? (m & 0
 static mode_t host_mode(mode_t m, int dir) { return (m & ~06000) | (dir ? 0700 : 0600); }  // (set-ID bits only for the guest: on the Mac they would make the Mac user's own setuid program)
 
 static uint32_t guest_mode_m(const struct stat *st, const char *path, int fd, int have) {
+  if (S_ISLNK(st->st_mode)) return S_IFLNK | 0777;  // (a symlink's: always 0777 on Linux; the Mac's takes the umask)
   char v[16];
   ssize_t n = !(have & 2) ? -1 : path ? getxattr(path, MODE_XATTR, v, sizeof v - 1, 0, XATTR_NOFOLLOW_ANY) : fgetxattr(fd, MODE_XATTR, v, sizeof v - 1, 0, 0);
   if (n <= 0) return st->st_mode;

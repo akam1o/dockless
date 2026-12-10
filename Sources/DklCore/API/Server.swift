@@ -640,57 +640,75 @@ extension API {
         let mux = !c.tty
         let since = Double(r.q("since") ?? "") ?? 0
         let until = Double(r.q("until") ?? "") ?? 0
-        let data = FileManager.default.contents(atPath: c.log) ?? Data()
-        var offset = data.count
-        var lines: [(UInt8, UInt64, Data)] = []
-        var partial: [UInt8: (UInt64, Data)] = [:]  // per stream: a line not ended yet (a pipe read is not a line)
-        for rec in parseLog(data).records where (rec.stream == 1 ? wantOut : wantErr) {
-            let t = Double(rec.ns) / 1e9
-            if (since > 0 && t < since) || (until > 0 && t > until) { continue }
-            // only the record's own bytes looked at, and a line not ended yet grown in place: a long one
-            // (output with no newline, megabytes of it) costs its length, not its length squared
-            let d = rec.data
-            var start = d.startIndex
-            for i in Self.newlines(d) {  // (memchr: a byte at a time is slow on a large log)
-                if let p = partial.removeValue(forKey: rec.stream) {
-                    var line = p.1
-                    line.append(d[start...i])
-                    lines.append((rec.stream, p.0, line))
-                } else {
-                    lines.append((rec.stream, rec.ns, d[start...i]))
+        // the log's lines (each with the time of the record it began in), read from the file a piece at a time:
+        // nothing held but the lines not ended yet. Only a record's own bytes looked at, and a line not ended
+        // yet grown in place: a long one (output with no newline, megabytes of it) costs its length, not its
+        // length squared. Those not ended at the log's end come last, oldest first. The offset read to
+        func eachLine(_ visit: (UInt8, UInt64, Data) -> Bool) -> UInt64 {
+            var partial: [UInt8: (UInt64, Data)] = [:]  // per stream: a line not ended yet (a pipe read is not a line)
+            var going = true
+            let end = eachLogRecord(c.log) { s, ns, d in
+                guard s == 1 ? wantOut : wantErr else { return true }
+                let t = Double(ns) / 1e9
+                if (since > 0 && t < since) || (until > 0 && t > until) { return true }
+                var start = d.startIndex
+                for i in Self.newlines(d) {  // (memchr: a byte at a time is slow on a large log)
+                    if let p = partial.removeValue(forKey: s) {
+                        var line = p.1
+                        line.append(d[start...i])
+                        going = visit(s, p.0, line)
+                    } else {
+                        going = visit(s, ns, d[start...i])
+                    }
+                    if !going { return false }
+                    start = i + 1
                 }
-                start = i + 1
+                if start < d.endIndex {
+                    if partial[s] == nil { partial[s] = (ns, Data()) }
+                    partial[s]!.1.append(d[start...])
+                }
+                return true
             }
-            if start < d.endIndex {
-                if partial[rec.stream] == nil { partial[rec.stream] = (rec.ns, Data()) }
-                partial[rec.stream]!.1.append(d[start...])
-            }
+            for (s, p) in partial.sorted(by: { $0.value.0 < $1.value.0 }) where going { going = visit(s, p.0, p.1) }
+            return end
         }
-        for (s, p) in partial.sorted(by: { $0.value.0 < $1.value.0 }) { lines.append((s, p.0, p.1)) }
-        if let t = r.q("tail"), t != "all", let n = Int(t) { lines = Array(lines.suffix(max(0, n))) }
+        // --tail: the lines counted first, then all but the last n skipped
+        var skip = 0
+        if let t = r.q("tail"), t != "all", let n = Int(t) {
+            var total = 0
+            _ = eachLine { _, _, _ in
+                total += 1
+                return true
+            }
+            skip = max(0, total - max(0, n))
+        }
         conn.startChunked(type: mux ? "application/vnd.docker.multiplexed-stream" : "application/vnd.docker.raw-stream")
-        func stamp(_ ns: UInt64) -> Data {
-            let f = ISO8601DateFormatter()
-            f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            return Data((f.string(from: Date(timeIntervalSince1970: Double(ns) / 1e9)) + " ").utf8)
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        func stamp(_ ns: UInt64) -> Data { Data((f.string(from: Date(timeIntervalSince1970: Double(ns) / 1e9)) + " ").utf8) }
+        // frames gathered into a chunk of 1 MB or so: one send for many lines (a slow reader waited for, not dropped)
+        var out = Data()
+        func flush() -> Bool {
+            defer { out.removeAll(keepingCapacity: true) }
+            return out.isEmpty || conn.sendChunk(out, slow: .wait)
         }
         func send(_ s: UInt8, _ ns: UInt64, _ d: Data) -> Bool {
             let body = ts ? stamp(ns) + d : d
-            return conn.sendChunk(mux ? Conn.frame(s, body) : body, slow: .wait)  // (a slow reader waited for, not dropped)
+            out.append(mux ? Conn.frame(s, body) : body)
+            return out.count < 1 << 20 || flush()
         }
-        for l in lines { if !send(l.0, l.1, l.2) { break } }
+        var n = 0
+        var offset = eachLine { s, ns, d in
+            n += 1
+            return n <= skip || send(s, ns, d)
+        }
+        _ = flush()
         if r.flag("follow") {
             var ended = false
             while !conn.closed {
                 let st = c.ms.state
-                if let fh = FileHandle(forReadingAtPath: c.log) {
-                    try? fh.seek(toOffset: UInt64(offset))
-                    let more = fh.readDataToEndOfFile()
-                    try? fh.close()
-                    let p = parseLog(more)
-                    offset += p.consumed
-                    for rec in p.records where (rec.stream == 1 ? wantOut : wantErr) { if !send(rec.stream, rec.ns, rec.data) { break } }
-                }
+                offset = eachLogRecord(c.log, from: offset) { s, ns, d in !(s == 1 ? wantOut : wantErr) || send(s, ns, d) }
+                if !flush() { break }
                 lock.lock()
                 let gone = containers[c.id] == nil
                 lock.unlock()
@@ -792,8 +810,8 @@ extension API {
         if let fd {
             _ = cmd.withCString { write(fd, $0, strlen($0)) }
             relay(conn, monitor: fd, raw: c.tty, input: r.flag("stdin"))
-        } else if r.flag("logs") {  // no monitor: what the log holds
-            for rec in readLog(c.log) where rec.stream == 1 ? r.flag("stdout") : r.flag("stderr") { conn.write(c.tty ? rec.data : Conn.frame(rec.stream, rec.data)) }
+        } else if r.flag("logs") {  // no monitor: what the log holds, a piece at a time
+            eachLogRecord(c.log) { s, _, d in !(s == 1 ? r.flag("stdout") : r.flag("stderr")) || conn.write(c.tty ? d : Conn.frame(s, d)) }
         }
         shutdown(conn.fd, SHUT_RDWR)
         return false

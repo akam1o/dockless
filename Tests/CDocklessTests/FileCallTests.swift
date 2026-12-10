@@ -56,7 +56,8 @@ extension Engine {
             #expect(sys(36, b.c("mine"), atFdcwd, b.c("/link")) == 0)
             #expect(b.stat("/mine")?.uid == 1000)
             #expect(b.stat("/dir")?.gid == 1000)
-            #expect(b.stat("/link", flags: 0x100)?.uid == 0)  // (a link carries no attributes)
+            #expect(b.stat("/link", flags: 0x100)?.uid == 1000)  // (a link's own: recorded on the link itself)
+            #expect(b.stat("/link", flags: 0x100)?.mode == 0o120777)  // (0777, as Linux's every symlink)
             sys_set_ids("0:0:0:0:0:0")
         }
 
