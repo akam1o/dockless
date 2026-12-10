@@ -71,12 +71,12 @@ static void tell_parent(proc_t *p) {
 // pending SIGCONT (proc_lock held)
 static void job_control(proc_t *p, int sig) {
   if (sig == 18) {
-    p->pending &= ~STOPSIGS;
-    for (vtask_t *t = p->tasks; t; t = t->next) t->pending &= ~STOPSIGS;
+    p->pending &= ~STOPSIGS; p->guest_sent &= ~STOPSIGS;  // (the mark goes with what was pending: vm/process.c)
+    for (vtask_t *t = p->tasks; t; t = t->next) { t->pending &= ~STOPSIGS; t->guest_sent &= ~STOPSIGS; }
     if (p->stopped) { p->stopped = 0; p->wait_event = 2; tell_parent(p); }
   } else if (STOPSIGS & SIGBIT(sig)) {
-    p->pending &= ~SIGBIT(18);
-    for (vtask_t *t = p->tasks; t; t = t->next) t->pending &= ~SIGBIT(18);
+    p->pending &= ~SIGBIT(18); p->guest_sent &= ~SIGBIT(18);
+    for (vtask_t *t = p->tasks; t; t = t->next) { t->pending &= ~SIGBIT(18); t->guest_sent &= ~SIGBIT(18); }
   }
 }
 // the task's process is stopped: wait until it is continued, killed or ended; 1 when the task is to end
@@ -139,7 +139,7 @@ void host_signals(int tty) {
     int l = ls[k];
     dispatch_source_set_event_handler(src[k], ^{
       pthread_mutex_lock(&proc_lock);
-      if (init_proc && !init_proc->zombie) signal_proc_locked(init_proc, l);
+      if (init_proc && !init_proc->zombie) { init_proc->guest_sent &= ~SIGBIT(l); signal_proc_locked(init_proc, l); }  // (the host's: not dropped)
       pthread_mutex_unlock(&proc_lock);
     });
     dispatch_resume(src[k]);
@@ -153,7 +153,7 @@ int dkl_control_fd = -1;
 void control_signal(int sig) {
   if (sig < 1 || sig > 64) return;
   pthread_mutex_lock(&proc_lock);
-  if (init_proc && !init_proc->zombie) signal_proc_locked(init_proc, sig);
+  if (init_proc && !init_proc->zombie) { init_proc->guest_sent &= ~SIGBIT(sig); signal_proc_locked(init_proc, sig); }  // (the host's: not dropped)
   pthread_mutex_unlock(&proc_lock);
 }
 void host_control(void) {
@@ -203,9 +203,13 @@ int deliver(vtask_t *t, int restart) {
   uint64_t d = pending_now(t);
   if (!d) { pthread_mutex_unlock(&proc_lock); return 0; }
   int sig = __builtin_ctzll(d) + 1;
+  // pid 1's, from its own processes, as marked where it was pending: dropped if still unhandled (vm/process.c)
+  uint64_t *mark = (t->pending & SIGBIT(sig)) ? &t->guest_sent : &p->guest_sent;
   if (t->pending & SIGBIT(sig)) t->pending &= ~SIGBIT(sig); else p->pending &= ~SIGBIT(sig);
   uint64_t handler = p->act[sig].handler, flags = p->act[sig].flags, restorer = p->act[sig].restorer, amask = p->act[sig].mask;
-  if (handler == 1 || (handler == 0 && default_ignored(sig))) { pthread_mutex_unlock(&proc_lock); return 0; }
+  int guest = (*mark & SIGBIT(sig)) != 0;
+  *mark &= ~SIGBIT(sig);
+  if (handler == 1 || (handler == 0 && (default_ignored(sig) || guest))) { pthread_mutex_unlock(&proc_lock); return 0; }
   if (handler == 0 && (STOPSIGS & SIGBIT(sig))) {  // default: the process stops (not init, nor an orphaned group by a terminal's stop)
     if (p != init_proc && (sig == 19 || !pgrp_orphaned(p->pgid))) {
       p->stopped = 1; p->stop_sig = sig; p->wait_event = 1;

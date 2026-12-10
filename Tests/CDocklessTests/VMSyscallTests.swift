@@ -115,6 +115,40 @@ extension Engine {
             #expect(root.call(130, 7301, 0) == 0)
         }
 
+        // the container's pid 1 takes from its own processes only what it has a handler for (or has blocked)
+        @Test func initTakesOnlyHandledSignals() {
+            let b = Box()
+            let initp = GuestProcess(b, pid: 1)
+            let child = GuestProcess(b, pid: 7500, parent: initp.p)
+            dkl_test_set_init(initp.p)
+            defer { dkl_test_set_init(nil) }
+            #expect(child.call(129, 1, 15) == 0)  // SIGTERM, no handler: taken, dropped
+            #expect(child.call(129, 1, 9) == 0)  // SIGKILL never has one
+            #expect(child.call(130, 1, 15) == 0)  // tkill alike
+            #expect(dkl_test_proc_pending(initp.p) & (bit(15) | bit(9)) == 0)
+            #expect(dkl_test_task_pending(initp.t) & bit(15) == 0)
+            #expect(initp.call(134, 10, initp.u64(0x1234, 0x0400_0000, 0x5678, 0), 0) == 0)  // a handler for SIGUSR1
+            #expect(child.call(129, 1, 10) == 0)
+            #expect(dkl_test_proc_pending(initp.p) & bit(10) != 0)
+            #expect(initp.call(134, 10, initp.u64(0, 0, 0, 0), 0) == 0)  // its handler gone before it comes:
+            #expect(dkl_test_deliver_dropped(initp.t) == 1)  // dropped then, pid 1 alive
+            #expect(initp.call(135, 0, initp.u64(bit(1)), 0, 8) == 0)  // SIGHUP blocked: queued for when it is not
+            #expect(child.call(129, 1, 1) == 0)
+            #expect(dkl_test_proc_pending(initp.p) & bit(1) != 0)
+            #expect(dkl_test_proc_guest_sent(initp.p) & bit(1) != 0)
+            #expect(initp.call(135, 1, initp.u64(bit(1)), 0, 8) == 0)  // unblocked with no handler set meanwhile:
+            #expect(dkl_test_deliver_dropped(initp.t) == 1)  // dropped as it comes, pid 1 alive
+            #expect(initp.call(135, 0, initp.u64(bit(15)), 0, 8) == 0)  // SIGTERM blocked: the host's (docker stop),
+            control_signal(15)
+            #expect(child.call(129, 1, 15) == 0)  // then a process's, coalescing with it:
+            #expect(dkl_test_proc_guest_sent(initp.p) & bit(15) == 0)  // still the host's, not to be dropped
+            #expect(initp.call(135, 0, initp.u64(bit(12)), 0, 8) == 0)  // SIGUSR2 blocked, a process's,
+            #expect(child.call(129, 1, 12) == 0)
+            #expect(dkl_test_proc_guest_sent(initp.p) & bit(12) != 0)
+            #expect(initp.call(137, initp.u64(bit(12)), 0, initp.u64(0, 1_000_000), 8) == 12)  // taken by sigtimedwait:
+            #expect(dkl_test_proc_guest_sent(initp.p) & bit(12) == 0)  // its mark with it (a later one is not dropped)
+        }
+
         // kill(-1): every process but pid 1 and the caller's own (the suite is serialized: no other test's
         // processes are in the table)
         @Test func killEveryProcess() {

@@ -171,6 +171,8 @@ int pgrp_orphaned(int pgid);
 void signal_proc_locked(struct proc *p, int sig);
 void signal_task_locked(struct vtask *t, int sig);
 uint64_t deliverable(struct vtask *t);
+int dkl_test_deliver_dropped(struct vtask *t);  // a pending signal taken and dropped (none to run, the process alive): 1
+uint64_t dkl_test_proc_guest_sent(struct proc *p);  // pid 1's pending signals its own processes sent, to drop if unhandled
 int vm_proc(const char *guest, char *out, int follow, const char *dir);
 int64_t do_shmget(int key, uint64_t size, int flags);
 int64_t do_shmat(struct vtask *t, int id, uint64_t addr, int flags);

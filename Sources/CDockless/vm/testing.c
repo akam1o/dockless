@@ -126,4 +126,14 @@ void dkl_test_proc_state(proc_t *p, int zombie, int stopped) { p->zombie = zombi
 int dkl_test_proc_stopped(proc_t *p, int *wait_event) { *wait_event = p->wait_event; return p->stopped; }
 
 void dkl_test_set_init(proc_t *p) { init_proc = p; }
+uint64_t dkl_test_proc_guest_sent(proc_t *p) { return p->guest_sent; }
+// (deliver runs a handler on the vCPU, which tests have none of: only for a signal it drops)
+int dkl_test_deliver_dropped(vtask_t *t) {
+  uint64_t before = deliverable(t);
+  if (!before) return 0;
+  int sig = __builtin_ctzll(before) + 1;
+  uint64_t h = t->proc->act[sig].handler;
+  if (h > 1) return 0;
+  return deliver(t, 0) == 0 && !t->proc->zombie && !(deliverable(t) & SIGBIT(sig));
+}
 void dkl_test_set_control_fd(int fd) { dkl_control_fd = fd; }

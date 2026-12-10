@@ -113,6 +113,7 @@ typedef struct proc proc_t;
 typedef struct regs { uint64_t x[31], sp, pc, pstate, tpidr, tpidrro, fpcr, fpsr; uint8_t q[32][16]; } regs_t;
 typedef struct vtask {
   int tid;
+  uint64_t guest_sent;  // pid 1's threads': as its process's guest_sent, for what is pending on the thread
   proc_t *proc;
   mm_t *mm;
   hv_vcpu_t vcpu;
@@ -201,6 +202,7 @@ struct proc {
   size_t cmdlen, envlen;
   uint64_t start_ns;
   int stopped, stop_sig;  // job control: stopped by stop_sig until a SIGCONT
+  uint64_t guest_sent;  // pid 1's: signals pending that its own processes sent, while it blocked them (vm/process.c)
   int wait_event;       // a stop (1) or a continue (2) its parent has yet to see in wait (WUNTRACED, WCONTINUED)
 };
 #define STOPSIGS (SIGBIT(19) | SIGBIT(20) | SIGBIT(21) | SIGBIT(22))  // SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU

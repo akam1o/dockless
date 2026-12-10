@@ -396,6 +396,29 @@ static int may_signal(const proc_t *by, const proc_t *q, int sig) {
   if (!a->e_uid || (sig == 18 && by->sid == q->sid)) return 1;
   return a->r_uid == b->r_uid || a->r_uid == b->s_uid || a->e_uid == b->r_uid || a->e_uid == b->s_uid;
 }
+// a signal the container's processes send its pid 1 that Linux takes and drops: one it has no handler for
+// (SIGKILL and SIGSTOP never have one), unless blocked (queued then: the handler may be set by the time it
+// is unblocked) by the thread it is for (to: tkill's and tgkill's; NULL, a process's: its main thread).
+// What the host sends (docker stop, docker kill) comes another way.
+// One queued so is marked the guest's: if it is still unhandled when it comes, it is dropped then (deliver).
+// (The mark is where the signal is pending: the thread's for tkill's and tgkill's, the process's for kill's.)
+static int init_shielded(proc_t *q, vtask_t *to, int sig) {
+  if (q->pid != 1 || q != init_proc) return 0;
+  if (sig == 9 || sig == 19) return 1;
+  vtask_t *by = to;
+  if (!by) {
+    by = q->tasks;
+    for (vtask_t *t = q->tasks; t; t = t->next) if (t->tid == q->pid) by = t;
+  }
+  if (q->act[sig].handler == 0 && !(by && (by->blocked & SIGBIT(sig)))) return 1;
+  // queued (handled now, or blocked): the guest's, dropped as it comes if unhandled by then, as Linux's
+  // init does. Not marked if not to be queued at all (ignored), nor if pending already: one the host
+  // sent, which it coalesces with, stays the host's.
+  if (dropped(q, sig)) return 0;
+  if (to && !(to->pending & SIGBIT(sig))) to->guest_sent |= SIGBIT(sig);
+  if (!to && !(q->pending & SIGBIT(sig))) q->guest_sent |= SIGBIT(sig);
+  return 0;
+}
 // 0, -EPERM for targets none of which the caller may signal, -ESRCH for none. -1: every process but pid 1
 // and the caller's own, 0 for any there (Linux's, EPERM or not)
 int64_t do_kill(vtask_t *t, int pid, int sig) {
@@ -409,7 +432,7 @@ int64_t do_kill(vtask_t *t, int pid, int sig) {
     found = 1;
     if (!may_signal(t->proc, p, sig)) continue;
     sent = 1;
-    if (sig) signal_proc_locked(p, sig);
+    if (sig && !init_shielded(p, NULL, sig)) signal_proc_locked(p, sig);
   }
   pthread_mutex_unlock(&proc_lock);
   return !found ? -3 : sent || pid == -1 ? 0 : -1;
@@ -424,7 +447,7 @@ int64_t do_tkill(vtask_t *by, int tgid, int tid, int sig) {
     if (procs[i] && !procs[i]->zombie && (!tgid || procs[i]->pid == tgid))
       for (vtask_t *t = procs[i]->tasks; t; t = t->next) if (t->tid == tid && !t->dead) { hit = t; break; }
   int64_t r = !hit ? -3 : !may_signal(by->proc, hit->proc, sig) ? -1 : 0;
-  if (!r && sig) signal_task_locked(hit, sig);
+  if (!r && sig && !init_shielded(hit->proc, hit, sig)) signal_task_locked(hit, sig);
   pthread_mutex_unlock(&proc_lock);
   return r;
 }

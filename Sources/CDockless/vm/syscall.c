@@ -303,7 +303,7 @@ int vm_syscall(vtask_t *t) {
       if (sig < 1 || sig > 64 || ((sig == 9 || sig == 19) && a[1])) { r = -EINVAL; break; }
       pthread_mutex_lock(&proc_lock);
       if (a[2]) memcpy((void *)gx(a[2]), &p->act[sig], 32);
-      if (a[1]) { memcpy(&p->act[sig], (void *)gx(a[1]), 32); if (dropped(p, sig)) { p->pending &= ~SIGBIT(sig); for (vtask_t *o = p->tasks; o; o = o->next) o->pending &= ~SIGBIT(sig); } }
+      if (a[1]) { memcpy(&p->act[sig], (void *)gx(a[1]), 32); if (dropped(p, sig)) { p->pending &= ~SIGBIT(sig); p->guest_sent &= ~SIGBIT(sig); for (vtask_t *o = p->tasks; o; o = o->next) { o->pending &= ~SIGBIT(sig); o->guest_sent &= ~SIGBIT(sig); } } }
       pthread_mutex_unlock(&proc_lock);
       r = 0; break;
     }
@@ -343,7 +343,7 @@ int vm_syscall(vtask_t *t) {
         uint64_t hit = (t->pending | p->pending) & set;
         if (hit) {
           int sig = __builtin_ctzll(hit) + 1;
-          if (t->pending & SIGBIT(sig)) t->pending &= ~SIGBIT(sig); else p->pending &= ~SIGBIT(sig);
+          if (t->pending & SIGBIT(sig)) { t->pending &= ~SIGBIT(sig); t->guest_sent &= ~SIGBIT(sig); } else { p->pending &= ~SIGBIT(sig); p->guest_sent &= ~SIGBIT(sig); }  // (its mark with it)
           if (a[1]) { memset((void *)gx(a[1]), 0, 128); *(int32_t *)gx(a[1]) = sig; }
           r = sig; break;
         }
@@ -546,7 +546,7 @@ int vm_syscall(vtask_t *t) {
         while (hit && n + 128 <= a[2]) {
           int sig = __builtin_ctzll(hit) + 1;
           hit &= ~SIGBIT(sig);
-          if (t->pending & SIGBIT(sig)) t->pending &= ~SIGBIT(sig); else p->pending &= ~SIGBIT(sig);
+          if (t->pending & SIGBIT(sig)) { t->pending &= ~SIGBIT(sig); t->guest_sent &= ~SIGBIT(sig); } else { p->pending &= ~SIGBIT(sig); p->guest_sent &= ~SIGBIT(sig); }  // (its mark with it)
           uint8_t rec[128] = {0};
           *(uint32_t *)rec = sig;
           memcpy((uint8_t *)gx(a[1]) + n, rec, 128);
