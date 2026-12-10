@@ -961,12 +961,22 @@ int dkl_layers_touch(const char *rootdir) {
   return 0;
 }
 // the layers a chain's table reads (their diff ids, a line each), malloc'd; NULL when unreadable
+int dkl_chain_ok(const char *path) {
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return 0;
+  uint64_t m = 0;
+  int ok = pread(fd, &m, sizeof m, 0) == (ssize_t)sizeof m && m == IDX_MAGIC;
+  close(fd);
+  return ok;
+}
 char *dkl_layers_blobs(const char *chain) {
   int fd = open(chain, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return NULL;
   struct idx_hdr h;
   char *out = NULL;
-  if (pread(fd, &h, sizeof h, 0) == (ssize_t)sizeof h && h.magic == IDX_MAGIC && h.nblobs < 4096 && (out = calloc(h.nblobs + 1, 66))) {
+  // (a table of any version: a later dockless's, in a store it left, keeps its layers from a sweep too)
+  if (pread(fd, &h, sizeof h, 0) == (ssize_t)sizeof h && (h.magic & 0xffffffffffffull) == (IDX_MAGIC & 0xffffffffffffull) && h.nblobs < 4096 &&
+      (out = calloc(h.nblobs + 1, 66))) {
     struct idx_blob b;
     size_t n = 0;
     for (uint32_t i = 0; i < h.nblobs; i++)

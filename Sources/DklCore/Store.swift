@@ -188,8 +188,12 @@ public enum Store {
         let dir = "\(home)/i/\(id)"
         return isImage(dir) ? dir : nil
     }
-    // an image's directory as this dockless keeps one (0.1's had rootfs instead of chain)
-    static func isImage(_ dir: String) -> Bool { exists("\(dir)/config.json") && exists("\(dir)/chain") }
+    // an image's directory as this dockless keeps one (0.1's had rootfs instead of chain; a later
+    // dockless's chain, in a store it left, is a table of a format this one does not read)
+    static func isImage(_ dir: String) -> Bool {
+        guard exists("\(dir)/config.json"), exists("\(dir)/chain") else { return false }
+        return lower(ofImage: dir).map(Layers.chainOK) ?? true
+    }
 
     struct ImageConfig {
         var env: [String] = [], entrypoint: [String] = [], cmd: [String] = []
@@ -301,7 +305,8 @@ public enum Store {
         }
         for id in (try? FileManager.default.contentsOfDirectory(atPath: "\(home)/i")) ?? [] where isID(id) {
             let dir = "\(home)/i/\(id)"
-            guard isImage(dir), lower(ofImage: dir) != nil else { continue }
+            // (an image of a later dockless's too: not read here, its chains and layers kept all the same)
+            guard exists("\(dir)/config.json"), exists("\(dir)/chain"), lower(ofImage: dir) != nil else { continue }
             let d = diffIDs(ofImage: dir)
             for c in chainIDs(d) { chains.insert(String(c.dropFirst(7))) }
             for x in d { layerIDs.insert(String(x.dropFirst(7))) }

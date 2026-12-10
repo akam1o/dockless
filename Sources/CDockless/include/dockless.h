@@ -42,6 +42,8 @@ __attribute__((visibility("default"))) int dkl_main(int argc, char **argv);
 // A layer's tar (BLOB: gzip, zstd or plain; DIFFID: its uncompressed digest, hex) on PARENT (a chain's
 // table, or NULL): its data at layers/DIFFID beside OUT's directory, the chain's table at OUT.
 __attribute__((visibility("default"))) int dkl_layer_import(const char *parent, const char *blob, const char *diffid, const char *out, char *err, size_t errlen);
+// 1 when PATH is a chain's table of the format this dockless reads (another's: a later dockless's store)
+__attribute__((visibility("default"))) int dkl_chain_ok(const char *path);
 // UPPER (a build stage's root over PARENT, or NULL) made a layer on PARENT, its chain's table in CHAINS:
 // its diff ID and chain ID (hex) in DIFF and CHAIN, 65 bytes each.
 __attribute__((visibility("default"))) int dkl_layer_commit(const char *parent, const char *upper, const char *chains, char *diff, char *chain, char *err, size_t errlen);
