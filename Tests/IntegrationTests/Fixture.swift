@@ -20,7 +20,7 @@ enum Fixture {
             let pie = ["cc", "-O2", "-fPIE", "-static-pie", "-target", "aarch64-linux-musl"]
             try check(run(zig, pie + ["-nostdlib", "-o", "\(out)/hello", "\(guest)/hello.c"]), "building hello")
             for p in [
-                "signals", "boundary", "waitid", "calls", "vcpus", "wakeups", "mremap", "unixconnect", "sunpath", "setuid", "pollfile", "seqpacket", "relpaths",
+                "signals", "boundary", "waitid", "calls", "vcpus", "wakeups", "mremap", "unixconnect", "sunpath", "truncro", "setuid", "pollfile", "seqpacket", "relpaths",
                 "trailslash", "execat", "nonblock", "dirplace", "eaccess", "sigstatus", "peercred", "ifioctl", "dumpio", "renamedir", "replaced", "peertids",
             ] {
                 try check(run(zig, pie + ["-o", "\(out)/\(p)", "\(guest)/\(p).c"]), "building \(p)")

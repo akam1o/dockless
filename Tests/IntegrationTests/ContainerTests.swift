@@ -131,7 +131,7 @@ import Testing
     @Test func coredumpFilterIO() throws {
         let r = try F.dockless(["/tmp/dockless-tests/dumpio"])
         let want = "first=9 write=5 read=9,00000011 again=0 pwritev=4 preadv=9,00000002 pread=3 relative=00000005 passed=00000006 "
-        #expect(r.stdout == want + "via-fd=00000009 dev-fd=0000000a preadv-1=EINVAL wronly=EBADF reopen=9,1,9,4,1 rwf=1,1,1,1,4 other=rAo\n", "\(r.stderr)")
+        #expect(r.stdout == want + "via-fd=00000009 dev-fd=0000000a preadv-1=EINVAL wronly=EBADF reopen=9,1,9,4,1 rwf=1,1,1,1,4 other=rAoT size=9\n", "\(r.stderr)")
     }
 
     // a script's /proc/<pid>/exe is its interpreter, as Linux has it (uutils' coreutils check it against
@@ -315,6 +315,29 @@ import Testing
         let readOnlyDir = try F.dockless(["/tmp/dockless-tests/unixconnect", "/run/s/s.sock"], options: ["-v", "\(dir):/run/s:ro"])
         #expect(F.words([byDir, bySocket, readOnly, readOnlyDir].map(\.stdout).joined(separator: " ")) == "pong pong pong pong")
         #expect(accepted.n == 4)
+    }
+
+    // O_RDONLY|O_TRUNC on a read-only mount: EROFS for a regular file, as Linux has it (truncation writes),
+    // the file kept
+    @Test func truncateOnReadOnlyMount() throws {
+        let dir = "/tmp/dkl-ro-\(getpid())"
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        try "kept\n".write(toFile: "\(dir)/f", atomically: true, encoding: .utf8)
+        let r = try F.dockless(["/tmp/dockless-tests/truncro", "/run/ro/f"], options: ["-v", "\(dir):/run/ro:ro"])
+        #expect(r.stdout == "Read-only file system\n" && (try? String(contentsOfFile: "\(dir)/f", encoding: .utf8)) == "kept\n")
+        // a FIFO there: O_TRUNC ignored, opened
+        #expect(mkfifo("\(dir)/p", 0o600) == 0)
+        let p = try F.dockless(["/tmp/dockless-tests/truncro", "/run/ro/p"], options: ["-v", "\(dir):/run/ro:ro"])
+        #expect(p.stdout == "ro 0\n")
+        // a directory: EISDIR, as a truncating open of one is
+        let d = try F.dockless(["/tmp/dockless-tests/truncro", "/run/ro"], options: ["-v", "\(dir):/run/ro:ro"])
+        #expect(d.stdout == "Is a directory\n")
+        // made by the open itself, mode 0400, by a user who may not write it: opened, empty
+        let c = try F.dockless(
+            ["/bin/sh", "-c", "rm -f /tmp/truncro.new; /tmp/dockless-tests/truncro /tmp/truncro.new create; rm -f /tmp/truncro.new"],
+            options: ["--ids", "1000:1000:1000:1000:1000:1000"])
+        #expect(c.stdout == "ro 0\n")
     }
 
     // a unix socket's path is the bytes addrlen gives: one without a NUL there, other bytes after it,

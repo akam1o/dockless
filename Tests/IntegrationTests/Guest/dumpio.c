@@ -1,6 +1,6 @@
 // coredump_filter read and written through one fd as Linux has it: a write sets the filter and leaves the
 // offset, a read then gives the new value; pwritev and preadv too; a read on an fd open only to write EBADF;
-// another uid's open only to read (uid 1000 opening root's: EACCES to write, its own fine); one opened
+// another uid's open only to read (uid 1000 opening root's: EACCES to write or truncate, its own fine); one opened
 // relative to an open /proc/<pid> too, one passed on by SCM_RIGHTS, one opened again by /proc/self/fd/N or
 // /dev/fd/N;
 // preadv's offset -1 EINVAL
@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -103,19 +104,21 @@ int main(void) {
   printf(" rwf=%d,%d,%d,%d,%d", nowait, unknown, dsync, empty, hipri);
   char parent[64];
   snprintf(parent, sizeof parent, "/proc/%d/coredump_filter", getpid());
-  int st[2];
+  int st[2], mine = open(parent, O_RDONLY);  // (its length seen by an fd open before: unchanged by any of the child's)
   pipe(st);
   if (!fork()) {
     setresgid(1000, 1000, 1000);
     setresuid(1000, 1000, 1000);
     int ro = open(parent, O_RDONLY), rw = open(parent, O_WRONLY), e = errno, own = open("/proc/self/coredump_filter", O_WRONLY);
-    char res[3] = {ro >= 0 ? 'r' : '-', rw == -1 && e == EACCES ? 'A' : '?', own >= 0 ? 'o' : '-'};
-    write(st[1], res, 3);
+    int tr = open(parent, O_RDONLY | O_TRUNC), te = errno;  // (O_TRUNC writes too: EACCES)
+    char res[4] = {ro >= 0 ? 'r' : '-', rw == -1 && e == EACCES ? 'A' : '?', own >= 0 ? 'o' : '-', tr == -1 && te == EACCES ? 'T' : '?'};
+    write(st[1], res, 4);
     _exit(0);
   }
-  char res[4] = {0};
-  read(st[0], res, 3);
+  char res[5] = {0};
+  read(st[0], res, 4);
   wait(NULL);
-  printf(" other=%s\n", res);
+  struct stat ms;
+  printf(" other=%s size=%lld\n", res, fstat(mine, &ms) ? -1LL : (long long)ms.st_size);
   return 0;
 }

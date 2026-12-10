@@ -7,10 +7,18 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+static void script(const char *path, const char *body) {
+  int s = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+  if (s < 0 || write(s, body, strlen(body)) != (ssize_t)strlen(body)) _exit(1);
+  close(s);
+}
 
 static int child(const char *what, int dirfd, const char *path, int flags) {
   pid_t p = fork();
@@ -62,6 +70,24 @@ int main(void) {
   child("dir script cloexec", tmpc, "execat.sh", 0);
   child("dir program cloexec", bin, "busybox", 0);
   child("file as dir", so, "execat.sh", 0);
+  // a directory of the container's own, held, renamed, another put at its place: the names are looked
+  // up in the one held (its scripts exit 0, the other's 7), links in it too, as Linux looks them up
+  if (system("rm -rf /tmp/ad /tmp/ad2")) return 1;  // (an unpacked root keeps a run's before)
+  mkdir("/tmp/ad", 0755); mkdir("/tmp/ad/sub", 0755);
+  script("/tmp/ad/s.sh", "#!/bin/sh\nexit 0\n");
+  script("/tmp/ad/sub/s.sh", "#!/bin/sh\nexit 0\n");
+  symlink("s.sh", "/tmp/ad/ln");
+  int ad = open("/tmp/ad", O_RDONLY | O_DIRECTORY);
+  rename("/tmp/ad", "/tmp/ad2");
+  mkdir("/tmp/ad", 0755); mkdir("/tmp/ad/sub", 0755);
+  script("/tmp/ad/s.sh", "#!/bin/sh\nexit 7\n");
+  script("/tmp/ad/sub/s.sh", "#!/bin/sh\nexit 7\n");
+  child("held dir", ad, "s.sh", 0);
+  child("held dir below", ad, "sub/s.sh", 0);
+  child("held dir link", ad, "ln", 0);
+  child("held dir nofollow", ad, "ln", AT_SYMLINK_NOFOLLOW);
+  child("held dir missing", ad, "none", 0);
+  if (system("rm -rf /tmp/ad /tmp/ad2")) return 1;  // (an unpacked root kept as it was)
   // a program by a descriptor open for writing: ETXTBSY
   int rw = open("/tmp/execat.sh", O_RDWR | O_CLOEXEC);
   pid_t q = fork();
