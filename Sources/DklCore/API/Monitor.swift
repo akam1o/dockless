@@ -74,6 +74,12 @@ final class Monitor: @unchecked Sendable {
     var child: API.Child?
     var stopping = false
     var attached: [(conn: Conn, out: Bool, err: Bool)] = []
+    // before the monitor ends (under cond): the clients still being written to (the attached of runs
+    // over, an attach to a run over), the connections taken whose command is not yet (an attach among
+    // them is one of the first before it is settled), and whether connections are still taken
+    var writing = 0
+    var unsettled = 0
+    var accepting = false
     var attaches = 0  // attach connections made, for waitAttach
     var watchers: [Conn] = []
     var stdinClosed = false
@@ -104,12 +110,19 @@ final class Monitor: @unchecked Sendable {
         let listener = listen()
         var mine = stat()
         let bound = stat(spec.socket, &mine) == 0
-        defer {
-            if listener >= 0 { close(listener) }
-            // the socket file, if it is still this monitor's (a restart's next monitor may have one there)
+        var listening = listener >= 0
+        // no more connections: the listener shut and closed, and the socket file gone if it is still this
+        // monitor's (a restart's next monitor may have one there)
+        func stopListening() {
+            if listening {
+                shutdown(listener, SHUT_RDWR)  // (its accept returns)
+                close(listener)
+                listening = false
+            }
             var now = stat()
             if bound && stat(spec.socket, &now) == 0 && now.st_ino == mine.st_ino && now.st_dev == mine.st_dev { unlink(spec.socket) }
         }
+        defer { stopListening() }
         // attaches made before the start: their clients are waiting for the first output
         cond.lock()
         let until = Date().addingTimeInterval(10)
@@ -168,6 +181,12 @@ final class Monitor: @unchecked Sendable {
             if spec.probe != nil { Thread.detachNewThread { self.healthLoop(gen) } }
             var status: Int32 = 0
             while waitpid(ch.pid, &status, 0) < 0 && errno == EINTR {}
+            // the engine gone (ended, or killed: docker stop): what is left in its pipes goes to the
+            // attached without waiting for them, so that the run's end is not held up by a client that
+            // does not read (a pipe's worth at most; while it runs, its output waits for them)
+            cond.lock()
+            for a in attached { a.conn.stopWaiting() }
+            cond.unlock()
             g.wait()
             if !spec.exec && !spec.rootfs.isEmpty { Run.stopContainerProcesses(spec.rootfs) }  // what the container left (its execs' engines)
             code = (status & 0x7f) == 0 ? (status >> 8) & 0xff : 128 + (status & 0x7f)
@@ -192,10 +211,16 @@ final class Monitor: @unchecked Sendable {
             }
             save()
             tell("die \(code)")
-            // attached clients end with the run (after the state: an exec's client reads its exit code next)
+            // attached clients end with the run (after the state: an exec's client reads its exit code next),
+            // once what was sent to them is written: not under the lock (one that does not read holds up
+            // only itself, not a stop waiting for the state), and waited for before the monitor ends
             for a in attached {
-                a.conn.drain()
-                shutdown(a.conn.fd, SHUT_RDWR)
+                writing += 1
+                DispatchQueue.global().async {
+                    a.conn.drain()
+                    shutdown(a.conn.fd, SHUT_RDWR)
+                    self.written()
+                }
             }
             attached.removeAll()
             cond.broadcast()
@@ -231,7 +256,30 @@ final class Monitor: @unchecked Sendable {
             shutdown(w.fd, SHUT_RDWR)
         }
         cond.unlock()
+        // the last run over: no attach comes to this monitor any more (one waiting for the next start
+        // goes to that one's); the connections already taken settled (an attach's log to write counted
+        // then: a command not sent within 5 s is not waited for), and what was sent to its attached
+        // written, before it ends
+        stopListening()
+        cond.lock()
+        let limit = Date().addingTimeInterval(5)
+        while writing > 0 || ((accepting || unsettled > 0) && Date() < limit) {
+            if writing > 0 { cond.wait() } else { _ = cond.wait(until: limit) }
+        }
+        cond.unlock()
         return code
+    }
+    func written() {
+        cond.lock()
+        writing -= 1
+        cond.broadcast()
+        cond.unlock()
+    }
+    func settled() {
+        cond.lock()
+        unsettled -= 1
+        cond.broadcast()
+        cond.unlock()
     }
 
     func appendErr(_ s: String) { API.appendLog(spec.log, 2, Data("dockless: \(s)\n".utf8)) }
@@ -246,10 +294,14 @@ final class Monitor: @unchecked Sendable {
             let d = Data(buf[0..<n])
             cond.lock()
             API.appendLog(spec.log, stream, d)
-            attached.removeAll { a in
-                if (stream == 1 && !a.out) || (stream == 2 && !a.err) { return a.conn.closed }
-                return !a.conn.send(Conn.frame(stream, d))
-            }
+            let to = attached.filter { stream == 1 ? $0.out : $0.err }.map(\.conn)
+            cond.unlock()
+            // the output waits for a client slower than it (not under the lock: the monitor's commands go
+            // on meanwhile), as Docker's waits for its attached clients; one gone is let go
+            let frame = Conn.frame(stream, d)
+            for c in to { c.send(frame, slow: .wait) }
+            cond.lock()
+            attached.removeAll { $0.conn.closed }
             cond.unlock()
         }
         if owns { close(fd) }
@@ -272,15 +324,23 @@ final class Monitor: @unchecked Sendable {
             return -1
         }
         _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+        accepting = true
         Thread.detachNewThread {
             while true {
                 let c = accept(fd, nil, nil)
                 if c < 0 {
                     if errno == EINTR { continue }
+                    self.cond.lock()
+                    self.accepting = false  // (the listener shut: what it took is counted by now)
+                    self.cond.broadcast()
+                    self.cond.unlock()
                     return
                 }
                 _ = fcntl(c, F_SETFD, FD_CLOEXEC)
                 let conn = Conn(c)
+                self.cond.lock()
+                self.unsettled += 1
+                self.cond.unlock()
                 Thread.detachNewThread { self.serve(conn) }
             }
         }
@@ -292,8 +352,10 @@ final class Monitor: @unchecked Sendable {
     }
 
     func serve(_ conn: Conn) {
-        guard let line = conn.readLine() else { return }
-        let w = line.split(separator: " ").map(String.init)
+        let line = conn.readLine()
+        let w = (line ?? "").split(separator: " ").map(String.init)
+        if line == nil || w.first != "attach" { settled() }  // (an attach: once it is counted or attached)
+        guard line != nil else { return }
         switch w.first ?? "" {
         case "attach":  // attach OUT ERR IN LOGS STREAM: the log first (LOGS), then frames until the run ends (STREAM); input in
             let out = w.count > 1 && w[1] == "1"
@@ -302,15 +364,21 @@ final class Monitor: @unchecked Sendable {
             let stream = w.count <= 5 || w[5] == "1"
             cond.lock()
             if w.count > 4 && w[4] == "1" {
-                for r in API.readLog(spec.log) where r.stream == 1 ? out : err { conn.send(Conn.frame(r.stream, r.data)) }
+                // (under the lock: queued whole, before what comes next; a large log's copy held meanwhile)
+                // (up to 64 MB of it waiting for a slow client, which is dropped past that, as 8 MB did before)
+                for r in API.readLog(spec.log) where r.stream == 1 ? out : err {
+                    if !conn.send(Conn.frame(r.stream, r.data), slow: .queue) { break }
+                }
             }
             let live = stream && (child != nil || st.generation == 0 || attaches < spec.waitAttach)
-            if live { attached.append((conn, out, err)) }
+            if live { attached.append((conn, out, err)) } else { writing += 1 }  // (not live: its log written before the monitor ends)
+            unsettled -= 1
             attaches += 1
             cond.broadcast()
             cond.unlock()
             if !live {
                 conn.drain()
+                written()
                 return
             }
             if input { feed(conn) }

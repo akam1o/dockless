@@ -595,6 +595,20 @@ extension API {
         return true
     }
 
+    // where d's newlines are (its own indices)
+    static func newlines(_ d: Data) -> [Data.Index] {
+        var out: [Data.Index] = []
+        d.withUnsafeBytes { (b: UnsafeRawBufferPointer) in
+            guard let base = b.baseAddress else { return }
+            var p = base
+            let end = base + b.count
+            while p < end, let q = memchr(p, 10, end - p) {
+                out.append(d.startIndex + (UnsafeRawPointer(q) - base))
+                p = UnsafeRawPointer(q) + 1
+            }
+        }
+        return out
+    }
     // GET /containers/{id}/logs: what the log holds (the last `tail` lines, those after `since`), and
     // with follow what comes until the container ends (the log is followed as it grows)
     static func logs(_ r: Request, _ conn: Conn, _ ref: String) throws -> Bool {
@@ -618,18 +632,24 @@ extension API {
         for rec in parseLog(data).records where (rec.stream == 1 ? wantOut : wantErr) {
             let t = Double(rec.ns) / 1e9
             if (since > 0 && t < since) || (until > 0 && t > until) { continue }
-            var d = rec.data
-            var ns = rec.ns
-            if let p = partial.removeValue(forKey: rec.stream) {
-                d = p.1 + d
-                ns = p.0
-            }
+            // only the record's own bytes looked at, and a line not ended yet grown in place: a long one
+            // (output with no newline, megabytes of it) costs its length, not its length squared
+            let d = rec.data
             var start = d.startIndex
-            for i in d.indices where d[i] == 10 {
-                lines.append((rec.stream, ns, d[start...i]))
+            for i in Self.newlines(d) {  // (memchr: a byte at a time is slow on a large log)
+                if let p = partial.removeValue(forKey: rec.stream) {
+                    var line = p.1
+                    line.append(d[start...i])
+                    lines.append((rec.stream, p.0, line))
+                } else {
+                    lines.append((rec.stream, rec.ns, d[start...i]))
+                }
                 start = i + 1
             }
-            if start < d.endIndex { partial[rec.stream] = (ns, Data(d[start...])) }
+            if start < d.endIndex {
+                if partial[rec.stream] == nil { partial[rec.stream] = (rec.ns, Data()) }
+                partial[rec.stream]!.1.append(d[start...])
+            }
         }
         for (s, p) in partial.sorted(by: { $0.value.0 < $1.value.0 }) { lines.append((s, p.0, p.1)) }
         if let t = r.q("tail"), t != "all", let n = Int(t) { lines = Array(lines.suffix(max(0, n))) }
@@ -641,7 +661,7 @@ extension API {
         }
         func send(_ s: UInt8, _ ns: UInt64, _ d: Data) -> Bool {
             let body = ts ? stamp(ns) + d : d
-            return conn.sendChunk(mux ? Conn.frame(s, body) : body)
+            return conn.sendChunk(mux ? Conn.frame(s, body) : body, slow: .wait)  // (a slow reader waited for, not dropped)
         }
         for l in lines { if !send(l.0, l.1, l.2) { break } }
         if r.flag("follow") {

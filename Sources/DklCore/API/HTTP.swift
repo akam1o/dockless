@@ -41,16 +41,27 @@ final class Conn: @unchecked Sendable {
     private let wlock = NSLock()  // a stream's writers: the reader threads of stdout and stderr, say
     var closed = false
     static let maxBody = 8 << 30  // a build context or an archive
-    // streams (attach, logs -f, events) write through a queue of their own, never under API.lock: a
-    // client that stops reading holds up only itself, and is dropped once 8 MB wait for it
+    // streams (attach, logs, events) write through a queue of their own, never under API.lock. How a
+    // send meets a client that reads slower than it is sent to (8 MB waiting for it):
+    // - drop: the client is dropped (events: one that stops reading holds up nobody)
+    // - wait: the sender waits for it, as Docker's container output waits for its attached clients and
+    //   its logs for their reader (dropping it cut the output short)
+    // - queue: queued up to 64 MB, the client dropped past that (what is sent under a lock that may not
+    //   wait: an attach's log first)
+    // stopWaiting makes a wait a queue from then on (its sender may not wait any more: the run has ended)
+    enum Slow { case drop, wait, queue }
     private let queue = DispatchQueue(label: "dockless.conn")
     private var pending = 0
-    private let plock = NSLock()
+    private var noWaiting = false
+    private let room = NSCondition()
+    static let pendingMax = 8 << 20
+    static let queueMax = 64 << 20
     @discardableResult
-    func send(_ d: Data) -> Bool {
-        plock.lock()
-        if closed || pending + d.count > 8 << 20 {
-            plock.unlock()
+    func send(_ d: Data, slow: Slow = .drop) -> Bool {
+        room.lock()
+        if slow == .wait { while !closed && !noWaiting && pending > 0 && pending + d.count > Conn.pendingMax { room.wait() } }
+        if closed || (slow == .drop && pending + d.count > Conn.pendingMax) || (slow == .queue && pending + d.count > Conn.queueMax) {
+            room.unlock()
             if !closed {
                 closed = true
                 shutdown(fd, SHUT_RDWR)
@@ -58,16 +69,25 @@ final class Conn: @unchecked Sendable {
             return false
         }
         pending += d.count
-        plock.unlock()
+        room.unlock()
         queue.async {
             self.write(d)
-            self.plock.lock()
+            self.room.lock()
             self.pending -= d.count
-            self.plock.unlock()
+            self.room.broadcast()  // (a sender waiting: room now, or the client gone)
+            self.room.unlock()
         }
         return true
     }
-    func sendChunk(_ d: Data) -> Bool { d.isEmpty ? !closed : send(Data(String(d.count, radix: 16).utf8) + Data("\r\n".utf8) + d + Data("\r\n".utf8)) }
+    func stopWaiting() {
+        room.lock()
+        noWaiting = true
+        room.broadcast()
+        room.unlock()
+    }
+    func sendChunk(_ d: Data, slow: Slow = .drop) -> Bool {
+        d.isEmpty ? !closed : send(Data(String(d.count, radix: 16).utf8) + Data("\r\n".utf8) + d + Data("\r\n".utf8), slow: slow)
+    }
     func sendChunkJSON(_ obj: Any) -> Bool { sendChunk(((try? JSONSerialization.data(withJSONObject: obj, options: [.withoutEscapingSlashes])) ?? Data()) + Data("\n".utf8)) }
     func drain() { queue.sync {} }  // what was sent, written
 

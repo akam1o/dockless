@@ -173,6 +173,33 @@ import Testing
     }
 
     // any Linux signal reaches the guest (real-time ones too); pause freezes it; stats count it
+    // a client slower than the container's output (an attach, then logs) gets all of it, as Docker's does:
+    // the output waits for it (it was dropped once 8 MB waited, the stream cut short)
+    @Test func slowClientsGetAllTheOutput() throws {
+        let server = try Self.startServer()
+        defer {
+            _ = try? Self.call("DELETE", "/containers/big?force=1")
+            Self.stopServer(server)
+        }
+        _ = try? Self.call("DELETE", "/containers/big?force=1")  // (one a run cut short left)
+        try Self.alpine()
+        let size = 20_000_000  // (the 8 MB that waited for a client, well past)
+        #expect(try Self.call("POST", "/containers/create?name=big", ["Image": "alpine:3.22", "Cmd": ["sh", "-c", "yes 0123456789abcdef | head -c \(size)"]]).status == 201)
+        let (a, head) = try Self.attach("big", "stream=1&stdout=1&stderr=1")
+        #expect(try Self.call("POST", "/containers/big/start").status == 204)
+        sleep(2)
+        let attached = Self.payload(head + Self.readAll(a), chunked: false)
+        close(a)
+        #expect(attached == size)
+        let l = try Self.connect()
+        Self.send(l, "GET /v1.52/containers/big/logs?stdout=1&stderr=1 HTTP/1.1\r\nHost: d\r\n\r\n", Data())
+        shutdown(l, SHUT_WR)
+        sleep(2)
+        let logged = Self.payload(Self.readAll(l), chunked: true)
+        close(l)
+        #expect(logged == size)
+    }
+
     @Test func signalsPauseAndStats() throws {
         let server = try Self.startServer()
         defer {
