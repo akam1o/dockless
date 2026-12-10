@@ -133,20 +133,34 @@ extension Engine {
         @Test func processIdentity() {
             let b = Box()
             let parent = GuestProcess(b, pid: 7100)
-            let g = GuestProcess(b, pid: 7101, parent: parent.p)
+            let g = GuestProcess(b, pid: 7101, parent: parent.p, forkedFrom: 7100)
             #expect(g.call(172) == 7101)  // getpid
             #expect(g.call(178) == 7101)  // gettid
             #expect(g.call(173) == 7100)  // getppid
             #expect(parent.call(173) == 0)
-            #expect(g.call(155, 0) == 7101)  // getpgid
-            #expect(g.call(154, 0, 7100) == 0)  // setpgid: into the parent's group
-            #expect(g.call(155, 7101) == 7100)
-            #expect(g.call(154, 0, 0) == 0)  // its own again
+            #expect(g.call(155, 0) == 7100)  // getpgid: the parent's group, as forked
+            #expect(g.call(154, 0, 0) == 0)  // setpgid: a group of its own
+            #expect(g.call(155, 7101) == 7101)
+            let c = GuestProcess(b, pid: 7102, parent: g.p, forkedFrom: 7100)
+            #expect(c.call(154, 0, 7101) == 0)  // its child into it (a group of the session)
+            #expect(parent.call(154, 7101, 7100) == 0)  // the parent moves its child back into its group
+            #expect(g.call(157) == -1)  // setsid: not while its pid is a group's id (its child's)
+            #expect(c.call(154, 0, 0) == 0)
+            dkl_test_proc_state(c.p, 1, 0)  // it exits, not reaped yet: its group still there
+            #expect(g.call(154, 0, 7102) == 0)
+            #expect(g.call(154, 0, 7100) == 0)
+            #expect(g.call(155, 0) == 7100)
+            #expect(g.call(154, 0, 99998) == -1)  // no such group in the session: EPERM
+            #expect(g.call(154, 0, reg(-1)) == -22)
+            #expect(parent.call(154, 0, 0) == -1)  // a session leader stays where it is
             #expect(g.call(155, 99999) == -3)
-            #expect(g.call(154, 99999, 0) == -3)
-            #expect(g.call(156, 0) == 7101)  // getsid
+            #expect(g.call(154, 99999, 0) == -3)  // nor the caller nor a child of its
+            #expect(g.call(156, 0) == 7100)  // getsid
             #expect(g.call(156, 99999) == -3)
-            #expect(g.call(157) == 7101)  // setsid
+            #expect(parent.call(157) == -1)  // setsid: not by a group's leader
+            #expect(g.call(157) == 7101)
+            #expect(g.call(157) == -1)
+            #expect(parent.call(154, 7101, 7100) == -1)  // a child in another session now
             #expect(g.call(96, 0x1234) == 7101)  // set_tid_address
             #expect(dkl_test_task_clear_tid(g.t) == 0x1234)
             #expect(g.call(141, 0, 0) == 20)  // getpriority: 20 - nice

@@ -220,9 +220,33 @@ int vm_syscall(vtask_t *t) {
     case 178: r = t->tid; break;
     case 173: pthread_mutex_lock(&proc_lock); r = p->parent ? p->parent->pid : 0; pthread_mutex_unlock(&proc_lock); break;
     case 155: { pthread_mutex_lock(&proc_lock); proc_t *q = a[0] ? proc_by_pid((int)a[0]) : p; r = q ? q->pgid : -3; pthread_mutex_unlock(&proc_lock); break; }
-    case 154: { pthread_mutex_lock(&proc_lock); proc_t *q = a[0] ? proc_by_pid((int)a[0]) : p; if (q) q->pgid = a[1] ? (int)a[1] : q->pid; r = q ? 0 : -3; pthread_mutex_unlock(&proc_lock); break; }
+    case 154: {  // setpgid: the caller or a child of its, into a group of its session
+      int who = (int)a[0], pg = (int)a[1];
+      if (who < 0 || pg < 0) { r = -EINVAL; break; }
+      pthread_mutex_lock(&proc_lock);
+      proc_t *q = who ? proc_by_pid(who) : p;
+      if (!q || q->zombie || (q != p && q->parent != p)) r = -3;
+      else if (q->sid == q->pid || q->sid != p->sid) r = -1;  // a session leader, or a child in another session
+      else {
+        if (!pg) pg = q->pid;
+        int ok = pg == q->pid;
+        for (int i = 0; i < MAXPROC && !ok; i++) ok = procs[i] && procs[i]->pgid == pg && procs[i]->sid == q->sid;  // (a zombie, until reaped, still in it)
+        if (ok) q->pgid = pg;
+        r = ok ? 0 : -1;
+      }
+      pthread_mutex_unlock(&proc_lock);
+      break;
+    }
     case 156: { pthread_mutex_lock(&proc_lock); proc_t *q = a[0] ? proc_by_pid((int)a[0]) : p; r = q ? q->sid : -3; pthread_mutex_unlock(&proc_lock); break; }
-    case 157: p->sid = p->pgid = p->pid; r = p->sid; break;
+    case 157: {  // setsid: not while a group has the caller's pid for its id (its own, or one it left)
+      pthread_mutex_lock(&proc_lock);
+      int taken = 0;
+      for (int i = 0; i < MAXPROC && !taken; i++) taken = procs[i] && procs[i]->pgid == p->pid;  // (a zombie, until reaped, too)
+      if (taken) r = -1;
+      else { p->sid = p->pgid = p->pid; r = p->sid; }
+      pthread_mutex_unlock(&proc_lock);
+      break;
+    }
     case 220: r = do_clone(t, a[0], a[1], a[2], a[3], a[4]); break;
     case 435: r = -38; break;  // clone3: libc falls back to clone
     case 221: r = do_execve(t, a[0], a[1], a[2]); if (!r) { call_fds_close(); return 0; } break;  // the registers are the new program's
