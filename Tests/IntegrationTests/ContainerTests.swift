@@ -127,6 +127,12 @@ import Testing
         #expect(r.stdout == "00000033\n00000033\n00000023\n00000001\nrefused\n00000001\n00000003\nread-only\n00000003\n", "\(r.stderr)")
     }
 
+    // /proc's files opened relative to an open /proc directory: made fresh, as by their whole path
+    @Test func procRelativeOpens() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/procat"])
+        #expect(r.stdout == "status=0000000000000000,0000000000000200,0000000000000a00,0000000000004a00,0000000000004a00 hostname=1 errors=1,1,1,1\n", "\(r.stderr)")
+    }
+
     // coredump_filter read and written through one fd: the value written read back, pwritev and preadv
     @Test func coredumpFilterIO() throws {
         let r = try F.dockless(["/tmp/dockless-tests/dumpio"])

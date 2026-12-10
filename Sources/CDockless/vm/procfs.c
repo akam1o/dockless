@@ -102,6 +102,11 @@ int proc_under_root(int h) {  // h is a directory of /proc's (an open /proc/<pid
 }
 void proc_dump_mode(int h, int mode) { if (h >= 0 && h < HREF_MAX && proc_dump_fd[h]) dump_fd_mode[h] = (int8_t)(mode + 1); }
 static int dump_mode_of(int h) { return dump_fd_mode[h] ? dump_fd_mode[h] - 1 : fcntl(h, F_GETFL) & O_ACCMODE; }
+// a host path under /proc's directory: the rest of it ("" for that directory), or NULL
+const char *proc_root_rel(const char *path) {
+  size_t l = proc_root ? strlen(proc_root) : 0;
+  return l && !strncmp(path, proc_root, l) && (path[l] == '/' || !path[l]) ? path + l : NULL;
+}
 void proc_closed_fd(int h) {
   if (h >= 0 && h < HREF_MAX) dump_fd_mode[h] = 0;
   if (h >= 0 && h < HREF_MAX && proc_dump_fd[h]) { proc_dump_fd[h] = 0; __atomic_sub_fetch(&proc_dump_fds, 1, __ATOMIC_RELAXED); }
@@ -272,6 +277,7 @@ static int peer_proc(const struct peer_view *v, const char *name, char *out, int
 }
 
 int vm_proc(const char *guest, char *out, int follow, const char *dir) {
+  proc_root = dir;  // (known from any lookup: a relative open from /proc/sys's directories too)
   if (!strcmp(guest, "/proc")) {  // the directory: one entry per live process, the other engines' on the root too
     pthread_mutex_lock(&proc_lock);
     for (int i = 0; i < MAXPROC; i++) if (procs[i] && !procs[i]->reaped) { char d[4096]; snprintf(d, sizeof d, "%s/%d", dir, procs[i]->pid); mkdir(d, 0700); }

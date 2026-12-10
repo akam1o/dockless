@@ -348,6 +348,7 @@ int proc_dump_looked(int clear);  // this thread's lookups went through one (sin
 int proc_dump_reopen(int h);  // /dev/fd/N of a coredump_filter: its file opened anew for the call; -2 for another
 void proc_closed_fd(int h);
 void proc_dump_mode(int h, int mode);  // the O_ACCMODE the guest opened it with
+const char *proc_root_rel(const char *path);  // a host path under /proc's directory: the rest of it, or NULL
 int proc_under_root(int h);  // h is a directory of /proc's
 int proc_dump_read(int h, uint64_t off, char *buf, size_t n, int64_t *r);
 int proc_dump_write(int h, const char *buf, size_t n, int64_t *r);

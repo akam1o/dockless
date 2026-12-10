@@ -153,6 +153,63 @@ static int64_t dump_io(mm_t *m, int h, int nr, const uint64_t *a) {
   return done;
 }
 
+// a name relative to a directory of /proc's (dirfd): its file written fresh first, through the /proc path it
+// is, as Linux's are made at each lookup; the name read from guest memory as far as it is there
+// (and that path, as the lookup resolved it, is what the open opens: self/status from /proc is <pid>/status)
+static void proc_fresh_at(mm_t *m, int dirfd, uint64_t gname, int follow) {
+  char name[256], dir[PATH_MAX], guest[4096], out[4096];
+  size_t n = 0;
+  int whole = 0;  // (read to its end: a name cut short is not resolved here)
+  while (n < sizeof name - 1 && !user_rw(m, gname + n, 1, 0) && (name[n] = *(char *)gx(gname + n))) n++;
+  if (n < sizeof name - 1 && !user_rw(m, gname + n, 1, 0)) whole = 1;
+  name[n] = 0;
+  struct stat ds;
+  if (!n || name[0] == '/' || fstat(dirfd, &ds) || !S_ISDIR(ds.st_mode) || fcntl(dirfd, F_GETPATH, dir) < 0) return;  // (not a directory: ENOTDIR, the open's)
+  const char *rel = proc_root_rel(dir);
+  if (!rel) return;
+  // walked as a lookup walks it, from the directory's /proc path: . and doubled slashes gone; a .. only from
+  // what procfs has as a directory (/proc's own names have no links), else the open fails as Linux's would
+  // (what is not there ENOENT, a file ENOTDIR: the path given it is one that fails so)
+  char cur[4096];
+  snprintf(cur, sizeof cur, "/proc%s", rel);
+  size_t o = strlen(cur);
+  for (const char *r = name; *r;) {
+    while (*r == '/') r++;
+    size_t k = strcspn(r, "/");
+    if (!k) break;
+    if (k == 2 && r[0] == '.' && r[1] == '.') {
+      struct stat st;
+      int got = proc_path(cur, out, 1);
+      if (got || stat(out, &st) || !S_ISDIR(st.st_mode)) {  // not a directory of procfs's
+        if (whole) {
+          if (got) snprintf(dkl_open_host, sizeof dkl_open_host, "%s/.dockless-none/x", dir);  // ENOENT (out: not set by a failed lookup)
+          else snprintf(dkl_open_host, sizeof dkl_open_host, "%s/x", out);  // ENOTDIR
+        }
+        return;
+      }
+      while (o && cur[o - 1] != '/') o--;
+      if (o) o--;
+      cur[o] = 0;
+      if (o < 5 || strncmp(cur, "/proc", 5)) return;  // (out of /proc: not its to answer)
+    } else if (!(k == 1 && r[0] == '.')) {
+      if (o + 1 + k >= sizeof cur) return;
+      cur[o++] = '/';
+      memcpy(cur + o, r, k);
+      o += k;
+      cur[o] = 0;
+    }
+    r += k;
+  }
+  // a name ending in /, . or .. asks for a directory: a file there is ENOTDIR, as Linux's
+  size_t nl = strlen(name);
+  int dir_asked = name[nl - 1] == '/' || (nl >= 2 && !strcmp(name + nl - 2, "/.")) || !strcmp(name, ".") ||
+                  (nl >= 3 && !strcmp(name + nl - 3, "/..")) || !strcmp(name, "..");
+  struct stat fs;
+  if (proc_path(cur, out, follow) || !whole) return;
+  if (dir_asked && (stat(out, &fs) || !S_ISDIR(fs.st_mode))) snprintf(dkl_open_host, sizeof dkl_open_host, "%s/x", out);
+  else strlcpy(dkl_open_host, out, sizeof dkl_open_host);
+}
+
 static int strict_args(mm_t *m, int nr, const uint64_t *a) {
   switch (nr) {
     case 86: return user_rw(m, a[2], 32, 0) || (a[3] && user_rw(m, a[3], 32, 1)) ? -EFAULT : 0;  // timerfd_settime
@@ -895,6 +952,7 @@ int vm_syscall(vtask_t *t) {
       if (nr == 203 && a[2] >= 3 && a[2] <= 128 && !user_rw(m, a[1], a[2], 0)) peercred_connecting((int)a[0], p, (const void *)gx(a[1]), a[2]);
       if (nr == 201) peercred_listening((int)a[0], p);  // the listener's, before a connect on another vCPU can reach it
       int in_proc = nr == 56 && (int)a[0] >= 0 && proc_under_root((int)a[0]);  // openat relative to an open /proc/<pid>
+      if (in_proc) proc_fresh_at(m, (int)a[0], a[1], !(a[2] & 0100000));  // (its file written fresh, as a lookup by /proc's path writes it)
       if (parked) park(t);
       int hfd0 = (int)a[0];  // the host fd, before the result takes x[0]
       int coherent = __atomic_load_n(&nfile_sobjs, __ATOMIC_RELAXED) != 0;
@@ -938,6 +996,7 @@ int vm_syscall(vtask_t *t) {
       if (parked) unpark(t);
       t->busy_start = t->busy_end = 0;
       r = (int64_t)c->x[0];
+      dkl_open_host[0] = 0;  // (one an open did not take: not the next's)
       // SO_PEERCRED's notes: a unix socket end made, connected or listening is this process's (r and hfd0: host fds)
       if (nr == 198 && r >= 0) peercred_made((int)r, p, 0);
       if (nr == 203 && (r == 0 || r == -115)) peercred_connected(hfd0, p);
