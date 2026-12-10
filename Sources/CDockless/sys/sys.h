@@ -155,6 +155,7 @@ int set_owner(const char *path, int fd, int64_t u, int64_t g);
 void ids_snapshot(int u, uint32_t *out);
 void created_set_id(int fd, mode_t m);
 void owned_by_creator(const char *path, int fd);
+void owned_by_creator_asked(const char *path, int fd, int asked);
 void setid_opened(int fd, int truncated);  // a non-root guest's write takes set-ID bits away (identity.c)
 void setid_written(int fd);
 void setid_truncated(const char *path);

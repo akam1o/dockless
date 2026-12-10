@@ -282,13 +282,50 @@ void created_set_id(int fd, mode_t m) {
   struct stat st;
   if ((m & 06000) && !fstat(fd, &st)) set_mode(NULL, fd, (st.st_mode & 01777) | (m & 06000));
 }
-// a file a non-root guest made: its owner, its mode as asked
-void owned_by_creator(const char *path, int fd) {
+// a file just made by the guest, in a set-group-ID directory: its group the directory's, a directory set-
+// group-ID too (inode_init_owner, *dir_sgid set); g the caller's fs gid otherwise
+static uint32_t new_group(const char *path, int fd, uint32_t g, int *dir_sgid) {
+  *dir_sgid = 0;
+  char dir[4096];
+  if (path) {
+    strlcpy(dir, path, sizeof dir);
+  } else if (fcntl(fd, F_GETPATH, dir) < 0) return g;
+  char *s = strrchr(dir, '/');
+  if (!s || s == dir) return g;
+  *s = 0;
   struct stat st;
+  if (lstat(dir, &st) || !S_ISDIR(st.st_mode)) return g;
+  if (!(guest_mode(&st, dir, -1) & S_ISGID)) return g;
+  uint32_t du, dg;
+  guest_owner(&st, dir, -1, &du, &dg);
+  *dir_sgid = 1;
+  return dg;
+}
+// a file the guest made: its owner (the fs ids; the group a set-group-ID directory's, a directory set-group-ID
+// too, as Linux's inode_init_owner)
+void owned_by_creator(const char *path, int fd) { owned_by_creator_asked(path, fd, -1); }
+// (asked: the mode the call gave, before the umask: what decides a set-group-ID bit taken, as Linux's
+// vfs_prepare_mode strips it before the umask; -1: the mode the file has)
+void owned_by_creator_asked(const char *path, int fd, int asked) {
+  struct stat st;
+  // a mode the Mac user could not work with (0400, 0555): recorded, the host's kept usable first (APFS takes
+  // no attribute on a file its owner may not write)
+  if (!(path ? lstat(path, &st) : fstat(fd, &st)) && !S_ISLNK(st.st_mode) && needs_record(st.st_mode & 07777, S_ISDIR(st.st_mode)))
+    set_mode(path, fd, st.st_mode & 07777);
   pthread_mutex_lock(&dkl_ids_mu);  // (the fs ids, as Linux gives a new file: one state of them)
   uint32_t u = fsuid, g = fsgid;
   pthread_mutex_unlock(&dkl_ids_mu);
+  int in_sgid;
+  uint32_t own_g = g;
+  g = new_group(path, fd, g, &in_sgid);
   if (u || g) record_owner(path, fd, u, g, &st);
+  if (!in_sgid || (path ? lstat(path, &st) : fstat(fd, &st)) || S_ISLNK(st.st_mode)) return;
+  uint32_t m = guest_mode(&st, path, fd);
+  // a directory: set-group-ID too; a group-executable set-group-ID file of a group the caller is not in:
+  // that bit taken, unless CAP_FSETID (mode_strip_sgid; else the directory's group a program could take)
+  if (S_ISDIR(st.st_mode)) set_mode(path, fd, (mode_t)(m | S_ISGID));
+  else if (((asked < 0 ? m : (uint32_t)asked) & (S_ISGID | S_IXGRP)) == (S_ISGID | S_IXGRP) && (m & S_ISGID) && g != own_g && !dkl_cap(CAPS, CAP_FSETID))
+    set_mode(path, fd, (mode_t)(m & 07777 & ~S_ISGID));
 }
 
 // Modes the Mac user could not work with (a 0444 file, a 0555 directory) are kept writable on the
@@ -314,8 +351,16 @@ int set_mode(const char *path, int fd, mode_t m) {
   m &= 07777;
   if (needs_record(m, dir)) {
     char v[16];
+    mode_t was = st.st_mode & 07777, usable = host_mode(was, dir);  // (the attribute needs a file its owner may write)
+    int pre = was != usable;
+    if (pre && (path ? fchmodat(AT_FDCWD, path, usable, AT_SYMLINK_NOFOLLOW_ANY) : fchmod(fd, usable))) return -1;
     snprintf(v, sizeof v, "%o", m);
-    if (path ? setxattr(path, MODE_XATTR, v, strlen(v), 0, XATTR_NOFOLLOW_ANY) : fsetxattr(fd, MODE_XATTR, v, strlen(v), 0, 0)) return -1;
+    if (path ? setxattr(path, MODE_XATTR, v, strlen(v), 0, XATTR_NOFOLLOW_ANY) : fsetxattr(fd, MODE_XATTR, v, strlen(v), 0, 0)) {
+      int e = errno;  // (refused: the host's mode as it was, the attribute's error the call's)
+      if (pre) path ? fchmodat(AT_FDCWD, path, was, AT_SYMLINK_NOFOLLOW_ANY) : fchmod(fd, was);
+      errno = e;
+      return -1;
+    }
     if (!dir && setid_kill(m)) setid_remember(&st);  // (a write may take them away again)
     m = host_mode(m, dir);
   } else if (path) removexattr(path, MODE_XATTR, XATTR_NOFOLLOW_ANY);

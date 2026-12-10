@@ -60,6 +60,55 @@ extension Engine {
             sys_set_ids("0:0:0:0:0:0")
         }
 
+        // what a non-root guest makes is its own as Linux has it: in a mode it may not write (0400, 0555),
+        // in a set-group-ID directory (the directory's group; a directory set-group-ID too), a unix socket's
+        // file it binds
+        @Test func aNewFileIsItsMakersInAnyModeOrDirectory() {
+            let b = Box()
+            #expect(sys(34, atFdcwd, b.c("/sg"), 0o777) == 0)
+            #expect(sys(54, atFdcwd, b.c("/sg"), 0, 2000, 0) == 0 && sys(53, atFdcwd, b.c("/sg"), 0o2777) == 0)
+            sys_set_ids("1000:1000:1000:1000:1000:1000")
+            defer { sys_set_ids("0:0:0:0:0:0") }
+            let fd = b.open("/ro", rdwr | creat, 0o400)
+            #expect(fd >= 0)
+            sys_close(fd)
+            #expect(sys(34, atFdcwd, b.c("/rodir"), 0o555) == 0)
+            #expect(b.stat("/ro")?.uid == 1000 && b.stat("/ro")?.mode == UInt32(S_IFREG) | 0o400)
+            #expect(b.stat("/rodir")?.uid == 1000 && b.stat("/rodir")?.mode == UInt32(S_IFDIR) | 0o555)
+            let f2 = b.open("/sg/f", rdwr | creat)
+            sys_close(f2)
+            #expect(sys(34, atFdcwd, b.c("/sg/d"), 0o755) == 0)
+            #expect(b.stat("/sg/f")?.uid == 1000 && b.stat("/sg/f")?.gid == 2000)
+            #expect(b.stat("/sg/d")?.gid == 2000 && (b.stat("/sg/d")?.mode ?? 0) & 0o2000 != 0)
+            // a set-group-ID program made there by one not in its group: that bit taken (kept by a member, and
+            // by one with CAP_FSETID)
+            let x = b.open("/sg/x", rdwr | creat, 0o2755)
+            sys_close(x)
+            #expect(b.stat("/sg/x")?.gid == 2000 && b.stat("/sg/x")?.mode == UInt32(S_IFREG) | 0o755)
+            sys_set_ids("1000:1000:1000:2000:2000:2000")
+            let y = b.open("/sg/y", rdwr | creat, 0o2755)
+            sys_close(y)
+            #expect(b.stat("/sg/y")?.mode == UInt32(S_IFREG) | 0o2755)
+            sys_set_ids("0:0:0:0:0:0")
+            let z = b.open("/sg/z", rdwr | creat, 0o2755)
+            sys_close(z)
+            #expect(b.stat("/sg/z")?.gid == 2000 && b.stat("/sg/z")?.mode == UInt32(S_IFREG) | 0o2755)
+            sys_set_ids("1000:1000:1000:1000:1000:1000")
+            // (decided by the mode asked for, before the umask: its group x taken by the umask, the bit still taken)
+            let was = sys(166, 0o010)
+            let w = b.open("/sg/w", rdwr | creat, 0o2750)
+            sys_close(w)
+            sys(166, UInt64(was))
+            #expect(b.stat("/sg/w")?.mode == UInt32(S_IFREG) | 0o740)
+            let sa = b.buf(110)
+            sa.storeBytes(of: UInt16(1), as: UInt16.self)
+            _ = "/s".withCString { strcpy(sa.advanced(by: 2).assumingMemoryBound(to: CChar.self), $0) }
+            let s = sys(198, 1, 1, 0)
+            #expect(s >= 0 && sys(200, UInt64(s), addr(sa), 5) == 0)
+            #expect(b.stat("/s")?.uid == 1000 && b.stat("/s")?.gid == 1000)
+            sys_close(Int32(s))
+        }
+
         @Test func directoriesListAndRewind() {
             let b = Box()
             b.dir("/d")

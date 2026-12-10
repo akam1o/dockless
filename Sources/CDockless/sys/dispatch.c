@@ -381,7 +381,7 @@ void sys_dispatch(ctx_t *c) {
       if (r >= 0) {
         fd_closed((int)r);
         if (place[0]) sys_fd_place_note((int)r, p1, place);
-        if (created) { created_set_id((int)r, (mode_t)A3); owned_by_creator(NULL, (int)r); }
+        if (created) { created_set_id((int)r, (mode_t)A3); owned_by_creator_asked(NULL, (int)r, (int)(A3 & 07777)); }
         else if ((A2 & 3) || trunc) setid_opened((int)r, (A2 & 01000) != 0);  // (O_RDONLY|O_TRUNC, truncated above, too)
       }
       break;
@@ -695,6 +695,7 @@ void sys_dispatch(ctx_t *c) {
       if (nr == 203 && un && (r = sp_connecting((int)A0, ((struct sockaddr_un *)&ss)->sun_path))) break;
       r = R(nr == 200 ? bind((int)A0, (void *)&ss, dl) : connect((int)A0, (void *)&ss, dl));
       if (nr == 200 && !r && un) sp_bound((int)A0, ((struct sockaddr_un *)&ss)->sun_path);
+      if (nr == 200 && !r && un && ((struct sockaddr_un *)&ss)->sun_path[0] == '/') owned_by_creator(((struct sockaddr_un *)&ss)->sun_path, -1);  // (its file the binder's)
       if (nr == 200 && !r && !net_dir[0] && (ss.ss_family == AF_INET || ss.ss_family == AF_INET6)) net_asked((int)A0, wild);
       // a TCP connection under way has its own address, peer or not yet (or no more), as an accepted one does
       int st = 0; socklen_t sl = sizeof st;
