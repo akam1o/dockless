@@ -101,11 +101,16 @@ extern char dkl_exe_guest[4096];
 extern char proc_dir[256];
 extern int (*dkl_proc_hook)(const char *guest, char *out, int follow, const char *dir);
 extern void (*dkl_rights_hook)(int via, const char *to, const int *h, int n, int sent);
+void efd_sending(const int *h, int n);  // eventfds among host fds about to be sent: their counters shared
+int efd_remote_slot(int h);
+int64_t efd_remote_read(int slot, int fd, void *buf, size_t n);
+int64_t efd_remote_write(int slot, const void *buf, size_t n);
 extern int dc_wanted;
 extern DIR *dirs[4096];
 struct efds_entry {
   int rfd, wfd, sem, nonblock;
   int refs;      // host fds here standing for it: rfd, and those SCM_RIGHTS brought back (efd_adopt)
+  int shared;    // sent to another engine's process: its counter in the shared table (slot + 1; count unused)
   uint64_t ino;  // its pipe's read end (fstat): the same pipe wherever an fd of it arrives
   uint64_t count;
   dispatch_source_t timer;  // a timerfd: expirations add to count

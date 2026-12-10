@@ -253,6 +253,7 @@ int64_t do_msg(int fd, struct lmsghdr *lm, int flags, int send) {
       if (lv == 1 && ty == 1) {  // SCM_RIGHTS: guest numbers to host fds, in our copy only
         int *fds = (int *)CMSG_DATA(h);
         for (size_t k = 0; k < dlen / 4; k++) if ((fds[k] = host_fd(fds[k])) < 0) return -9;
+        efd_sending(fds, (int)(dlen / 4));  // (an eventfd's counter shared, for another engine it may reach: sys/event.c)
       }
       o += CMSG_SPACE(dlen);
       p += (len + 7) & ~7ull;

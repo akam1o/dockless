@@ -342,6 +342,10 @@ static void task_done(vtask_t *t) {
   proc_t *p = t->proc;
   for (vtask_t **pp = &p->tasks; *pp; pp = &(*pp)->next) if (*pp == t) { *pp = t->next; break; }
   peer_tid_gone(t->peer);  // (its tid free again, in every engine)
+  if (p->ntasks == 1) {  // the last: its capabilities and mask, the zombie's, as Linux shows them till it is reaped
+    pthread_mutex_lock(&dkl_ids_mu); p->leader_caps = t->caps; pthread_mutex_unlock(&dkl_ids_mu);
+    p->leader_blocked = t->blocked;
+  }
   if (t->tid == p->pid && p->ntasks > 1 && !p->zombie && !p->exiting) {  // the first thread, others running on
     p->leader_gone = 1;
     pthread_mutex_lock(&dkl_ids_mu); p->leader_caps = t->caps; pthread_mutex_unlock(&dkl_ids_mu);

@@ -48,6 +48,12 @@ static struct peer_file *pf;
 // the connecting one's (kind 3). Under the pids' file's lock; none shared if it cannot be made.
 struct peer_cred { uint32_t kind, epoch; uint64_t k1, k2, k3; int32_t pid; uint32_t uid, gid; int32_t engine; uint64_t token; };
 static struct peer_cred *pc;
+// eventfds sent between engines: their counters (sys/event.c's efd_share), by their pipe's inode, under the
+// pids' file's lock; an entry is its engine's (the one holding the pipe's write end) while that engine runs
+#define PEER_EFDS 1024
+struct peer_efd { uint64_t ino, count; int32_t flags, engine; uint32_t epoch, pad; uint64_t token; };
+static struct peer_efd *pe;
+static struct efd_share efd_ops;  // (below)
 // a process's threads but its first (whose tid is its pid: its process's slot), in a file of their own too:
 // for another engine's tgkill and tkill, and for the counter to pass over them. Under the pids' file's lock.
 #define PEER_TIDS 16384
@@ -177,6 +183,14 @@ static void peer_try(void) {
     if (tm != MAP_FAILED) pt = tm;
   }
   if (tfd >= 0) close(tfd);
+  snprintf(cpath, sizeof cpath, "%s.efd", path);
+  int efd = open(cpath, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+  size_t esize = PEER_EFDS * sizeof *pe;
+  if (efd >= 0 && !fstat(efd, &st) && ((size_t)st.st_size >= esize || !ftruncate(efd, esize))) {
+    void *em = mmap(NULL, esize, PROT_READ | PROT_WRITE, MAP_SHARED, efd, 0);
+    if (em != MAP_FAILED) pe = em;
+  }
+  if (efd >= 0) close(efd);
   snprintf(cpath, sizeof cpath, "%s.state2", path);  // (.state2, with "Q" asks: a development build's .state and its "S" asks, laid out otherwise, apart)
   int sfd = open(cpath, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
   size_t ssize = sizeof *ps;
@@ -224,6 +238,7 @@ static void peer_try(void) {
     return;
   }
   peers_on = 1;
+  if (pe) dkl_efd_share = &efd_ops;  // (eventfds sent between engines: sys/event.c)
   if (dkl_shared_pids == 2) peer_watch();
 }
 
@@ -581,6 +596,137 @@ static int state_slot(int tid, int *engine, uint64_t *token, const char *alive) 
   file_unlock();
   return at;
 }
+// ---- eventfds between engines (sys/event.c): the shared table's entries
+static int efd_live(const struct peer_efd *e, const char *alive) {
+  return e->ino && e->epoch == my_epoch && e->engine >= 0 && e->engine < PEER_ENGINES && alive[e->engine] && e->token == pf->engine_token[e->engine];
+}
+static int efd_export(uint64_t ino, uint64_t count, int sem, int nonblock) {
+  if (!pe || !peer_attached()) return -1;
+  char alive[PEER_ENGINES];
+  engines_alive(alive);
+  file_lock();
+  int at = -1;
+  for (int k = 0; k < PEER_EFDS && at < 0; k++) if (!efd_live(&pe[k], alive)) at = k;
+  if (at >= 0) {
+    pe[at].ino = ino; pe[at].count = count; pe[at].flags = (sem ? 1 : 0) | (nonblock ? 2 : 0);
+    pe[at].engine = me; pe[at].epoch = my_epoch; pe[at].token = pf->engine_token[me];
+  }
+  file_unlock();
+  return at;
+}
+static int efd_find(uint64_t ino) {
+  if (!pe || !peer_attached()) return -1;
+  char alive[PEER_ENGINES];
+  engines_alive(alive);
+  file_lock();
+  int at = -1;
+  for (int k = 0; k < PEER_EFDS && at < 0; k++) if (pe[k].ino == ino && efd_live(&pe[k], alive)) at = k;
+  file_unlock();
+  return at;
+}
+static uint64_t *efd_count(int slot) { return &pe[slot].count; }
+static int *efd_flags(int slot) { return &pe[slot].flags; }
+static void efd_release(int slot) {
+  if (!pe) return;
+  file_lock();
+  if (pe[slot].engine == me) pe[slot].ino = 0;
+  file_unlock();
+}
+// another engine's eventfd added to: that engine asked (a FIFO line "E slot token") to write its readiness byte
+static void efd_poke(int slot) {
+  if (!pe || slot < 0 || slot >= PEER_EFDS) return;
+  int engine = pe[slot].engine;
+  if (engine < 0 || engine >= PEER_ENGINES) return;
+  if (engine == me) { efd_poked(slot); return; }
+  char path[1200], line[64];
+  snprintf(path, sizeof path, "%s%d", fifo_base, engine);
+  int fd = open(path, O_WRONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return;
+  int n = snprintf(line, sizeof line, "E %d %llu\n", slot, (unsigned long long)pe[slot].token);
+  if (write(fd, line, n)) {}
+  close(fd);
+}
+static struct efd_share efd_ops = {efd_export, efd_find, efd_count, efd_flags, file_lock, file_unlock, efd_poke, efd_release};
+
+// ---- requests with an answer of any length: "A op tid token name args" on the FIFO of the engine the thread
+// tid is in (an engine before this one finds no "Q" in it, nor numbers first, and drops it); that engine writes
+// its answer aside and renames it to <fifo_base>a<name>, which the asker reads and removes. op: 'f' a /proc file
+// of the thread's process (args: its name), 'p' setpriority of it (args: nice, the asker's real and effective
+// uids, whether it has CAP_SYS_NICE; the answer a result). -1 if none comes (200 ms; an engine before this one)
+static uint64_t ask_serial;
+static int ask_to(int engine, uint64_t token, char op, int tid, const char *args, char *out, size_t n);
+int peer_ask(int tid, char op, const char *args, char *out, size_t n) {
+  if (!pf || !peer_attached() || tid <= 0 || !out || !n) return -1;
+  char alive[PEER_ENGINES];
+  engines_alive(alive);
+  int engine;
+  uint64_t token;
+  if (state_slot(tid, &engine, &token, alive) < 0) return -1;
+  return ask_to(engine, token, op, tid, args, out, n);
+}
+// the pending signals of the processes of real uid uid in the other engines on the root (SigQ's, which Linux
+// counts for the user), each asked ('q')
+int peer_sigq(uint32_t uid) {
+  if (!pf || !peer_attached()) return 0;
+  char alive[PEER_ENGINES], args[32], ans[32];
+  engines_alive(alive);
+  snprintf(args, sizeof args, "%u", uid);
+  int sum = 0;
+  for (int i = 0; i < PEER_ENGINES; i++)
+    if (i != me && alive[i] && ask_to(i, __atomic_load_n(&pf->engine_token[i], __ATOMIC_ACQUIRE), 'q', 0, args, ans, sizeof ans) > 0) sum += atoi(ans);
+  return sum;
+}
+static int ask_to(int engine, uint64_t token, char op, int tid, const char *args, char *out, size_t n) {
+  char name[64], path[1200], line[512];
+  snprintf(name, sizeof name, "%d.%d.%llu", me, (int)getpid(), (unsigned long long)__atomic_add_fetch(&ask_serial, 1, __ATOMIC_RELAXED));
+  snprintf(path, sizeof path, "%s%d", fifo_base, engine);
+  int fd = open(path, O_WRONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return -1;
+  int len = snprintf(line, sizeof line, "A %c %d %llu %s %s\n", op, tid, (unsigned long long)token, name, args ? args : "");
+  ssize_t w = len < (int)sizeof line ? write(fd, line, len) : -1;
+  close(fd);
+  if (w != len) return -1;
+  snprintf(path, sizeof path, "%sa%s", fifo_base, name);
+  for (int tries = 0; tries < 200; tries++) {
+    usleep(1000);
+    int a = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (a < 0) continue;
+    ssize_t got = read(a, out, n - 1);
+    close(a);
+    unlink(path);
+    if (got < 0) return -1;
+    out[got] = 0;
+    return (int)got;
+  }
+  unlink(path);  // (one that comes later: gone with the engine's next answer's rename, or the root)
+  return -1;
+}
+// an ask of this engine's answered (the FIFO's handler): its answer put where the asker looks
+static void ask_answer(char op, int tid, const char *name, const char *args) {
+  for (const char *c = name; *c; c++) if (!((*c >= '0' && *c <= '9') || *c == '.')) return;  // (a name of ours only)
+  char *buf = NULL;
+  size_t len = 0;
+  FILE *f = open_memstream(&buf, &len);
+  if (!f) return;
+  if (op == 'f') peer_answer_file(f, tid, args);
+  else if (op == 'q') fprintf(f, "%d\n", peer_answer_sigq((uint32_t)strtoul(args, NULL, 10)));
+  else if (op == 'p') {
+    int nice = 0, cap = 0;
+    unsigned ruid = 0, euid = 0;
+    if (sscanf(args, "%d %u %u %d", &nice, &ruid, &euid, &cap) == 4) fprintf(f, "%d\n", (int)peer_answer_priority(tid, nice, ruid, euid, cap));
+  }
+  fclose(f);
+  char path[1200], tmp[1300];
+  snprintf(path, sizeof path, "%sa%s", fifo_base, name);
+  snprintf(tmp, sizeof tmp, "%s.w", path);
+  int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (fd >= 0) {
+    ssize_t w = len ? write(fd, buf, len) : 0;
+    close(fd);
+    if (w != (ssize_t)len || rename(tmp, path)) unlink(tmp);
+  }
+  free(buf);
+}
 int peer_state(int tid, struct thread_state *out, int live) {
   if (!ps || !peer_attached() || tid <= 0) return -1;
   char alive[PEER_ENGINES];
@@ -626,7 +772,7 @@ static int peer_signals(void) {  // 0, or -1 for no FIFO
   int fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);  // (a reader and a writer: never at its end)
   if (fd < 0) { unlink(path); return -1; }
   atexit(fifo_remove);
-  static char line[96];
+  static char line[512];
   static size_t n;
   dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0));
   dispatch_source_set_event_handler(src, ^{
@@ -641,6 +787,23 @@ static int peer_signals(void) {  // 0, or -1 for no FIFO
       // (a thread's state asked for: "Q tid token ask", which an engine before this one reads as no numbers and drops)
       if (sscanf(line, "Q %d %llu %llu", &stid, &stoken, &sasked) == 3) {
         if (peer_attached() && stoken == pf->engine_token[me]) state_answer(stid, sasked);
+        continue;
+      }
+      int eslot;
+      if (sscanf(line, "E %d %llu", &eslot, &stoken) == 2) {  // (an eventfd of this engine's added to elsewhere: its byte)
+        if (peer_attached() && stoken == pf->engine_token[me] && eslot >= 0 && eslot < PEER_EFDS) efd_poked(eslot);
+        continue;
+      }
+      char aop, aname[64], aargs[400] = "";
+      if (sscanf(line, "A %c %d %llu %63s %399[^\n]", &aop, &stid, &stoken, aname, aargs) >= 4) {
+        if (peer_attached() && stoken == pf->engine_token[me]) {
+          char *a = strdup(aargs), *nm = strdup(aname);
+          int t = stid;
+          char o = aop;
+          // (not on the FIFO's queue: a /proc file of a large process takes a while)
+          if (a && nm) dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ ask_answer(o, t, nm, a); free(a); free(nm); });
+          else { free(a); free(nm); }
+        }
         continue;
       }
       int pid, sig, thread, tgid, kill, from = 0;

@@ -465,7 +465,12 @@ struct thread_state {
 };
 void thread_state_of(proc_t *p, vtask_t *t, struct thread_state *s);  // (proc_lock held)
 void status_sig_caps(FILE *f, const struct thread_state *s);           // its Sig* and Cap* lines
-int peer_state(int tid, struct thread_state *s, int live);  // another engine's thread's (live: a thread there), fresh from it: 0, or -1 for none come
+int peer_state(int tid, struct thread_state *s, int live);
+int peer_ask(int tid, char op, const char *args, char *out, size_t n);  // another engine's answer (vm/peers.c): its length, or -1
+int peer_sigq(uint32_t uid);                                            // the others' pending signals of uid's processes
+int peer_answer_sigq(uint32_t uid);                                     // (vm/procfs.c) this engine's, for another
+void peer_answer_file(FILE *f, int pid, const char *name);              // (vm/procfs.c) a /proc file of this engine's process, for another
+int64_t peer_answer_priority(int pid, int nice, uint32_t ruid, uint32_t euid, int cap);  // (vm/sched.c) setpriority for another  // another engine's thread's (live: a thread there), fresh from it: 0, or -1 for none come
 struct peer_view { int pid, ppid, pgid, sid, nth, engine; uint32_t uid[3], gid[3]; char state, comm[16]; uint64_t start_ns; uint32_t cmdlen; char exe[1024]; char cmdline[1024]; };
 extern int peers_on;
 int peer_setup(void);

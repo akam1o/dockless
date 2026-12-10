@@ -5,6 +5,15 @@ static uint64_t clock_ns(int clock);
 static void its_put(int64_t *o, uint64_t interval, uint64_t remaining);
 
 struct efds_entry efds[MAXEFD];
+struct efd_share *dkl_efd_share;
+// eventfds of another engine's (their read ends here, their counters in the shared table): by host fd
+#define MAXREMOTE 1024
+static struct { int h, slot; } remote[MAXREMOTE];
+static int nremote;
+static int remote_of(int h) {
+  for (int k = 0; k < nremote; k++) if (remote[k].h == h) return k;
+  return -1;
+}
 int nefd;
 pthread_mutex_t efd_lock = PTHREAD_MUTEX_INITIALIZER;
 // A host fd for an entry is its pipe's read end: rfd, or another of the same pipe (the same open file, as
@@ -36,13 +45,20 @@ static int readers_gone(int w) {
 }
 // (efd_lock held) over
 static void efd_free(int i) {
+  if (efds[i].shared && dkl_efd_share) dkl_efd_share->release(efds[i].shared - 1);
+  efds[i].shared = 0;
   if (efds[i].timer) { dispatch_source_cancel(efds[i].timer); dispatch_release(efds[i].timer); efds[i].timer = NULL; }
   close(efds[i].wfd); efds[i].wfd = -1; efds[i].rfd = -1; efds[i].refs = 0;
 }
 void efd_adopt(int h) {
   struct stat st;
-  if (!nefd || h < 0 || h >= EFD_ALIASES || fstat(h, &st) || !S_ISFIFO(st.st_mode)) return;
+  if (h < 0 || h >= EFD_ALIASES || fstat(h, &st) || !S_ISFIFO(st.st_mode)) return;
   pthread_mutex_lock(&efd_lock);
+  int mine = 0;
+  for (int i = 0; i < nefd && !mine; i++) mine = efds[i].wfd >= 0 && efds[i].ino == st.st_ino;
+  // another engine's eventfd (its counter shared as it was sent): read here by its slot
+  int slot = !mine && dkl_efd_share ? dkl_efd_share->find(st.st_ino) : -1;
+  if (slot >= 0 && remote_of(h) < 0 && nremote < MAXREMOTE) { remote[nremote].h = h; remote[nremote++].slot = slot; }
   for (int i = 0; i < nefd; i++) {
     if (efds[i].wfd < 0 || efds[i].rfd == h || efds[i].ino != st.st_ino) continue;
     efds[i].refs++;
@@ -56,6 +72,8 @@ void efd_adopt(int h) {
 // efd_after_close once h is closed
 int efd_closing(int h) {
   pthread_mutex_lock(&efd_lock);
+  int rk = remote_of(h);
+  if (rk >= 0) remote[rk] = remote[--nremote];
   int i = efd_index(h);
   if (i >= 0) {
     if (h < EFD_ALIASES) __atomic_store_n(&alias[h], 0, __ATOMIC_RELEASE);
@@ -75,6 +93,83 @@ void efd_after_close(int i) {
   pthread_mutex_lock(&efd_lock);
   if (efds[i].wfd >= 0 && !efds[i].refs && readers_gone(efds[i].wfd)) efd_free(i);
   pthread_mutex_unlock(&efd_lock);
+}
+
+// ---- an eventfd shared with another engine: its counter (and sem, nonblock) in the shared table, changed
+// under its lock, which also holds while a reader drains the pipe (a writer's byte is never drained with a
+// count it came with still there)
+// (efd_lock held) entry i sent to another process: shared from now on, if a peer engine can take it
+static void efd_share_locked(int i) {
+  if (!dkl_efd_share || efds[i].shared || efds[i].wfd < 0) return;
+  int slot = dkl_efd_share->export(efds[i].ino, efds[i].count, efds[i].sem, efds[i].nonblock);
+  if (slot < 0) return;
+  efds[i].shared = slot + 1;
+  efds[i].count = 0;
+}
+void efd_sending(const int *h, int n) {
+  if (!dkl_efd_share || !nefd) return;
+  pthread_mutex_lock(&efd_lock);
+  for (int k = 0; k < n; k++) {
+    // (by its pipe: what is sent may be a duplicate of the entry's fd, vm/'s for the call)
+    struct stat st;
+    if (fstat(h[k], &st) || !S_ISFIFO(st.st_mode)) continue;
+    for (int i = 0; i < nefd; i++) if (efds[i].wfd >= 0 && efds[i].ino == st.st_ino) { efd_share_locked(i); break; }
+  }
+  pthread_mutex_unlock(&efd_lock);
+}
+// v added to a shared counter (slot), its readiness byte written by wfd (this engine's), or asked of its engine
+static void shared_add(int slot, uint64_t v, int wfd) {
+  dkl_efd_share->lock();
+  *dkl_efd_share->count(slot) += v;
+  char b = 1;
+  if (v && wfd >= 0) write(wfd, &b, 1);
+  dkl_efd_share->unlock();
+  if (v && wfd < 0) dkl_efd_share->poke(slot);
+}
+// a read of a shared counter (slot) by fd: 8, or -EAGAIN for none there (waited for unless nonblocking)
+static int64_t shared_read(int slot, int fd, void *buf) {
+  for (;;) {
+    dkl_efd_share->lock();
+    uint64_t *c = dkl_efd_share->count(slot);
+    int fl = *dkl_efd_share->flags(slot);
+    if (*c) {
+      uint64_t v = (fl & 1) ? 1 : *c;
+      *c -= v;
+      char drain[256];
+      if (!*c) while (read(fd, drain, sizeof drain) > 0) {}
+      dkl_efd_share->unlock();
+      memcpy(buf, &v, 8);
+      return 8;
+    }
+    dkl_efd_share->unlock();
+    if (fl & 2) return -11;
+    struct pollfd pf = {fd, POLLIN, 0};
+    int r = poll(&pf, 1, -1);
+    if (r < 0 && errno == EINTR) return -4;
+    if (r > 0 && (pf.revents & POLLHUP) && !(pf.revents & POLLIN)) usleep(10000);  // (its engine gone: no byte comes; the count looked at again)
+  }
+}
+// the engine whose eventfd a shared slot is: its readiness byte written (another engine added to it)
+void efd_poked(int slot) {
+  pthread_mutex_lock(&efd_lock);
+  for (int i = 0; i < nefd; i++)
+    if (efds[i].wfd >= 0 && efds[i].shared == slot + 1) { char b = 1; write(efds[i].wfd, &b, 1); break; }
+  pthread_mutex_unlock(&efd_lock);
+}
+// another engine's eventfd (h one of its read ends here): -1 if not one
+int efd_remote_slot(int h) {
+  pthread_mutex_lock(&efd_lock);
+  int k = remote_of(h), slot = k >= 0 ? remote[k].slot : -1;
+  pthread_mutex_unlock(&efd_lock);
+  return slot;
+}
+int64_t efd_remote_read(int slot, int fd, void *buf, size_t n) { return n < 8 ? -22 : shared_read(slot, fd, buf); }
+int64_t efd_remote_write(int slot, const void *buf, size_t n) {
+  if (n < 8) return -22;
+  uint64_t v; memcpy(&v, buf, 8);
+  if (v == ~0ull) return -22;
+  shared_add(slot, v, -1);
+  return 8;
 }
 
 int64_t do_eventfd(unsigned init, int flags) {
@@ -108,6 +203,7 @@ int64_t eventfd_write(int i, const void *buf, size_t n) {
   if (v == ~0ull) return -22;
   pthread_mutex_lock(&efd_lock);
   if (efds[i].timer) { pthread_mutex_unlock(&efd_lock); return -22; }  // a timerfd is not written to
+  if (efds[i].shared) { int s = efds[i].shared - 1, w = efds[i].wfd; pthread_mutex_unlock(&efd_lock); shared_add(s, v, w); return 8; }
   efds[i].count += v;
   char b = 1;
   if (v) write(efds[i].wfd, &b, 1);
@@ -120,6 +216,7 @@ int64_t eventfd_read_on(int i, int fd, void *buf, size_t n) {
   if (n < 8) return -22;
   for (;;) {
     pthread_mutex_lock(&efd_lock);
+    if (efds[i].shared) { int s = efds[i].shared - 1; pthread_mutex_unlock(&efd_lock); return shared_read(s, fd, buf); }
     if (efds[i].count) {
       uint64_t v = efds[i].sem ? 1 : efds[i].count;
       efds[i].count -= v;
@@ -165,9 +262,17 @@ int64_t do_timerfd_create(int clock, int flags) {
         efds[k].next_ns = 0;
         dispatch_source_set_timer(efds[k].timer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
       }
-      efds[k].count += n;
-      char b = 1;
-      write(efds[k].wfd, &b, 1);
+      if (efds[k].shared) {  // (its counter shared: there, under its lock)
+        dkl_efd_share->lock();
+        *dkl_efd_share->count(efds[k].shared - 1) += n;
+        char b = 1;
+        write(efds[k].wfd, &b, 1);
+        dkl_efd_share->unlock();
+      } else {
+        efds[k].count += n;
+        char b = 1;
+        write(efds[k].wfd, &b, 1);
+      }
     }
     pthread_mutex_unlock(&efd_lock);
   });

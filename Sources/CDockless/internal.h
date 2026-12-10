@@ -27,6 +27,21 @@ extern __thread const char *dkl_cwd;  // the current process's working directory
 extern __thread const char *dkl_gcwd;  // the same, its guest path
 uint64_t vm_gx(uint64_t a);
 extern __thread struct pollfd *sys_pollfds;  // vm/: a ppoll's host copy
+// eventfds between engines on a root (vm/peers.c sets these; NULL: none shared): an eventfd's counter moved into
+// the root's shared table as one of them is sent (its slot, or -1), found by its pipe's inode where it arrives,
+// the table locked around a change of one, and the engine whose pipe it is asked to write its readiness byte
+struct efd_share {
+  int (*export)(uint64_t ino, uint64_t count, int sem, int nonblock);
+  int (*find)(uint64_t ino);
+  uint64_t *(*count)(int slot);
+  int *(*flags)(int slot);  // its sem (1) and nonblock (2)
+  void (*lock)(void), (*unlock)(void);
+  void (*poke)(int slot);
+  void (*release)(int slot);
+};
+extern struct efd_share *dkl_efd_share;
+void efd_poked(int slot);  // (another engine's ask: the readiness byte of the shared eventfd slot, if it is this engine's)
+
 // vm/: a read's or write's buffers as host iovecs, what of them is ready (vm/syscall.c, io_plan); sys/ hands
 // the host these and nothing else of the guest's buffers (NULL: none planned, the guest's as they are)
 extern __thread struct iovec *sys_io_iov;

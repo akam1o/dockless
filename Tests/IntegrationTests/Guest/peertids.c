@@ -2,8 +2,7 @@
 //   peertids hold F  a thread but the first writes "pid tid" to F and waits for SIGUSR1 (tgkill) and SIGUSR2
 //                    (tkill) at it; says which it got, at it
 //   peertids send F  tgkill and tkill at the thread F names, and a tgkill naming another process for it; its
-//                    priority set and asked (dockless: ESRCH, another engine's thread not changed from here,
-//                    rather than a set that does nothing; Linux: 0)
+//                    priority set and asked (its engine asked to: 0, as Linux's)
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>

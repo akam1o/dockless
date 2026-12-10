@@ -153,8 +153,8 @@ import Testing
         let c = try F.dockless(["/tmp/dockless-tests/peertids", "send", "/run/pt/t"], options: ["--join-pids", "-v", "\(dir):/run/pt"], timeout: 30)
         seen += h.readDataToEndOfFile()
         p.waitUntilExit()
-        // (its priority read, asked of its engine; not another engine's to change: ESRCH)
-        #expect(c.stdout == "tgkill=0 tkill=0 wrong=-3\npriority set=-3 get=0\n")
+        // (its priority changed and read: asked of its engine)
+        #expect(c.stdout == "tgkill=0 tkill=0 wrong=-3\npriority set=0 get=0\n")
         #expect(String(decoding: seen, as: UTF8.self) == "ready\nthread usr1=1 usr2=1 first=1\n")
     }
 
@@ -210,7 +210,7 @@ import Testing
     }
 
     // a kill from docker exec's engine to the container's process: its siginfo names the sender (SI_USER, its pid),
-    // as Linux's in one pid namespace; getpriority of it, its nice
+    // as Linux's in one pid namespace; its priority read and changed, its /proc's cwd, environ, maps, fd and task
     @Test func aSignalFromAnotherEngineCarriesItsSender() throws {
         try F.ready.get()
         let dir = "\(F.data)/xkill-\(getpid())"
@@ -232,7 +232,35 @@ import Testing
         let sender = lines.last ?? ""
         let got = (try? String(contentsOfFile: "\(dir)/pid.out", encoding: .utf8)) ?? ""
         #expect(lines.first == "nice=7 ", "\(c.stdout)")  // (getpriority of it: its nice, asked of its engine)
+        // (its /proc entries asked of its engine: cwd, environ, maps, fd, task; its priority changed by it)
+        #expect(lines.count == 4 && lines[2] == "cwd=/run/xk environ=1 maps=1 fds=1 tasks=1 set=0 nice=9", "\(c.stdout)")
+        #expect(lines.count == 4 && lines[1] == "sigq=1", "\(c.stdout)")  // (its own status's SigQ: the other engine's pending one counted)
         #expect(!sender.isEmpty && got == "0 \(sender)\n", "\(got) \(sender) \(c.stderr)")
+    }
+
+    // an eventfd and a socketpair's end sent by the container's process to docker exec's engine's by SCM_RIGHTS: the
+    // eventfd still one (a count written on either side read on the other), the socket's SO_PEERCRED its sender's
+    @Test func eventfdsAndPeerCredsAcrossEngines() throws {
+        try F.ready.get()
+        let dir = "\(F.data)/xefd-\(getpid())"
+        try? FileManager.default.removeItem(atPath: dir)
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: F.binary)
+        p.arguments = ["run", "--shared-pids", "-v", "\(dir):/run/xe", F.root, "/tmp/dockless-tests/xefd", "a", "/run/xe"]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        try p.run()
+        let pid = p.processIdentifier
+        DispatchQueue.global().asyncAfter(deadline: .now() + 30) { if p.isRunning { kill(pid, SIGKILL) } }
+        defer { if p.isRunning { kill(pid, SIGKILL) } }
+        let c = try F.dockless(["/tmp/dockless-tests/xefd", "b", "/run/xe"], options: ["--join-pids", "-v", "\(dir):/run/xe"], timeout: 30)
+        let a = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        p.waitUntilExit()
+        #expect(c.stdout == "b read=8 got=4 peercred-is-a=1\n", "\(c.stdout) \(c.stderr)")
+        #expect(a == "a got=3\n")
     }
 
     // capabilities in /proc/<pid>/status, as an exec gives them: root's every one, another uid's none

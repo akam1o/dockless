@@ -262,6 +262,11 @@ void thread_state_of(proc_t *p, vtask_t *t, struct thread_state *s) {
     s->sigq += __builtin_popcountll(__atomic_load_n(&q->pending, __ATOMIC_RELAXED));
     for (vtask_t *k = q->tasks; k; k = k->next) s->sigq += __builtin_popcountll(__atomic_load_n(&k->pending, __ATOMIC_RELAXED));
   }
+  if (!t && (p->zombie || p->leader_gone)) {  // (no thread: the last one's, as it ended)
+    s->sigblk = p->leader_blocked;
+    ids_caps(&p->leader_caps, &s->cap_eff, &s->cap_prm, &s->cap_inh);
+    ids_caps_bnd(&p->leader_caps, &s->cap_nobnd, &s->cap_amb);
+  }
   if (!t) return;
   ids_caps(&t->caps, &s->cap_eff, &s->cap_prm, &s->cap_inh);
   ids_caps_bnd(&t->caps, &s->cap_nobnd, &s->cap_amb);
@@ -273,6 +278,53 @@ void status_sig_caps(FILE *f, const struct thread_state *s) {
   fprintf(f, "SigQ:\t%d/18446744073709551615\nSigPnd:\t%016llx\nShdPnd:\t%016llx\nSigBlk:\t%016llx\nSigIgn:\t%016llx\nSigCgt:\t%016llx\n", s->sigq,
           s->sigpnd, s->shdpnd, s->sigblk, s->sigign, s->sigcgt);
   fprintf(f, "CapInh:\t%016llx\nCapPrm:\t%016llx\nCapEff:\t%016llx\nCapBnd:\t%016llx\nCapAmb:\t%016llx\n", s->cap_inh, s->cap_prm, s->cap_eff, CAP_ALL & ~s->cap_nobnd, s->cap_amb);
+}
+
+// the pending signals of this engine's processes of real uid uid (SigQ's), for another engine's status
+int peer_answer_sigq(uint32_t uid) {
+  int n = 0;
+  pthread_mutex_lock(&proc_lock);
+  for (int i = 0; i < MAXPROC; i++) {
+    proc_t *q = procs[i];
+    if (!q || q->reaped || __atomic_load_n(&q->ids.r_uid, __ATOMIC_RELAXED) != uid) continue;
+    n += __builtin_popcountll(__atomic_load_n(&q->pending, __ATOMIC_RELAXED));
+    for (vtask_t *k = q->tasks; k; k = k->next) n += __builtin_popcountll(__atomic_load_n(&k->pending, __ATOMIC_RELAXED));
+  }
+  pthread_mutex_unlock(&proc_lock);
+  return n;
+}
+// one of this engine's processes' /proc files, for another engine's (peer_ask's 'f'): cwd (its guest path),
+// environ, maps, smaps, fd (a line per fd: its number and what it is), task (a line per thread)
+void peer_answer_file(FILE *f, int pid, const char *name) {
+  pthread_mutex_lock(&proc_lock);
+  proc_t *p = proc_by_pid(pid);
+  if (p && !p->zombie) {
+    if (!strcmp(name, "cwd")) {
+      char g[4096];
+      if (p->gcwd[0] == '/') strlcpy(g, p->gcwd, sizeof g); else sys_host_to_guest(p->cwd, g, sizeof g);
+      fputs(g, f);
+    } else if (!strcmp(name, "environ")) fwrite(p->environ ? p->environ : "", 1, p->environ ? p->envlen : 0, f);
+    else if (!strcmp(name, "maps") || !strcmp(name, "smaps")) maps_lines(f, p, name[0] == 's');
+    else if (!strcmp(name, "fd")) {
+      for (int g = 0; p->files && g < p->files->n; g++) {
+        int h = p->files->host[g];
+        if (h < 0) continue;
+        char target[4096];
+        struct stat st;
+        const char *anon = sys_fd_anon(h);
+        if (anon) strlcpy(target, anon, sizeof target);
+        else if (vsfd_of(h) >= 0) strlcpy(target, "anon_inode:[signalfd]", sizeof target);
+        else if (vino_of(h) >= 0) strlcpy(target, "anon_inode:inotify", sizeof target);
+        else if (sys_fd_guest(h, target, sizeof target) >= 0) {}
+        else snprintf(target, sizeof target, "%s:[%d]", !fstat(h, &st) && S_ISSOCK(st.st_mode) ? "socket" : "pipe", h);
+        fprintf(f, "%d %s\n", g, target);
+      }
+    } else if (!strcmp(name, "task")) {
+      for (vtask_t *t = p->tasks; t; t = t->next) if (!t->dead) fprintf(f, "%d\n", t->tid);
+      if (p->leader_gone) fprintf(f, "%d\n", p->pid);
+    }
+  }
+  pthread_mutex_unlock(&proc_lock);
 }
 
 static int peer_proc(const struct peer_view *v, const char *name, char *out, int follow, const char *dir) {
@@ -294,7 +346,65 @@ static int peer_proc(const struct peer_view *v, const char *name, char *out, int
     unlink(out);
     return symlink(target, out) ? -2 : 0;
   }
-  if (!strcmp(name, "cwd") || !strcmp(name, "fd") || !strncmp(name, "fd/", 3) || !strcmp(name, "maps") || !strcmp(name, "smaps")) return -13;
+  // what only its engine knows: asked of it (vm/peers.c), as Linux shows another process's to root
+  if (!strcmp(name, "cwd") || !strcmp(name, "fd") || !strncmp(name, "fd/", 3) || !strcmp(name, "maps") || !strcmp(name, "smaps") ||
+      !strcmp(name, "environ") || !strcmp(name, "task")) {
+    static char ans[1 << 20];  // (one ask at a time: a lookup holds no lock of the engine's meanwhile)
+    static pthread_mutex_t ans_mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&ans_mu);
+    int k = peer_ask(pid, 'f', !strncmp(name, "fd", 2) ? "fd" : name, ans, sizeof ans);
+    int r = 0;
+    if (k < 0) r = -13;
+    else if (!strcmp(name, "cwd")) {
+      if (follow) r = sys_resolve(ans, out, 1);
+      else {
+        FILE *x = proc_file(dir, pid, "x", out);
+        if (x) fclose(x);
+        unlink(out);
+        snprintf(out, 4096, "%s/%d/cwd", dir, pid);
+        unlink(out);
+        r = symlink(ans, out) ? -2 : 0;
+      }
+    } else if (!strcmp(name, "fd") || !strncmp(name, "fd/", 3)) {
+      char d[4096], x[4096];
+      snprintf(d, sizeof d, "%s/%d", dir, pid); mkdir(d, 0700);
+      snprintf(d, sizeof d, "%s/%d/fd", dir, pid); mkdir(d, 0700);
+      DIR *dd = opendir(d); struct dirent *de;
+      while (dd && (de = readdir(dd))) if (de->d_name[0] != '.') { snprintf(x, sizeof x, "%s/%s", d, de->d_name); unlink(x); }
+      if (dd) closedir(dd);
+      for (char *l = ans, *e; *l; l = e + 1) {
+        if (!(e = strchr(l, '\n'))) break;
+        *e = 0;
+        char *sp = strchr(l, ' ');
+        if (!sp) continue;
+        *sp = 0;
+        snprintf(x, sizeof x, "%s/%s", d, l);
+        if (symlink(sp + 1, x)) {}
+      }
+      if (name[2] == '/') {
+        snprintf(out, 4096, "%s/%s", d, name + 3);
+        char t[4096];
+        ssize_t tl = readlink(out, t, sizeof t - 1);
+        if (tl < 0) r = -2;
+        else if (follow) { t[tl] = 0; r = t[0] == '/' ? sys_resolve(t, out, 1) : -13; }  // (a file by its path; another engine's pipe or socket not here to open)
+      } else strlcpy(out, d, 4096);
+    } else if (!strcmp(name, "task")) {
+      char d[4096], x[4096];
+      snprintf(d, sizeof d, "%s/%d", dir, pid); mkdir(d, 0700);
+      snprintf(d, sizeof d, "%s/%d/task", dir, pid); mkdir(d, 0700);
+      DIR *dd = opendir(d); struct dirent *de;
+      while (dd && (de = readdir(dd))) if (de->d_name[0] != '.') { snprintf(x, sizeof x, "%s/%s", d, de->d_name); rmdir(x); }
+      if (dd) closedir(dd);
+      for (char *l = ans, *e; *l && (e = strchr(l, '\n')); l = e + 1) { *e = 0; snprintf(x, sizeof x, "%s/%s", d, l); mkdir(x, 0700); }
+      strlcpy(out, d, 4096);
+    } else {  // environ, maps, smaps
+      FILE *f = proc_file(dir, pid, name, out);
+      if (!f) r = -2;
+      else { fwrite(ans, 1, (size_t)k, f); fclose(f); }
+    }
+    pthread_mutex_unlock(&ans_mu);
+    return r;
+  }
   // its status's signals and capabilities, asked of its engine (vm/peers.c) before its file is made anew: another
   // reader's file not taken from under it while this one waits (none from an engine before this one's)
   struct thread_state st;
@@ -360,6 +470,15 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
   char name[256];
   strlcpy(name, *rest ? rest + 1 : "", sizeof name);
   for (size_t l = strlen(name); l && name[l - 1] == '/'; l--) name[l - 1] = 0;
+  // a status: the other engines' pending signals of its user, asked before the lock is taken (SigQ)
+  int sigq_others = 0;
+  if (peers_on && (!strcmp(name, "status") || (!strncmp(name, "task/", 5) && strstr(name, "/status")))) {
+    pthread_mutex_lock(&proc_lock);
+    proc_t *q = proc_by_pid(pid);
+    uint32_t ru = q ? q->ids.r_uid : 0;
+    pthread_mutex_unlock(&proc_lock);
+    if (q) sigq_others = peer_sigq(ru);
+  }
   pthread_mutex_lock(&proc_lock);
   proc_t *p = proc_by_pid(pid);
   if (!p) {
@@ -516,6 +635,7 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
       for (vtask_t *k = p->tasks; k && !thread; k = k->next) if (k->tid == pid) { lead = k; break; }
       struct thread_state s;
       thread_state_of(p, lead, &s);
+      s.sigq += sigq_others;
       if (!thread && p->leader_gone) {
         s.sigblk = p->leader_blocked;
         ids_caps(&p->leader_caps, &s.cap_eff, &s.cap_prm, &s.cap_inh);

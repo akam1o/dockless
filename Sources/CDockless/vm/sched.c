@@ -147,6 +147,14 @@ static int64_t priority(vtask_t *t, int nr, int which, int who, int value) {
       pthread_mutex_unlock(&proc_lock);
       struct thread_state ts;
       return peer_state(who, &ts, 1) ? -ESRCH : 20 - ts.nice;
+    } else if (who > 0) {  // its setpriority: done by its engine, as this caller may (vm/peers.c)
+      uint32_t mr, me;
+      uids_of(t->proc, &mr, &me);
+      int cap = dkl_cap(&t->caps, CAP_SYS_NICE);
+      pthread_mutex_unlock(&proc_lock);
+      char args[96], ans[32];
+      snprintf(args, sizeof args, "%d %u %u %d", nice, mr, me, cap);
+      return peer_ask(who, 'p', args, ans, sizeof ans) < 0 ? -ESRCH : atoi(ans);
     }
   } else {
     int pgid = who ? who : t->proc->pgid;
@@ -166,6 +174,28 @@ static int64_t priority(vtask_t *t, int nr, int which, int who, int value) {
         else if (nice < o->nice && !may_lower(t)) r = -EACCES;
         else { o->nice = nice; if (r == -ESRCH) r = 0; }
       }
+    }
+  }
+  pthread_mutex_unlock(&proc_lock);
+  return r;
+}
+
+// setpriority of this engine's process pid (its every thread, as Linux's PRIO_PROCESS of a first thread: its own),
+// for another engine's caller of uids ruid and euid (cap: CAP_SYS_NICE)
+int64_t peer_answer_priority(int pid, int nice, uint32_t ruid, uint32_t euid, int cap) {
+  pthread_mutex_lock(&proc_lock);
+  int64_t r = -ESRCH;
+  for (int i = 0; i < MAXPROC && r == -ESRCH; i++) {
+    proc_t *q = procs[i];
+    if (!q || q->reaped) continue;
+    for (vtask_t *o = q->tasks; o; o = o->next) {
+      if (o->tid != pid || o->dead) continue;
+      uint32_t qr, qe;
+      uids_of(q, &qr, &qe);
+      if (!(euid == qe || euid == qr) && !cap) r = -EPERM;
+      else if (nice < o->nice && !cap) r = -EACCES;
+      else { o->nice = nice; r = 0; }
+      break;
     }
   }
   pthread_mutex_unlock(&proc_lock);

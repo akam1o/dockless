@@ -337,6 +337,10 @@ void peercred_rights(int via, const char *to, const int *h, int n, int sent) {
     int v = 0;
     while (v < note->nvia && note->via[v].pcb != carrier) v++;
     if (sent == 1) {
+      // (for another engine on the root it may reach: its own and its peer's credentials, by its PCB, in the
+      // shared table: kind 1 its own, kind 4 its peer's)
+      peer_cred_put(1, own, 0, note->own.pid, note->own.uid, note->own.gid);
+      if (note->has_peer) peer_cred_put(4, own, 0, note->peer.pid, note->peer.uid, note->peer.gid);
       if (v == note->nvia) {  // a carrier of its own (out of memory: counted with those not known)
         struct carrier *more = realloc(note->via, (size_t)(note->nvia + 1) * sizeof *more);
         if (more) { note->via = more; note->via[note->nvia].pcb = carrier; note->via[note->nvia++].n = 0; }
@@ -362,7 +366,9 @@ int peercred_get(int h, int32_t out[3]) {
   pthread_mutex_lock(&cred_lock);
   cred_note *n = note_for(own);
   cred_t c = {0, (uint32_t)-1, (uint32_t)-1};
+  int pid4; uint32_t uid4, gid4;
   if (n && n->has_peer) c = n->peer;
+  else if (!n && peer_cred_get(4, own, 0, &pid4, &uid4, &gid4)) c = (cred_t){pid4, uid4, gid4};  // (sent here by another engine)
   else if (conn && stream(h)) {  // a socket dockless did not see made: another engine's on the root, or outside
     cred_note *pn = note_for(conn);
     int pid; uint32_t uid, gid;

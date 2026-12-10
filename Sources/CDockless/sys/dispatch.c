@@ -478,12 +478,16 @@ void sys_dispatch(ctx_t *c) {
     // call whatever their size)
     case 63: { int ei = nefd ? efd_index((int)A0) : -1;
       if (ei >= 0) { r = eventfd_read_on(ei, (int)A0, PTR(A1), A2); break; }
+      int rs = dkl_efd_share ? efd_remote_slot((int)A0) : -1;
+      if (rs >= 0) { r = efd_remote_read(rs, (int)A0, PTR(A1), A2); break; }  // (another engine's eventfd)
       struct iovec v1 = {PTR(A1), A2}, *pv = sys_io_iov ? sys_io_iov : &v1;
       int n = sys_io_iov ? sys_io_n : 1;
       if (so_unix((int)A0)) { r = recv_plain((int)A0, pv, n, 0, NULL, NULL); break; }  // (sys/socket.c)
       r = sys_io_iov ? R(readv((int)A0, pv, n)) : R(read((int)A0, PTR(A1), A2)); break; }
     case 64: { int ei = nefd ? efd_index((int)A0) : -1;
       if (ei >= 0) { r = eventfd_write(ei, PTR(A1), A2); break; }
+      int rs = dkl_efd_share ? efd_remote_slot((int)A0) : -1;
+      if (rs >= 0) { r = efd_remote_write(rs, PTR(A1), A2); break; }
       r = sys_io_iov ? R(writev((int)A0, sys_io_iov, sys_io_n)) : R(write((int)A0, PTR(A1), A2)); break; }
     case 65: { struct iovec v[1024], *pv = sys_io_iov ? sys_io_iov : iov_in(A1, (int)A2, v, 1024);
       int n = sys_io_iov ? sys_io_n : (int)A2;
