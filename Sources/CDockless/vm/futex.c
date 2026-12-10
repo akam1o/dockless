@@ -10,12 +10,21 @@ struct fq_entry fq[FBUCKETS];
 void futex_init(void) { for (int k = 0; k < FBUCKETS; k++) pthread_mutex_init(&fq[k].lock, NULL); }
 static unsigned fhash(uint64_t a, uint64_t b) { return (unsigned)((a ^ (b >> 2) ^ (b >> 14)) % FBUCKETS); }
 
+// A shared futex is its page's in a MAP_SHARED mapping, which every process mapping it has; in a
+// private one, as on Linux, the address space's at that address: its page changes when a write
+// copies it (a chunk shared after fork), and a waiter keyed by the old one would never be woken.
+// Tagged (the low bit of the address space's, as Linux's FUT_OFF_MMSHARED), it stays apart from a
+// private futex at the same address: a wake of one kind never takes a waiter of the other.
 static void futex_key(mm_t *m, uint64_t va, int shared, uint64_t *k1, uint64_t *k2) {
   if (shared) {
-    uint64_t *e = pte_walk(m, m->root, va, 0);
-    if (e && has_frame(*e)) { *k1 = 0; *k2 = (*e & PTE_ADDR) + (va & (PG - 1)); return; }
+    pthread_mutex_lock(&m->lock);
+    vma_t *v = vma_find(m, va);
+    uint64_t *e = v && (v->flags & MAP_SHARED) ? pte_walk(m, m->root, va, 0) : NULL;
+    uint64_t pa = e && has_frame(*e) ? (*e & PTE_ADDR) : 0;
+    pthread_mutex_unlock(&m->lock);
+    if (pa) { *k1 = 0; *k2 = pa + (va & (PG - 1)); return; }
   }
-  *k1 = (uint64_t)m; *k2 = va;
+  *k1 = (uint64_t)m | (shared != 0); *k2 = va;
 }
 
 static int64_t futex_wait(mm_t *m, uint64_t va, uint32_t val, const int64_t *ts, int abs_rt, int shared, uint32_t bits) {
