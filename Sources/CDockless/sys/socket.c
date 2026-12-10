@@ -4,7 +4,9 @@
 
 static int msgf_d2l(int d);
 
+__thread int l2d_abstract;
 int64_t sockaddr_l2d(const void *la, socklen_t len, struct sockaddr_storage *ss, socklen_t *dl) {
+  l2d_abstract = 0;
   // the address copied once, zeros after it: a path is the bytes len gives, ended there as Linux ends it
   // (not read on as a string past them), and another thread changing it meanwhile changes nothing here
   _Alignas(8) uint8_t own[sizeof(struct sockaddr_storage) + 1] = {0};
@@ -27,6 +29,14 @@ int64_t sockaddr_l2d(const void *la, socklen_t len, struct sockaddr_storage *ss,
       struct sockaddr_un *u = (void *)ss;
       if (strlcpy(u->sun_path, host, sizeof u->sun_path) >= sizeof u->sun_path) return -36;  // ENAMETOOLONG: not a shorter path's socket
       len = sizeof *u; u->sun_len = len;
+    } else if (len > 2) {  // abstract (PoC): a file in the root named by a hash of the name's bytes
+      uint64_t h = 0xcbf29ce484222325ull;
+      for (socklen_t k = 2; k < len; k++) { h ^= own[k]; h *= 0x100000001b3ull; }
+      struct sockaddr_un *u = (void *)ss;
+      memset(u->sun_path, 0, sizeof u->sun_path);
+      if (snprintf(u->sun_path, sizeof u->sun_path, "%s/.abstract-%016llx", sys_root_path(), (unsigned long long)h) >= (int)sizeof u->sun_path) return -36;
+      len = sizeof *u; u->sun_len = len;
+      l2d_abstract = 1;
     }
   }
   *dl = len;

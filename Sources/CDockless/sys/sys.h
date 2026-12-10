@@ -177,6 +177,7 @@ int64_t do_timerfd_settime(int fd, int flags, const int64_t *nvp, int64_t *old);
 int64_t do_timerfd_gettime(int fd, int64_t *cur);
 int64_t do_ioctl(int fd, unsigned long req, uint64_t arg);
 int64_t sockaddr_l2d(const void *la, socklen_t len, struct sockaddr_storage *ss, socklen_t *dl);
+extern __thread int l2d_abstract;  // the last sockaddr_l2d's was an abstract name (PoC)
 void sockaddr_d2l(struct sockaddr_storage *ss, socklen_t dl, void *la, uint32_t *llen);
 int sockopt_level(int l);
 int sockopt_name(int level, int o);

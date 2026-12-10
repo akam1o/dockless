@@ -353,6 +353,9 @@ static void task_run(vtask_t *t) {
         if (nr == 221) { ST_ADD(st_nexec, 1); ST_ADD(st_exec, d); }
       }
       if (done) return;
+    } else if (ec == 0x24 && (esr & 0x3f) == 0x21) {  // alignment fault (an atomic or acquire/release access): SIGBUS, BUS_ADRALN
+      kill_sig = 7; t->fault_sig = 7; t->fault_code = 1; t->fault_addr = far;
+      if (vm_log || t->proc->act[7].handler <= 1) fprintf(stderr, "dockless: pid %d: alignment fault at %#llx (pc %#llx)\n", t->proc->pid, far, elr);
     } else if (ec == 0x24 || ec == 0x20) {  // data or instruction abort
       int write = ec == 0x24 && (esr & (1 << 6)) && !(esr & (1 << 8));
       int faulted = far >= VA_SIZE || fault_in(t->mm, far, write);

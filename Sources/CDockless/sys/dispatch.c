@@ -667,6 +667,10 @@ void sys_dispatch(ctx_t *c) {
       break; }
     case 200: case 203: { if (nnl && nl_index((int)A0) >= 0) { r = 0; break; }
       struct sockaddr_storage ss; socklen_t dl; if ((r = sockaddr_l2d(PTR(A1), (socklen_t)A2, &ss, &dl))) break;
+      if (nr == 200 && l2d_abstract) {  // an abstract name outlives no socket: a file nobody listens on is gone first
+        int t = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (t >= 0) { if (connect(t, (void *)&ss, dl) && errno == ECONNREFUSED) unlink(((struct sockaddr_un *)&ss)->sun_path); close(t); }
+      }
       if (nr == 200 && net_dir[0] && (ss.ss_family == AF_INET || ss.ss_family == AF_INET6)) { r = net_bind((int)A0, &ss, dl); break; }
       int wild = 0;  // (no virtual network: a wildcard moved to loopback, for /proc/net/tcp)
       if (nr == 200 && !net_dir[0]) {  // no virtual network: listening stays on loopback, never on the Mac's interfaces

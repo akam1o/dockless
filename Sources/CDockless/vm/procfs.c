@@ -354,10 +354,15 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
     char d[4096];
     snprintf(d, sizeof d, "%s/%d", dir, pid); mkdir(d, 0700);
     snprintf(d, sizeof d, "%s/%d/fd", dir, pid); mkdir(d, 0700);
-    DIR *dd = opendir(d); struct dirent *de; char x[4096];
-    while (dd && (de = readdir(dd))) if (de->d_name[0] != '.') { snprintf(x, sizeof x, "%s/%s", d, de->d_name); unlink(x); }
-    if (dd) closedir(dd);
-    for (int g = 0; p->files && g < p->files->n; g++) {
+    char x[4096];
+    // fd/N: that one link made afresh, unless followed (the open file itself is used then); fd: every link
+    int one = name[2] == '/' && name[3] && strspn(name + 3, "0123456789") == strlen(name + 3) ? atoi(name + 3) : -1;
+    if (one < 0) {
+      DIR *dd = opendir(d); struct dirent *de;
+      while (dd && (de = readdir(dd))) if (de->d_name[0] != '.') { snprintf(x, sizeof x, "%s/%s", d, de->d_name); unlink(x); }
+      if (dd) closedir(dd);
+    } else { snprintf(x, sizeof x, "%s/%d", d, one); unlink(x); }
+    for (int g = one < 0 ? 0 : one; !(one >= 0 && follow) && p->files && g < p->files->n && (one < 0 || g == one); g++) {
       int h = p->files->host[g];
       if (h < 0) continue;
       char target[4096];

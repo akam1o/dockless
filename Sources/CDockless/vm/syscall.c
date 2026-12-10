@@ -358,6 +358,11 @@ int vm_syscall(vtask_t *t) {
   uint64_t *a = c->x;
   int nr = (int)a[8];
   int64_t r;
+  if (nr == 437 && a[3] >= 24 && span_ok(m, a[2], 24) && a[1]) {  // openat2 (PoC): as openat; RESOLVE_IN_ROOT only drops a leading '/'
+    uint64_t how[3]; memcpy(how, (void *)vm_gx(a[2]), sizeof how);
+    if (how[2] & 0x10) while (span_ok(m, a[1], 2) && *(char *)vm_gx(a[1]) == '/' && *(char *)vm_gx(a[1] + 1)) a[1]++;
+    a[2] = how[0]; a[3] = how[1]; a[8] = nr = 56;
+  }
   dkl_uname26 = (t->persona & 0x0020000) != 0;  // (uname's release as personality's UNAME26 has it: sys/dispatch.c)
   t->orig_x0 = a[0];
   t->last_nr = nr; t->in_call = 1;
@@ -527,9 +532,9 @@ int vm_syscall(vtask_t *t) {
     }
     case 135: {  // rt_sigprocmask
       pthread_mutex_lock(&proc_lock);
+      uint64_t set = a[1] ? *(uint64_t *)gx(a[1]) : 0;  // read before the old mask is written: set and oldset may be one buffer
       if (a[2]) *(uint64_t *)gx(a[2]) = t->blocked;
       if (a[1]) {
-        uint64_t set = *(uint64_t *)gx(a[1]);
         if (a[0] == 0) t->blocked |= set; else if (a[0] == 1) t->blocked &= ~set; else if (a[0] == 2) t->blocked = set;
         else { pthread_mutex_unlock(&proc_lock); r = -EINVAL; break; }
         t->blocked &= ~UNBLOCKABLE;
