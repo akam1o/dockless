@@ -59,7 +59,7 @@ int64_t dkl_test_vm_syscall(vtask_t *t, int nr, uint64_t a0, uint64_t a1, uint64
 void dkl_test_proc_set_cwd(proc_t *p, const char *host) { strlcpy(p->cwd, host, sizeof p->cwd); }
 uint64_t dkl_test_task_altstack(vtask_t *t) { return t->alt_sp; }
 uint64_t dkl_test_task_clear_tid(vtask_t *t) { return t->clear_tid; }
-int dkl_test_proc_nice(proc_t *p) { return p->nice; }
+int dkl_test_proc_nice(proc_t *p) { return p->tasks ? p->tasks->nice : 0; }  // (its first task's: each thread's own)
 extern int next_tid_;
 void dkl_test_set_next_pid(int pid) { pthread_mutex_lock(&proc_lock); next_tid_ = pid; pthread_mutex_unlock(&proc_lock); }
 int dkl_test_proc_ids(proc_t *p, int *pgid, int *sid) { *pgid = p->pgid; *sid = p->sid; return p->pid; }

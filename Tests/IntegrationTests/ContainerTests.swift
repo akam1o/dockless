@@ -146,7 +146,7 @@ import Testing
         let c = try F.dockless(["/tmp/dockless-tests/peertids", "send", "/run/pt/t"], options: ["--join-pids", "-v", "\(dir):/run/pt"], timeout: 30)
         seen += h.readDataToEndOfFile()
         p.waitUntilExit()
-        #expect(c.stdout == "tgkill=0 tkill=0 wrong=-3\n")
+        #expect(c.stdout == "tgkill=0 tkill=0 wrong=-3\npriority set=-3 get=-3\n")  // (its priority: not another engine's to change, ESRCH)
         #expect(String(decoding: seen, as: UTF8.self) == "ready\nthread usr1=1 usr2=1 first=1\n")
     }
 
@@ -157,6 +157,53 @@ import Testing
         let none = "0000000000000000"
         #expect(try F.dockless(sh).stdout == "CapPrm:\t\(all)\nCapEff:\t\(all)\nCapBnd:\t\(all)\n")
         #expect(try F.dockless(sh, options: ["--ids", "1000:1000:1000:1000:1000:1000"]).stdout == "CapPrm:\t\(none)\nCapEff:\t\(none)\nCapBnd:\t\(all)\n")
+    }
+
+    // the calls that name a thread (sched_*, ioprio_*, prlimit64): for itself, for none there is (ESRCH), for a
+    // negative pid; a policy, an I/O priority and sched_setattr's nice kept and answered, as Docker on arm64
+    // Linux prints pidcalls.c's lines
+    @Test func callsThatNameAThread() throws {
+        let want = [
+            "getscheduler 0 0 -3 -22",
+            "getparam 0 0 -3 -22 null=-22",
+            "setparam 0 -3 -22 prio1=-22",
+            "setscheduler 0 -3 -22 badpolicy=-22",
+            "batch 0 3 0 0",
+            "getaffinity 1 -3 -3 small=-22",
+            "setaffinity 0 -3 -3",
+            "rr_interval 0 0.001000000 -3 -22",
+            "getattr 0 size=56 policy=0 nice=0 -3 -22",
+            "setattr 0 policy=3 nice=5 sched=3 prio=15 back=0 small=-7 badpolicy=-22 nopid=-3 flags=-22",
+            "prlimit 0 -3 -3",
+            "getpriority -3 -3",
+            "ioprio_get 0 0 -3 16389 16389 badwho=-22",
+            "ioprio_set 0 16391 0 24576 nopid=-3 badclass=-22 badlevel=0",
+        ]
+        let r = try F.dockless(["/tmp/dockless-tests/pidcalls"])
+        #expect(r.stdout == want.joined(separator: "\n") + "\n", "\(r.stderr)")
+    }
+
+    // whose priorities a process may change (another uid's: not without CAP_SYS_NICE, by sched_*, setpriority or
+    // ioprio_set for a thread, a group or a user), and what is each thread's own (its nice; SCHED_RESET_ON_FORK's
+    // fork; the flag kept; its utilization clamps), as Docker on arm64 Linux prints pidperms.c's lines with
+    // --cap-add SYS_NICE (dockless's root has every capability)
+    @Test func prioritiesWhoseAndOwn() throws {
+        let want = [
+            "other sched -1 -1 -1 setpriority -1",
+            "other ioprio -1 -1 -1",
+            "reset-flag 0 -1",
+            "after other: sched=0 nice=0 ioprio=0",
+            "thread nice set=0 main=0 thread=7 prio main=20 thread=13",
+            "setpriority thread=0 main=0 thread=4 ioprio-grp=16388",
+            "prlimit by tid 0",
+            "fork fifo: set=0 sched=0 prio=0",
+            "fork batch: set=0 nice-set=0 sched=3 nice=0",
+            "parent after: sched=0x40000003 nice=-5",
+            "uclamp set=0 min=100 max=200 big=-22 crossed=-22 short=-22 min=100",
+            "rr_interval null -14 -3",
+        ]
+        let r = try F.dockless(["/tmp/dockless-tests/pidperms"])
+        #expect(r.stdout == want.joined(separator: "\n") + "\n", "\(r.stderr)")
     }
 
     // an eventfd, a timerfd and a memfd passed by SCM_RIGHTS stay what they were (an eventfd's 8-byte counter,

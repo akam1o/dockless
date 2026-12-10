@@ -491,6 +491,7 @@ int vm_start(const char *path, char **argv, char **envp) {
   vtask_t *t = task_new(p, m, start);  // m's first reference stays with the process
   t->tid = p->pid;
   ids_exec_caps(&p->ids, &t->caps);  // (as an exec gives them)
+  sched_init(t);
   if (peer_publish(p)) {  // the container's table of processes full: an exec as a fork would be, refused (vm/peers.c)
     pthread_mutex_unlock(&proc_lock);
     fprintf(stderr, "dockless: --join-pids: the container has as many processes as it can\n");

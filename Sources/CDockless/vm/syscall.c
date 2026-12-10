@@ -72,7 +72,7 @@ int user_read(mm_t *m, uint64_t va, void *out, size_t n) {
 }
 // n bytes from in into guest memory, as user_read reads it (each page written with the address space locked
 // from its fault to its copy): -EFAULT where not writable
-static int user_write(mm_t *m, uint64_t va, const void *in, size_t n) {
+int user_write(mm_t *m, uint64_t va, const void *in, size_t n) {
   for (size_t k = 0; k < n;) {
     uint64_t p = va + k;
     if (!va || !span_ok(m, p, 1)) return -EFAULT;
@@ -511,16 +511,7 @@ int vm_syscall(vtask_t *t) {
     }
     case 260: r = do_wait4(t, (int)a[0], a[1], (int)a[2]); break;
     case 95: r = do_waitid(t, (int)a[0], (int)a[1], a[2], (int)a[3]); break;
-    case 140: case 141: {  // setpriority, getpriority: for processes (which 0); groups and users answer for this one
-      if (a[0] > 2) { r = -EINVAL; break; }
-      pthread_mutex_lock(&proc_lock);
-      proc_t *q = a[0] == 0 && a[1] ? proc_by_pid((int)a[1]) : p;
-      if (!q) r = -3;
-      else if (nr == 141) r = 20 - q->nice;  // the kernel's form: 20 - nice
-      else { int v = (int)a[2]; q->nice = v < -20 ? -20 : v > 19 ? 19 : v; r = 0; }
-      pthread_mutex_unlock(&proc_lock);
-      break;
-    }
+    case 140: case 141: r = do_sched(t, nr, a); break;  // setpriority, getpriority (vm/sched.c)
     case 98: r = do_futex(t, a); if (vm_log && (vm_log > 2 || (r < 0 && (vm_log > 1 || (r != -11 && r != -110 && r != -4))))) fprintf(stderr, "[dockless] pid %d tid %d futex %llx op %llx val %llx ts %llx -> %lld\n", p->pid, t->tid, a[0], a[1], a[2], a[3], r); break;
     case 129: r = do_kill(t, (int)a[0], (int)a[1]); break;
     case 130: r = do_tkill(t, 0, (int)a[0], (int)a[1]); break;
@@ -586,9 +577,12 @@ int vm_syscall(vtask_t *t) {
       r = 0; break;
     }
     case 139: do_sigreturn(t); return 0;  // the registers are the interrupted ones
-    case 118: case 119: r = 0; break;  // sched_setparam, sched_setscheduler: everyone stays SCHED_OTHER
-    case 120: r = 0; break;            // sched_getscheduler: SCHED_OTHER
-    case 121: if (a[1]) *(int32_t *)gx(a[1]) = 0; r = 0; break;  // sched_getparam: priority 0
+    case 118: case 119: case 120: case 121: case 122: case 123: case 127: case 274: case 275: r = do_sched(t, nr, a); break;  // (vm/sched.c)
+    case 30: case 31: r = do_ioprio(t, nr, a); break;  // ioprio_set, ioprio_get (vm/sched.c)
+    case 261: {  // prlimit64: of a thread there is (ESRCH for none: a negative id too, as Linux's); the limits sys/'s
+      if (!sched_thread_there(t, (int)a[0])) { r = -ESRCH; break; }  // (any thread's id, as Linux takes)
+      goto through;
+    }
     case 168: {  // getcpu: one node; the CPU from the thread, so per-CPU caches spread out
       int ncpu = 1; size_t l = sizeof ncpu; sysctlbyname("hw.ncpu", &ncpu, &l, NULL, 0);
       if (a[0]) *(uint32_t *)gx(a[0]) = (uint32_t)(t->tid % (ncpu > 0 ? ncpu : 1));

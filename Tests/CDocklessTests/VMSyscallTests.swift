@@ -229,7 +229,8 @@ extension Engine {
             #expect(dkl_test_proc_nice(g.p) == -20)
             #expect(g.call(141, 3, 0) == -22)
             #expect(g.call(141, 0, 99999) == -3)
-            for nr: Int32 in [118, 119, 120] { #expect(g.call(nr, 0, 0) == 0) }  // sched_*: SCHED_OTHER
+            #expect(g.call(120, 0) == 0)  // sched_getscheduler: SCHED_OTHER
+            #expect(g.call(118, 0, 0) == -22 && g.call(119, 0, 0, 0) == -22)  // sched_setparam, sched_setscheduler: no param, EINVAL as Linux's
             let prio = g.alloc(4)
             g.host(prio).storeBytes(of: Int32(9), as: Int32.self)
             #expect(g.call(121, 0, prio) == 0 && g.load(prio, as: Int32.self) == 0)

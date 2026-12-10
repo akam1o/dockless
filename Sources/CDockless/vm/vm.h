@@ -128,6 +128,8 @@ typedef struct vtask {
   struct vtask *next;  // in its process
   int peer;            // a thread but its process's first: its slot in the root's shared table of them (vm/peers.c), +1
   struct dkl_caps caps;  // its capabilities (sys/identity.c), its own as Linux's (a new one its creator's)
+  int sched_policy, sched_prio, ioprio;  // its scheduling policy (with SCHED_RESET_ON_FORK) and priority, its I/O priority (vm/sched.c)
+  int nice, uclamp_min, uclamp_max;      // its nice, and its utilization clamps (sched_setattr's), its own as Linux's
   pthread_t host;
   uint64_t blocked, pending;     // signal masks (bit n-1: signal n)
   uint64_t suspend_mask; int in_suspend;  // rt_sigsuspend: the mask to restore after the handler
@@ -181,7 +183,6 @@ typedef struct {
 
 struct proc {
   int pid, pgid, sid;
-  int nice;             // setpriority's value, kept and reported (not applied to the host)
   proc_t *parent;
   mm_t *mm;
   files_t *files;
@@ -421,6 +422,7 @@ int64_t do_waitid(vtask_t *t, int idtype, int id, uint64_t infop, int options);
 int64_t do_kill(vtask_t *t, int pid, int sig);
 int64_t do_tkill(vtask_t *by, int tgid, int tid, int sig);
 int user_ok(mm_t *m, uint64_t va, uint64_t len);
+int user_write(mm_t *m, uint64_t va, const void *in, size_t n);  // n bytes into guest memory, -EFAULT where not writable
 int user_read(mm_t *m, uint64_t va, void *out, size_t n);  // guest memory copied out, -EFAULT where not readable
 int user_str(mm_t *m, uint64_t va, char *buf, size_t n);  // a guest string copied out: -EFAULT, or -ENAMETOOLONG past n
 void fd_tables_init(void);
@@ -438,6 +440,11 @@ int peer_attached(void);
 void peer_ready(void);
 void peer_gone(proc_t *p);
 int peer_find(int pid, struct peer_view *v);
+int64_t do_sched(vtask_t *t, int nr, const uint64_t *a);   // the sched_* calls that name a thread (vm/sched.c)
+int64_t do_ioprio(vtask_t *t, int nr, const uint64_t *a);  // ioprio_set, ioprio_get
+void sched_fork(vtask_t *from, vtask_t *to);
+void sched_init(vtask_t *t);                   // a first thread's: Linux's defaults
+int sched_thread_there(vtask_t *t, int tid);   // a thread tid there is (0: the caller)
 int peer_pids(int *out, int max);
 void peer_cred_put(uint32_t kind, uint64_t k1, uint64_t k2, int pid, uint32_t uid, uint32_t gid);
 void peer_cred_drop(uint32_t kind, uint64_t k1, uint64_t k2);

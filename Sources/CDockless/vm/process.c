@@ -210,7 +210,7 @@ int64_t do_clone(vtask_t *t, uint64_t flags, uint64_t newsp, uint64_t ptid, uint
   if (!(flags & 0x10000)) {  // a new process
     np = calloc(1, sizeof *np);
     np->parent = (flags & 0x8000) && p->parent ? p->parent : p;  // CLONE_PARENT
-    np->pgid = p->pgid; np->sid = p->sid; np->nice = p->nice;
+    np->pgid = p->pgid; np->sid = p->sid;
     strlcpy(np->cwd, p->cwd, sizeof np->cwd);
     strlcpy(np->gcwd, p->gcwd, sizeof np->gcwd);
     if (flags & 0x400) { np->files = p->files; p->files->users++; } else np->files = files_dup(p->files);
@@ -247,6 +247,7 @@ int64_t do_clone(vtask_t *t, uint64_t flags, uint64_t newsp, uint64_t ptid, uint
   vtask_t *nt = task_new(np, m, r);  // the task's reference
   nt->tid = tid;
   nt->caps = t->caps;  // (its creator's capabilities, as Linux's: a thread's own from then on)
+  sched_fork(t, nt);   // (its scheduling and I/O priorities)
   nt->peer = tslot;
   nt->blocked = t->blocked;
   nt->persona = t->persona;
