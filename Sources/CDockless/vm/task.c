@@ -287,12 +287,19 @@ static void pdeath_locked(proc_t *p, int tid) {
     if (!q || q->parent != p || q->zombie || (tid && q->parent_tid != tid)) continue;
     for (vtask_t *u = q->tasks; u; u = u->next) {
       int sig = pdeath_live_locked(u);
-      if (sig) signal_proc_locked(q, sig);
+      struct sinfo si = {0, p->pid, (int32_t)p->ids.r_uid, 0, 0};  // SI_USER, from the parent going
+      if (sig) signal_proc_from(q, sig, &si);
     }
     if (tid) q->parent_tid = p->tasks ? p->tasks->tid : 0;
   }
 }
 
+// SIGCHLD's of a child ended: CLD_EXITED and its code, CLD_KILLED (CLD_DUMPED) and its signal
+static struct sinfo child_si(const proc_t *c) {
+  int st = c->status, sig = st & 0x7f;
+  struct sinfo si = {sig ? ((st & 0x80) ? 3 : 2) : 1, c->pid, (int32_t)c->ids.r_uid, sig ? sig : (st >> 8) & 0xff, 0};
+  return si;
+}
 // the process is gone: wake its parent, hand its children to init (proc_lock held)
 void proc_exit_locked(proc_t *p, int status) {
   if (p->zombie || p->exiting > 1) return;
@@ -311,14 +318,14 @@ void proc_exit_locked(proc_t *p, int status) {
   for (int i = 0; i < MAXPROC; i++)
     if (procs[i] && procs[i]->parent == p) {
       procs[i]->parent = reaper;
-      if (reaper && procs[i]->zombie && !procs[i]->reaped && procs[i]->exit_signal) signal_proc_locked(reaper, procs[i]->exit_signal);  // (one already ended: its new parent told)
+      if (reaper && procs[i]->zombie && !procs[i]->reaped && procs[i]->exit_signal) { struct sinfo si = child_si(procs[i]); signal_proc_from(reaper, procs[i]->exit_signal, &si); }  // (one already ended: its new parent told)
       procs[i]->parent_tid = procs[i]->parent && procs[i]->parent->tasks ? procs[i]->parent->tasks->tid : 0;  // (init's thread that took it)
       peer_publish(procs[i]);
     }
   p->zombie = 1;
   peer_publish(p);
   if (p->vfork_waiting) p->vfork_waiting = 0;
-  if (p->parent && p->exit_signal) signal_proc_locked(p->parent, p->exit_signal);
+  if (p->parent && p->exit_signal) { struct sinfo si = child_si(p); signal_proc_from(p->parent, p->exit_signal, &si); }
   if (p == init_proc) container_status = status;
   pthread_cond_broadcast(&proc_cond);
 }

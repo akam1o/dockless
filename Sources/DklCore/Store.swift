@@ -412,10 +412,26 @@ public enum Store {
         rmrf(containerDir(id))
     }
 
-    // the engines' shared path-cache generation for a root (CDockless's sys/path.c names it so), gone with the root
+    // a root as the engine has it, resolved (realpath: a DOCKLESS_HOME under /tmp, or through a link, is where it
+    // leads), its directory's if it is gone already
+    static func realRoot(_ root: String) -> String {
+        if let p = realpath(root, nil) {
+            defer { free(p) }
+            return String(cString: p)
+        }
+        let dir = (root as NSString).deletingLastPathComponent
+        if let p = realpath(dir, nil) {
+            defer { free(p) }
+            return String(cString: p) + "/" + (root as NSString).lastPathComponent
+        }
+        return root
+    }
+
+    // the engines' shared path-cache generation for a root (CDockless's sys/path.c names it so, and sys/overlay.c
+    // the layers' after it, both from the root resolved), gone with the root
     static func dropPathCache(root: String) {
         var h: UInt64 = 1_469_598_103_934_665_603
-        for b in root.utf8 { h = (h ^ UInt64(b)) &* 1_099_511_628_211 }
+        for b in realRoot(root).utf8 { h = (h ^ UInt64(b)) &* 1_099_511_628_211 }
         shm_unlink(String(format: "/dkl.%016llx", h))
         shm_unlink(String(format: "/dklo.%016llx", h))  // (the layers' generation: sys/overlay.c)
     }
@@ -423,14 +439,9 @@ public enum Store {
     // the pids a removed container's engines shared and the FIFOs a killed one left (CDockless's vm/peers.c
     // names them so, in dockless's private directory). Only once no engine runs: a running one's go on with it.
     static func dropSharedPids(root: String) {
-        // named after the root as the engine has it, resolved (realpath: a DOCKLESS_HOME under /tmp is /private/tmp's)
-        var real = root
-        if let p = realpath(root, nil) {
-            real = String(cString: p)
-            free(p)
-        }
+        // named after the root as the engine has it, resolved
         var h: UInt64 = 1_469_598_103_934_665_603
-        for b in real.utf8 { h = (h ^ UInt64(b)) &* 1_099_511_628_211 }
+        for b in realRoot(root).utf8 { h = (h ^ UInt64(b)) &* 1_099_511_628_211 }
         var tmp = [CChar](repeating: 0, count: 1024)
         guard confstr(_CS_DARWIN_USER_TEMP_DIR, &tmp, tmp.count) > 0 else { return }
         let dir = String(decoding: tmp.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self) + "dockless"

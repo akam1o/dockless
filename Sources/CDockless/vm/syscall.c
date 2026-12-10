@@ -657,6 +657,12 @@ int vm_syscall(vtask_t *t) {
     case 129: r = do_kill(t, (int)a[0], (int)a[1]); break;
     case 130: r = do_tkill(t, 0, (int)a[0], (int)a[1]); break;
     case 131: r = (int)a[0] <= 0 ? -EINVAL : do_tkill(t, (int)a[0], (int)a[1], (int)a[2]); break;
+    case 138: case 240: {  // rt_sigqueueinfo, rt_tgsigqueueinfo
+      uint8_t info[128];
+      if (user_read(m, nr == 138 ? a[2] : a[3], info, sizeof info)) { r = -EFAULT; break; }
+      r = nr == 138 ? do_sigqueue(t, (int)a[0], 0, (int)a[1], info) : do_sigqueue(t, (int)a[0], (int)a[1], (int)a[2], info);
+      break;
+    }
     case 134: {  // rt_sigaction
       int sig = (int)a[0];
       if (sig < 1 || sig > 64 || ((sig == 9 || sig == 19) && a[1])) { r = -EINVAL; break; }
@@ -702,8 +708,8 @@ int vm_syscall(vtask_t *t) {
         uint64_t hit = (t->pending | p->pending) & set;
         if (hit) {
           int sig = __builtin_ctzll(hit) + 1;
-          if (t->pending & SIGBIT(sig)) { t->pending &= ~SIGBIT(sig); t->guest_sent &= ~SIGBIT(sig); } else { p->pending &= ~SIGBIT(sig); p->guest_sent &= ~SIGBIT(sig); }  // (its mark with it)
-          if (a[1]) { memset((void *)gx(a[1]), 0, 128); *(int32_t *)gx(a[1]) = sig; }
+          struct sinfo si = sig_take_locked(t, sig);
+          if (a[1]) { uint8_t o[128]; sig_siginfo(o, sig, &si); memcpy((void *)gx(a[1]), o, sizeof o); }
           r = sig; break;
         }
         if (deliverable(t) || t->dead) { r = -4; break; }
@@ -940,9 +946,9 @@ int vm_syscall(vtask_t *t) {
         while (hit && n + 128 <= a[2]) {
           int sig = __builtin_ctzll(hit) + 1;
           hit &= ~SIGBIT(sig);
-          if (t->pending & SIGBIT(sig)) { t->pending &= ~SIGBIT(sig); t->guest_sent &= ~SIGBIT(sig); } else { p->pending &= ~SIGBIT(sig); p->guest_sent &= ~SIGBIT(sig); }  // (its mark with it)
-          uint8_t rec[128] = {0};
-          *(uint32_t *)rec = sig;
+          struct sinfo si = sig_take_locked(t, sig);
+          uint8_t rec[128];
+          sig_ssi(rec, sig, &si);
           memcpy((uint8_t *)gx(a[1]) + n, rec, 128);
           n += 128;
         }
@@ -1276,7 +1282,8 @@ int vm_syscall(vtask_t *t) {
       }
       if (nr == 74 && r >= 0 && (int)saved[0] >= 0) r = (int)saved[0];  // signalfd4 on an existing fd
       if (r == -32 && (nr == 64 || nr == 66 || nr == 68 || nr == 70 || nr == 206 || nr == 211 || nr == 269 || nr == 287 || nr == 71)) {
-        pthread_mutex_lock(&proc_lock); signal_task_locked(t, 13); pthread_mutex_unlock(&proc_lock);
+        struct sinfo si = {0, p->pid, (int32_t)p->ids.r_uid, 0, 0};  // SI_USER, its own
+        pthread_mutex_lock(&proc_lock); signal_task_from(t, 13, &si); pthread_mutex_unlock(&proc_lock);
       }
     }
   }

@@ -488,7 +488,8 @@ static int kill_locked(proc_t *by, const struct dkl_caps *bc, int pid, int sig) 
     found = 1;
     if (!may_signal(by, bc, p, sig)) continue;
     sent = 1;
-    if (sig && !p->zombie && !init_shielded(p, NULL, sig)) signal_proc_locked(p, sig);
+    struct sinfo si = {0, by->pid, (int32_t)by->ids.r_uid, 0, 0};  // SI_USER, from by
+    if (sig && !p->zombie && !init_shielded(p, NULL, sig)) signal_proc_from(p, sig, &si);
   }
   return !found ? -3 : sent || pid == -1 ? 0 : -1;
 }
@@ -535,9 +536,27 @@ int64_t do_tkill(vtask_t *by, int tgid, int tid, int sig) {
     if (procs[i] && !procs[i]->zombie && (!tgid || procs[i]->pid == tgid))
       for (vtask_t *t = procs[i]->tasks; t; t = t->next) if (t->tid == tid && !t->dead) { hit = t; break; }
   int64_t r = !hit ? -3 : !may_signal(by->proc, &by->caps, hit->proc, sig) ? -1 : 0;
-  if (!r && sig && !init_shielded(hit->proc, hit, sig)) signal_task_locked(hit, sig);
+  struct sinfo si = {-6, by->proc->pid, (int32_t)by->proc->ids.r_uid, 0, 0};  // SI_TKILL
+  if (!r && sig && !init_shielded(hit->proc, hit, sig)) signal_task_from(hit, sig, &si);
   pthread_mutex_unlock(&proc_lock);
   if (r == -3) return peer_kill(tid, sig, &by->proc->ids, dkl_cap(&by->caps, CAP_KILL), 1, tgid);
+  return r;
+}
+// rt_sigqueueinfo (tid 0: process tgid) and rt_tgsigqueueinfo: a signal with the siginfo the caller gives
+// (its si_code, pid, uid and value), as Linux lets it: to another process only one whose si_code is
+// negative and not SI_TKILL (it cannot pass for the kernel or for kill)
+int64_t do_sigqueue(vtask_t *by, int tgid, int tid, int sig, const uint8_t info[128]) {
+  if (sig < 0 || sig > 64 || tgid <= 0 || tid < 0) return -EINVAL;
+  struct sinfo si = {0};
+  memcpy(&si.code, info + 8, 4); memcpy(&si.pid, info + 16, 4); memcpy(&si.uid, info + 20, 4); memcpy(&si.value, info + 24, 8);
+  if ((si.code >= 0 || si.code == -6) && tgid != by->proc->pid) return -EPERM;
+  pthread_mutex_lock(&proc_lock);
+  proc_t *q = proc_by_pid(tgid);
+  vtask_t *hit = NULL;
+  if (q && tid) for (vtask_t *t = q->tasks; t; t = t->next) if (t->tid == tid && !t->dead) { hit = t; break; }
+  int64_t r = !q || q->zombie || (tid && !hit) ? -ESRCH : !may_signal(by->proc, &by->caps, q, sig) ? -EPERM : 0;
+  if (!r && sig && !init_shielded(q, hit, sig)) { if (hit) signal_task_from(hit, sig, &si); else signal_proc_from(q, sig, &si); }
+  pthread_mutex_unlock(&proc_lock);
   return r;
 }
 // host fds sys/ just made inside a call (pipe2, socketpair, SCM_RIGHTS received): their guest

@@ -110,6 +110,10 @@ struct mm {
 
 // ---- tasks: one guest thread on one host thread and one vCPU
 typedef struct proc proc_t;
+// what a pending signal carries, as Linux's siginfo has it: si_code, and at offsets 16, 20 and 24 the pid and
+// uid of who sent it (a timer's id and overrun, SI_TIMER), its value (sigqueue's, a timer's) or a child's
+// status (SIGCHLD's CLD_*)
+struct sinfo { int32_t code, pid, uid, status; uint64_t value; };
 typedef struct regs { uint64_t x[31], sp, pc, pstate, tpidr, tpidrro, fpcr, fpsr; uint8_t q[32][16]; } regs_t;
 typedef struct vtask {
   int tid;
@@ -124,6 +128,7 @@ typedef struct vtask {
   regs_t *start;       // the EL0 state a new task begins with
   uint32_t persona;    // personality(2): the task's, inherited on clone
   char comm[16];       // PR_SET_NAME's, a thread but its process's first (that one's is its process's name); "" none
+  struct sinfo si[65]; // what each signal pending on it carries (the first, while it stays pending; proc_lock)
   int pdeath_sig;      // PR_SET_PDEATHSIG: sent to the process when the thread that made it ends (0: none; never inherited; proc_lock)
   uint32_t pdeath_gen; // the ids' generation it was set under: one changed since (setuid and its kin) has it gone
   int has_vcpu;        // a vCPU is held only while the task runs guest code or a call that does not wait
@@ -201,7 +206,7 @@ struct proc {
   uint64_t pending;     // process-directed signals
   int exit_signal;      // sent to the parent at exit (clone's low byte)
   int parent_tid;       // the parent's thread that made it (fork's caller; 0: CLONE_PARENT's, the parent's process only)
-  struct { int timer; uint64_t value; } sigtimer[65];  // a timer's signal carries SI_TIMER and its value
+  struct sinfo si[65];  // what each signal pending on it carries (the first, while it stays pending; proc_lock)
   int itimer[3];        // setitimer's three timers: their slots in vtimers, +1
   struct dkl_ids ids;   // uid and gid, real, effective and saved (sys/ reads them through dkl_ids_cur)
   char exe[1024];       // for /proc: the program (guest path), its arguments and environment (NUL-separated)
@@ -390,6 +395,11 @@ void kick(vtask_t *t);
 int dropped(proc_t *p, int sig);
 void signal_task_locked(vtask_t *t, int sig);
 void signal_proc_locked(proc_t *p, int sig);
+void signal_task_from(vtask_t *t, int sig, const struct sinfo *si);  // (si: what it carries; NULL none, SI_USER from outside)
+void signal_proc_from(proc_t *p, int sig, const struct sinfo *si);
+struct sinfo sig_take_locked(vtask_t *t, int sig);  // a pending signal taken (the thread's, else its process's): what it carries
+void sig_siginfo(uint8_t *out, int sig, const struct sinfo *s);   // as a siginfo_t (128 bytes, zeroed first)
+void sig_ssi(uint8_t *out, int sig, const struct sinfo *s);       // as a signalfd_siginfo (128 bytes)
 void kick_noop(int sig);
 void host_signals(int tty);
 void host_control(void);
@@ -427,6 +437,7 @@ int64_t do_wait4(vtask_t *t, int pid, uint64_t gstatus, int options);
 int64_t do_waitid(vtask_t *t, int idtype, int id, uint64_t infop, int options);
 int64_t do_kill(vtask_t *t, int pid, int sig);
 int64_t do_tkill(vtask_t *by, int tgid, int tid, int sig);
+int64_t do_sigqueue(vtask_t *by, int tgid, int tid, int sig, const uint8_t info[128]);
 int user_ok(mm_t *m, uint64_t va, uint64_t len);
 int user_write(mm_t *m, uint64_t va, const void *in, size_t n);  // n bytes into guest memory, -EFAULT where not writable
 int user_read(mm_t *m, uint64_t va, void *out, size_t n);  // guest memory copied out, -EFAULT where not readable

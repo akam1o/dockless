@@ -25,7 +25,8 @@ static int fg_locked(void) {
 static void forward(int sig) {
   pthread_mutex_lock(&proc_lock);
   int g = fg_locked();
-  for (int i = 0; g && i < MAXPROC; i++) if (procs[i] && !procs[i]->zombie && procs[i]->pgid == g) signal_proc_locked(procs[i], sig);
+  struct sinfo si = {0x80, 0, 0, 0, 0};  // SI_KERNEL: the terminal's
+  for (int i = 0; g && i < MAXPROC; i++) if (procs[i] && !procs[i]->zombie && procs[i]->pgid == g) signal_proc_from(procs[i], sig, &si);
   pthread_mutex_unlock(&proc_lock);
 }
 

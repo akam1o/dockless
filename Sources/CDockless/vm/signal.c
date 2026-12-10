@@ -64,7 +64,8 @@ int pgrp_orphaned(int pgid) {
 }
 // the parent hears of a stop or a continue by SIGCHLD, unless it asked not to (SA_NOCLDSTOP)
 static void tell_parent(proc_t *p) {
-  if (p->parent && !p->parent->zombie && !(p->parent->act[17].flags & 1)) signal_proc_locked(p->parent, 17);
+  struct sinfo si = {p->stopped ? 5 : 6, p->pid, (int32_t)p->ids.r_uid, p->stopped ? p->stop_sig : 18, 0};  // CLD_STOPPED, CLD_CONTINUED
+  if (p->parent && !p->parent->zombie && !(p->parent->act[17].flags & 1)) signal_proc_from(p->parent, 17, &si);
   pthread_cond_broadcast(&proc_cond);
 }
 // a SIGCONT continues a stopped process however it is handled, and drops pending stops; a stop drops a
@@ -108,17 +109,50 @@ int dropped(proc_t *p, int sig) {
   uint64_t h = p->act[sig].handler;
   return h == 1 || (h == 0 && default_ignored(sig));
 }
-void signal_task_locked(vtask_t *t, int sig) {
+static void si_keep(struct sinfo *at, uint64_t pending, int sig, const struct sinfo *si) {
+  if (pending & SIGBIT(sig)) return;  // (one pending already: its own kept, as Linux keeps a standard signal's first)
+  if (si) *at = *si; else memset(at, 0, sizeof *at);
+}
+void signal_task_locked(vtask_t *t, int sig) { signal_task_from(t, sig, NULL); }
+void signal_proc_locked(proc_t *p, int sig) { signal_proc_from(p, sig, NULL); }
+struct sinfo sig_take_locked(vtask_t *t, int sig) {
+  proc_t *p = t->proc;
+  struct sinfo s;
+  if (t->pending & SIGBIT(sig)) { s = t->si[sig]; t->pending &= ~SIGBIT(sig); t->guest_sent &= ~SIGBIT(sig); }
+  else { s = p->si[sig]; p->pending &= ~SIGBIT(sig); p->guest_sent &= ~SIGBIT(sig); }  // (its mark with it)
+  return s;
+}
+static int cld(int sig, const struct sinfo *s) { return sig == 17 && s->code >= 1 && s->code <= 6; }
+void sig_siginfo(uint8_t *o, int sig, const struct sinfo *s) {
+  memset(o, 0, 128);
+  memcpy(o, &sig, 4);
+  memcpy(o + 8, &s->code, 4);
+  memcpy(o + 16, &s->pid, 4);
+  memcpy(o + 20, &s->uid, 4);
+  if (cld(sig, s)) memcpy(o + 24, &s->status, 4); else memcpy(o + 24, &s->value, 8);
+}
+void sig_ssi(uint8_t *o, int sig, const struct sinfo *s) {
+  memset(o, 0, 128);
+  memcpy(o, &sig, 4);
+  memcpy(o + 8, &s->code, 4);
+  if (s->code == -2) { memcpy(o + 24, &s->pid, 4); memcpy(o + 32, &s->uid, 4); }  // ssi_tid, ssi_overrun
+  else { memcpy(o + 12, &s->pid, 4); memcpy(o + 16, &s->uid, 4); }
+  if (cld(sig, s)) memcpy(o + 40, &s->status, 4);  // ssi_status
+  else { int32_t i = (int32_t)s->value; memcpy(o + 44, &i, 4); memcpy(o + 48, &s->value, 8); }  // ssi_int, ssi_ptr
+}
+void signal_task_from(vtask_t *t, int sig, const struct sinfo *si) {
   job_control(t->proc, sig);
   if (!sfd_wants(t->proc, sig) && dropped(t->proc, sig)) return;
+  si_keep(&t->si[sig], t->pending, sig, si);
   t->pending |= SIGBIT(sig);
   if (!(t->blocked & SIGBIT(sig)) || sig == 9) kick(t);  // (one it blocks ends no wait of its: signalfd's and sigtimedwait's see it as woken)
   wake_waiters();
 }
-void signal_proc_locked(proc_t *p, int sig) {
+void signal_proc_from(proc_t *p, int sig, const struct sinfo *si) {
   if (p->zombie) return;
   job_control(p, sig);
   if (!sfd_wants(p, sig) && dropped(p, sig)) return;
+  si_keep(&p->si[sig], p->pending, sig, si);
   p->pending |= SIGBIT(sig);
   for (vtask_t *t = p->tasks; t; t = t->next) if (!(t->blocked & SIGBIT(sig)) || sig == 9) { kick(t); break; }
   wake_waiters();
@@ -205,6 +239,7 @@ int deliver(vtask_t *t, int restart) {
   int sig = __builtin_ctzll(d) + 1;
   // pid 1's, from its own processes, as marked where it was pending: dropped if still unhandled (vm/process.c)
   uint64_t *mark = (t->pending & SIGBIT(sig)) ? &t->guest_sent : &p->guest_sent;
+  struct sinfo si = (t->pending & SIGBIT(sig)) ? t->si[sig] : p->si[sig];
   if (t->pending & SIGBIT(sig)) t->pending &= ~SIGBIT(sig); else p->pending &= ~SIGBIT(sig);
   uint64_t handler = p->act[sig].handler, flags = p->act[sig].flags, restorer = p->act[sig].restorer, amask = p->act[sig].mask;
   int guest = (*mark & SIGBIT(sig)) != 0;
@@ -246,21 +281,13 @@ int deliver(vtask_t *t, int restart) {
     }
   struct sigframe *f = (struct sigframe *)WA(t->mm, sp);
   memset(f, 0, sizeof *f);
-  *(int32_t *)f->siginfo = sig;
+  sig_siginfo(f->siginfo, sig, &si);  // (who sent it, a timer's, a child's status)
   if (t->fault_sig == sig) {  // si_code, si_addr
     *(int32_t *)(f->siginfo + 8) = t->fault_code;
     *(uint64_t *)(f->siginfo + 16) = t->fault_addr;
     f->fault = t->fault_addr;
     t->fault_sig = 0;
   }
-  pthread_mutex_lock(&proc_lock);
-  if (p->sigtimer[sig].timer) {  // SI_TIMER: si_tid, si_overrun, si_value
-    *(int32_t *)(f->siginfo + 8) = -2;
-    *(int32_t *)(f->siginfo + 16) = p->sigtimer[sig].timer - 1;
-    *(uint64_t *)(f->siginfo + 24) = p->sigtimer[sig].value;
-    p->sigtimer[sig].timer = 0;
-  }
-  pthread_mutex_unlock(&proc_lock);
   memcpy(f->regs, r.x, sizeof f->regs);
   f->sp = r.sp; f->pc = r.pc; f->pstate = r.pstate;
   f->fp.magic = 0x46508001; f->fp.size = sizeof f->fp; f->fp.fpsr = (uint32_t)r.fpsr; f->fp.fpcr = (uint32_t)r.fpcr;
@@ -304,11 +331,10 @@ static void vtimer_fire(void *arg) {
   pthread_mutex_lock(&proc_lock);
   if (v->used && !v->p->zombie && v->notify != 1) {  // not SIGEV_NONE
     v->expires_ns = v->interval_ns ? mono_ns() + v->interval_ns : 0;
-    v->p->sigtimer[v->signo].timer = (int)(v - vtimers) + 1;
-    v->p->sigtimer[v->signo].value = v->value;
+    struct sinfo si = {-2, (int32_t)(v - vtimers), 0, 0, v->value};  // SI_TIMER: si_tid, si_overrun, si_value
     vtask_t *target = NULL;
     if (v->notify == 4) for (vtask_t *t = v->p->tasks; t; t = t->next) if (t->tid == v->tid) target = t;  // SIGEV_THREAD_ID
-    if (target) signal_task_locked(target, v->signo); else signal_proc_locked(v->p, v->signo);
+    if (target) signal_task_from(target, v->signo, &si); else signal_proc_from(v->p, v->signo, &si);
   }
   pthread_mutex_unlock(&proc_lock);
 }
