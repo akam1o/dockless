@@ -422,15 +422,19 @@ void sys_dispatch_fds(ctx_t *c, uint8_t mask) {
 
 // ---- what vm/ opens by path: a program to run, a working directory
 // the program at guest path (need_x: an executable one; an ELF interpreter need not be): fd (a host fd or a vfd) and the mode and owner the guest sees
-int sys_exec_open(const char *guest, int *fd, uint32_t *mode, uint32_t *uid, uint32_t *gid, int need_x) {
+// flags: 1 the file must be executable; 2 a symbolic link as the last component is ELOOP, in the same
+// lookup that picks the file (execveat's AT_SYMLINK_NOFOLLOW)
+int sys_exec_open(const char *guest, int *fd, uint32_t *mode, uint32_t *uid, uint32_t *gid, int flags) {
+  int need_x = flags & 1, follow = !(flags & 2);
   char host[4096];
   struct ovr o;
-  int r = sys_ov_on() ? ov_at(-100, guest, 1, &o) : 1;  // (a relative path from the working directory)
+  int r = sys_ov_on() ? ov_at(-100, guest, follow, &o) : 1;  // (a relative path from the working directory)
   if (r < 0) return r;
   if (r == 0 && o.where == 0) return -2;
   if (r == 0 && o.where == 2) {
     struct lstat l;
     idx_stat(o.e, &l);
+    if (!follow && S_ISLNK(l.mode)) return -40;
     if (!S_ISREG(l.mode) || (need_x && !(l.mode & 0111))) return -13;
     int h = vfd_open(&o, 0);
     if (h < 0) return h;
@@ -439,10 +443,11 @@ int sys_exec_open(const char *guest, int *fd, uint32_t *mode, uint32_t *uid, uin
   }
   if (r == 0) snprintf(host, sizeof host, "%s%s", root, o.cl > 1 ? o.canon : "");
   else if (sys_ov_on() && o.host[0]) strlcpy(host, o.host, sizeof host);  // (in a mount, walked already)
-  else if ((r = sys_resolve(guest, host, 1))) return r;
+  else if ((r = sys_resolve(guest, host, follow))) return r;
   // (stat'ed first: a FIFO or a device is refused without being opened; O_NONBLOCK for one put there since)
   struct stat st;
   if (fstatat(AT_FDCWD, host, &st, AT_SYMLINK_NOFOLLOW_ANY)) return -2;
+  if (!follow && S_ISLNK(st.st_mode)) return -40;
   if (!S_ISREG(st.st_mode) || (need_x && !(st.st_mode & 0111))) return -13;
   int h = open(host, O_RDONLY | O_NONBLOCK | O_NOFOLLOW_ANY | O_CLOEXEC);
   if (h < 0) return -lerr(errno);
@@ -451,6 +456,112 @@ int sys_exec_open(const char *guest, int *fd, uint32_t *mode, uint32_t *uid, uin
   guest_owner(&st, NULL, h, uid, gid);
   return 0;
 }
+// whether a guest path (a link followed) names what h has open: one of the image's (a vfd, which is its
+// canonical path's), the same canonical path; a host file, the same device and inode on the Mac
+int sys_same_file(int h, const char *guest) {
+  char host[4096];
+  struct ovr o;
+  int ir = sys_ov_on() ? ov_at(-100, guest, 1, &o) : 1;
+  if (ir < 0 || (ir == 0 && o.where == 0)) return 0;
+  if (vfd_is(h)) return ir == 0 && vfd_canon(h) && !strcmp(vfd_canon(h), o.cl > 1 ? o.canon : "/");
+  if (ir == 0 && o.where == 2) return 0;  // (the image's entry, h a host file)
+  if (ir == 0) snprintf(host, sizeof host, "%s%s", root, o.cl > 1 ? o.canon : "");
+  else if (sys_ov_on() && o.host[0]) strlcpy(host, o.host, sizeof host);  // (in a mount, walked already)
+  else if (sys_resolve(guest, host, 1)) return 0;
+  struct stat a, b;
+  return !fstat(h, &a) && !stat(host, &b) && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+}
+
+// the file descriptor h has open, for exec (execveat's AT_EMPTY_PATH): checked as sys_exec_open checks
+// a path's (and ETXTBSY for one open for writing), and a descriptor of its own (the file itself, not
+// whatever has its name now)
+int sys_exec_open_fd(int h, int *fd, uint32_t *mode, uint32_t *uid, uint32_t *gid) {
+  int fl = sys_fd_getfl(h);
+  if (fl < 0) return -9;
+  if ((fl & O_ACCMODE) != O_RDONLY) return -26;  // ETXTBSY: a file open for writing is not run
+  if (vfd_is(h)) {  // the image's file
+    struct lstat l;
+    vfd_lstat(h, &l);
+    if (!S_ISREG(l.mode) || !(l.mode & 0111)) return -13;
+    *fd = sys_fd_dup(h); *mode = l.mode; *uid = l.uid; *gid = l.gid;
+    return 0;
+  }
+  struct stat st;
+  if (fstat(h, &st)) return -9;
+  int d = fcntl(h, F_DUPFD_CLOEXEC, 0);
+  if (d < 0) return -lerr(errno);
+  uint32_t m = guest_mode(&st, NULL, d);
+  if (!S_ISREG(st.st_mode) || !(m & 0111)) { close(d); return -13; }
+  *fd = d; *mode = m;
+  guest_owner(&st, NULL, d, uid, gid);
+  return 0;
+}
+
+// whether host fd h is what the guest sees at guest path g (canonical): root's file there, or a mount's
+// at g (no special path)
+static int exec_seen_at(int h, const char *g) {
+  char hp[4096], want[4096];
+  if (!sys_path_plain(g) || fcntl(h, F_GETPATH, hp) < 0) return 0;
+  if (sys_mount_path(g, want)) snprintf(want, sizeof want, "%s%s", root, strcmp(g, "/") ? g : "");
+  return !strcmp(want, hp);
+}
+
+// execveat of name below a directory's descriptor dirh, looked up from the directory itself (each
+// component openat'ed from the one before, no link followed), as Linux looks it up: a directory put in
+// its place, even for a moment, is never where the program is found. Below a host directory the guest
+// sees at the place it was opened through (sys_fd_guest), each component, before it is looked at, no
+// mount's place and no special path below that place, no whiteout: the file opened is the one run,
+// wherever the directory is moved meanwhile. 1 where it cannot be so (one of the image's directories,
+// whose identity is its path; a link, ".", "..", a mount or a name the walk does not find): the caller
+// looks the name up by path. Else as sys_exec_open (nofollow: a link last is ELOOP)
+int sys_exec_open_below(int dirh, const char *name, int nofollow, int *fd, uint32_t *mode, uint32_t *uid, uint32_t *gid) {
+  char g[4096];
+  size_t nl = strlen(name);
+  if (vfd_is(dirh) || !nl || name[nl - 1] == '/' || sys_fd_guest(dirh, g, sizeof g) < 0 || !exec_seen_at(dirh, g)) return 1;
+  int cur = dirh;  // (the directory held itself at first: no descriptor more than the walk needs)
+#define DROP(x) do { if (cur != dirh) close(cur); return (x); } while (0)
+  for (const char *p = name;;) {
+    char comp[256];
+    size_t n = strcspn(p, "/");
+    if (n >= sizeof comp) DROP(-36);
+    memcpy(comp, p, n); comp[n] = 0;
+    p += n;
+    while (*p == '/') p++;
+    int last = !*p;
+    if (!n || !strcmp(comp, ".") || !strcmp(comp, "..")) DROP(1);
+    size_t gl = strlen(g);
+    if (snprintf(g + gl, sizeof g - gl, "%s%s", gl > 1 ? "/" : "", comp) >= (int)(sizeof g - gl)) DROP(-36);
+    if (sys_mount_point(g) || !sys_path_plain(g)) DROP(1);  // (a mount's, a special path: what the guest sees there, by path)
+    struct stat st;
+    if (fstatat(cur, comp, &st, AT_SYMLINK_NOFOLLOW)) DROP(1);  // (not here: by path, which sees the image's too)
+    if (S_ISLNK(st.st_mode)) DROP(last && nofollow ? -40 : 1);
+    char mp[4096];
+    if (sys_ov_on() && S_ISREG(st.st_mode) && !st.st_size && (st.st_flags & UF_OPAQUE) && sys_mount_path(g, mp)) DROP(-2);  // a whiteout of root's: nothing there
+    if (!last) {
+      if (!S_ISDIR(st.st_mode)) DROP(-20);
+      int nd = openat(cur, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+      if (cur != dirh) close(cur);
+      if (nd < 0) return 1;
+      cur = nd;
+      continue;
+    }
+    if (!S_ISREG(st.st_mode)) DROP(-13);
+    int h = openat(cur, comp, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    int e = errno;
+    if (cur != dirh) close(cur);
+    if (h < 0) return e == ENOENT ? -2 : e == ELOOP ? 1 : -lerr(e);
+    // checked as sys_exec_open_fd checks one, this descriptor the loader's (none duplicated)
+    struct stat hs;
+    if (fstat(h, &hs)) { e = errno; close(h); return -lerr(e); }
+    uint32_t hm = guest_mode(&hs, NULL, h);
+    if (!S_ISREG(hs.st_mode) || !(hm & 0111)) { close(h); return -13; }
+    *fd = h; *mode = hm;
+    guest_owner(&hs, NULL, h, uid, gid);
+    return 0;
+  }
+#undef DROP
+}
+
 // a working directory's host path for guest path g (with the layers, root and the guest's path: it
 // need not be in root); gout: its guest path, canonical (the place named: a directory mounted twice has
 // one host path, two places)

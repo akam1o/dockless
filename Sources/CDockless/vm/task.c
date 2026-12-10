@@ -20,12 +20,13 @@ __thread vtask_t *self;
 static __thread int call_fds[CALL_FDS], ncall_fds;
 int call_dup_locked(int h) {
   if (h < 0 || ncall_fds == CALL_FDS) return -1;
-  int d = fcntl(h, F_DUPFD_CLOEXEC, 0);
+  // (an image's open file is no host fd: one more reference to it, the same number)
+  int d = h >= VFD_BASE ? sys_fd_dup(h) : fcntl(h, F_DUPFD_CLOEXEC, 0);
   if (d >= 0) call_fds[ncall_fds++] = d;
-  if (d >= 0) sys_fd_place_copy(d, h);  // (the place it was opened through, for the call's lookups)
+  if (d >= 0 && h < VFD_BASE) sys_fd_place_copy(d, h);  // (the place it was opened through, for the call's lookups)
   return d;
 }
-void call_fds_close(void) { while (ncall_fds) { int d = call_fds[--ncall_fds]; sys_fd_place_clear(d); close(d); } }
+void call_fds_close(void) { while (ncall_fds) sys_fd_close(call_fds[--ncall_fds]); }
 int vm_log;  // DOCKLESS_VMLOG: the few lines worth having without the full trace
 
 // DOCKLESS_STATS=1: where a container's time went, printed when it ends (host nanoseconds, summed over threads)

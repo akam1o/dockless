@@ -52,6 +52,41 @@ static int user_rw(mm_t *m, uint64_t va, uint64_t len, int write) {
   return 0;
 }
 int user_ok(mm_t *m, uint64_t va, uint64_t len) { return user_rw(m, va, len, 1); }
+// n bytes of guest memory into out, page by page as each is found readable (a range across regions
+// whose window slots are not next to each other too): -EFAULT if not. Each page is read with the address
+// space locked from its fault to its copy: another thread's munmap waits, never leaves the host a hole
+int user_read(mm_t *m, uint64_t va, void *out, size_t n) {
+  for (size_t k = 0; k < n;) {
+    uint64_t p = va + k;
+    if (!va || !span_ok(m, p, 1)) return -EFAULT;
+    size_t c = PG - (p & (PG - 1));
+    if (c > n - k) c = n - k;
+    pthread_mutex_lock(&m->lock);
+    int r = fault_in_locked(m, PG_TRUNC(p), 0);
+    if (!r) memcpy((char *)out + k, (const void *)gx(p), c);
+    pthread_mutex_unlock(&m->lock);
+    if (r) return -EFAULT;
+    k += c;
+  }
+  return 0;
+}
+// a guest string into buf (n bytes, NUL included), page by page as each is found readable: -EFAULT for
+// one that is not (a null pointer too), ENAMETOOLONG for one longer than buf
+int user_str(mm_t *m, uint64_t va, char *buf, size_t n) {
+  size_t k = 0;
+  while (k < n) {
+    uint64_t p = va + k;
+    if (!va || !span_ok(m, p, 1)) return -EFAULT;
+    pthread_mutex_lock(&m->lock);  // (as user_read: the page stays while it is read)
+    if (fault_in_locked(m, PG_TRUNC(p), 0)) { pthread_mutex_unlock(&m->lock); return -EFAULT; }
+    const char *s = (const char *)gx(p);
+    int end = 0;
+    for (size_t i = 0, left = PG - (p & (PG - 1)); i < left && k < n && !end; i++, k++) end = !(buf[k] = s[i]);
+    pthread_mutex_unlock(&m->lock);
+    if (end) return 0;
+  }
+  return -36;
+}
 // the small structures sys/ reads and writes directly for these calls: present (and writable where
 // written), or EFAULT before anything happens
 static int strict_args(mm_t *m, int nr, const uint64_t *a) {
@@ -191,6 +226,38 @@ int vm_syscall(vtask_t *t) {
     case 220: r = do_clone(t, a[0], a[1], a[2], a[3], a[4]); break;
     case 435: r = -38; break;  // clone3: libc falls back to clone
     case 221: r = do_execve(t, a[0], a[1], a[2]); if (!r) { call_fds_close(); return 0; } break;  // the registers are the new program's
+    case 281: {  // execveat: a path from a directory descriptor, or (AT_EMPTY_PATH) the descriptor's own file
+      if (a[4] & ~0x1100ull) { r = -EINVAL; break; }  // AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW
+      char rel[4096], gp[4096];
+      if ((r = user_str(m, a[1], rel, sizeof rel))) break;
+      int dirfd = (int)a[0], hf = -1, cloexec = 0;
+      if (!rel[0] && !(a[4] & 0x1000)) { r = -ENOENT; break; }
+      if (!rel[0] || (rel[0] != '/' && dirfd != -100)) {  // the descriptor's: held until exec is done with it
+        pthread_mutex_lock(&proc_lock);
+        if ((hf = fd_host(p, dirfd)) >= 0) { href_get(hf); cloexec = p->files->cloexec[dirfd]; }
+        pthread_mutex_unlock(&proc_lock);
+        if (hf < 0) { r = -EBADF; break; }
+      }
+      if (!rel[0]) snprintf(gp, sizeof gp, "/dev/fd/%d", dirfd);  // (Linux's name for it; the open file itself is run)
+      else if (hf < 0) strlcpy(gp, rel, sizeof gp);
+      else {  // below a directory descriptor: /dev/fd/N/name, as Linux names it (ENOTDIR for another kind;
+              // ENAMETOOLONG, not a shorter path's program, when too long)
+        struct stat st;
+        if (sys_fd_fstat(hf, &st)) r = -EBADF;
+        else if (!S_ISDIR(st.st_mode)) r = -20;
+        else if (snprintf(gp, sizeof gp, "/dev/fd/%d/%s", dirfd, rel) >= (int)sizeof gp) r = -36;
+      }
+      if (!r) {
+        // the descriptor itself (its file, or the directory a name is looked up in), its close-on-exec
+        // (a script's interpreter then has no name to open), AT_SYMLINK_NOFOLLOW (ELOOP from the lookup
+        // that picks the file)
+        exec_first(rel[0] ? -1 : hf, rel[0] ? hf : -1, hf >= 0 && cloexec, rel[0] && (a[4] & 0x100));
+        r = do_execve_path(t, gp, a[2], a[3]);
+      }
+      if (hf >= 0) { pthread_mutex_lock(&proc_lock); href_put(hf); pthread_mutex_unlock(&proc_lock); }
+      if (!r) { call_fds_close(); return 0; }
+      break;
+    }
     case 260: r = do_wait4(t, (int)a[0], a[1], (int)a[2]); break;
     case 95: r = do_waitid(t, (int)a[0], (int)a[1], a[2], (int)a[3]); break;
     case 140: case 141: {  // setpriority, getpriority: for processes (which 0); groups and users answer for this one
@@ -278,6 +345,16 @@ int vm_syscall(vtask_t *t) {
       r = 0; break;
     }
     case 29: {  // ioctl: a terminal's (vm/tty.c); FIONREAD on an inotify fd is the size of its queued records
+      if (a[1] == 0x5452) {  // FIOASYNC: the descriptor (EBADF), then its int copied (EFAULT), as Linux's; an image's file too
+        int32_t on;
+        pthread_mutex_lock(&proc_lock);
+        int h = call_dup_locked(fd_host(p, (int)a[0]));
+        pthread_mutex_unlock(&proc_lock);
+        if (h < 0) { r = -EBADF; break; }
+        if (user_read(m, a[2], &on, 4)) { r = -EFAULT; break; }
+        r = sys_fioasync(h, on);
+        break;
+      }
       if (((a[1] >> 8) & 0xff) == 0x54) {
         pthread_mutex_lock(&proc_lock);
         int h = call_dup_locked(fd_host(p, (int)a[0]));

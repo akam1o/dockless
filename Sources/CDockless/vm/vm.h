@@ -306,6 +306,7 @@ void vma_cut(mm_t *m, uint64_t start, uint64_t end);
 void vma_add(mm_t *m, uint64_t start, uint64_t end, int prot, int flags, int fd, uint64_t off, uint64_t filesz);
 uint64_t vma_gap(mm_t *m, uint64_t len);
 int fault_in(mm_t *m, uint64_t va, int write);
+int fault_in_locked(mm_t *m, uint64_t va, int write);
 mm_t *mm_fork(mm_t *p);
 void mm_put(mm_t *m);
 int call_dup_locked(int h);
@@ -313,6 +314,7 @@ void call_fds_close(void);
 int setup_process(mm_t *m, const char *path, char **argv, char **envp, uint64_t *entry, uint64_t *sp_out);
 // the same for a process with identities ids, which a setuid or setgid program changes (on success only)
 int setup_exec(mm_t *m, const char *path, char **argv, char **envp, uint64_t *entry, uint64_t *sp_out, struct dkl_ids *ids, char *ran, size_t rn);
+void exec_first(int fd, int dir, int cloexec, int nofollow);  // the next setup_exec on this thread, as execveat asks: the file host fd fd has open, or a name below host fd dir (path /dev/fd/N/name); the guest fd close-on-exec; AT_SYMLINK_NOFOLLOW
 void park(vtask_t *t);
 void park_keep(vtask_t *t);
 void vcpu_yield(vtask_t *t);
@@ -381,11 +383,14 @@ int task_start(vtask_t *t);
 void proc_exit_locked(proc_t *p, int status);
 int64_t do_clone(vtask_t *t, uint64_t flags, uint64_t newsp, uint64_t ptid, uint64_t tls, uint64_t ctid);
 int64_t do_execve(vtask_t *t, uint64_t gpath, uint64_t gargv, uint64_t genv);
+int64_t do_execve_path(vtask_t *t, const char *path, uint64_t gargv, uint64_t genv);
 int64_t do_wait4(vtask_t *t, int pid, uint64_t gstatus, int options);
 int64_t do_waitid(vtask_t *t, int idtype, int id, uint64_t infop, int options);
 int64_t do_kill(vtask_t *t, int pid, int sig);
 int64_t do_tkill(int tid, int sig);
 int user_ok(mm_t *m, uint64_t va, uint64_t len);
+int user_read(mm_t *m, uint64_t va, void *out, size_t n);  // guest memory copied out, -EFAULT where not readable
+int user_str(mm_t *m, uint64_t va, char *buf, size_t n);  // a guest string copied out: -EFAULT, or -ENAMETOOLONG past n
 void fd_tables_init(void);
 int vm_syscall(vtask_t *t);
 int vm_proc(const char *guest, char *out, int follow, const char *dir);

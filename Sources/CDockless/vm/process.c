@@ -221,18 +221,46 @@ int64_t do_clone(vtask_t *t, uint64_t flags, uint64_t newsp, uint64_t ptid, uint
   return tid;
 }
 
+// a guest vector of strings (argv, envp; 0: none) copied out, each pointer and string read as guest
+// memory: EFAULT for one that is not, E2BIG for a string past Linux's MAX_ARG_STRLEN or for more than
+// *budget bytes in all (strings and pointers, argv's and envp's: what the new stack takes, as
+// setup_exec checks it later), counted down as they are copied; a NULL-ended array
+static int64_t copy_strv(mm_t *m, uint64_t gv, char ***out, int *n, uint64_t *budget) {
+  int cap = 16, k = 0;
+  char **v = calloc(cap + 1, sizeof *v), *buf = malloc(131072);
+  int64_t r = 0;
+  for (; gv; k++) {
+    uint64_t p;
+    if ((r = user_read(m, gv + 8ull * k, &p, 8)) || !p) break;
+    if ((r = user_str(m, p, buf, 131072))) { if (r == -36) r = -7; break; }
+    size_t need = strlen(buf) + 1 + 8;
+    if (need > *budget) { r = -7; break; }  // E2BIG, before the host holds more than the stack would
+    *budget -= need;
+    if (k == cap) { cap *= 2; v = realloc(v, (cap + 1) * sizeof *v); }
+    v[k] = strdup(buf);
+  }
+  free(buf);
+  if (r) { for (int i = 0; i < k; i++) free(v[i]); free(v); return r; }
+  v[k] = NULL;
+  *out = v; *n = k;
+  return 0;
+}
+
 int64_t do_execve(vtask_t *t, uint64_t gpath, uint64_t gargv, uint64_t genv) {
-  // everything is copied out of the old address space before it goes
   char path[4096];
-  strlcpy(path, (char *)gx(gpath), sizeof path);
+  int64_t r = user_str(t->mm, gpath, path, sizeof path);
+  return r ? r : do_execve_path(t, path, gargv, genv);
+}
+int64_t do_execve_path(vtask_t *t, const char *gp, uint64_t gargv, uint64_t genv) {
+  // everything is copied out of the old address space before it goes, read as guest memory
+  char path[4096];
+  strlcpy(path, gp, sizeof path);
   char **av = NULL, **ev = NULL;
   int na = 0, ne = 0;
-  uint64_t *ap = gargv ? (uint64_t *)gx(gargv) : NULL, *ep = genv ? (uint64_t *)gx(genv) : NULL;
-  while (ap && ap[na]) na++;
-  while (ep && ep[ne]) ne++;
-  av = calloc(na + 1, sizeof *av); ev = calloc(ne + 1, sizeof *ev);
-  for (int k = 0; k < na; k++) av[k] = strdup((char *)gx(ap[k]));
-  for (int k = 0; k < ne; k++) ev[k] = strdup((char *)gx(ep[k]));
+  uint64_t budget = STACK_SIZE / 4;
+  int64_t cr = copy_strv(t->mm, gargv, &av, &na, &budget);
+  if (!cr && (cr = copy_strv(t->mm, genv, &ev, &ne, &budget))) { for (int k = 0; k < na; k++) free(av[k]); free(av); }
+  if (cr) { exec_first(-1, -1, 0, 0); return cr; }  // (what execveat set for this exec goes too)
   if (!na) { av[0] = strdup(path); }
   DBG("vm exec tid %d: %s\n", t->tid, path);
   mm_t *m = mm_new();

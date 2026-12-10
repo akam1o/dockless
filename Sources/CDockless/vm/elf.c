@@ -53,6 +53,10 @@ static int load_elf_fd(mm_t *m, int fd, uint64_t want_base, image_t *im, char *i
   return 0;
 }
 
+// how execveat asked for the next exec on this thread (exec_first; exec runs on the task's own thread)
+static __thread int from_fd = -1, from_dir = -1, from_cloexec, from_nofollow;
+void exec_first(int fd, int dir, int cloexec, int nofollow) { from_fd = fd; from_dir = dir; from_cloexec = cloexec; from_nofollow = nofollow; }
+
 // ran (when given): the program loaded, a script's interpreter for a script, as /proc/<pid>/exe names it
 static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint64_t *entry, uint64_t *sp_out, int depth, struct dkl_ids *ids,
                        char *ran, size_t rn) {
@@ -60,7 +64,34 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
   // one open file for all exec looks at (its kind, its set-ID bits and owner, its first bytes) and loads:
   // a file put in its place meanwhile is never run with another's credentials (sys/vfd.c)
   int fd; uint32_t mode, fu, fg;
-  int r = sys_exec_open(path, &fd, &mode, &fu, &fg, 1);
+  // (exec_first: the program is the file a descriptor has open, path its name, /dev/fd/N; or a name
+  // below a directory descriptor, held (host fd dir), path its name, /dev/fd/N/name, the lookup from the
+  // directory itself, not whatever N is now. Either way, a close-on-exec one leaves a script's
+  // interpreter nothing to open)
+  int byfd = !depth && from_fd >= 0, name_goes = !depth && from_cloexec, r;
+  int xflags = 1 | (!depth && from_nofollow ? 2 : 0);
+  if (byfd) r = sys_exec_open_fd(from_fd, &fd, &mode, &fu, &fg);
+  else if (!depth && from_dir >= 0) {
+    // the name looked up from the directory held itself, as Linux does (sys_exec_open_below); where it
+    // cannot be (one of the image's directories, whose identity here is its path; a link, "..", a mount
+    // or a special path on the way), by the place the directory was opened through, checked to name the
+    // directory held before and after: one put in its place meanwhile is never where the program is
+    // found (tried again; ENOENT if it stays so)
+    const char *name = strchr(path + 8, '/');  // (path: /dev/fd/N/name)
+    r = name ? sys_exec_open_below(from_dir, name + 1, xflags & 2, &fd, &mode, &fu, &fg) : -EBADF;
+    for (int tries = 0, by_path = r == 1; by_path && tries < 8; tries++) {
+      char dir[4096], below[4096];
+      if (sys_fd_guest(from_dir, dir, sizeof dir) < 0) { r = -EBADF; break; }  // (the place it was opened through)
+      if (snprintf(below, sizeof below, "%s%s", strcmp(dir, "/") ? dir : "", name) >= (int)sizeof below) { r = -36; break; }
+      if (!sys_same_file(from_dir, dir)) { r = -2; continue; }
+      if ((r = sys_exec_open(below, &fd, &mode, &fu, &fg, xflags))) break;
+      if (sys_same_file(from_dir, dir)) break;
+      sys_fd_close(fd);
+      r = -2;
+    }
+    if (r == 1) r = -2;
+  } else r = sys_exec_open(path, &fd, &mode, &fu, &fg, xflags);
+  if (!depth) { from_fd = from_dir = -1; from_cloexec = from_nofollow = 0; }
   if (r) return r;
   // a script: its interpreter, with the script's path in front of the arguments
   char head[256] = {0};
@@ -68,6 +99,7 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
   if (hn > 2 && head[0] == '#' && head[1] == '!') {
     sys_fd_close(fd);
     if (depth >= 4) return -40;
+    if (name_goes) return -ENOENT;  // Linux's ENOENT: the name is gone once exec has closed the descriptor
     char *e = strchr(head, '\n'); if (e) *e = 0;
     char *ip = head + 2; while (*ip == ' ' || *ip == '\t') ip++;
     char *arg = ip; while (*arg && *arg != ' ' && *arg != '\t') arg++;

@@ -360,9 +360,20 @@ restart:;
   return 0;
 }
 
+// /dev/fd/N/name: below the descriptor's directory (its buffer in a frame of its own); 2: not one
+__attribute__((noinline)) static int ov_fd_dir(const char *guest, int follow, struct ovr *o) {
+  char below[4096];
+  int k = sys_fd_dir_path(guest, below, sizeof below);
+  return k < 0 ? k : k ? ov_resolve(below, follow, o) : 2;
+}
+
 // a guest path as a call names it: relative to dirfd (AT_FDCWD: the working directory)
 int ov_at(int dirfd, const char *guest, int follow, struct ovr *o) {
   if (!guest[0]) return -2;
+  if (!strncmp(guest, "/dev/fd/", 8) || !strncmp(guest, "/proc/self/fd/", 14)) {
+    int r = ov_fd_dir(guest, follow, o);
+    if (r != 2) return r;
+  }
   if (guest[0] == '/') return ov_resolve(guest, follow, o);
   char base[4096], g[4096];
   if (dirfd == -100 && dkl_gcwd && dkl_gcwd[0] == '/') strlcpy(base, dkl_gcwd, sizeof base);

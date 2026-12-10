@@ -208,6 +208,13 @@ import Testing
         // unpacked root's, for the program's /proc/self/exe)
         #expect(try layered(upper("rel"), ["/tmp/dockless-tests/relpaths"]).stdout == "/usr/lib\n/usr/../bin/busybox\n")
         #expect(F.run(F.binary, ["run", F.root, "/tmp/dockless-tests/relpaths"]).stdout == "/usr/lib\n/usr/../bin/busybox\n")
+        // execveat: a link in the image is still a link to AT_SYMLINK_NOFOLLOW; AT_EMPTY_PATH runs the
+        // image's file opened; names below an image's directory's descriptor (unpacked, the same)
+        let execat =
+            "nofollow ELOOP\nfollow ran\nemptypath ran\nscript cloexec ENOENT\nscript open ran\ndir script ran\ndir script cloexec ENOENT\n"
+            + "dir program cloexec ran\nfile as dir ENOTDIR\nwritable ETXTBSY\nbelow root ok\nroot program ran\nnullpath EFAULT\nbadargv EFAULT\nbigargv E2BIG\nbelow file ENOTDIR\n"
+        #expect(try layered(upper("execat"), ["/tmp/dockless-tests/execat"]).stdout == execat)
+        #expect(F.run(F.binary, ["run", F.root, "/tmp/dockless-tests/execat"]).stdout == execat)
         // poll on an image's file opened 100 times (no host fd behind any): all ready at once, as a regular
         // file is; the file asking for nothing, poll waits
         #expect(try layered(upper("poll"), ["/tmp/dockless-tests/pollfile", "/etc/os-release"]).stdout == "100 100 pipe-not\n0 waited\n")

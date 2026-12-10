@@ -318,8 +318,8 @@ static void fault_around(mm_t *m, vma_t *v, uint64_t va16) {
   }
 }
 
-int fault_in(mm_t *m, uint64_t va, int write) {
-  pthread_mutex_lock(&m->lock);
+// the same, with m->lock held (the caller reads or writes the page before letting it go: no munmap between)
+int fault_in_locked(mm_t *m, uint64_t va, int write) {
   int r = -EFAULT;
   vma_t *v = vma_find(m, va);
   if (!v || !(v->prot & (PROT_READ | PROT_WRITE | PROT_EXEC)) || (write && !(v->prot & PROT_WRITE))) goto out;
@@ -354,6 +354,11 @@ int fault_in(mm_t *m, uint64_t va, int write) {
   if (fresh && !write) fault_around(m, v, va16);
   r = 0;
 out:
+  return r;
+}
+int fault_in(mm_t *m, uint64_t va, int write) {
+  pthread_mutex_lock(&m->lock);
+  int r = fault_in_locked(m, va, write);
   pthread_mutex_unlock(&m->lock);
   return r;
 }

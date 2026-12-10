@@ -72,7 +72,11 @@ int64_t sys_fioasync(int h, int on);  // FIOASYNC, its int copied by the VM (sys
 int sys_fd_setfl(int h, int want);  // the guest's F_SETFL (host flags): a place's mark kept, unless O_APPEND is asked for
 int sys_mount_aliased(const char *host);
 int sys_resolved_place(const char *host, char *out, size_t n);  // without the layers: the place the last lookup reached
-int sys_exec_open(const char *guest, int *fd, uint32_t *mode, uint32_t *uid, uint32_t *gid, int need_x);
+int sys_fd_dir_path(const char *guest, char *out, size_t n);  // /dev/fd/N/name as a path below the descriptor's directory: 1; 0: not one; -ENOTDIR, -EBADF
+int sys_exec_open(const char *guest, int *fd, uint32_t *mode, uint32_t *uid, uint32_t *gid, int flags);  // 1: executable; 2: no link last
+int sys_exec_open_fd(int h, int *fd, uint32_t *mode, uint32_t *uid, uint32_t *gid);  // execveat's AT_EMPTY_PATH
+int sys_exec_open_below(int dirh, const char *name, int nofollow, int *fd, uint32_t *mode, uint32_t *uid, uint32_t *gid);  // execveat below a directory's descriptor, from the directory itself; 1: not so (look up by path)
+int sys_same_file(int h, const char *guest);  // a guest path names what host fd h has open
 int sys_chdir_path(const char *g, char *out, char *gout);
 int sys_ov_on(void);
 int ov_mount_point(const char *guest, int dir);

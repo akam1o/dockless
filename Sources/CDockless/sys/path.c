@@ -92,12 +92,40 @@ void dkl_test_path_reset(void) {
 
 // Resolve a guest path to a host path inside root, following symlinks like a chroot would.
 static int in_any_mount(const char *host) { for (int k = 0; k < nmnt; k++) if (under(host, mnts[k].host)) return 1; return 0; }
+// /dev/fd/N/name (and /proc/self/fd/N/name): name below the directory descriptor N has open, as Linux
+// follows the descriptor's link to it; here by the path the descriptor's directory has now
+int sys_fd_dir_path(const char *guest, char *out, size_t n) {
+  const char *d = !strncmp(guest, "/dev/fd/", 8) ? guest + 8 : !strncmp(guest, "/proc/self/fd/", 14) ? guest + 14 : NULL;
+  if (!d) return 0;
+  size_t k = strspn(d, "0123456789");
+  if (!k || d[k] != '/') return 0;
+  char gp[4096];
+  int h = host_fd(atoi(d));
+  struct stat st;
+  if (h < 0 || sys_fd_fstat(h, &st)) return -9;  // EBADF
+  if (!S_ISDIR(st.st_mode)) return -20;  // ENOTDIR: not a directory's descriptor
+  if (sys_fd_guest(h, gp, sizeof gp) < 0) return -9;  // (the place it was opened through, a directory mounted twice)
+  return snprintf(out, n, "%s%s", strcmp(gp, "/") ? gp : "", d + k) < (int)n ? 1 : -36;  // (the root's: one slash)
+}
+
+// (its buffer in a frame of its own: resolve_at recurses up to 40 deep, on a task's stack too)
+__attribute__((noinline)) static int resolve_fd_dir(const char *base_host, const char *guest, char *out, int follow, int depth) {
+  char below[4096];
+  int k = sys_fd_dir_path(guest, below, sizeof below);
+  if (k <= 0) return k ? k : 1;
+  return resolve_at(base_host, below, out, follow, depth + 1);
+}
+
 // the mount the last resolve_at's walk ended in (-1: none), for sys_resolved_place
 static __thread int ra_entered = -1, ra_enter_in = -1;
 int resolve_at(const char *base_host, const char *guest, char *out, int follow, int depth) {
   if (depth > 40) return -40;
   if (follow < 0) follow = 0;  // (OV_ENTRY: the last link not followed, as here a trailing slash never follows one)
   if (!guest[0]) return -2;  // ENOENT: an empty path names nothing (AT_EMPTY_PATH is the caller's to handle)
+  if (!strncmp(guest, "/dev/fd/", 8) || !strncmp(guest, "/proc/self/fd/", 14)) {  // /dev/fd/N/name
+    int r = resolve_fd_dir(base_host, guest, out, follow, depth);
+    if (r != 1) return r;
+  }
   char cur[4096];
   if (guest[0] == '/') { memcpy(cur, root, rootlen + 1); }
   else strlcpy(cur, base_host, sizeof cur);
@@ -323,6 +351,19 @@ int sys_fd_guest(int h, char *out, size_t n) {
   char hp[4096];
   if (sys_fd_path(h, hp) < 0) return -1;
   sys_fd_place(h, hp, out, n);
+  return 0;
+}
+
+// whether a guest path (canonical) is none resolve_at gives a meaning of its own (/proc, /dev's devices,
+// /sys, the network's files): root's file there, or a mount's, is what the guest sees
+int sys_path_plain(const char *g) {
+  return strcmp(g, "/proc") && strncmp(g, "/proc/", 6) && strcmp(g, "/dev") && strncmp(g, "/dev/", 5) && strcmp(g, "/sys") &&
+         strncmp(g, "/sys/", 5) && strcmp(g, "/etc/hosts") && strcmp(g, "/etc/resolv.conf");
+}
+
+// whether a mount's place is guest path g (canonical) itself
+int sys_mount_point(const char *g) {
+  for (int k = 0; k < nmnt; k++) if (!strcmp(mnts[k].guest, g)) return 1;
   return 0;
 }
 

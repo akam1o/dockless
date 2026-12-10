@@ -121,6 +121,8 @@ void dc_setup(void);
 void sys_dc_invalidate(void);
 int resolve_at(const char *base_host, const char *guest, char *out, int follow, int depth);
 int sys_mount_path(const char *g, char *out);
+int sys_path_plain(const char *g);  // no special path of resolve_at's
+int sys_mount_point(const char *g);  // a mount's place, g itself
 int sys_slash_entry(int dirfd, const char *guest);
 int sys_create_slash(int dirfd, const char *guest);
 int sys_resolve(const char *guest, char *out, int follow);
