@@ -169,6 +169,9 @@ extension Engine {
             #expect(g.call(130, 7000, 11) == 0)  // tkill: the task's own
             #expect(g.call(137, g.u64(bit(11)), 0, 0, 8) == 11)
             #expect(g.call(131, 7000, 7000, 11) == 0)  // tgkill
+            #expect(g.call(131, 99999, 7000, 0) == -3)  // the thread, but not of that process
+            #expect(g.call(131, 0, 7000, 0) == -22)
+            #expect(g.call(130, 0, 0) == -22)
             #expect(dkl_test_task_pending(g.t) & bit(11) != 0)
             #expect(g.call(130, 99999, 11) == -3)
             #expect(g.call(130, 7000, 99) == -22)

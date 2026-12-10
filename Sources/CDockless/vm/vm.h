@@ -387,7 +387,7 @@ int64_t do_execve_path(vtask_t *t, const char *path, uint64_t gargv, uint64_t ge
 int64_t do_wait4(vtask_t *t, int pid, uint64_t gstatus, int options);
 int64_t do_waitid(vtask_t *t, int idtype, int id, uint64_t infop, int options);
 int64_t do_kill(vtask_t *t, int pid, int sig);
-int64_t do_tkill(int tid, int sig);
+int64_t do_tkill(int tgid, int tid, int sig);
 int user_ok(mm_t *m, uint64_t va, uint64_t len);
 int user_read(mm_t *m, uint64_t va, void *out, size_t n);  // guest memory copied out, -EFAULT where not readable
 int user_str(mm_t *m, uint64_t va, char *buf, size_t n);  // a guest string copied out: -EFAULT, or -ENAMETOOLONG past n

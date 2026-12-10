@@ -404,12 +404,14 @@ int64_t do_kill(vtask_t *t, int pid, int sig) {
   return hit ? 0 : -3;
 }
 
-int64_t do_tkill(int tid, int sig) {
-  if (sig < 0 || sig > 64) return -EINVAL;
+// tkill (tgid 0) and tgkill: the thread tid, of process tgid for tgkill
+int64_t do_tkill(int tgid, int tid, int sig) {
+  if (sig < 0 || sig > 64 || tid <= 0 || tgid < 0) return -EINVAL;
   pthread_mutex_lock(&proc_lock);
   vtask_t *hit = NULL;
   for (int i = 0; i < MAXPROC && !hit; i++)
-    if (procs[i] && !procs[i]->zombie) for (vtask_t *t = procs[i]->tasks; t; t = t->next) if (t->tid == tid && !t->dead) { hit = t; break; }
+    if (procs[i] && !procs[i]->zombie && (!tgid || procs[i]->pid == tgid))
+      for (vtask_t *t = procs[i]->tasks; t; t = t->next) if (t->tid == tid && !t->dead) { hit = t; break; }
   if (hit && sig) signal_task_locked(hit, sig);
   pthread_mutex_unlock(&proc_lock);
   return hit ? 0 : -3;
