@@ -579,27 +579,34 @@ void sys_dispatch(ctx_t *c) {
     case 200: case 203: { if (nnl && nl_index((int)A0) >= 0) { r = 0; break; }
       struct sockaddr_storage ss; socklen_t dl; if ((r = sockaddr_l2d(PTR(A1), (socklen_t)A2, &ss, &dl))) break;
       if (nr == 200 && net_dir[0] && (ss.ss_family == AF_INET || ss.ss_family == AF_INET6)) { r = net_bind((int)A0, &ss, dl); break; }
+      int wild = 0;  // (no virtual network: a wildcard moved to loopback, for /proc/net/tcp)
       if (nr == 200 && !net_dir[0]) {  // no virtual network: listening stays on loopback, never on the Mac's interfaces
-        if (ss.ss_family == AF_INET) { struct sockaddr_in *s4 = (void *)&ss; if (s4->sin_addr.s_addr == htonl(INADDR_ANY) && s4->sin_port) s4->sin_addr.s_addr = htonl(INADDR_LOOPBACK); }
-        if (ss.ss_family == AF_INET6) { struct sockaddr_in6 *s6 = (void *)&ss; if (IN6_IS_ADDR_UNSPECIFIED(&s6->sin6_addr) && s6->sin6_port) s6->sin6_addr = in6addr_loopback; }
+        if (ss.ss_family == AF_INET) { struct sockaddr_in *s4 = (void *)&ss; if (s4->sin_addr.s_addr == htonl(INADDR_ANY) && s4->sin_port) { s4->sin_addr.s_addr = htonl(INADDR_LOOPBACK); wild = 1; } }
+        if (ss.ss_family == AF_INET6) { struct sockaddr_in6 *s6 = (void *)&ss; if (IN6_IS_ADDR_UNSPECIFIED(&s6->sin6_addr) && s6->sin6_port) { s6->sin6_addr = in6addr_loopback; wild = 1; } }
       }
       if (nr == 203 && (r = net_dest((int)A0, &ss))) break;
       int un = ss.ss_family == AF_UNIX && ((struct sockaddr_un *)&ss)->sun_path[0];  // a socket's file: SEQPACKET or not (seqpacket.c)
       if (nr == 203 && un && (r = sp_connecting((int)A0, ((struct sockaddr_un *)&ss)->sun_path))) break;
       r = R(nr == 200 ? bind((int)A0, (void *)&ss, dl) : connect((int)A0, (void *)&ss, dl));
       if (nr == 200 && !r && un) sp_bound((int)A0, ((struct sockaddr_un *)&ss)->sun_path);
+      if (nr == 200 && !r && !net_dir[0] && (ss.ss_family == AF_INET || ss.ss_family == AF_INET6)) net_asked((int)A0, wild);
+      // a TCP connection under way has its own address, peer or not yet (or no more), as an accepted one does
+      int st = 0; socklen_t sl = sizeof st;
+      if (nr == 203 && (!r || r == -115) && !net_dir[0] && (ss.ss_family == AF_INET || ss.ss_family == AF_INET6) && !getsockopt((int)A0, SOL_SOCKET, SO_TYPE, &st, &sl) && st == SOCK_STREAM) net_asked((int)A0, 0);
       break; }
-    case 201: r = R(listen((int)A0, (int)A1)); break;
+    case 201: r = R(listen((int)A0, (int)A1)); if (!r) net_listening((int)A0); break;
     case 202: case 242: { struct sockaddr_storage ss; socklen_t dl = sizeof ss;
       r = R(accept((int)A0, (void *)&ss, &dl));
       if (r >= 0 && sp_is((int)A0)) { int e = sp_new((int)r); if (e) { close((int)r); r = e; break; } }  // a SEQPACKET listener's connection is one too
+      // (no virtual network: the listener's wildcard mark is not the connection's, whose address is the one connected to)
+      if (r >= 0 && !net_dir[0] && (ss.ss_family == AF_INET || ss.ss_family == AF_INET6)) net_asked((int)r, 0);
       if (r >= 0) { sockaddr_d2l(&ss, dl, PTR(A1), PTR(A2)); if (nr == 242 && (A3 & 02000000)) fcntl((int)r, F_SETFD, FD_CLOEXEC);
         if (nr == 242 && (A3 & 04000)) fcntl((int)r, F_SETFL, O_NONBLOCK); }
       break; }
     case 204: case 205: { if (nnl && nl_index((int)A0) >= 0) { uint8_t *o = PTR(A1); memset(o, 0, 12); *(uint16_t *)o = 16; *(uint32_t *)(o + 4) = nr == 204 ? getpid() : 0; *(uint32_t *)PTR(A2) = 12; r = 0; break; }
       struct sockaddr_storage ss; socklen_t dl = sizeof ss;
       r = R(nr == 204 ? getsockname((int)A0, (void *)&ss, &dl) : getpeername((int)A0, (void *)&ss, &dl));
-      if (!r) { net_view((int)A0, &ss); sockaddr_d2l(&ss, dl, PTR(A1), PTR(A2)); } break; }
+      if (!r) { net_view((int)A0, &ss, nr == 204); sockaddr_d2l(&ss, dl, PTR(A1), PTR(A2)); } break; }
     case 206: { int nli = nnl ? nl_index((int)A0) : -1; if (nli >= 0) { nl_answer(nli, PTR(A1), A2); r = A2; break; }
       struct sockaddr_storage ss; socklen_t dl = 0; if (A4) { if ((r = sockaddr_l2d(PTR(A4), (socklen_t)A5, &ss, &dl))) break; if (net_dest((int)A0, &ss)) { r = A2; break; } }
       r = R(sendto((int)A0, PTR(A1), A2, msgf_l2d((int)A3), A4 ? (void *)&ss : NULL, dl)); break; }

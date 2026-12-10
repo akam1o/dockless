@@ -37,11 +37,13 @@ static void remove_tree(const char *dir) {
 
 static void proc_cleanup(void) {
   if (!proc_dir[0]) return;
-  char sys[512];
-  snprintf(sys, sizeof sys, "%s/sys", proc_dir);
-  remove_tree(sys);
-  snprintf(sys, sizeof sys, "%s-threads", proc_dir);  // (vm/procfs.c's /proc/thread-self/status files, beside it)
-  remove_tree(sys);
+  char sub[512];  // /proc/sys's and /proc/net's directories
+  snprintf(sub, sizeof sub, "%s/sys", proc_dir);
+  remove_tree(sub);
+  snprintf(sub, sizeof sub, "%s/net", proc_dir);
+  remove_tree(sub);
+  snprintf(sub, sizeof sub, "%s-threads", proc_dir);  // (vm/procfs.c's /proc/thread-self/status files, beside it)
+  remove_tree(sub);
   DIR *d = opendir(proc_dir);
   if (d) {
     struct dirent *e;
@@ -164,8 +166,33 @@ static int sys_tree(const char *name, char *out) {
   return 0;
 }
 
+// /proc/net: a directory (a shell's /proc/net/tcp* lists it), tcp and tcp6 in it written fresh on
+// each lookup, and put in place by rename (another reading it meanwhile never finds it missing)
+static int net_tree(const char *name, char *out) {
+  char n[256], p[512], tmp[520];
+  strlcpy(n, name, sizeof n);
+  size_t l0 = strlen(n);
+  for (size_t l = l0; l && n[l - 1] == '/'; l--) n[l - 1] = 0;  // net/ is net
+  if (strcmp(n, "net") && strcmp(n, "net/tcp") && strcmp(n, "net/tcp6")) return -2;
+  if (strlen(n) != l0 && strcmp(n, "net")) return -20;  // net/tcp/: ENOTDIR
+  snprintf(p, sizeof p, "%s/net", proc_dir);
+  mkdir(p, 0700);
+  for (int v6 = 0; v6 < 2; v6++) {
+    snprintf(p, sizeof p, "%s/net/tcp%s", proc_dir, v6 ? "6" : "");
+    snprintf(tmp, sizeof tmp, "%s.XXXXXX", p);  // one of its own: the VM's processes share this process
+    int fd = mkstemp(tmp);
+    FILE *f = fd < 0 ? NULL : fdopen(fd, "w");
+    if (!f) { if (fd >= 0) { close(fd); unlink(tmp); } continue; }
+    net_tcp(f, v6);
+    if (fclose(f) || rename(tmp, p)) unlink(tmp);
+  }
+  snprintf(out, 4096, "%s/%s", proc_dir, n);
+  return 0;
+}
+
 int proc_path(const char *guest, char *out, int follow) {
-  if (!strcmp(guest, "/proc") && proc_dir_ready()) { char t[4096]; sys_tree("sys", t); }  // listed with /proc, found relative to it
+  // /proc/sys and /proc/net there when /proc is first listed, and below a descriptor of it (the VM's /proc too)
+  if (!strcmp(guest, "/proc") && proc_dir_ready()) { char t[4096]; sys_tree("sys", t); net_tree("net", t); }
   if (dkl_proc_hook) { if (!proc_dir_ready()) return -2; int r = dkl_proc_hook(guest, out, follow, proc_dir); if (r != 1) return r; }
   char me[32];
   snprintf(me, sizeof me, "/proc/%d/", getpid());
@@ -184,6 +211,7 @@ int proc_path(const char *guest, char *out, int follow) {
   const char *name = rest ? rest : guest + 6;
   if (!proc_dir_ready()) return -2;
   if (!rest && (!strcmp(name, "sys") || !strncmp(name, "sys/", 4))) return sys_tree(name, out);
+  if (!rest && (!strcmp(name, "net") || !strncmp(name, "net/", 4))) return net_tree(name, out);
   char flat[256];
   snprintf(flat, sizeof flat, "%s%s", rest ? "self-" : "", name);
   for (char *p = flat; *p; p++) if (*p == '/') *p = '_';

@@ -201,6 +201,41 @@ import Testing
         #expect(F.words(own.stdout) == "refused")
     }
 
+    // /proc/net/tcp in another engine of the container (docker exec): testcontainers' wait.ForListeningPort
+    // greps it for the port, and the listener goes away with its engine
+    @Test func procNetTcpFromAnotherEngine() throws {
+        let net = "\(F.data)/net-procnet"
+        try? FileManager.default.removeItem(atPath: net)
+        try FileManager.default.createDirectory(atPath: net, withIntermediateDirectories: true)
+        try "127.0.0.1 localhost\n".write(toFile: "\(net)/hosts", atomically: true, encoding: .utf8)
+        try F.ready.get()
+        let opts = ["--net", net, "--ip", "10.89.0.7"]
+        let wait = "cat /proc/net/tcp* | awk '{print $2}' | grep -i :18eb && echo listening || echo not"  // 6379
+        #expect(F.words(try F.dockless(["/bin/sh", "-c", wait], options: opts).stdout) == "not")
+        #expect(F.words(try F.dockless(["/bin/sh", "-c", "ls /proc | grep -x net"], options: opts).stdout) == "net")  // listed first thing
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: F.binary)
+        p.arguments = ["run"] + opts + [F.root, "/bin/sh", "-c", "nc -l -p 6379"]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try p.run()
+        defer { if p.isRunning { p.terminate() } }
+        func engines() -> [String] { (try? FileManager.default.contentsOfDirectory(atPath: "\(net)/engines")) ?? [] }
+        func recorded() -> Bool { engines().count == 1 && engines()[0].hasPrefix("10.89.0.7-\(p.processIdentifier)-") }
+        for _ in 0..<50 where !recorded() { usleep(100_000) }  // recorded when it listens
+        // busybox nc listens on "::"
+        #expect(F.words(try F.dockless(["/bin/sh", "-c", wait], options: opts).stdout) == "00000000000000000000000000000000:18EB listening")
+        let other = try F.dockless(["/bin/sh", "-c", wait], options: ["--net", net, "--ip", "10.89.0.8"])
+        #expect(F.words(other.stdout) == "not")  // another container's
+        p.terminate()
+        p.waitUntilExit()
+        #expect(F.words(try F.dockless(["/bin/sh", "-c", wait], options: opts).stdout) == "not")
+        #expect(engines().isEmpty)  // the exited engine's record, dropped as it was read
+        // with no virtual network: the engine's own listeners
+        let alone = "nc -l -p 6380 & sleep 1; cat /proc/net/tcp* | awk '{print $2}' | grep -i :18ec && echo listening; kill %1"
+        #expect(F.words(try F.dockless(["/bin/sh", "-c", alone]).stdout).hasSuffix(":18EC listening"))
+    }
+
     // --hosts: another file of the network directory is the container's /etc/hosts (compose gives each
     // container its own); a path is refused
     @Test func hostsFile() throws {

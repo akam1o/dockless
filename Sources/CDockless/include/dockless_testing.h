@@ -82,7 +82,7 @@ int sys_net_hosts(const char *name);
 const char *sys_net_dir(void);
 int net_dest(int fd, struct sockaddr_storage *ss);
 int64_t net_bind(int fd, struct sockaddr_storage *ss, socklen_t dl);
-void net_view(int fd, struct sockaddr_storage *ss);
+void net_view(int fd, struct sockaddr_storage *ss, int local);
 
 // ---- sys/procfs.c
 void sys_set_private_dir(const char *d);

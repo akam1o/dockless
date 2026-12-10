@@ -58,6 +58,17 @@ extension Box {
 }
 
 /// the port of a socket as the host has it bound
+/// whether a connected socket's peer is gone (reset) within a second
+private func peerGone(_ fd: Int32) -> Bool {
+    for _ in 0..<200 {
+        var ss = sockaddr_storage()
+        var l = socklen_t(MemoryLayout<sockaddr_storage>.size)
+        if withUnsafeMutablePointer(to: &ss, { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getpeername(fd, $0, &l) } }) != 0 { return true }
+        usleep(5000)
+    }
+    return false
+}
+
 private func hostPort(_ fd: Int32) -> UInt16 {
     var ss = sockaddr_storage()
     var l = socklen_t(MemoryLayout<sockaddr_storage>.size)
@@ -372,7 +383,7 @@ extension Engine {
                     $0.storeBytes(of: a.s_addr, toByteOffset: 4, as: UInt32.self)
                 }
                 let r = net_dest(fd, &ss)
-                net_view(fd, &ss)  // (a host address the registry does not know stays)
+                net_view(fd, &ss, 1)  // (a host address the registry does not know stays)
                 var out = [CChar](repeating: 0, count: 32)
                 let ip = withUnsafeBytes(of: &ss) { raw -> String in
                     var x = in_addr(s_addr: raw.load(fromByteOffset: 4, as: UInt32.self))
@@ -428,6 +439,340 @@ extension Engine {
             #expect(dest("2001:db8::1") == (0, "2001:db8::1"))
             #expect(dest("::ffff:10.89.0.9") == (-111, "::ffff:10.89.0.9"))
             for fd in [s, c, c4, w] { sys_close(fd) }
+        }
+
+        @Test func procNetTcpListsTheContainersListeners() {
+            let b = Box()
+            let net = b.base + "/net"
+            mkdir(net, 0o755)
+            sys_net_config(net, "10.89.0.5", nil, 0)
+            func file(_ guest: String) -> String? {
+                var out = [CChar](repeating: 0, count: 4096)
+                return proc_path(guest, &out, 1) == 0 ? b.text(str(out)) : nil
+            }
+            // testcontainers' wait.ForListeningPort, run by docker exec in the container
+            func waitSees(_ port: UInt16) -> Bool {
+                ((file("/proc/net/tcp") ?? "") + (file("/proc/net/tcp6") ?? "")).split(separator: "\n")
+                    .contains { $0.split(separator: " ", omittingEmptySubsequences: true).dropFirst().first?.lowercased().hasSuffix(String(format: ":%04x", port)) == true }
+            }
+            // the rows of the guest ports used here (this process's other sockets, other tests', listed too)
+            func ours(_ text: String?) -> [String] {
+                (text ?? "").split(separator: "\n").map(String.init).filter { $0.contains(":1F90 ") || $0.contains(":1538 ") }
+            }
+            func rows() -> [String] { ours(file("/proc/net/tcp")) }
+            let empty = file("/proc/net/tcp")
+            #expect(ours(empty).isEmpty)
+            #expect(empty?.hasPrefix("  sl  local_address rem_address   st ") == true)
+            #expect(empty?.split(separator: "\n").first?.count == 149)  // padded as Linux pads it
+            #expect(file("/proc/net/tcp6")?.hasPrefix("  sl  local_address                         remote_address ") == true)
+            #expect(file("/proc/net/udp") == nil)
+            // a directory, for a shell's /proc/net/tcp*
+            var out = [CChar](repeating: 0, count: 4096)
+            #expect(proc_path("/proc/net/", &out, 1) == 0)
+            #expect((try? FileManager.default.contentsOfDirectory(atPath: str(out)))?.sorted() == ["tcp", "tcp6"])
+            #expect(proc_path("/proc/net/tcp/", &out, 1) == -20)  // a file: ENOTDIR
+            #expect(proc_path("/proc", &out, 1) == 0)
+            #expect((try? FileManager.default.contentsOfDirectory(atPath: str(out)))?.contains("net") == true)
+            // bound is not listening
+            let s = socketFd(2, 1)
+            #expect(sys(200, reg(s), b.sin("0.0.0.0", 8080), 16) == 0)
+            #expect(!waitSees(8080))
+            #expect(sys(201, reg(s), 4) == 0)
+            let line = rows().first
+            #expect(line?.contains(": 00000000:1F90 00000000:0000 0A ") == true)  // the guest's port, LISTEN
+            #expect(line?.count == 149)
+            let v6 = socketFd(10, 1)
+            #expect(sys(200, reg(v6), b.sin6("::", 443), 28) == 0)
+            #expect(sys(201, reg(v6), 4) == 0)
+            #expect(file("/proc/net/tcp6")?.contains(": 00000000000000000000000000000000:01BB 00000000000000000000000000000000:0000 0A ") == true)
+            #expect(!(file("/proc/net/tcp")?.contains(":01BB") ?? true))
+            let lo = socketFd(2, 1)
+            #expect(sys(200, reg(lo), b.sin("127.0.0.1", 5432), 16) == 0)
+            #expect(sys(201, reg(lo), 4) == 0)
+            #expect(file("/proc/net/tcp")?.contains(": 0100007F:1538 00000000:0000 0A ") == true)
+            #expect(waitSees(8080) && waitSees(443) && waitSees(5432))
+            #expect(rows().count == 2)
+            // this engine is recorded for the container's others (docker exec); one that has exited is
+            // dropped, and another container's engines are not this one's
+            let engines = try? FileManager.default.contentsOfDirectory(atPath: net + "/engines")
+            #expect(engines?.count == 1 && engines?.first?.hasPrefix("10.89.0.5-\(getpid())-") == true)  // and its start time
+            func engine(_ name: String) -> String { net + "/engines/" + name + "-12345" }  // started then: none of them
+            let exited = Process()
+            exited.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+            try? exited.run()
+            exited.waitUntilExit()
+            let other = Process()  // alive, but not started when its record says: its pid used again
+            other.executableURL = URL(fileURLWithPath: "/bin/sleep")
+            other.arguments = ["10"]
+            try? other.run()
+            defer { other.terminate() }
+            let names = ["10.89.0.5-\(exited.processIdentifier)", "10.89.0.5-\(other.processIdentifier)", "10.89.0.5-1", "10.89.0.6-1"]
+            for name in names { FileManager.default.createFile(atPath: engine(name), contents: Data("\n".utf8)) }
+            #expect(rows().count == 2)
+            #expect(!FileManager.default.fileExists(atPath: engine("10.89.0.5-\(exited.processIdentifier)")))
+            #expect(!FileManager.default.fileExists(atPath: engine("10.89.0.5-\(other.processIdentifier)")))
+            #expect(FileManager.default.fileExists(atPath: engine("10.89.0.5-1")))  // root's, not to be read: kept, not known to have exited
+            #expect(FileManager.default.fileExists(atPath: engine("10.89.0.6-1")))  // another container's
+            // two listeners on one guest port, on two addresses: each its own row; a descriptor dup'd: one
+            let mine = socketFd(2, 1)
+            #expect(sys(200, reg(mine), b.sin("10.89.0.5", 8080), 16) == 0)
+            #expect(sys(201, reg(mine), 4) == 0)
+            #expect(file("/proc/net/tcp")?.contains(": 0500590A:1F90 00000000:0000 0A ") == true)
+            let twin = dup(mine)
+            #expect(rows().count == 3)
+            // closed: gone (a dup'd one once both are)
+            sys_close(s)
+            #expect(rows().count == 2 && waitSees(8080))
+            sys_close(mine)
+            #expect(rows().count == 2)
+            close(twin)
+            #expect(!waitSees(8080))
+            #expect(waitSees(443))
+            for fd in [v6, lo] { sys_close(fd) }
+            #expect(!waitSees(443) && !waitSees(5432))
+        }
+
+        // a published port closed and bound again, not listening yet: not listed (the port is held, and
+        // the registry says it is the guest's 8080, but the socket does not listen)
+        @Test func procNetTcpLeavesARebindThatDoesNotListen() {
+            let b = Box()
+            let net = b.base + "/net"
+            mkdir(net, 0o755)
+            let pub = freePort()
+            var publish: [UnsafeMutablePointer<CChar>?] = [strdup("8080:\(pub)")]
+            sys_net_config(net, "10.89.0.5", &publish, 1)
+            for p in publish { free(p) }
+            func listed() -> Bool {
+                var out = [CChar](repeating: 0, count: 4096)
+                return proc_path("/proc/net/tcp", &out, 1) == 0 && b.text(str(out))?.contains(":1F90 00000000:0000 0A ") == true
+            }
+            let s = socketFd(2, 1)
+            #expect(sys(200, reg(s), b.sin("0.0.0.0", 8080), 16) == 0)
+            #expect(sys(201, reg(s), 4) == 0)
+            #expect(hostPort(s) == pub && listed())
+            sys_close(s)
+            let again = socketFd(2, 1)
+            #expect(sys(200, reg(again), b.sin("0.0.0.0", 8080), 16) == 0)
+            #expect(hostPort(again) == pub && !listed())
+            #expect(sys(201, reg(again), 4) == 0)
+            #expect(listed())
+            sys_close(again)
+        }
+
+        // a server on a port the system picks (bind to the wildcard's port 0, then listen), and one with no
+        // virtual network: listed by the socket's own address and port
+        @Test func procNetTcpListsPortZeroAndNoNetwork() {
+            let b = Box()
+            func row(_ which: String, _ port: UInt16) -> String? {
+                var out = [CChar](repeating: 0, count: 4096)
+                guard proc_path("/proc/net/" + which, &out, 1) == 0 else { return nil }
+                return b.text(str(out))?.split(separator: "\n").map(String.init).first { $0.contains(String(format: ":%04X ", port)) }
+            }
+            let plain = socketFd(2, 1)  // no network: the port asked for (on loopback, where sys/ puts a wildcard)
+            let p = freePort()
+            #expect(sys(200, reg(plain), b.sin("0.0.0.0", p), 16) == 0)
+            #expect(row("tcp", p) == nil)
+            #expect(sys(201, reg(plain), 4) == 0)
+            #expect(row("tcp", p)?.contains(String(format: ": 00000000:%04X 00000000:0000 0A ", p)) == true)
+            sys_close(plain)
+            #expect(row("tcp", p) == nil)
+            let net = b.base + "/net"
+            mkdir(net, 0o755)
+            sys_net_config(net, "10.89.0.5", nil, 0)
+            for (fam, any, which) in [(UInt64(2), b.sin("0.0.0.0", 0), "tcp"), (UInt64(10), b.sin6("::", 0), "tcp6")] {
+                let s = socketFd(fam, 1)
+                #expect(sys(200, reg(s), any, fam == 2 ? 16 : 28) == 0)
+                #expect(sys(201, reg(s), 4) == 0)
+                let port = hostPort(s)
+                let zero = fam == 2 ? "00000000" : "00000000000000000000000000000000"
+                #expect(row(which, port)?.contains(String(format: ": %@:%04X %@:0000 0A ", zero, port, zero)) == true)
+                sys_close(s)
+                #expect(row(which, port) == nil)
+            }
+            let engines = try? FileManager.default.contentsOfDirectory(atPath: net + "/engines")
+            #expect(engines?.count == 1 && engines?.first?.hasPrefix("10.89.0.5-\(getpid())-") == true)
+        }
+
+        // the local address as the guest asked for it, as Linux shows it, whether sys/ moved the socket to
+        // loopback (no virtual network: a wildcard) or net_bind did (v4-mapped loopback for "::" and "::1")
+        @Test func procNetTcpShowsTheAddressAsked() throws {
+            let b = Box()
+            func local(_ fam: UInt64, _ ip: String, _ port: UInt16) -> String? {
+                let s = socketFd(fam, 1)
+                defer { sys_close(s) }
+                guard sys(200, reg(s), fam == 2 ? b.sin(ip, port) : b.sin6(ip, port), fam == 2 ? 16 : 28) == 0, sys(201, reg(s), 4) == 0 else { return nil }
+                var out = [CChar](repeating: 0, count: 4096)
+                guard proc_path(fam == 2 ? "/proc/net/tcp" : "/proc/net/tcp6", &out, 1) == 0 else { return nil }
+                let tail = String(format: ":%04X ", port)
+                let line = b.text(str(out))?.split(separator: "\n").first { $0.split(separator: " ").dropFirst().first?.hasSuffix(tail.dropLast()) == true }
+                return line?.split(separator: " ").dropFirst().first.map(String.init)
+            }
+            let any6 = "00000000000000000000000000000000"
+            let lo6 = "00000000000000000000000001000000"
+            // no network: a UDP socket on the same port, on loopback, leaves the TCP listener's row as it is
+            let tcp = socketFd(2, 1)
+            let udp = socketFd(2, 2)
+            let q = freePort()
+            #expect(sys(200, reg(tcp), b.sin("0.0.0.0", q), 16) == 0 && sys(201, reg(tcp), 4) == 0)
+            #expect(sys(200, reg(udp), b.sin("127.0.0.1", q), 16) == 0)
+            var table = [CChar](repeating: 0, count: 4096)
+            #expect(proc_path("/proc/net/tcp", &table, 1) == 0)
+            #expect(b.text(str(table))?.contains(String(format: ": 00000000:%04X 00000000:0000 0A ", q)) == true)
+            for fd in [tcp, udp] { sys_close(fd) }
+            // nor does another TCP listener on it (SO_REUSEPORT), asked for on loopback: each its own row
+            let any = socketFd(2, 1)
+            let lo = socketFd(2, 1)
+            var one: Int32 = 1
+            for fd in [any, lo] { setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, 4) }
+            let r = freePort()
+            #expect(sys(200, reg(any), b.sin("0.0.0.0", r), 16) == 0 && sys(201, reg(any), 4) == 0)
+            #expect(sys(200, reg(lo), b.sin("127.0.0.1", r), 16) == 0 && sys(201, reg(lo), 4) == 0)
+            #expect(proc_path("/proc/net/tcp", &table, 1) == 0)
+            let both = b.text(str(table)) ?? ""
+            #expect(both.contains(String(format: ": 00000000:%04X 00000000:0000 0A ", r)) && both.contains(String(format: ": 0100007F:%04X 00000000:0000 0A ", r)))
+            for fd in [any, lo] { sys_close(fd) }
+            // one that goes on (dup'd, then sent in SCM_RIGHTS, no descriptor of it open on the way) while
+            // others come and go: still on the wildcard once received
+            let stays = socketFd(2, 1)
+            let s1 = freePort()
+            #expect(sys(200, reg(stays), b.sin("0.0.0.0", s1), 16) == 0 && sys(201, reg(stays), 4) == 0)
+            let kept = dup(stays)
+            sys_close(stays)
+            try #require(kept >= 0)
+            let sv = b.buf(8)
+            try #require(sys(199, 1, 1, 0, addr(sv)) == 0)
+            let (x, y) = (sv.load(as: Int32.self), sv.load(fromByteOffset: 4, as: Int32.self))
+            defer { for fd in [x, y] { sys_close(fd) } }
+            let data = b.buf(8)
+            let m = b.msghdr(data, 1, control: 24)
+            let cm = UnsafeMutableRawPointer(bitPattern: UInt(m.load(fromByteOffset: 32, as: UInt64.self)))!
+            cm.storeBytes(of: UInt64(20), as: UInt64.self)
+            cm.storeBytes(of: Int32(1), toByteOffset: 8, as: Int32.self)
+            cm.storeBytes(of: Int32(1), toByteOffset: 12, as: Int32.self)
+            cm.storeBytes(of: kept, toByteOffset: 16, as: Int32.self)
+            let sent = sys(211, reg(x), addr(m), 0)
+            close(kept)
+            try #require(sent == 1)  // (else the receive below would wait for ever)
+            for _ in 0..<40 {
+                let t = socketFd(2, 1)
+                _ = sys(200, reg(t), b.sin("0.0.0.0", freePort()), 16)
+                sys_close(t)
+            }
+            let rm = b.msghdr(b.buf(8), 8, control: 64)
+            try #require(sys(212, reg(y), addr(rm), 0) == 1)
+            let rc = UnsafeMutableRawPointer(bitPattern: UInt(rm.load(fromByteOffset: 32, as: UInt64.self)))!
+            try #require(rm.load(fromByteOffset: 40, as: UInt64.self) >= 20 && rc.load(as: UInt64.self) == 20)
+            try #require(rc.load(fromByteOffset: 8, as: Int32.self) == 1 && rc.load(fromByteOffset: 12, as: Int32.self) == 1)  // SOL_SOCKET, SCM_RIGHTS
+            let passed = rc.load(fromByteOffset: 16, as: Int32.self)
+            #expect(proc_path("/proc/net/tcp", &table, 1) == 0)
+            #expect(b.text(str(table))?.contains(String(format: ": 00000000:%04X 00000000:0000 0A ", s1)) == true)
+            close(passed)
+            // getsockname as /proc/net/tcp has it: the wildcard as asked, loopback when asked for, and a
+            // connection accepted from the wildcard its own address
+            for (fam, ip, shown) in [(UInt64(2), "0.0.0.0", "0.0.0.0"), (2, "127.0.0.1", "127.0.0.1"), (10, "::", "::"), (10, "::1", "::1")] {
+                let s = socketFd(fam, 1)
+                defer { sys_close(s) }  // (a listener left open would be in the next test's /proc/net/tcp)
+                let p = freePort()
+                #expect(sys(200, reg(s), fam == 2 ? b.sin(ip, p) : b.sin6(ip, p), fam == 2 ? 16 : 28) == 0 && sys(201, reg(s), 4) == 0)
+                let got = b.buf(28)
+                #expect(sys(204, reg(s), addr(got), b.u32(28)) == 0 && port(got) == p)
+                var text = [CChar](repeating: 0, count: 64)
+                inet_ntop(fam == 2 ? AF_INET : AF_INET6, got.advanced(by: fam == 2 ? 4 : 8), &text, 64)
+                #expect(str(text) == shown, "\(ip)")
+                if ip == "0.0.0.0" {
+                    var c = socket(AF_INET, SOCK_STREAM, 0)
+                    defer { if c >= 0 { close(c) } }
+                    var to = sockaddr_in()
+                    to.sin_len = 16
+                    to.sin_family = sa_family_t(AF_INET)
+                    to.sin_port = p.bigEndian
+                    to.sin_addr.s_addr = UInt32(0x7f00_0001).bigEndian
+                    let ok = withUnsafePointer(to: &to) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(c, $0, 16) } }
+                    try #require(ok == 0)  // (else the accept below would wait for ever)
+                    let a = Int32(truncatingIfNeeded: sys(202, reg(s), 0, 0))
+                    try #require(a >= 0)
+                    defer { sys_close(a) }
+                    let mine = b.buf(16)
+                    #expect(sys(204, reg(a), addr(mine), b.u32(16)) == 0)
+                    #expect(mine.load(fromByteOffset: 4, as: UInt32.self) == UInt32(0x7f00_0001).bigEndian)
+                    // and once the connection is reset (no peer then): its own address still
+                    var off = linger(l_onoff: 1, l_linger: 0)
+                    setsockopt(c, SOL_SOCKET, SO_LINGER, &off, socklen_t(MemoryLayout<linger>.size))
+                    close(c)
+                    c = -1
+                    try #require(peerGone(a))
+                    #expect(sys(204, reg(a), addr(mine), b.u32(16)) == 0)
+                    #expect(mine.load(fromByteOffset: 4, as: UInt32.self) == UInt32(0x7f00_0001).bigEndian)
+                }
+            }
+            // a client bound on the wildcard, then connected: its own address, the connection reset or not
+            let srv = socket(AF_INET, SOCK_STREAM, 0)
+            let sp = freePort()
+            var at = sockaddr_in()
+            at.sin_len = 16
+            at.sin_family = sa_family_t(AF_INET)
+            at.sin_port = sp.bigEndian
+            at.sin_addr.s_addr = UInt32(0x7f00_0001).bigEndian
+            try #require(withUnsafePointer(to: &at) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(srv, $0, 16) } } == 0 && listen(srv, 4) == 0)
+            defer { close(srv) }
+            let cl = socketFd(2, 1)
+            defer { sys_close(cl) }
+            #expect(sys(200, reg(cl), b.sin("0.0.0.0", freePort()), 16) == 0)
+            try #require(sys(203, reg(cl), b.sin("127.0.0.1", sp), 16) == 0)
+            let peerEnd = accept(srv, nil, nil)
+            try #require(peerEnd >= 0)
+            let mine = b.buf(16)
+            #expect(sys(204, reg(cl), addr(mine), b.u32(16)) == 0)
+            #expect(mine.load(fromByteOffset: 4, as: UInt32.self) == UInt32(0x7f00_0001).bigEndian)
+            var off = linger(l_onoff: 1, l_linger: 0)
+            setsockopt(peerEnd, SOL_SOCKET, SO_LINGER, &off, socklen_t(MemoryLayout<linger>.size))
+            close(peerEnd)
+            try #require(peerGone(cl))
+            #expect(sys(204, reg(cl), addr(mine), b.u32(16)) == 0)
+            #expect(mine.load(fromByteOffset: 4, as: UInt32.self) == UInt32(0x7f00_0001).bigEndian)
+            for net in [false, true] {
+                if net {
+                    mkdir(b.base + "/net", 0o755)
+                    sys_net_config(b.base + "/net", "10.89.0.5", nil, 0)
+                }
+                var p = freePort()
+                #expect(local(2, "0.0.0.0", p) == String(format: "00000000:%04X", p), "net \(net)")
+                p = freePort()
+                #expect(local(2, "127.0.0.1", p) == String(format: "0100007F:%04X", p), "net \(net)")
+                p = freePort()
+                #expect(local(10, "::", p) == String(format: "%@:%04X", any6, p), "net \(net)")
+                p = freePort()
+                #expect(local(10, "::1", p) == String(format: "%@:%04X", lo6, p), "net \(net)")
+            }
+            #expect(local(2, "10.89.0.5", 8081) == "0500590A:1F91")
+            // "::" and "::1" on one published port (SO_REUSEPORT): each as it was asked, whichever came last
+            let hp = freePort()
+            dkl_test_net_reset()
+            var publish: [UnsafeMutablePointer<CChar>?] = [strdup("8083:\(hp)")]
+            sys_net_config(b.base + "/net", "10.89.0.5", &publish, 1)
+            for p in publish { free(p) }
+            let w6 = socketFd(10, 1)
+            let l6 = socketFd(10, 1)
+            for fd in [w6, l6] { setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, 4) }
+            #expect(sys(200, reg(w6), b.sin6("::", 8083), 28) == 0 && sys(201, reg(w6), 4) == 0)
+            #expect(sys(200, reg(l6), b.sin6("::1", 8083), 28) == 0 && sys(201, reg(l6), 4) == 0)
+            #expect(hostPort(w6) == hp && hostPort(l6) == hp)  // the one host port both (not a free one for the second)
+            #expect(proc_path("/proc/net/tcp6", &table, 1) == 0)
+            let pair = b.text(str(table)) ?? ""
+            #expect(pair.contains(": \(any6):1F93 ") && pair.contains(": \(lo6):1F93 "))
+            for (fd, last) in [(w6, UInt8(0)), (l6, UInt8(1))] {
+                let got = b.buf(28)
+                #expect(sys(204, reg(fd), addr(got), b.u32(28)) == 0)
+                #expect(port(got) == 8083 && got.load(fromByteOffset: 8 + 15, as: UInt8.self) == last)
+            }
+            for fd in [w6, l6] { sys_close(fd) }
+            // and getsockname as bound: "::1", not "::"
+            let s = socketFd(10, 1)
+            #expect(sys(200, reg(s), b.sin6("::1", 8082), 28) == 0)
+            let name = b.buf(28)
+            #expect(sys(204, reg(s), addr(name), b.u32(28)) == 0)
+            #expect(port(name) == 8082 && name.load(fromByteOffset: 8 + 15, as: UInt8.self) == 1 && name.load(fromByteOffset: 8, as: UInt64.self) == 0)
+            sys_close(s)
         }
     }
 }

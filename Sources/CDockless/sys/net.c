@@ -2,6 +2,7 @@
 // ports, and the netlink answers (interfaces, addresses) programs ask for.
 #include "sys.h"
 #include <dockless_testing.h>
+#include <libproc.h>
 
 static int is_vnet(uint32_t a);
 static const char *sock_proto(int fd);
@@ -23,10 +24,11 @@ static uint32_t my_ip;  // host byte order
 uint32_t net_my_ip(void) { return my_ip; }
 static struct { int vport, hport; } pubs[32];
 static int npub;
+static int listened;  // this engine has recorded itself for /proc/net/tcp (net_listening)
 
 const char *sys_net_dir(void) { return net_dir; }
 // tests only (dockless_testing.h): no network, as before sys_net_config
-void dkl_test_net_reset(void) { net_dir[0] = 0; strcpy(net_hosts, "hosts"); my_ip = 0; npub = 0; nnl = 0; }
+void dkl_test_net_reset(void) { net_dir[0] = 0; strcpy(net_hosts, "hosts"); my_ip = 0; npub = 0; nnl = 0; listened = 0; }
 // a file name, not a path: it stays inside the network directory the sandbox already opens
 int sys_net_hosts(const char *name) {
   if (!name[0] || name[0] == '.' || strchr(name, '/') || strlen(name) >= sizeof net_hosts) return -22;
@@ -41,6 +43,7 @@ void sys_net_config(const char *dir, const char *ip, char **publish, int n) {
   for (int i = 0; i < n && npub < 32; i++) { pubs[npub].vport = atoi(publish[i]); const char *c = strchr(publish[i], ':'); pubs[npub].hport = c ? atoi(c + 1) : pubs[npub].vport; npub++; }
   char p[1100]; snprintf(p, sizeof p, "%s/ports", net_dir); mkdir(p, 0755);
   snprintf(p, sizeof p, "%s/rev", dir); mkdir(p, 0755);
+  snprintf(p, sizeof p, "%s/engines", net_dir); mkdir(p, 0755);
 }
 static int is_vnet(uint32_t a) { return (a >> 16) == 0x0A59; }
 static const char *sock_proto(int fd) { int t = 0; socklen_t l = sizeof t; getsockopt(fd, SOL_SOCKET, SO_TYPE, &t, &l); return t == SOCK_DGRAM ? "udp" : "tcp"; }
@@ -100,6 +103,17 @@ int net_dest(int fd, struct sockaddr_storage *ss) {
   s->sin_addr.s_addr = htonl(0x7f000001); s->sin_port = htons(hp);
   return 0;
 }
+// what a socket was asked for, where the place it is bound to says less: with no virtual network the
+// wildcard (sys/ binds it on loopback, dispatch.c), with one "::1" (net_bind puts it on v4-mapped
+// loopback as it does "::"). Kept on the socket itself, in an option TCP and UDP leave alone and a
+// Linux guest has no name for (SO_USELOOPBACK), so it is the socket's whoever holds it: dup'd, sent
+// in SCM_RIGHTS, read by another engine (soi_options), gone with it.
+void net_asked(int fd, int on) { setsockopt(fd, SOL_SOCKET, SO_USELOOPBACK, &on, sizeof on); }
+static int asked(int fd) {
+  int on = 0;
+  socklen_t l = sizeof on;
+  return !getsockopt(fd, SOL_SOCKET, SO_USELOOPBACK, &on, &l) && on;
+}
 int64_t net_bind(int fd, struct sockaddr_storage *ss, socklen_t dl) {
   // port 0 on the wildcard is a client's socket (musl binds one before each DNS query): it must be
   // able to reach the outside, so it stays as asked; the sandbox keeps anything but loopback from
@@ -109,7 +123,7 @@ int64_t net_bind(int fd, struct sockaddr_storage *ss, socklen_t dl) {
   if (ss->ss_family == AF_INET6) {  // "::" or "::1": listen on v4-mapped loopback so IPv4 peers reach it too
     struct sockaddr_in6 *s6 = (void *)ss;
     if (!(IN6_IS_ADDR_UNSPECIFIED(&s6->sin6_addr) || IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr))) return -99;
-    int vp = ntohs(s6->sin6_port), hp = 0;
+    int vp = ntohs(s6->sin6_port), hp = 0, ss_lo6 = IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr);
     for (int i = 0; i < npub; i++) if (pubs[i].vport == vp && vp) hp = pubs[i].hport;
     int off = 0;
     setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof off);
@@ -125,6 +139,7 @@ int64_t net_bind(int fd, struct sockaddr_storage *ss, socklen_t dl) {
     getsockname(fd, (void *)&got, &gl);
     int actual = ntohs(got.sin6_port);
     reg_put(sock_proto(fd), my_ip, 0, vp ? vp : actual, actual);
+    net_asked(fd, ss_lo6);
     return 0;
   }
   struct sockaddr_in *s = (void *)ss;
@@ -144,16 +159,119 @@ int64_t net_bind(int fd, struct sockaddr_storage *ss, socklen_t dl) {
   reg_put(sock_proto(fd), my_ip, a, vp ? vp : actual, actual);
   return 0;
 }
+// /proc/net/tcp and tcp6: the container's listening sockets, as the kernel has them now. A docker
+// exec is another engine with the same network and address, so an engine records itself in the
+// network's directory as engines/<address>-<pid>-<start time> when it first listens (the start time
+// against a pid used again), and a reader lists the listening sockets of its own engine and of those.
+static uint64_t start_time(pid_t pid) {
+  struct proc_bsdinfo bi;
+  if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bi, sizeof bi) != sizeof bi) return 0;
+  return bi.pbi_start_tvsec * 1000000 + bi.pbi_start_tvusec;
+}
+void net_listening(int fd) {
+  (void)fd;
+  if (!net_dir[0] || listened) return;
+  uint64_t st = start_time(getpid());
+  char ip[16], p[1200]; ipstr(my_ip, ip);
+  snprintf(p, sizeof p, "%s/engines/%s-%d-%llu", net_dir, ip, (int)getpid(), (unsigned long long)st);
+  reg_write(p, "\n");
+  listened = st && !access(p, F_OK);  // else tried again at the next listen()
+}
+// the rows of one engine's listening sockets, by the guest's port and address where net_bind placed
+// them (descriptors dup'd are one socket, listed once)
+static void engine_rows(FILE *f, int v6, pid_t pid, int *sl) {
+  int n = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0);
+  struct proc_fdinfo *fds = n > 0 ? malloc((size_t)n) : NULL;
+  if (!fds || (n = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds, n)) <= 0) { free(fds); return; }
+  int nfd = n / (int)sizeof *fds, nseen = 0;
+  uint64_t *seen = malloc((size_t)nfd * sizeof *seen);
+  if (!seen) { free(fds); return; }
+  for (int k = 0; k < nfd; k++) {
+    if (fds[k].proc_fdtype != PROX_FDTYPE_SOCKET) continue;
+    struct socket_fdinfo si;
+    if (proc_pidfdinfo(pid, fds[k].proc_fd, PROC_PIDFDSOCKETINFO, &si, sizeof si) != sizeof si) continue;
+    if (si.psi.soi_kind != SOCKINFO_TCP || si.psi.soi_proto.pri_tcp.tcpsi_state != TSI_S_LISTEN) continue;
+    if ((si.psi.soi_family == AF_INET6) != v6) continue;
+    int dup = 0;
+    for (int j = 0; j < nseen && !dup; j++) dup = seen[j] == si.psi.soi_so;
+    if (dup) continue;
+    seen[nseen++] = si.psi.soi_so;
+    struct in_sockinfo *in = &si.psi.soi_proto.pri_tcp.tcpsi_ini;
+    int hp = ntohs((uint16_t)in->insi_lport), vp = hp;
+    uint32_t w[4] = {0}, ra;  // the local address, as its 32-bit words lie in memory
+    if (!v6) w[0] = in->insi_laddr.ina_46.i46a_addr4.s_addr;
+    else if (in->insi_vflag & INI_IPV6) memcpy(w, &in->insi_laddr.ina_6, 16);
+    else { w[2] = htonl(0xffff); w[3] = in->insi_laddr.ina_46.i46a_addr4.s_addr; }  // bound to a v4-mapped address: kept as IPv4
+    // where net_bind placed it (loopback, v4-mapped for v6), the guest's port and address; else (no
+    // virtual network, or a wildcard port 0 it leaves as asked) the socket's own
+    int placed = net_dir[0] && (v6 ? w[0] == 0 && w[1] == 0 && w[2] == htonl(0xffff) && w[3] == htonl(0x7f000001) : w[0] == htonl(0x7f000001));
+    int was_asked = (si.psi.soi_options & SO_USELOOPBACK) != 0;  // (net_asked)
+    if (placed && !reg_rev("tcp", hp, &ra, &vp)) {
+      memset(w, 0, sizeof w);
+      if (!v6) w[0] = htonl(ra); else if (was_asked) w[3] = htonl(1);  // "::1"
+    }
+    // with no virtual network, a wildcard sys/ put on loopback
+    int lo = v6 ? w[0] == 0 && w[1] == 0 && w[2] == 0 && w[3] == htonl(1) : w[0] == htonl(0x7f000001);
+    if (!net_dir[0] && lo && was_asked) memset(w, 0, sizeof w);
+    char line[256], addr[40];
+    if (v6) snprintf(addr, sizeof addr, "%08X%08X%08X%08X", w[0], w[1], w[2], w[3]); else snprintf(addr, sizeof addr, "%08X", w[0]);
+    snprintf(line, sizeof line, "%4d: %s:%04X %s:0000 0A 00000000:00000000 00:00000000 00000000     0        0 %d 1 0000000000000000 100 0 0 10 0",
+             (*sl)++, addr, vp, v6 ? "00000000000000000000000000000000" : "00000000", hp);
+    fprintf(f, v6 ? "%s\n" : "%-149s\n", line);
+  }
+  free(seen);
+  free(fds);
+}
+// the file as Linux writes it: addresses in hex as the 32-bit words lie in memory, ports in hex,
+// state 0A (LISTEN); a tcp line padded to 149 characters
+void net_tcp(FILE *f, int v6) {
+  if (v6) fputs("  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n", f);
+  else fprintf(f, "%-149s\n", "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode");
+  int sl = 0;
+  engine_rows(f, v6, getpid(), &sl);
+  if (!net_dir[0]) return;  // no virtual network: this engine's alone
+  char dir[1100], prefix[40], ip[16]; ipstr(my_ip, ip);
+  snprintf(dir, sizeof dir, "%s/engines", net_dir);
+  int pl = snprintf(prefix, sizeof prefix, "%s-", ip);
+  DIR *d = opendir(dir);
+  struct dirent *e;
+  while (d && (e = readdir(d))) {
+    int pid;
+    unsigned long long rec;
+    if (strncmp(e->d_name, prefix, pl) || strchr(e->d_name + pl, '.')) continue;  // (and not reg_write's temporary files)
+    if (sscanf(e->d_name + pl, "%d-%llu", &pid, &rec) != 2 || pid <= 0 || pid == getpid()) continue;
+    errno = 0;
+    uint64_t st = start_time(pid);
+    if (!st && errno != ESRCH) continue;  // not to be read (EPERM): not known to have exited either
+    char p[1400];
+    snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
+    if (rec != st) { unlink(p); continue; }  // exited: its pid nobody's, or another's now (whose record has a name of its own)
+    engine_rows(f, v6, pid, &sl);
+  }
+  if (d) closedir(d);
+}
 // what the guest should see for a local or peer address
-void net_view(int fd, struct sockaddr_storage *ss) {
-  if (net_dir[0] && ss->ss_family == AF_INET6) {
+void net_view(int fd, struct sockaddr_storage *ss, int local) {
+  if (!net_dir[0]) {
+    // no virtual network: a wildcard sys/ put on loopback, while it has no peer (a UDP socket connected
+    // has its own address; a TCP one has its mark taken off at its connect or accept, dispatch.c)
+    struct sockaddr_storage peer;
+    socklen_t pl = sizeof peer;
+    if (!local || !asked(fd) || !getpeername(fd, (void *)&peer, &pl)) return;
+    if (ss->ss_family == AF_INET && ((struct sockaddr_in *)ss)->sin_addr.s_addr == htonl(INADDR_LOOPBACK)) ((struct sockaddr_in *)ss)->sin_addr.s_addr = 0;
+    if (ss->ss_family == AF_INET6 && IN6_IS_ADDR_LOOPBACK(&((struct sockaddr_in6 *)ss)->sin6_addr)) ((struct sockaddr_in6 *)ss)->sin6_addr = in6addr_any;
+    return;
+  }
+  if (ss->ss_family == AF_INET6) {
     struct sockaddr_in6 *s6 = (void *)ss;
     if (!IN6_IS_ADDR_V4MAPPED(&s6->sin6_addr) || s6->sin6_addr.s6_addr[12] != 127) return;
     uint32_t a; int vp;
-    if (!reg_rev(sock_proto(fd), ntohs(s6->sin6_port), &a, &vp)) { memset(&s6->sin6_addr, 0, 16); s6->sin6_port = htons(vp); }
+    if (reg_rev(sock_proto(fd), ntohs(s6->sin6_port), &a, &vp)) return;
+    memset(&s6->sin6_addr, 0, 16); s6->sin6_port = htons(vp);
+    if (local && asked(fd)) s6->sin6_addr.s6_addr[15] = 1;  // bound to "::1" (net_asked)
     return;
   }
-  if (!net_dir[0] || ss->ss_family != AF_INET) return;
+  if (ss->ss_family != AF_INET) return;
   struct sockaddr_in *s = (void *)ss;
   if (ntohl(s->sin_addr.s_addr) != 0x7f000001) return;
   uint32_t a; int vp;
