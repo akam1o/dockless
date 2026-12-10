@@ -1,5 +1,6 @@
 // Socket addresses, options and messages between Linux and Darwin, SCM_RIGHTS included.
 #include "sys.h"
+#include <net/if.h>
 #include <dockless_testing.h>
 
 static int msgf_d2l(int d);
@@ -43,22 +44,6 @@ void sockaddr_d2l(struct sockaddr_storage *ss, socklen_t dl, void *la, uint32_t 
   memcpy(la, tmp, n);
   *llen = dl;
 }
-int sockopt_level(int l) { return l == 1 ? SOL_SOCKET : l == 41 ? IPPROTO_IPV6 : l; }
-int sockopt_name(int level, int o) {
-  if (level == 6) {  // IPPROTO_TCP
-    switch (o) { case 1: return TCP_NODELAY; case 2: return TCP_MAXSEG; case 4: return TCP_KEEPALIVE;
-      case 5: return TCP_KEEPINTVL; case 6: return TCP_KEEPCNT; }
-    return -1;  // TCP_CORK, TCP_QUICKACK, ...: accepted and ignored
-  }
-  if (level == 41) return o == 26 ? IPV6_V6ONLY : -1;
-  if (level == 0) return o == 1 ? IP_TOS : o == 2 ? IP_TTL : -1;
-  if (level != 1) return -1;
-  switch (o) { case 2: return SO_REUSEADDR; case 3: return SO_TYPE; case 4: return SO_ERROR; case 6: return SO_BROADCAST;
-    case 7: return SO_SNDBUF; case 8: return SO_RCVBUF; case 9: return SO_KEEPALIVE; case 13: return SO_LINGER;
-    case 15: return SO_REUSEPORT; case 20: return SO_RCVTIMEO; case 21: return SO_SNDTIMEO; }
-  return -1;
-}
-
 int msgf_l2d(int f) {
   int d = f & 7;  // OOB PEEK DONTROUTE
   if (f & 0x20) d |= MSG_TRUNC;
@@ -87,7 +72,76 @@ struct iovec *iov_in(uint64_t p, int n, struct iovec *buf, int cap) {
 // Enough for getifaddrs and if_nameindex: lo, and eth0 with the container's address. The socket is
 // one end of a datagram pair; a request written to it is answered on the other end.
 
+// a control message the guest sends, Linux's level and type to Darwin's (0: one Darwin has not, left out)
+static int cmsg_l2d(int lv, int ty, int *dlv, int *dty) {
+  *dlv = lv == 1 ? SOL_SOCKET : lv; *dty = ty;
+  if (lv == 1) return ty == 1;  // SCM_RIGHTS (SCM_CREDENTIALS: no receiver here reads them)
+  if (lv == 0) { *dty = ty == 8 ? IP_PKTINFO : ty == 1 ? IP_TOS : ty == 2 ? IP_TTL : -1; return *dty >= 0; }
+  if (lv == 41) { *dty = ty == 50 ? 46 : ty == 52 ? 47 : ty == 67 ? 36 : -1; return *dty >= 0; }
+  return 1;
+}
+// one Darwin gave, as Linux's: its level, type and data written at out (room for 64 bytes); its data's length
+static size_t cmsg_d2l(int fd, struct cmsghdr *h, int *lv, int *ty, uint8_t *out) {
+  const uint8_t *d = CMSG_DATA(h);
+  size_t dlen = h->cmsg_len - CMSG_LEN(0);
+  *lv = h->cmsg_level == SOL_SOCKET ? 1 : h->cmsg_level; *ty = h->cmsg_type;
+  if (h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_TIMESTAMP && dlen >= sizeof(struct timeval)) {
+    struct timeval tv; memcpy(&tv, d, sizeof tv);
+    int t = so_ts(fd);  // as asked: SO_TIMESTAMP's a timeval, SO_TIMESTAMPNS's a timespec (and their _NEW)
+    *ty = t ? t : 29;
+    int64_t v[2] = {tv.tv_sec, t == 35 || t == 64 ? (int64_t)tv.tv_usec * 1000 : tv.tv_usec};
+    memcpy(out, v, 16);
+    return 16;
+  }
+  if (h->cmsg_level == IPPROTO_IP && h->cmsg_type == IP_RECVPKTINFO && dlen >= 12) {
+    memcpy(out, d, 12);
+    uint32_t i; memcpy(&i, out, 4); i = i == if_nametoindex("lo0") ? 1 : i ? 2 : 0; memcpy(out, &i, 4);
+    *ty = 8; return 12;
+  }
+  if (h->cmsg_level == IPPROTO_IP && (h->cmsg_type == IP_RECVTTL || h->cmsg_type == IP_RECVTOS) && dlen >= 1) {
+    if (h->cmsg_type == IP_RECVTOS) { *ty = 1; out[0] = d[0]; return 1; }  // (Linux's TOS a byte, its TTL an int)
+    int t = d[0]; memcpy(out, &t, 4); *ty = 2; return 4;
+  }
+  if (h->cmsg_level == IPPROTO_IPV6 && h->cmsg_type == 46 && dlen >= 20) {  // IPV6_PKTINFO
+    memcpy(out, d, 20);
+    uint32_t i; memcpy(&i, out + 16, 4); i = i == if_nametoindex("lo0") ? 1 : i ? 2 : 0; memcpy(out + 16, &i, 4);
+    *ty = 50; return 20;
+  }
+  if (h->cmsg_level == IPPROTO_IPV6 && (h->cmsg_type == 47 || h->cmsg_type == 36) && dlen >= 4) {  // HOPLIMIT, TCLASS
+    memcpy(out, d, 4); *ty = h->cmsg_type == 47 ? 52 : 67; return 4;
+  }
+  if (h->cmsg_level == IPPROTO_IP && h->cmsg_type == IP_RECVDSTADDR) return (size_t)-1;  // (never asked for)
+  if (dlen > 64) return (size_t)-1;
+  memcpy(out, d, dlen);
+  return dlen;
+}
+
+// descriptors that came with what was read, with nowhere to put them: closed, as Linux drops them, and what
+// this engine noted of them let go (SO_PEERCRED's notes, an eventfd's place)
+static void rights_dropped(int fd, struct msghdr *m) {
+  if (!m->msg_controllen) return;
+  for (struct cmsghdr *h = CMSG_FIRSTHDR(m); h; h = CMSG_NXTHDR(m, h)) {
+    if (h->cmsg_level != SOL_SOCKET || h->cmsg_type != SCM_RIGHTS) continue;
+    int *fds = (int *)CMSG_DATA(h), nf = (int)((h->cmsg_len - CMSG_LEN(0)) / 4);
+    if (dkl_rights_hook) dkl_rights_hook(fd, NULL, fds, nf, 0);  // (here now: SO_PEERCRED's notes no longer keep theirs)
+    for (int k = 0; k < nf; k++) { efd_adopt(fds[k]); sys_close(fds[k]); }
+    m->msg_flags |= MSG_CTRUNC;
+  }
+}
+// read, readv and recvfrom on a unix socket: a recvmsg whose descriptors are dropped (Darwin's read would
+// drop them too, but past what this engine keeps of them)
+int64_t recv_plain(int fd, struct iovec *v, int n, int dflags, struct sockaddr_storage *ss, socklen_t *sl) {
+  char cbuf[1024];
+  struct msghdr m = {.msg_name = ss, .msg_namelen = ss ? *sl : 0, .msg_iov = v, .msg_iovlen = n, .msg_control = cbuf, .msg_controllen = sizeof cbuf};
+  int64_t r = R(recvmsg(fd, &m, dflags));
+  if (r < 0) return r;
+  rights_dropped(fd, &m);
+  if (ss) *sl = m.msg_namelen;
+  return r;
+}
+
 int64_t do_msg(int fd, struct lmsghdr *lm, int flags, int send) {
+  if (!send && (flags & 0x2000)) return -11;  // MSG_ERRQUEUE: nothing is ever queued there
   struct iovec iovb[1024];
   struct msghdr m = {0};
   struct sockaddr_storage ss; socklen_t dl = 0;
@@ -117,8 +171,10 @@ int64_t do_msg(int fd, struct lmsghdr *lm, int flags, int send) {
       if (len < 16 || len > (uint64_t)(end - p)) return -22;     // within what the guest handed over
       size_t dlen = len - 16;
       if (o + CMSG_SPACE(dlen) > sizeof cbuf) return -105;         // within our buffer (ENOBUFS)
+      int dlv, dty;
+      if (!cmsg_l2d(lv, ty, &dlv, &dty)) { p += (len + 7) & ~7ull; continue; }
       struct cmsghdr *h = (void *)(cbuf + o);
-      h->cmsg_len = (socklen_t)CMSG_LEN(dlen); h->cmsg_level = lv == 1 ? SOL_SOCKET : lv; h->cmsg_type = ty;
+      h->cmsg_len = (socklen_t)CMSG_LEN(dlen); h->cmsg_level = dlv; h->cmsg_type = dty;
       memcpy(CMSG_DATA(h), p + 16, dlen);
       if (lv == 1 && ty == 1) {  // SCM_RIGHTS: guest numbers to host fds, in our copy only
         int *fds = (int *)CMSG_DATA(h);
@@ -159,26 +215,34 @@ int64_t do_msg(int fd, struct lmsghdr *lm, int flags, int send) {
         int hs[sizeof cbuf / 4], nh = rights ? (int)(dlen / 4) : 0;
         uint64_t refs[sizeof cbuf / 4];
         // a SEQPACKET socket back; an eventfd or timerfd of this engine's back (its pipe: the same one still)
-        for (int k = 0; k < nh; k++) { hs[k] = ((int *)CMSG_DATA(h))[k]; sp_adopt(hs[k]); refs[k] = sp_ref(hs[k]); efd_adopt(hs[k]); }
+        for (int k = 0; k < nh; k++) { hs[k] = ((int *)CMSG_DATA(h))[k]; so_note(hs[k]); sp_adopt(hs[k]); refs[k] = sp_ref(hs[k]); efd_adopt(hs[k]); }
         if (rights && adopt((int *)CMSG_DATA(h), nh, (int *)CMSG_DATA(h))) {  // none taken: dropped, as a truncation
           for (int k = 0; k < nh; k++) sp_forget_if(hs[k], refs[k]);  // (closed already: their numbers may be another's; what was noted of an eventfd went with the close)
           m.msg_flags |= MSG_CTRUNC;
           continue;
         }
-        *(uint64_t *)(out + o) = 16 + dlen; *(int *)(out + o + 8) = h->cmsg_level == SOL_SOCKET ? 1 : h->cmsg_level; *(int *)(out + o + 12) = h->cmsg_type;
-        memcpy(out + o + 16, CMSG_DATA(h), dlen);
+        int llv = 1, lty = 1;
+        uint8_t ld[64];
+        const uint8_t *data = CMSG_DATA(h);
+        if (!rights) {  // (one turned: no larger than Darwin's but for a timestamp, made to fit as Linux's)
+          size_t n = cmsg_d2l(fd, h, &llv, &lty, ld);
+          if (n == (size_t)-1) continue;
+          if (o + 16 + n > lm->controllen) { m.msg_flags |= MSG_CTRUNC; continue; }
+          dlen = n; data = ld;
+        }
+        *(uint64_t *)(out + o) = 16 + dlen; *(int *)(out + o + 8) = llv; *(int *)(out + o + 12) = lty;
+        memcpy(out + o + 16, data, dlen);
         o += (16 + dlen + 7) & ~7ul;
       }
-      lm->controllen = o;
-    } else if (m.msg_controllen) {  // no buffer for it: descriptors closed, as Linux drops them (MSG_CTRUNC)
-      for (struct cmsghdr *h = CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m, h)) {
-        if (h->cmsg_level != SOL_SOCKET || h->cmsg_type != SCM_RIGHTS) continue;
-        int *fds = (int *)CMSG_DATA(h), nf = (int)((h->cmsg_len - CMSG_LEN(0)) / 4);
-        if (dkl_rights_hook) dkl_rights_hook(fd, NULL, fds, nf, 0);  // (here now: SO_PEERCRED's notes no longer keep theirs)
-        for (int k = 0; k < nf; k++) { efd_adopt(fds[k]); sys_close(fds[k]); }
-        m.msg_flags |= MSG_CTRUNC;
+      // TCP_INQ: what is left to read, after each read (a cmsg of its own, as Linux's)
+      if (so_kept(fd, 6, 36)) {
+        int q = 0;
+        ioctl(fd, FIONREAD, &q);
+        if (o + 20 <= lm->controllen) { *(uint64_t *)(out + o) = 20; *(int *)(out + o + 8) = 6; *(int *)(out + o + 12) = 36; memcpy(out + o + 16, &q, 4); o += 24; }
+        else m.msg_flags |= MSG_CTRUNC;
       }
-    }
+      lm->controllen = o;
+    } else rights_dropped(fd, &m);  // no buffer for it: descriptors closed, as Linux drops them (MSG_CTRUNC)
     lm->flags = msgf_d2l(m.msg_flags);
   }
   return n;

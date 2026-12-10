@@ -123,6 +123,7 @@ typedef struct vtask {
   int dead;            // its process exited: stop at the next exit
   regs_t *start;       // the EL0 state a new task begins with
   uint32_t persona;    // personality(2): the task's, inherited on clone
+  char comm[16];       // PR_SET_NAME's, a thread but its process's first (that one's is its process's name); "" none
   int pdeath_sig;      // PR_SET_PDEATHSIG: sent to the process when the thread that made it ends (0: none; never inherited; proc_lock)
   uint32_t pdeath_gen; // the ids' generation it was set under: one changed since (setuid and its kin) has it gone
   int has_vcpu;        // a vCPU is held only while the task runs guest code or a call that does not wait
@@ -213,6 +214,7 @@ struct proc {
   uint64_t guest_sent;  // pid 1's: signals pending that its own processes sent, while it blocked them (vm/process.c)
   int peer;             // its slot in the root's shared table (vm/peers.c), +1; 0: none
   int wait_event;       // a stop (1) or a continue (2) its parent has yet to see in wait (WUNTRACED, WCONTINUED)
+  int subreaper;        // PR_SET_CHILD_SUBREAPER: its descendants' orphans come to it, not to init
 };
 #define STOPSIGS (SIGBIT(19) | SIGBIT(20) | SIGBIT(21) | SIGBIT(22))  // SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU
 #define MAXPROC 4096
@@ -442,6 +444,7 @@ struct thread_state {
   int32_t sigq;
   uint64_t cap_inh, cap_prm, cap_eff;
   int32_t policy, prio, nice, ioprio, umin, umax;
+  uint64_t cap_nobnd, cap_amb;  // (the bounding set's missing ones, the ambient: 0, every one bounded and none ambient)
 };
 void thread_state_of(proc_t *p, vtask_t *t, struct thread_state *s);  // (proc_lock held)
 void status_sig_caps(FILE *f, const struct thread_state *s);           // its Sig* and Cap* lines

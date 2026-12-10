@@ -20,7 +20,7 @@ extension API {
         var gid = 0
         var home = "/root"
         if let u = user {
-            let r = Run.lookupUser(c.rootfs, u, lower: c.lower)
+            let r = try Run.lookupUser(c.rootfs, u, lower: c.lower)
             (uid, gid) = (r.uid, r.gid)
             if let h = r.home { home = h }
         }

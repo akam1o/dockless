@@ -1,0 +1,129 @@
+SO_DEBUG                 set=0 get=0 value=1
+SO_DONTROUTE             set=0 get=0 value=1
+SO_OOBINLINE             set=0 get=0 value=1
+SO_NO_CHECK              set=0 get=0 value=1
+SO_PRIORITY              set=0 get=0 value=3
+SO_PASSCRED              set=ENOPROTOOPT get=0 value=0
+SO_RCVLOWAT              set=0 get=0 value=4
+SO_SNDLOWAT              set=ENOPROTOOPT get=0 value=1
+SO_BINDTODEVICE          set=0 get=0 value=0
+SO_TIMESTAMP             set=0 get=0 value=1
+SO_ACCEPTCONN            set=ENOPROTOOPT get=0 value=0
+SO_PASSSEC               set=0 get=0 value=1
+SO_TIMESTAMPNS           set=0 get=0 value=1
+SO_MARK                  set=0 get=0 value=1
+SO_TIMESTAMPING          set=ENOPROTOOPT get=0 value=0
+SO_PROTOCOL              set=ENOPROTOOPT get=0 value=6
+SO_DOMAIN                set=ENOPROTOOPT get=0 value=2
+SO_RXQ_OVFL              set=0 get=0 value=1
+SO_WIFI_STATUS           set=0 get=0 value=1
+SO_PEEK_OFF              set=EOPNOTSUPP get=0 value=-1
+SO_NOFCS                 set=0 get=0 value=1
+SO_LOCK_FILTER           set=0 get=0 value=1
+SO_SELECT_ERR_QUEUE      set=0 get=0 value=1
+SO_BUSY_POLL             set=0 get=0 value=10
+SO_MAX_PACING_RATE       set=0 get=0 value=1000000
+SO_BPF_EXTENSIONS        set=ENOPROTOOPT get=0 value=64
+SO_INCOMING_CPU          set=0 get=0 value=0
+SO_INCOMING_NAPI_ID      set=ENOPROTOOPT get=0 value=0
+SO_ZEROCOPY              set=ENOPROTOOPT get=0 value=0
+SO_TXTIME                set=EINVAL get=0 value=0
+SO_BUF_LOCK              set=0 get=0 value=1
+SO_PREFER_BUSY_POLL      set=0 get=0 value=1
+SO_RCVMARK               set=0 get=0 value=1
+SO_unknown_200           set=ENOPROTOOPT get=ENOPROTOOPT
+IP_OPTIONS               set=0 get=0 value=0
+IP_HDRINCL               set=ENOPROTOOPT get=0 value=0
+IP_RECVOPTS              set=0 get=0 value=1
+IP_RETOPTS               set=0 get=0 value=1
+IP_PKTINFO               set=0 get=0 value=1
+IP_MTU_DISCOVER          set=0 get=0 value=0
+IP_RECVERR               set=0 get=0 value=1
+IP_RECVTTL               set=0 get=0 value=1
+IP_RECVTOS               set=0 get=0 value=1
+IP_MTU                   set=ENOPROTOOPT get=ENOTCONN
+IP_FREEBIND              set=0 get=0 value=1
+IP_PASSSEC               set=0 get=0 value=1
+IP_TRANSPARENT           set=0 get=0 value=1
+IP_BIND_ADDRESS_NO_PORT  set=0 get=0 value=1
+IP_MULTICAST_IF          set=0 get=0 value=0
+IP_MULTICAST_TTL         set=0 get=0 value=2
+IP_MULTICAST_LOOP        set=0 get=0 value=0
+IP_ADD_MEMBERSHIP        set=0
+IP_DROP_MEMBERSHIP       set=0
+IP_unknown_99            set=ENOPROTOOPT get=ENOPROTOOPT
+IPV6_UNICAST_HOPS        set=0 get=0 value=5
+IPV6_MULTICAST_IF        set=0 get=0 value=0
+IPV6_MULTICAST_HOPS      set=0 get=0 value=3
+IPV6_MULTICAST_LOOP      set=0 get=0 value=0
+IPV6_JOIN_GROUP          set=e99
+IPV6_LEAVE_GROUP         set=e99
+IPV6_MTU_DISCOVER        set=0 get=0 value=0
+IPV6_RECVERR             set=0 get=0 value=1
+IPV6_RECVPKTINFO         set=0 get=0 value=1
+IPV6_TCLASS              set=0 get=0 value=0
+IPV6_FREEBIND            set=0 get=0 value=1
+TCP_CORK                 set=0 get=0 value=1
+TCP_KEEPIDLE             set=0 get=0 value=30
+TCP_KEEPIDLE=0           set=EINVAL get=0 value=30
+TCP_KEEPCNT=0            set=EINVAL get=0 value=9
+TCP_KEEPINTVL=0          set=EINVAL get=0 value=75
+TCP_SYNCNT               set=0 get=0 value=3
+TCP_LINGER2              set=0 get=0 value=10
+TCP_DEFER_ACCEPT         set=0 get=0 value=7
+TCP_WINDOW_CLAMP         set=0 get=0 value=65536
+TCP_QUICKACK             set=0 get=0 value=1
+TCP_USER_TIMEOUT         set=0 get=0 value=1000
+TCP_FASTOPEN             set=0 get=0 value=5
+TCP_NOTSENT_LOWAT        set=0 get=0 value=16384
+TCP_FASTOPEN_CONNECT     set=0 get=0 value=1
+TCP_unknown_99           set=ENOPROTOOPT get=ENOPROTOOPT
+UDP_CORK                 set=ENOPROTOOPT get=0 value=0
+UDP_unknown_99           set=ENOPROTOOPT get=ENOPROTOOPT
+PR_GET_DUMPABLE          1
+PR_SET_DUMPABLE=0        0
+PR_GET_DUMPABLE          0
+PR_SET_DUMPABLE=1        0
+PR_SET_DUMPABLE=2        EINVAL
+PR_GET_TIMING            0
+PR_SET_TIMING=1          EINVAL
+PR_SET_NAME              0
+PR_GET_NAME              probe-name
+/proc/self/comm          probe-name
+PR_GET_SECCOMP           EINVAL
+PR_SET_SECCOMP=bad       EINVAL
+PR_CAPBSET_READ(37)      1
+PR_CAPBSET_DROP(37)      0
+PR_CAPBSET_READ(37)      0
+PR_GET_TIMERSLACK        50000
+PR_SET_TIMERSLACK        0
+PR_GET_TIMERSLACK        100000
+PR_TASK_PERF_DISABLE     0
+PR_MCE_KILL_GET          2
+PR_MCE_KILL              0
+PR_MCE_KILL_GET          1
+PR_SET_MM                EINVAL
+PR_SET_CHILD_SUBREAPER   0
+PR_GET_CHILD_SUBREAPER v 1
+PR_GET_TID_ADDRESS       0 nonzero=1
+PR_GET_THP_DISABLE       0
+PR_SET_THP_DISABLE       0
+PR_GET_THP_DISABLE       1
+PR_CAP_AMBIENT_IS_SET(0) 0
+PR_CAP_AMBIENT_RAISE(0)  EPERM
+PR_CAP_AMBIENT_IS_SET(0) 0
+PR_CAP_AMBIENT_CLEAR     0
+PR_CAP_AMBIENT_IS_SET(0) 0
+PR_GET_SPECULATION(0)    2
+PR_PAC_RESET_KEYS        EINVAL
+PR_GET_TAGGED_ADDR       EINVAL
+PR_SET_TAGGED_ADDR       EINVAL
+PR_GET_IO_FLUSHER        0
+PR_SET_SYSCALL_DISP      EINVAL
+PR_PAC_GET_KEYS          EINVAL
+PR_SCHED_CORE(0)         EINVAL
+PR_GET_MDWE              EINVAL
+PR_SET_MDWE              EINVAL
+PR_GET_MEMORY_MERGE      EINVAL
+PR_SET_VMA               0
+PR_SET_PTRACER           0

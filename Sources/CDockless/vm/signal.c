@@ -112,7 +112,7 @@ void signal_task_locked(vtask_t *t, int sig) {
   job_control(t->proc, sig);
   if (!sfd_wants(t->proc, sig) && dropped(t->proc, sig)) return;
   t->pending |= SIGBIT(sig);
-  kick(t);
+  if (!(t->blocked & SIGBIT(sig)) || sig == 9) kick(t);  // (one it blocks ends no wait of its: signalfd's and sigtimedwait's see it as woken)
   wake_waiters();
 }
 void signal_proc_locked(proc_t *p, int sig) {

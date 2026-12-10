@@ -72,28 +72,48 @@ private func makedev(_ major: Int32, _ minor: Int32) -> dev_t { (major << 24) | 
 }
 
 @Suite struct SocketConversionTests {
-    @Test func optionLevels() {
-        #expect(sockopt_level(1) == SOL_SOCKET)
-        #expect(sockopt_level(41) == IPPROTO_IPV6)
-        #expect(sockopt_level(6) == 6)
+    // an int option set, then read back (its result, and the value)
+    func roundTrip(_ fd: Int32, _ lv: Int32, _ o: Int32, _ v: Int32) -> (Int64, Int64, Int32) {
+        var x = v
+        let s = so_opt(1, fd, lv, o, &x, 4, nil)
+        var y: Int32 = -7
+        var l: UInt32 = 4
+        let g = so_opt(0, fd, lv, o, &y, 0, &l)
+        return (s, g, y)
     }
 
-    @Test func optionNames() {
-        let socket: [(Int32, Int32)] = [
-            (2, SO_REUSEADDR), (3, SO_TYPE), (4, SO_ERROR), (6, SO_BROADCAST), (7, SO_SNDBUF), (8, SO_RCVBUF), (9, SO_KEEPALIVE),
-            (13, SO_LINGER), (15, SO_REUSEPORT), (20, SO_RCVTIMEO), (21, SO_SNDTIMEO),
-        ]
-        for (l, d) in socket { #expect(sockopt_name(1, l) == d) }
-        #expect(sockopt_name(1, 99) == -1)
-        let tcp: [(Int32, Int32)] = [(1, TCP_NODELAY), (2, TCP_MAXSEG), (4, TCP_KEEPALIVE), (5, TCP_KEEPINTVL), (6, TCP_KEEPCNT)]
-        for (l, d) in tcp { #expect(sockopt_name(6, l) == d) }
-        #expect(sockopt_name(6, 3) == -1)  // TCP_CORK: accepted and ignored
-        #expect(sockopt_name(41, 26) == IPV6_V6ONLY)
-        #expect(sockopt_name(41, 1) == -1)
-        #expect(sockopt_name(0, 1) == IP_TOS)
-        #expect(sockopt_name(0, 2) == IP_TTL)
-        #expect(sockopt_name(0, 3) == -1)
-        #expect(sockopt_name(17, 1) == -1)
+    // Linux's numbers to Darwin's options, kept ones read back as set, Linux's bounds, and ENOPROTOOPT (92) for
+    // one Linux has not; a level not the socket's: ENOPROTOOPT to set, EOPNOTSUPP (95) to read
+    @Test func optionsAsLinuxHasThem() {
+        let t = socket(AF_INET, SOCK_STREAM, 0)
+        let u = socket(AF_INET, SOCK_DGRAM, 0)
+        let x = socket(AF_UNIX, SOCK_STREAM, 0)
+        defer {
+            close(t)
+            close(u)
+            close(x)
+        }
+        #expect(roundTrip(t, 1, 2, 1) == (0, 0, 1))  // SO_REUSEADDR (Darwin's flag read back as 1)
+        #expect(roundTrip(t, 1, 10, 1) == (0, 0, 1))  // SO_OOBINLINE
+        #expect(roundTrip(t, 1, 12, 3) == (0, 0, 3))  // SO_PRIORITY, kept
+        #expect(roundTrip(t, 1, 200, 1) == (-92, -92, -7))
+        #expect(roundTrip(t, 6, 1, 1) == (0, 0, 1))  // TCP_NODELAY
+        #expect(roundTrip(t, 6, 3, 1) == (0, 0, 1))  // TCP_CORK, kept
+        #expect(roundTrip(t, 6, 4, 0).0 == -22)  // TCP_KEEPIDLE 0
+        #expect(roundTrip(t, 6, 9, 5) == (0, 0, 7))  // TCP_DEFER_ACCEPT: as retransmissions, read back so
+        #expect(roundTrip(t, 6, 99, 1) == (-92, -92, -7))
+        #expect(roundTrip(u, 6, 1, 1) == (-92, -95, -7))  // TCP's on a UDP socket
+        #expect(roundTrip(x, 0, 1, 1) == (-95, -95, -7))  // IP's on a unix socket
+        #expect(roundTrip(t, 0, 2, 0).0 == -22)  // IP_TTL 0
+        var lg: (Int32, Int32) = (1, 5)
+        #expect(so_opt(1, t, 1, 13, &lg, 8, nil) == 0)  // SO_LINGER: seconds
+        var back: (Int32, Int32) = (0, 0)
+        var l: UInt32 = 8
+        #expect(so_opt(0, t, 1, 13, &back, 0, &l) == 0)
+        #expect(back == (1, 5) && l == 8)
+        var dom: Int32 = 0
+        l = 4
+        #expect(so_opt(0, u, 1, 39, &dom, 0, &l) == 0 && dom == 2)  // SO_DOMAIN
     }
 
     @Test func inet6AddressesBothWays() {

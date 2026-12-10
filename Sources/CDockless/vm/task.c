@@ -305,9 +305,13 @@ void proc_exit_locked(proc_t *p, int status) {
   p->files = NULL;
   for (int i = 0; i < MAXVTIMERS; i++) if (vtimers[i].used && vtimers[i].p == p) vtimer_free(i);
   pdeath_locked(p, 0);  // (every child's PR_SET_PDEATHSIG, as its parent goes)
+  // the orphans' new parent: the nearest ancestor that is a subreaper and lives, else init
+  proc_t *reaper = init_proc != p ? init_proc : NULL;
+  for (proc_t *a = p->parent; a; a = a->parent) if (a->subreaper && !a->zombie && a->exiting < 2) { reaper = a; break; }
   for (int i = 0; i < MAXPROC; i++)
     if (procs[i] && procs[i]->parent == p) {
-      procs[i]->parent = init_proc != p ? init_proc : NULL;
+      procs[i]->parent = reaper;
+      if (reaper && procs[i]->zombie && !procs[i]->reaped && procs[i]->exit_signal) signal_proc_locked(reaper, procs[i]->exit_signal);  // (one already ended: its new parent told)
       procs[i]->parent_tid = procs[i]->parent && procs[i]->parent->tasks ? procs[i]->parent->tasks->tid : 0;  // (init's thread that took it)
       peer_publish(procs[i]);
     }

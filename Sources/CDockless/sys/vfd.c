@@ -168,7 +168,7 @@ static void vf_put(struct vfile *v) {
 }
 int sys_fd_close(int h) {
   struct vfile *v = vf_get(h);
-  if (!v) { sys_fd_place_clear(h); return close(h); }
+  if (!v) { sys_fd_place_clear(h); so_forget(h); return close(h); }
   if (__atomic_sub_fetch(&v->refs, 1, __ATOMIC_ACQ_REL) == 0) {
     os_unfair_lock_lock(&vf_lock);
     vft[h - VFD_BASE] = NULL;

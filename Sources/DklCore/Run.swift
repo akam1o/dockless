@@ -41,13 +41,14 @@ public enum Run {
         close(w)
     }
 
-    // "name", "uid", "name:group" or "uid:gid" against the container's /etc/passwd and /etc/group
     // a file of the container's root, as text: rootfs's, or (with lower, an image of layers) theirs together
     static func rootFile(_ rootfs: String, lower: String?, _ path: String) -> String {
         guard let lower else { return (try? String(contentsOfFile: "\(rootfs)\(path)", encoding: .utf8)) ?? "" }
         return Layers.read(lower: lower, upper: rootfs, path)
     }
-    static func lookupUser(_ rootfs: String, _ spec: String, lower: String? = nil) -> (uid: Int, gid: Int, home: String?) {
+    // "name", "uid", "name:group" or "uid:gid" against the container's /etc/passwd and /etc/group. A name neither
+    // has is an error, as runc's (never root in its place); a uid it has not, that uid with gid 0
+    static func lookupUser(_ rootfs: String, _ spec: String, lower: String? = nil) throws -> (uid: Int, gid: Int, home: String?) {
         let parts = spec.split(separator: ":", maxSplits: 1).map(String.init)
         let user = parts.first ?? ""
         let group = parts.count > 1 ? parts[1] : ""
@@ -68,17 +69,21 @@ public enum Run {
             }
         }
         if !found, let n { uid = n }
+        if !found && n == nil { throw Failure("unable to find user \(user): no matching entries in passwd file") }
         if !group.isEmpty {
             if let n = Int(group) {
                 gid = n
             } else {
+                var had = false
                 for line in rootFile(rootfs, lower: lower, "/etc/group").split(separator: "\n") {
                     let f = line.split(separator: ":", omittingEmptySubsequences: false)
                     if f.count > 2 && f[0] == group {
                         gid = Int(f[2]) ?? 0
+                        had = true
                         break
                     }
                 }
+                if !had { throw Failure("unable to find group \(group): no matching entries in group file") }
             }
         }
         return (uid, gid, home)

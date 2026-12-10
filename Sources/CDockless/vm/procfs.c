@@ -264,14 +264,15 @@ void thread_state_of(proc_t *p, vtask_t *t, struct thread_state *s) {
   }
   if (!t) return;
   ids_caps(&t->caps, &s->cap_eff, &s->cap_prm, &s->cap_inh);
+  ids_caps_bnd(&t->caps, &s->cap_nobnd, &s->cap_amb);
   s->policy = t->sched_policy; s->prio = t->sched_prio; s->nice = t->nice; s->ioprio = t->ioprio;
   s->umin = t->uclamp_min; s->umax = t->uclamp_max;
 }
-// /proc/<pid>/status's lines for them: every capability bounded, none ambient
+// /proc/<pid>/status's lines for them
 void status_sig_caps(FILE *f, const struct thread_state *s) {
   fprintf(f, "SigQ:\t%d/18446744073709551615\nSigPnd:\t%016llx\nShdPnd:\t%016llx\nSigBlk:\t%016llx\nSigIgn:\t%016llx\nSigCgt:\t%016llx\n", s->sigq,
           s->sigpnd, s->shdpnd, s->sigblk, s->sigign, s->sigcgt);
-  fprintf(f, "CapInh:\t%016llx\nCapPrm:\t%016llx\nCapEff:\t%016llx\nCapBnd:\t%016llx\nCapAmb:\t%016llx\n", s->cap_inh, s->cap_prm, s->cap_eff, CAP_ALL, 0ull);
+  fprintf(f, "CapInh:\t%016llx\nCapPrm:\t%016llx\nCapEff:\t%016llx\nCapBnd:\t%016llx\nCapAmb:\t%016llx\n", s->cap_inh, s->cap_prm, s->cap_eff, CAP_ALL & ~s->cap_nobnd, s->cap_amb);
 }
 
 static int peer_proc(const struct peer_view *v, const char *name, char *out, int follow, const char *dir) {

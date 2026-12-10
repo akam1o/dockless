@@ -18,6 +18,14 @@ static struct dkl_caps caps_global;  // (sys/ without a VM: the one thread's)
 __thread struct dkl_caps *dkl_caps_cur;
 #define CAPS (dkl_caps_cur ? dkl_caps_cur : &caps_global)
 struct dkl_ids *sys_ids(void) { return &ids_global; }
+struct dkl_caps *ids_caps_cur(void) { return CAPS; }  // the calling thread's (sys/ without a VM: its own)
+// whether the calling thread has a capability effective
+int ids_cap(int cap) {
+  pthread_mutex_lock(&dkl_ids_mu);
+  int r = dkl_cap(CAPS, cap);
+  pthread_mutex_unlock(&dkl_ids_mu);
+  return r;
+}
 
 void sys_set_ids(const char *spec) {
   sscanf(spec, "%u:%u:%u:%u:%u:%u", &ruid, &euid, &suid, &rgid, &egid, &sgid);
@@ -28,9 +36,16 @@ void sys_set_ids(const char *spec) {
 // every one permitted if its real or effective uid is 0, effective if the effective one is, none otherwise
 // (the inheritable kept, none of a file's to take them); setuid and its kin drop them as root leaves.
 // (SECBIT_NOROOT set: uid 0 gives none. SECBIT_KEEP_CAPS goes with the exec, as Linux's.)
+// Root's permitted are those the bounding set has, and the inheritable; anyone else's (root's too under
+// SECBIT_NOROOT), the ambient ones, effective too. The ambient set goes for root and for a set-ID program.
 void ids_exec_caps(const struct dkl_ids *id, struct dkl_caps *c) {
-  c->noprm = (id->r_uid && id->e_uid) || (c->securebits & SECBIT_NOROOT) ? CAP_ALL : 0;
-  c->noeff = id->e_uid ? CAP_ALL : c->noprm;
+  int root = !((id->r_uid && id->e_uid) || (c->securebits & SECBIT_NOROOT));
+  int setid = id->e_uid != id->r_uid || id->e_gid != id->r_gid;
+  if (root || setid) c->amb = 0;
+  uint64_t prm = root ? ((CAP_ALL & ~c->nobnd) | c->inh) & CAP_ALL : c->amb & CAP_ALL;
+  uint64_t eff = root ? (id->e_uid ? 0 : prm) : c->amb & CAP_ALL;
+  c->noprm = CAP_ALL & ~prm;
+  c->noeff = CAP_ALL & ~eff;
   c->securebits &= ~SECBIT_KEEP_CAPS;
 }
 // CAP_CHOWN, DAC_OVERRIDE, DAC_READ_SEARCH, FOWNER, FSETID, LINUX_IMMUTABLE, MKNOD, MAC_OVERRIDE: what an fs
@@ -50,16 +65,18 @@ static void caps_fix(struct dkl_caps *c, int fs_only, const uint32_t m[8]) {
     if (!fs0 && fs1) eff &= ~CAP_FS;
     if (fs0 && !fs1) eff |= prm & CAP_FS;
   } else {
-    if ((!r0 || !e0 || !s0) && r1 && e1 && s1 && !(c->securebits & SECBIT_KEEP_CAPS)) prm = eff = 0;
+    if ((!r0 || !e0 || !s0) && r1 && e1 && s1) { c->amb = 0; if (!(c->securebits & SECBIT_KEEP_CAPS)) prm = eff = 0; }
     if (!e0 && e1) eff = 0;
     if (e0 && !e1) eff = prm;
   }
   c->noprm = CAP_ALL & ~prm; c->noeff = CAP_ALL & ~eff;
+  c->amb &= prm;  // (an ambient one stays only while permitted)
 }
 // prctl: PR_GET_KEEPCAPS (7) and PR_SET_KEEPCAPS (8, 0 or 1; EPERM with its lock set), PR_GET_SECUREBITS (27)
 // and PR_SET_SECUREBITS (28: CAP_SETPCAP's, no locked bit changed nor lock taken off, none Linux 6.8 has not:
-// EPERM), the calling thread's, as Linux's cap_task_prctl
-int64_t ids_prctl_caps(int option, uint64_t a2) {
+// EPERM), PR_CAPBSET_READ (23) and PR_CAPBSET_DROP (24: CAP_SETPCAP's), PR_CAP_AMBIENT (47: IS_SET, RAISE of one
+// permitted and inheritable, LOWER, CLEAR_ALL), the calling thread's, as Linux's cap_task_prctl
+int64_t ids_prctl_caps(int option, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
   pthread_mutex_lock(&dkl_ids_mu);
   struct dkl_caps *c = CAPS;
   uint32_t old = c->securebits, locks = old & SECBIT_ALL_LOCKS;
@@ -72,6 +89,23 @@ int64_t ids_prctl_caps(int option, uint64_t a2) {
       else c->securebits = a2 ? old | SECBIT_KEEP_CAPS : old & ~SECBIT_KEEP_CAPS;
       break;
     case 27: r = old; break;
+    case 23: r = a2 > 40 ? -EINVAL : !((c->nobnd >> a2) & 1); break;
+    case 24:
+      if (!dkl_cap(c, 8)) r = -EPERM;
+      else if (a2 > 40) r = -EINVAL;
+      else c->nobnd |= 1ull << a2;
+      break;
+    case 47: {
+      uint64_t bit = a3 <= 40 ? 1ull << a3 : 0;
+      if (a4 || a5 || (a2 == 4 && a3)) { r = -EINVAL; break; }
+      if (a2 == 4) { c->amb = 0; break; }
+      if (a2 < 1 || a2 > 3 || !bit) { r = -EINVAL; break; }
+      if (a2 == 1) r = (c->amb & bit) != 0;
+      else if (a2 == 3) c->amb &= ~bit;
+      else if (!(bit & CAP_ALL & ~c->noprm) || !(bit & c->inh) || (c->securebits & SECBIT_NO_CAP_AMBIENT_RAISE)) r = -EPERM;
+      else c->amb |= bit;
+      break;
+    }
     case 28:
       if (((locks >> 1) & (old ^ a2)) || (locks & ~a2) || (a2 & ~(uint64_t)(SECBIT_ALL_LOCKS | SECBIT_ALL_BITS)) || !dkl_cap(c, 8)) r = -EPERM;
       else c->securebits = (uint32_t)a2;
@@ -90,6 +124,12 @@ void caps_follow(struct dkl_caps *c, int fs_only, const uint32_t moved[8]) {
 // capget (a thread's: c, or the calling one's) and capset (the calling thread's, as Linux lets a thread change
 // its own: none permitted that was not, none effective that is not permitted, none inheritable that was
 // neither, but with CAP_SETPCAP effective)
+void ids_caps_bnd(const struct dkl_caps *c, uint64_t *nobnd, uint64_t *amb) {
+  pthread_mutex_lock(&dkl_ids_mu);
+  if (!c) c = CAPS;
+  *nobnd = c->nobnd; *amb = c->amb;
+  pthread_mutex_unlock(&dkl_ids_mu);
+}
 void ids_caps(const struct dkl_caps *c, uint64_t *eff, uint64_t *prm, uint64_t *inh) {
   pthread_mutex_lock(&dkl_ids_mu);
   if (!c) c = CAPS;
@@ -102,7 +142,7 @@ int64_t ids_capset(uint64_t eff, uint64_t prm, uint64_t inh) {
   uint64_t p0 = CAP_ALL & ~c->noprm, e0 = CAP_ALL & ~c->noeff;
   int setpcap = (e0 >> 8) & 1;
   int64_t r = (prm & ~p0) || (eff & ~prm) || (!setpcap && (inh & ~(c->inh | p0))) || ((eff | prm | inh) & ~CAP_ALL) ? -1 : 0;
-  if (!r) { c->noprm = CAP_ALL & ~prm; c->noeff = CAP_ALL & ~eff; c->inh = inh; }
+  if (!r) { c->noprm = CAP_ALL & ~prm; c->noeff = CAP_ALL & ~eff; c->inh = inh; c->amb &= prm & inh; }
   pthread_mutex_unlock(&dkl_ids_mu);
   return r;
 }
@@ -164,7 +204,7 @@ int64_t ids_change(int nr, uint64_t a0, uint64_t a1, uint64_t a2, uint32_t moved
       break;
     case 159: r = root ? 0 : -1; break;  // setgroups: root's (CAP_SETGID) only
   }
-  if (*ef != ef0 || *fs != fsb) IDS->cred_gen++;  // (PR_SET_PDEATHSIG's: gone with them, vm/task.c)
+  if (*ef != ef0 || *fs != fsb) { IDS->cred_gen++; IDS->undumpable = 1; }  // (PR_SET_PDEATHSIG's: gone with them, vm/task.c; not dumpable, as Linux's suid_dumpable 0)
   uint32_t m[8] = {r0, e0, s0, fs0, ruid, euid, suid, fsuid};
   if (u && (nr == 151 || r >= 0)) caps_fix(CAPS, nr == 151, m);  // (the calling thread's; the others', caps_follow)
   if (moved) memcpy(moved, m, sizeof m);

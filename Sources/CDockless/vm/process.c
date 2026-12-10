@@ -220,7 +220,7 @@ int64_t do_clone(vtask_t *t, uint64_t flags, uint64_t newsp, uint64_t ptid, uint
     memcpy(np->act, p->act, sizeof np->act);
     pthread_mutex_lock(&dkl_ids_mu); np->ids = p->ids; pthread_mutex_unlock(&dkl_ids_mu);  // (one state of them: another thread may be changing them)
     strlcpy(np->exe, p->exe, sizeof np->exe);
-    strlcpy(np->name, p->name, sizeof np->name);
+    strlcpy(np->name, t->comm[0] ? t->comm : p->name, sizeof np->name);  // (the calling thread's name, as Linux's comm)
     np->dump_filter = p->dump_filter;
     if (p->cmdline) { np->cmdline = malloc(p->cmdlen + 1); memcpy(np->cmdline, p->cmdline, p->cmdlen); np->cmdlen = p->cmdlen; }
     if (p->environ) { np->environ = malloc(p->envlen + 1); memcpy(np->environ, p->environ, p->envlen); np->envlen = p->envlen; }
@@ -252,6 +252,7 @@ int64_t do_clone(vtask_t *t, uint64_t flags, uint64_t newsp, uint64_t ptid, uint
   nt->peer = tslot;
   nt->blocked = t->blocked;
   nt->persona = t->persona;
+  if (np == p) memcpy(nt->comm, t->comm, sizeof nt->comm);
   if (np == p) { nt->alt_sp = 0; nt->alt_size = 0; } else { nt->alt_sp = t->alt_sp; nt->alt_size = t->alt_size; }
   if (flags & 0x200000) nt->clear_tid = ctid;       // CLONE_CHILD_CLEARTID
   int vfork = (flags & 0x4000) && np != p;
@@ -339,7 +340,9 @@ int64_t do_execve_path(vtask_t *t, const char *gp, uint64_t gargv, uint64_t genv
   // a set-ID program's (its bits taken, whatever ids it gave): personality's flags that would weaken it
   // go (PER_CLEAR_ON_SETID), as Linux has it
   if (exec_took_setid()) { t->persona &= ~0x0740000u; t->pdeath_sig = 0; }  // (PR_SET_PDEATHSIG too, as secure execution clears it)
-  pthread_mutex_lock(&dkl_ids_mu); p->ids = ids; ids_exec_caps(&ids, &t->caps); pthread_mutex_unlock(&dkl_ids_mu);
+  // (dumpable again, but after a set-ID exec; the thread's name the program's)
+  pthread_mutex_lock(&dkl_ids_mu); ids.undumpable = exec_took_setid() != 0; p->ids = ids; ids_exec_caps(&ids, &t->caps); pthread_mutex_unlock(&dkl_ids_mu);
+  t->comm[0] = 0;
   peer_publish(p);  // the new program and its ids, together (vm/peers.c)
   mm_t *old_p = p->mm;
   __atomic_add_fetch(&m->users, 1, __ATOMIC_SEQ_CST);  // m's first reference is the process's, this one the task's

@@ -114,7 +114,7 @@ extension Engine {
             #expect(v.load(as: Int32.self) == 1)  // SOCK_STREAM
             #expect(sys(209, reg(x), 1, 4, addr(v), l) == 0)  // SO_ERROR
             #expect(v.load(as: Int32.self) == 0)
-            #expect(sys(208, reg(x), 1, 99, addr(v), 4) == 0)  // unknown: accepted and ignored
+            #expect(sys(208, reg(x), 1, 99, addr(v), 4) == -92)  // unknown: ENOPROTOOPT, as Linux's
             #expect(sys(209, reg(x), 1, 99, addr(v), l) == -92)  // ENOPROTOOPT
             v.storeBytes(of: Int32(65536), as: Int32.self)
             #expect(sys(208, reg(x), 1, 7, addr(v), 4) == 0)  // SO_SNDBUF

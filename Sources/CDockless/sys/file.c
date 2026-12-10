@@ -34,6 +34,7 @@ int64_t do_getdents64(int fd, char *buf, size_t n) {
 void fd_closed(int fd) {
   if (fd >= 0 && fd < 4096 && dirs[fd]) { closedir(dirs[fd]); dirs[fd] = NULL; }
   sys_fd_place_clear(fd);
+  so_forget(fd);
 }
 
 // The interfaces netlink shows (sys/net.c: lo 127.0.0.1/8, and eth0 with the container's address /16;

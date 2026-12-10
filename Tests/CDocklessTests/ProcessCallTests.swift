@@ -238,12 +238,25 @@ extension Engine {
             #expect(sys(167, 38, 1) == 0 && sys(167, 39) == 1)  // and keeps it (exec then ignores set-ID bits)
             #expect(sys(167, 27) == 0)
             #expect(sys(167, 47, 1) == 0)
-            #expect(sys(167, 15, b.c("x")) == 0)  // PR_SET_NAME: accepted
+            #expect(sys(167, 15, b.c("x")) == 0)  // PR_SET_NAME, read back
+            #expect(sys(167, 16, addr(name)) == 0 && cstring(name) == "x")
+            #expect(sys(167, 4, 0) == 0 && sys(167, 3) == 0 && sys(167, 4, 2) == -22 && sys(167, 4, 1) == 0)  // PR_SET_DUMPABLE: 0 or 1
+            #expect(sys(167, 30) == 50000 && sys(167, 29, 1000) == 0 && sys(167, 30) == 1000)  // the timer slack
+            #expect(sys(167, 29, 0) == 0 && sys(167, 30) == 50000)  // (0: the default again)
+            #expect(sys(167, 34) == 2 && sys(167, 33, 1, 1) == 0 && sys(167, 34) == 1)  // PR_MCE_KILL
+            #expect(sys(167, 42) == 0 && sys(167, 41, 1) == 0 && sys(167, 42) == 1 && sys(167, 41, 0) == 0)  // THP
+            #expect(sys(167, 14, 1) == -22 && sys(167, 13) == 0)  // PR_SET_TIMING: statistical only
+            #expect(sys(167, 47, 2, 5) == -1)  // PR_CAP_AMBIENT_RAISE: not inheritable
+            #expect(sys(167, 47, 1, 99) == -22)
             #expect(sys(167, 0x5961_6d61, 0) == 0)  // PR_SET_PTRACER: accepted
             #expect(sys(167, 0) == -22 && sys(167, 0xcafe_babe) == -22)  // an option Linux has not: EINVAL
             for o in [17, 18, 48, 49, 71, 78] { #expect(sys(167, UInt64(o)) == -22, "\(o)") }  // none (6.8's), or later
             for o in [5, 9, 11, 19, 25, 43, 45, 50, 63, 69] { #expect(sys(167, UInt64(o)) == -22, "\(o)") }  // not arm64's, or no SVE, SME
-            for o in [1, 2, 4, 36, 37, 55, 65] { #expect(sys(167, UInt64(o)) == 0, "\(o)") }  // taken
+            for o in [1, 4, 36] { #expect(sys(167, UInt64(o)) == 0, "\(o)") }  // taken
+            for o in [2, 37, 40] { #expect(sys(167, UInt64(o)) == -14, "\(o)") }  // (where to write: none)
+            // what this kernel has not (seccomp, pointer authentication, tagged addresses, syscall user dispatch,
+            // core scheduling, MDWE, KSM): EINVAL
+            for o in [21, 22, 54, 55, 56, 59, 60, 61, 62, 65, 66, 67, 68] { #expect(sys(167, UInt64(o)) == -22, "\(o)") }
             #expect(sys(167, 0x5356_4d41, 0) == 0)  // PR_SET_VMA
         }
 

@@ -796,6 +796,44 @@ import Testing
             r.stdout == "process 10\nthread 10\nget 12 fork 0 bad -1 1\nsetuid 10 0\nsetfsuid 10 0 1000\nlate 0\n")
     }
 
+    // socket options and prctl's, each set and read back as Linux 6.8 answers them (Guest/opts.expected: Docker's
+    // on arm64 Linux, but where dockless differs on purpose: root's capabilities whole (SO_DEBUG,
+    // SO_PREFER_BUSY_POLL, PR_CAPBSET_READ, PR_SET_MM, PR_GET_IO_FLUSHER), what it refuses as a kernel without
+    // it (SO_PASSCRED, SO_TIMESTAMPING, SO_PEEK_OFF, SO_ZEROCOPY, UDP_CORK, seccomp, pointer authentication,
+    // tagged addresses, core scheduling, MDWE, KSM), and the Mac's answer to a multicast group on no interface)
+    @Test func socketAndPrctlOptions() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/opts"], timeout: 30)
+        let want = try String(contentsOfFile: "\(F.repo)/Tests/IntegrationTests/Guest/opts.expected", encoding: .utf8)
+        #expect(r.stdout == want)
+    }
+
+    // what the options do: control messages turned (timestamps, packet info, TTL and TOS, hop limit, traffic
+    // class, TCP_INQ), MSG_ERRQUEUE's nothing, MSG_FASTOPEN's connect, TCP_INFO's state, SO_LINGER in seconds, a
+    // thread's own name, a subreaper's orphans, dumpable through fork (Guest/sockmsg.expected: Docker's, the same)
+    @Test func socketOptionsAtWork() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/sockmsg"], timeout: 30)
+        let want = try String(contentsOfFile: "\(F.repo)/Tests/IntegrationTests/Guest/sockmsg.expected", encoding: .utf8)
+        #expect(r.stdout == want)
+    }
+
+    // descriptors sent with SCM_RIGHTS and read by read, readv, recv or recvfrom: dropped as Linux drops them, and
+    // what dockless kept of them let go (1100 eventfds so: a new one still comes, past the table's 1024)
+    @Test func rightsReadWithoutControl() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/rightsdrop"], timeout: 60)
+        #expect(r.stdout == "read 1100, eventfd after ok\n")
+    }
+
+    // the waits that take a signal mask: it in force while they wait (a pending signal it lets in: EINTR at once,
+    // its handler run; one it keeps out: the wait runs out, the handler after), the caller's again after; a
+    // thread's blocked signal ends none of its waits. epoll_pwait2's timeout a timespec (Docker's, the same)
+    @Test func waitsTakeTheirMask() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/waitmask"], timeout: 60)
+        #expect(
+            r.stdout
+                == "ppoll        let-in r=-1 Interrupted system call hit=1 quick=1 blocked-after=1\nppoll        kept-out r=0 - during=1 after=1\npselect6     let-in r=-1 Interrupted system call hit=1 quick=1 blocked-after=1\npselect6     kept-out r=0 - during=1 after=1\nepoll_pwait  let-in r=-1 Interrupted system call hit=1 quick=1 blocked-after=1\nepoll_pwait  kept-out r=0 - during=1 after=1\nepoll_pwait2 let-in r=-1 Interrupted system call hit=1 quick=1 blocked-after=1\nepoll_pwait2 kept-out r=0 - during=1 after=1\n"
+        )
+    }
+
     @Test func restartOnlyWhatLinuxRestarts() throws {
         let r = try F.dockless(["/tmp/dockless-tests/eintr"], timeout: 30)
         #expect(

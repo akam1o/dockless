@@ -76,6 +76,84 @@ static int never_ready(void) {
   return fd;
 }
 
+// MSG_FASTOPEN on a TCP socket not connected: its connect first, as this call's (the data then sent on the
+// connection; no cookie, no SYN carrying it). 0: go on and send; else what the call returns
+static int64_t fastopen(ctx_t *c, int fd, int flags, uint64_t addr, uint64_t len, int *done) {
+  *done = 0;
+  if (!(flags & 0x20000000) || !addr || sock_kind(fd) != 'T') return 0;
+  *done = 1;
+  ctx_t d = *c;
+  d.x[8] = 203; d.x[0] = (uint64_t)fd; d.x[1] = addr; d.x[2] = len;
+  sys_dispatch(&d);
+  return (int64_t)d.x[0];
+}
+
+// prctl, as Linux 6.8's arm64 answers it: what a process (dumpable, THP) or a thread (capabilities, timer
+// slack, memory-error policy, I/O flusher) keeps; EINVAL for an option it has not here, as a kernel built
+// without it: seccomp, pointer authentication's and tagged addresses' (none set up for the guest), MDWE (a
+// program would think W^X enforced), syscall user dispatch, core scheduling, KSM; for another
+// architecture's (unaligned access, FP emulation and exceptions, endianness, TSC, MPX, FP mode, RISC-V's), SVE's
+// and SME's (this CPU has neither), and a number none is (programs probing the kernel ask one)
+static int64_t sys_prctl(const uint64_t *x) {
+#define A0 x[0]
+#define A1 x[1]
+#define A2 x[2]
+#define A3 x[3]
+#define A4 x[4]
+#define PTR(v) ((void *)gx(v))
+  static char name[16] = "dockless";
+  int o = (int)A0;
+  switch (o) {
+    case 1: return A1 > 64 ? -22 : 0;  // PR_SET_PDEATHSIG, PR_GET_PDEATHSIG: vm/'s (sys/ alone: no parent to lose)
+    case 2: if (!A1) return -14; *(int32_t *)PTR(A1) = 0; return 0;
+    case 3: return !IDS->undumpable;  // PR_GET_DUMPABLE
+    case 4: if (A1 > 1) return -22; IDS->undumpable = !A1; return 0;
+    case 7: case 8: case 27: case 28: case 23: case 24: case 47: return ids_prctl_caps(o, A1, A2, A3, A4);  // (sys/identity.c)
+    case 13: return 0;  // PR_GET_TIMING: statistical
+    case 14: return A1 ? -22 : 0;
+    case 15: if (!A1) return -14; strlcpy(name, PTR(A1), sizeof name); return 0;  // (vm/'s: the thread's)
+    case 16: if (!A1) return -14; memcpy(PTR(A1), name, 16); return 0;
+    case 29: { struct dkl_caps *c = ids_caps_cur(); if (c) c->timerslack = (int64_t)A1 <= 0 ? 0 : A1; return 0; }  // PR_SET_TIMERSLACK (0 or less: the default)
+    case 30: { struct dkl_caps *c = ids_caps_cur(); return c && c->timerslack ? (int64_t)c->timerslack : 50000; }
+    case 31: case 32: return 0;  // PR_TASK_PERF_EVENTS_DISABLE, _ENABLE: none to count
+    case 33: {  // PR_MCE_KILL: CLEAR (0), SET (1: LATE 0, EARLY 1, DEFAULT 2)
+      struct dkl_caps *c = ids_caps_cur();
+      if (A3 || A4) return -22;
+      if (A1 == 0) { if (A2) return -22; if (c) c->mce = 0; return 0; }
+      if (A1 != 1 || A2 > 2) return -22;
+      if (c) c->mce = A2 == 2 ? 0 : 1 + (uint32_t)A2;
+      return 0;
+    }
+    case 34: { struct dkl_caps *c = ids_caps_cur(); if (A1 || A2 || A3 || A4) return -22; return c && c->mce ? c->mce - 1 : 2; }
+    case 35: return ids_cap(24) ? -22 : -1;  // PR_SET_MM: CAP_SYS_RESOURCE's (and nothing here it could set)
+    case 36: return 0;  // PR_SET_CHILD_SUBREAPER: vm/'s (sys/ alone: no children of its own)
+    case 37: if (!A1) return -14; *(int32_t *)PTR(A1) = 0; return 0;
+    case 38: if (A1 != 1 || A2 || A3 || A4) return -22; IDS->no_new_privs = 1; return 0;  // PR_SET_NO_NEW_PRIVS: no set-ID exec from now on
+    case 39: return IDS->no_new_privs;
+    case 40: if (!A1) return -14; *(uint64_t *)PTR(A1) = 0; return 0;  // PR_GET_TID_ADDRESS: vm/'s
+    case 41: if (A2 || A3 || A4) return -22; IDS->thp_disable = A1 != 0; return 0;  // PR_SET_THP_DISABLE
+    case 42: if (A1 || A2 || A3 || A4) return -22; return IDS->thp_disable;
+    case 52: return A1 == 0 ? 2 : -19;  // PR_GET_SPECULATION_CTRL: store bypass on and not to be changed (PR_SPEC_ENABLE); others ENODEV
+    case 53: return A1 == 0 ? -6 : -19;  // PR_SET_SPECULATION_CTRL: ENXIO, not controllable
+    case 57: case 58: {  // PR_SET_IO_FLUSHER, PR_GET_IO_FLUSHER: CAP_SYS_RESOURCE's
+      struct dkl_caps *c = ids_caps_cur();
+      if (!ids_cap(24)) return -1;
+      if (o == 58) return A1 || A2 || A3 || A4 ? -22 : c ? (int64_t)c->io_flusher : 0;
+      if (A1 > 1 || A2 || A3 || A4) return -22;
+      if (c) c->io_flusher = (uint32_t)A1;
+      return 0;
+    }
+    case 0x59616d61: case 0x53564d41: return 0;  // PR_SET_PTRACER (Yama), PR_SET_VMA (an anonymous mapping's name)
+  }
+  return -22;
+#undef A0
+#undef A1
+#undef A2
+#undef A3
+#undef A4
+#undef PTR
+}
+
 void sys_dispatch(ctx_t *c) {
   uint64_t *x = c->x;
   int64_t r = -38;
@@ -103,7 +181,7 @@ void sys_dispatch(ctx_t *c) {
     case 199: { int sv[2], seq = (int)A0 == AF_UNIX && (A1 & 0xf) == 5;  // SOCK_SEQPACKET: a stream pair standing for one
       r = R(socketpair((int)A0, seq ? SOCK_STREAM : (int)A1 & 0xf, (int)A2, sv));
       if (!r) { for (int k = 0; k < 2; k++) { if (A1 & 02000000) fcntl(sv[k], F_SETFD, FD_CLOEXEC); if (A1 & 04000) fcntl(sv[k], F_SETFL, O_NONBLOCK);
-          int one = 1; setsockopt(sv[k], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); }
+          int one = 1; setsockopt(sv[k], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); so_new(sv[k], (int)A0, (int)A1 & 0xf, (int)A2); }
         if (seq && ((r = sp_new(sv[0])) || (r = sp_new(sv[1])))) { sp_forget(sv[0]); close(sv[0]); close(sv[1]); break; }
         int g[2];
         uint64_t refs[2] = {sp_ref(sv[0]), sp_ref(sv[1])};
@@ -113,8 +191,8 @@ void sys_dispatch(ctx_t *c) {
     case 25: { // fcntl
       int fd = (int)A0, cmd = (int)A1;
       switch (cmd) {
-        case 0: r = R(fcntl(fd, F_DUPFD, (int)A2)); break;
-        case 1030: r = R(fcntl(fd, F_DUPFD_CLOEXEC, (int)A2)); break;
+        case 0: r = R(fcntl(fd, F_DUPFD, (int)A2)); if (r >= 0) so_copy(fd, (int)r); break;
+        case 1030: r = R(fcntl(fd, F_DUPFD_CLOEXEC, (int)A2)); if (r >= 0) so_copy(fd, (int)r); break;
         case 1: r = R(fcntl(fd, F_GETFD)); break;
         case 8: r = R(fcntl(fd, F_SETOWN, (int)A2)); break;   // F_SETOWN
         case 9: r = R(fcntl(fd, F_GETOWN)); break;            // F_GETOWN
@@ -388,9 +466,12 @@ void sys_dispatch(ctx_t *c) {
     }
     case 61: r = do_getdents64((int)A0, PTR(A1), A2); break;
     case 62: r = R(lseek((int)A0, (off_t)A1, (int)A2)); if (r == 0 && A1 == 0 && A2 == 0 && A0 < 4096 && dirs[A0]) rewinddir(dirs[A0]); break;
-    case 63: { int ei = nefd ? efd_index((int)A0) : -1; r = ei >= 0 ? eventfd_read_on(ei, (int)A0, PTR(A1), A2) : R(read((int)A0, PTR(A1), A2)); break; }
+    case 63: { int ei = nefd ? efd_index((int)A0) : -1;
+      if (ei < 0 && so_unix((int)A0)) { struct iovec v = {PTR(A1), A2}; r = recv_plain((int)A0, &v, 1, 0, NULL, NULL); break; }  // (sys/socket.c)
+      r = ei >= 0 ? eventfd_read_on(ei, (int)A0, PTR(A1), A2) : R(read((int)A0, PTR(A1), A2)); break; }
     case 64: { int ei = nefd ? efd_index((int)A0) : -1; r = ei >= 0 ? eventfd_write(ei, PTR(A1), A2) : R(write((int)A0, PTR(A1), A2)); break; }
-    case 65: { struct iovec v[1024], *pv = iov_in(A1, (int)A2, v, 1024); r = pv ? R(readv((int)A0, pv, (int)A2)) : -22; break; }
+    case 65: { struct iovec v[1024], *pv = iov_in(A1, (int)A2, v, 1024);
+      r = !pv ? -22 : so_unix((int)A0) ? recv_plain((int)A0, pv, (int)A2, 0, NULL, NULL) : R(readv((int)A0, pv, (int)A2)); break; }
     case 66: { struct iovec v[1024], *pv = iov_in(A1, (int)A2, v, 1024); r = pv ? R(writev((int)A0, pv, (int)A2)) : -22; break; }
     case 67: r = R(pread((int)A0, PTR(A1), A2, A3)); break;
     case 68: r = R(pwrite((int)A0, PTR(A1), A2, A3)); break;
@@ -531,6 +612,17 @@ void sys_dispatch(ctx_t *c) {
     case 20: r = R(kqueue()); if (r >= 0 && (A0 & 02000000)) fcntl((int)r, F_SETFD, FD_CLOEXEC); break;
     case 21: r = do_epoll_ctl((int)A0, (int)A1, (int)A2, PTR(A3)); break;
     case 22: r = do_epoll_wait((int)A0, PTR(A1), (int)A2, sys_poll_now ? 0 : (int)A3); break;
+    case 441: {  // epoll_pwait2: its timeout a timespec (none: for ever), to the millisecond above it
+      int ms = -1;
+      if (A3) {
+        const int64_t *ts = PTR(A3);
+        if (ts[0] < 0 || ts[1] < 0 || ts[1] >= 1000000000) { r = -22; break; }
+        int64_t t = ts[0] * 1000 + (ts[1] + 999999) / 1000000;
+        ms = t > INT_MAX ? INT_MAX : (int)t;
+      }
+      r = do_epoll_wait((int)A0, PTR(A1), (int)A2, sys_poll_now ? 0 : ms);
+      break;
+    }
     case 19: r = do_eventfd((unsigned)A0, (int)A1); break;
     case 85: r = do_timerfd_create((int)A0, (int)A1); break;
     case 86: r = do_timerfd_settime((int)A0, (int)A1, PTR(A2), A3 ? PTR(A3) : NULL); break;
@@ -613,28 +705,7 @@ void sys_dispatch(ctx_t *c) {
       if (!r) { int64_t *o = PTR(A1); memset(o, 0, 144); o[0] = ru.ru_utime.tv_sec; o[1] = ru.ru_utime.tv_usec; o[2] = ru.ru_stime.tv_sec; o[3] = ru.ru_stime.tv_usec; o[4] = ru.ru_maxrss / 1024; }
       break; }
     case 166: r = umask((mode_t)A0); break;
-    case 167: // prctl: what container entrypoints ask
-      switch ((int)A0) {
-        case 3: r = 1; break;                          // PR_GET_DUMPABLE
-        case 16: strlcpy(PTR(A1), "dockless", 16); r = 0; break;  // PR_GET_NAME
-        case 23: r = A1 <= 40 ? 1 : -22; break;        // PR_CAPBSET_READ: every capability is bounded in
-        case 38: if (A1 != 1 || A2 || A3 || A4) r = -22; else { IDS->no_new_privs = 1; r = 0; } break;  // PR_SET_NO_NEW_PRIVS: no set-ID exec from now on
-        case 39: r = IDS->no_new_privs; break;         // PR_GET_NO_NEW_PRIVS
-        case 7: case 8: case 27: case 28: r = ids_prctl_caps((int)A0, A1); break;  // KEEPCAPS, SECUREBITS (sys/identity.c)
-        case 47: r = (A1 == 1) ? 0 : 0; break;         // PR_CAP_AMBIENT
-        // Linux's other options, as 6.8's arm64 answers them: those it has taken (set name, subreaper, pdeathsig,
-        // ..., PR_SET_PTRACER, PR_SET_VMA); EINVAL for a number none is (17, 18, 48, 49, past 70: programs probing
-        // the kernel, Elasticsearch's seccomp check, ask one), for another architecture's (unaligned access, FP
-        // emulation and exceptions, endianness, TSC, MPX, FP mode, RISC-V's vectors) and for SVE's and SME's
-        // vector lengths (this CPU has neither)
-        default: {
-          int o = (int)A0;
-          static const uint8_t none[] = {5, 6, 9, 10, 11, 12, 17, 18, 19, 20, 25, 26, 43, 44, 45, 46, 48, 49, 50, 51, 63, 64, 69, 70};
-          r = (o > 0 && o <= 70) || o == 0x59616d61 || o == 0x53564d41 ? 0 : -22;
-          for (unsigned k = 0; !r && k < sizeof none; k++) if (o == none[k]) r = -22;
-        }
-      }
-      break;
+    case 167: r = sys_prctl(x); break;  // (vm/ answers the thread's and process's own first: PDEATHSIG, NAME, ...)
     case 90: case 91: { // capget / capset: the process's own (sys/identity.c), as setuid and its kin left them
       uint32_t *hdr = PTR(A0);
       if (hdr[0] != 0x20080522 && hdr[0] != 0x20071026 && hdr[0] != 0x19980330) { hdr[0] = 0x20080522; r = A1 ? -22 : 0; break; }
@@ -669,6 +740,7 @@ void sys_dispatch(ctx_t *c) {
         if (A1 & 02000000) fcntl(sv[0], F_SETFD, FD_CLOEXEC);
         if (A1 & 04000) fcntl(sv[0], F_SETFL, O_NONBLOCK);
         nls[nnl].fd = sv[0]; nls[nnl].peer = sv[1]; nnl++;
+        so_new(sv[0], 16, type, 0);
         r = sv[0]; break;
       }
       // SOCK_SEQPACKET: Darwin has none; a unix one is a stream socket standing for it, others as on Linux
@@ -679,7 +751,8 @@ void sys_dispatch(ctx_t *c) {
       if (r >= 0) { if (A1 & 02000000) fcntl((int)r, F_SETFD, FD_CLOEXEC); if (A1 & 04000) fcntl((int)r, F_SETFL, O_NONBLOCK);
         int one = 1; setsockopt((int)r, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
         int e = seq ? sp_new((int)r) : 0;
-        if (e) { close((int)r); r = e; } }
+        if (e) { close((int)r); r = e; }
+        else so_new((int)r, (int)A0, type, (int)A2); }
       break; }
     case 200: case 203: { if (nnl && nl_index((int)A0) >= 0) { r = 0; break; }
       struct sockaddr_storage ss; socklen_t dl; if ((r = sockaddr_l2d(PTR(A1), (socklen_t)A2, &ss, &dl))) break;
@@ -702,10 +775,11 @@ void sys_dispatch(ctx_t *c) {
       if (nr == 203 && (!r || r == -115) && !net_dir[0] && (ss.ss_family == AF_INET || ss.ss_family == AF_INET6) && !getsockopt((int)A0, SOL_SOCKET, SO_TYPE, &st, &sl) && st == SOCK_STREAM) net_asked((int)A0, 0);
       if (nr == 203 && (!r || r == -115) && net_dir[0]) net_connected((int)A0, &asked_to, &ss);
       break; }
-    case 201: r = R(listen((int)A0, (int)A1)); if (!r) net_listening((int)A0); break;
+    case 201: r = R(listen((int)A0, (int)A1)); if (!r) { net_listening((int)A0); so_listening((int)A0); } break;
     case 202: case 242: { struct sockaddr_storage ss; socklen_t dl = sizeof ss;
       r = R(accept((int)A0, (void *)&ss, &dl));
       if (r >= 0 && sp_is((int)A0)) { int e = sp_new((int)r); if (e) { close((int)r); r = e; break; } }  // a SEQPACKET listener's connection is one too
+      if (r >= 0) so_accepted((int)A0, (int)r);  // (what it is, as its listener)
       // (no virtual network: the listener's wildcard mark is not the connection's, whose address is the one connected to)
       if (r >= 0 && !net_dir[0] && (ss.ss_family == AF_INET || ss.ss_family == AF_INET6)) net_asked((int)r, 0);
       if (r >= 0) { sockaddr_d2l(&ss, dl, PTR(A1), PTR(A2)); if (nr == 242 && (A3 & 02000000)) fcntl((int)r, F_SETFD, FD_CLOEXEC);
@@ -716,13 +790,17 @@ void sys_dispatch(ctx_t *c) {
       r = R(nr == 204 ? getsockname((int)A0, (void *)&ss, &dl) : getpeername((int)A0, (void *)&ss, &dl));
       if (!r) { net_view((int)A0, &ss, nr == 204); sockaddr_d2l(&ss, dl, PTR(A1), PTR(A2)); } break; }
     case 206: { int nli = nnl ? nl_index((int)A0) : -1; if (nli >= 0) { nl_answer(nli, PTR(A1), A2); r = A2; break; }
-      struct sockaddr_storage ss; socklen_t dl = 0; if (A4) { if ((r = sockaddr_l2d(PTR(A4), (socklen_t)A5, &ss, &dl))) break; if (net_dest((int)A0, &ss)) { r = A2; break; } }
-      r = R(sendto((int)A0, PTR(A1), A2, msgf_l2d((int)A3), A4 ? (void *)&ss : NULL, dl)); break; }
-    case 207: { if (nnl && nl_index((int)A0) >= 0) { r = R(recv((int)A0, PTR(A1), A2, msgf_l2d((int)A3))); if (A4) { memset(PTR(A4), 0, 12); *(uint16_t *)PTR(A4) = 16; *(uint32_t *)PTR(A5) = 12; } break; }
+      int fo; if ((r = fastopen(c, (int)A0, (int)A3, A4, A5, &fo))) break;
+      uint64_t to = fo ? 0 : A4;  // (connected now: sent without the address)
+      struct sockaddr_storage ss; socklen_t dl = 0; if (to) { if ((r = sockaddr_l2d(PTR(to), (socklen_t)A5, &ss, &dl))) break; if (net_dest((int)A0, &ss)) { r = A2; break; } }
+      r = R(sendto((int)A0, PTR(A1), A2, msgf_l2d((int)A3), to ? (void *)&ss : NULL, dl)); break; }
+    case 207: { if (A3 & 0x2000) { r = -11; break; }  // MSG_ERRQUEUE: nothing is ever queued there (no IP_RECVERR's errors, no SO_ZEROCOPY's completions)
+      if (nnl && nl_index((int)A0) >= 0) { r = R(recv((int)A0, PTR(A1), A2, msgf_l2d((int)A3))); if (A4) { memset(PTR(A4), 0, 12); *(uint16_t *)PTR(A4) = 16; *(uint32_t *)PTR(A5) = 12; } break; }
       struct sockaddr_storage ss; socklen_t dl = sizeof ss;
-      r = R(recvfrom((int)A0, PTR(A1), A2, msgf_l2d((int)A3), A4 ? (void *)&ss : NULL, A4 ? &dl : NULL));
+      if (so_unix((int)A0)) { struct iovec v = {PTR(A1), A2}; r = recv_plain((int)A0, &v, 1, msgf_l2d((int)A3), A4 ? &ss : NULL, &dl); }
+      else r = R(recvfrom((int)A0, PTR(A1), A2, msgf_l2d((int)A3), A4 ? (void *)&ss : NULL, A4 ? &dl : NULL));
       if (r >= 0 && A4) sockaddr_d2l(&ss, dl, PTR(A4), PTR(A5)); break; }
-    case 208: case 209: { int lv = sockopt_level((int)A1), on = sockopt_name((int)A1, (int)A2);
+    case 208: case 209: {
       // kernel TLS: none here, as a Linux without its tls module (TCP_ULP "tls" ENOENT, SOL_TLS ENOPROTOOPT).
       // Never accepted and ignored: a TLS library told it took would hand the kernel its records to encrypt,
       // and they would go out as they are
@@ -750,14 +828,17 @@ void sys_dispatch(ctx_t *c) {
         else r = -92;
         break;
       }
-      if (on < 0) { r = nr == 208 ? 0 : -92; break; }
-      r = R(nr == 208 ? setsockopt((int)A0, lv, on, PTR(A3), (socklen_t)A4) : getsockopt((int)A0, lv, on, PTR(A3), PTR(A4)));
-      if (!r && nr == 208 && lv == SOL_SOCKET && on == SO_RCVBUF) sp_rcvbuf((int)A0);  // never the size that marks a SEQPACKET socket (seqpacket.c)
-      if (r == -22 && nr == 208 && lv == IPPROTO_TCP) r = 0;  // Darwin refuses TCP options on a socket whose connect failed
-      if (!r && nr == 209 && lv == SOL_SOCKET && on == SO_ERROR && *(int *)PTR(A3)) *(int *)PTR(A3) = lerr(*(int *)PTR(A3));
+      if (nr == 208) r = so_opt(1, (int)A0, (int)A1, (int)A2, PTR(A3), (uint32_t)A4, NULL);  // (sys/sockopt.c)
+      else if (!A4) r = -14;
+      else { uint32_t l = *(uint32_t *)PTR(A4); r = so_opt(0, (int)A0, (int)A1, (int)A2, PTR(A3), 0, &l); if (!r) *(uint32_t *)PTR(A4) = l; }
       break; }
     case 210: r = R(shutdown((int)A0, (int)A1)); break;
-    case 211: r = do_msg((int)A0, PTR(A1), (int)A2, 1); break;
+    case 211: {
+      struct lmsghdr *lm = PTR(A1);
+      int fo; if ((r = fastopen(c, (int)A0, (int)A2, lm->name, lm->namelen, &fo))) break;
+      if (fo) { struct lmsghdr l = *lm; l.name = 0; l.namelen = 0; r = do_msg((int)A0, &l, (int)A2, 1); }
+      else r = do_msg((int)A0, lm, (int)A2, 1);
+      break; }
     case 212: r = do_msg((int)A0, PTR(A1), (int)A2, 0); break;
     case 269: {  // sendmmsg: a sendmsg each, as many as go (glibc's resolver sends its A and AAAA queries so)
       uint8_t *v = PTR(A1);

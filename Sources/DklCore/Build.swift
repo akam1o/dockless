@@ -298,7 +298,7 @@ public enum Build {
         func run(_ st: Stage, _ argv: [String], volumes: [String] = [], env extra: [String] = []) throws {
             var a = ["run", "--path-cache", "1"]  // a stage's root is dockless's own
             if !st.user.isEmpty {  // its ids as a container's (Run.lookupUser: a uid's passwd group, a group's name)
-                let u = Run.lookupUser(st.root, st.user, lower: st.lower)
+                let u = try Run.lookupUser(st.root, st.user, lower: st.lower)
                 a += ["--ids", "\(u.uid):\(u.uid):\(u.uid):\(u.gid):\(u.gid):\(u.gid)"]
             }
             for v in volumes { a += ["-v", v] }

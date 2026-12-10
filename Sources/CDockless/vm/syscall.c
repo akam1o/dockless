@@ -229,11 +229,15 @@ static int strict_args(mm_t *m, int nr, const uint64_t *a) {
   switch (nr) {
     case 86: return user_rw(m, a[2], 32, 0) || (a[3] && user_rw(m, a[3], 32, 1)) ? -EFAULT : 0;  // timerfd_settime
     case 87: return user_rw(m, a[1], 32, 1);                                                    // timerfd_gettime
-    case 209: {                                                                                 // getsockopt: the length, and what of the value sys/ writes itself (an int: SO_TYPE)
+    // setsockopt and getsockopt: the value as far as sys/sockopt.c reads or writes it itself (no option's is
+    // longer than 264 bytes: group_source_req), and getsockopt's length
+    case 208: return a[4] && (uint32_t)a[4] <= 0x7fffffff && user_rw(m, a[3], (uint32_t)a[4] < 264 ? (uint32_t)a[4] : 264, 0) ? -EFAULT : 0;
+    case 209: {
       if (user_rw(m, a[4], 4, 1)) return -EFAULT;
       int32_t l = *(int32_t *)WA(m, a[4]);
-      return l > 0 && user_rw(m, a[3], (uint64_t)(l < 4 ? l : 4), 1) ? -EFAULT : 0;
+      return l > 0 && user_rw(m, a[3], (uint64_t)(l < 264 ? l : 264), 1) ? -EFAULT : 0;
     }
+    case 441: return a[3] && user_rw(m, a[3], 16, 0) ? -EFAULT : 0;  // epoll_pwait2's timeout
     case 285: return (a[1] && user_rw(m, a[1], 8, 1)) || (a[3] && user_rw(m, a[3], 8, 1)) ? -EFAULT : 0;  // copy_file_range
     case 29: {  // ioctl on a socket: the interface requests sys/ answers itself (sys/file.c), a struct ifreq of 40 bytes
                 // (on what is not a socket they are ENOTTY, the pointer unread)
@@ -324,7 +328,8 @@ static int may_wait(int nr, const uint64_t *a) {
     case 63: case 65: case 207: case 212: case 243: case 202: case 242: return fd_waits((int)a[0], POLLIN);   // reads, accept
     case 64: case 66: case 206: case 211: case 269: return fd_waits((int)a[0], POLLOUT);                    // writes
     case 73: return sys_poll_timed != 2 || sys_poll_ts[0] || sys_poll_ts[1];                               // ppoll with a timeout (read)
-    case 22: case 441: return (int)a[3] != 0;                                                              // epoll_pwait
+    case 22: return (int)a[3] != 0;                                                                        // epoll_pwait
+    case 441: return !a[3] || ((int64_t *)gx(a[3]))[0] || ((int64_t *)gx(a[3]))[1];                       // epoll_pwait2 (its timespec read: strict_args)
     case 72: case 101: case 115: case 203: case 32: case 137: case 98: return 1;                           // pselect, sleeps, connect, flock
     case 25: return a[1] == 7 || a[1] == 38;                                                               // F_SETLKW, F_OFD_SETLKW
   }
@@ -362,6 +367,28 @@ int vm_syscall(vtask_t *t) {
   t->orig_x0 = a[0];
   t->last_nr = nr; t->in_call = 1;
   DBG("vm sys %d (%llx, %llx, %llx, %llx) tid %d\n", nr, a[0], a[1], a[2], a[3], t->tid);
+  // the waits that take a signal mask (ppoll, pselect6, epoll_pwait, epoll_pwait2): it is the thread's while
+  // they wait, and for the signal they end with; the caller's again after (after its handler, for EINTR: the
+  // signal's frame restores it, as rt_sigsuspend's)
+  int masked = 0;
+  if (nr == 73 || nr == 72 || nr == 22 || nr == 441) {
+    uint64_t mp = nr == 73 ? a[3] : nr == 72 ? 0 : a[4], ms = nr == 73 ? a[4] : nr == 72 ? 0 : a[5];
+    if (nr == 72 && a[5]) {  // pselect6's: a pointer and a size, together
+      uint64_t d[2];
+      if (user_read(m, a[5], d, sizeof d)) { r = -EFAULT; goto call_done; }
+      mp = d[0]; ms = d[1];
+    }
+    if (mp) {
+      uint64_t set;
+      if (ms != 8) { r = -EINVAL; goto call_done; }
+      if (user_read(m, mp, &set, sizeof set)) { r = -EFAULT; goto call_done; }
+      pthread_mutex_lock(&proc_lock);
+      t->suspend_mask = t->blocked; t->in_suspend = 1;
+      t->blocked = set & ~UNBLOCKABLE;
+      pthread_mutex_unlock(&proc_lock);
+      masked = 1;
+    }
+  }
   switch (nr) {
     case 93:  // exit: this thread
       return 1;
@@ -383,7 +410,31 @@ int vm_syscall(vtask_t *t) {
         r = user_write(m, a[1], &v, sizeof v);
         break;
       }
+      if (a[0] == 15) {  // PR_SET_NAME: the thread's, 15 bytes of it (the first thread's, its process's name)
+        char n[16] = {0};
+        for (int k = 0; k < 15; k++) {
+          if (user_rw(m, a[1] + k, 1, 0)) { r = -EFAULT; goto prctl_done; }
+          if (!(n[k] = *(char *)gx(a[1] + k))) break;
+        }
+        pthread_mutex_lock(&proc_lock);
+        if (t->tid == p->pid) { strlcpy(p->name, n, sizeof p->name); t->comm[0] = 0; peer_publish(p); }
+        else memcpy(t->comm, n, sizeof t->comm);
+        pthread_mutex_unlock(&proc_lock);
+        r = 0;
+        break;
+      }
+      if (a[0] == 16) {  // PR_GET_NAME
+        char n[16] = {0};
+        pthread_mutex_lock(&proc_lock); strlcpy(n, t->comm[0] ? t->comm : p->name, sizeof n); pthread_mutex_unlock(&proc_lock);
+        r = user_write(m, a[1], n, sizeof n);
+        break;
+      }
+      if (a[0] == 36) { pthread_mutex_lock(&proc_lock); p->subreaper = a[1] != 0; pthread_mutex_unlock(&proc_lock); r = 0; break; }
+      if (a[0] == 37) { int32_t v = p->subreaper; r = user_write(m, a[1], &v, sizeof v); break; }
+      if (a[0] == 40) { uint64_t v = t->clear_tid; r = user_write(m, a[1], &v, sizeof v); break; }  // PR_GET_TID_ADDRESS
       goto through;
+    prctl_done:
+      break;
     case 92:  // personality: the task's own, returned as it was (0xffffffff only reads it); ENOSYS before
       if ((uint32_t)a[0] != 0xffffffff && (a[0] & 0xff) == 0x0008) { r = -EINVAL; break; }  // PER_LINUX32: no AArch32 here, as arm64 Linux without it
       r = t->persona;
@@ -861,9 +912,21 @@ int vm_syscall(vtask_t *t) {
         if (ts[0] < 0 || ts[1] < 0 || ts[1] >= 1000000000) { r = -EINVAL; break; }
       }
       int ms = a[4] && !ts[0] && !ts[1] ? 0 : -1;
+      // a signal pending as it starts (its mask's in force): a look at the fds, then EINTR if none is ready,
+      // as Linux's do_select
+      pthread_mutex_lock(&proc_lock);
+      int pend = deliverable(t) || t->dead;
+      pthread_mutex_unlock(&proc_lock);
+      static const int64_t zero[2] = {0, 0};
+      if (pend) ms = 0;
       uint64_t t0 = mono_ns();
       if (ms) park(t);
-      int got = sys_poll_until(pf, n, a[4] ? ts : NULL);
+      int got = sys_poll_until(pf, n, pend ? zero : a[4] ? ts : NULL);
+      if (pend && got == 0) {
+        if (a[4]) timeout_left(m, a[4], ts, 0, 0);
+        r = -4;
+        break;
+      }
       int e = errno;
       uint64_t t1 = mono_ns();  // (before unpark, which may wait for a vCPU: not the call's time)
       if (ms) unpark(t);
@@ -1063,7 +1126,7 @@ int vm_syscall(vtask_t *t) {
       uint64_t w0 = has_pts ? mono_ns() : 0, w1 = 0;
       // (ppoll and epoll_pwait: a look first, as Linux's goes over the fds before it sees the signal; what is
       // ready, or POLLNVAL, is the result, EINTR only if nothing is)
-      if (interrupted && (nr == 73 || nr == 22)) {
+      if (interrupted && (nr == 73 || nr == 22 || nr == 441)) {
         sys_poll_now = 1;
         sys_dispatch_fds(c, fdargs[nr]);
         sys_poll_now = 0;
@@ -1141,6 +1204,12 @@ int vm_syscall(vtask_t *t) {
         pthread_mutex_lock(&proc_lock); signal_task_locked(t, 13); pthread_mutex_unlock(&proc_lock);
       }
     }
+  }
+call_done:
+  if (masked) {
+    pthread_mutex_lock(&proc_lock);
+    if (!(r == -4 && deliverable(t))) { t->blocked = t->suspend_mask; t->in_suspend = 0; }
+    pthread_mutex_unlock(&proc_lock);
   }
   t->in_call = 0;
   // what the other engines on the root show of the process: its group, session and ids (vm/peers.c)

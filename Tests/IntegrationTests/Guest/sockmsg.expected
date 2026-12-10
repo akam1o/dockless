@@ -1,0 +1,22 @@
+SO_TIMESTAMP           set=0 n=1 [1/29/32 near=1 sub_ok=1]
+SO_TIMESTAMPNS         set=0 n=1 [1/35/32 near=1 sub_ok=1]
+IP_PKTINFO             set=0 n=1 [0/8/28 if=1 addr=7f000001]
+IP_RECVTTL             set=0 n=1 [0/2/20 ttl=64]
+IP_RECVTOS             set=0 n=1 [0/1/17 tos=0]
+IPV6_RECVPKTINFO       set=0 n=1 [41/50/36 if=1 lo=1]
+IPV6_RECVHOPLIMIT      set=0 n=1 [41/52/20 hops=64]
+IPV6_RECVTCLASS        set=0 n=1 [41/67/20 tclass=0]
+recvmsg MSG_ERRQUEUE   -1 EAGAIN
+recv MSG_ERRQUEUE      -1 EAGAIN
+SO_ACCEPTCONN listen   1
+TCP_INFO listener      state=10
+MSG_FASTOPEN           sent=5 got=5 hello
+TCP_INFO connected     state=1 len_ok=1
+TCP_INQ                n=2 inq=4
+SO_LINGER              on=1 secs=5
+SO_RCVTIMEO            1.500000 len=16
+SO_PROTOCOL accepted   6
+thread PR_GET_NAME     worker
+main PR_GET_NAME       sockmsg
+PR_SET_CHILD_SUBREAPER parent_is_me=1 reaped=1
+PR_SET_DUMPABLE fork   before=1 child=0

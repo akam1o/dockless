@@ -61,8 +61,8 @@ int oflags_d2l(int d);
 uint64_t dev_d2l(dev_t d);
 int msgf_l2d(int f);
 int dkl_test_msgf_d2l(int d);
-int sockopt_level(int l);
-int sockopt_name(int level, int o);
+// setsockopt (set) or getsockopt at Linux's level and option on host fd fd (sys/sockopt.c)
+int64_t so_opt(int set, int fd, int lv, int o, void *v, uint32_t len, uint32_t *lenp);
 int64_t sockaddr_l2d(const void *la, socklen_t len, struct sockaddr_storage *ss, socklen_t *dl);
 void sockaddr_d2l(struct sockaddr_storage *ss, socklen_t dl, void *la, uint32_t *llen);
 
