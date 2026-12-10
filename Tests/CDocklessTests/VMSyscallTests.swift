@@ -13,12 +13,13 @@ final class GuestProcess: @unchecked Sendable {
     let pid: Int32
     private var next: UInt64 = 0x1000_0000
 
-    init(_ b: Box, pid: Int32 = 7000, parent: OpaquePointer? = nil) {
+    // its own session's leader, or (forkedFrom: the parent's pid, a session leader's) in that one's group and session
+    init(_ b: Box, pid: Int32 = 7000, parent: OpaquePointer? = nil, forkedFrom: Int32? = nil) {
         dkl_test_vm_memory()
         self.pid = pid
         m = mm_new()!
         _ = vm_mmap(m, next, 1 << 20, 3, 0x32, -1, 0)  // MAP_FIXED | MAP_ANONYMOUS | MAP_PRIVATE
-        p = dkl_test_proc_new(pid, pid, pid, parent, m)!
+        p = dkl_test_proc_new(pid, forkedFrom ?? pid, forkedFrom ?? pid, parent, m)!
         dkl_test_proc_set_cwd(p, b.root)
         t = dkl_test_task_new(p, pid)!
     }
@@ -92,6 +93,26 @@ extension Engine {
             #expect(g.call(227, s, 4096, 4) == 0)  // msync
             #expect(b.text(f)?.hasPrefix("Za") == true)
             #expect(g.call(227, 1 << 48, 1, 4) == -12)
+        }
+
+        // kill and tkill as Linux allows them: root anything; another uid only a process whose real or saved
+        // uid is its real or effective one; SIGCONT within the session
+        @Test func signalPermissions() {
+            let b = Box()
+            let root = GuestProcess(b, pid: 7300)
+            let user = GuestProcess(b, pid: 7301, parent: root.p, forkedFrom: 7300)
+            let other = GuestProcess(b, pid: 7302, parent: root.p, forkedFrom: 7300)
+            #expect(user.call(146, 1000) == 0)  // setuid
+            #expect(other.call(146, 2000) == 0)
+            #expect(user.call(129, 7302, 0) == -1)  // kill: EPERM
+            #expect(user.call(129, 7300, 0) == -1)
+            #expect(user.call(130, 7302, 0) == -1)  // tkill
+            #expect(user.call(131, 7302, 7302, 0) == -1)  // tgkill
+            #expect(user.call(129, 7302, 18) == 0)  // SIGCONT, in the session
+            #expect(user.call(129, 7301, 0) == 0)
+            #expect(user.call(129, reg(-7300), 0) == 0)  // a group: those of it it may
+            #expect(root.call(129, 7302, 0) == 0)
+            #expect(root.call(130, 7301, 0) == 0)
         }
 
         @Test func processIdentity() {

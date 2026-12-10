@@ -389,32 +389,43 @@ int64_t do_waitid(vtask_t *t, int idtype, int id, uint64_t infop, int options) {
   return 0;
 }
 
+// whether by may signal q, as Linux decides: root; a real or effective uid of by's that is q's real or
+// saved one; or SIGCONT within the session
+static int may_signal(const proc_t *by, const proc_t *q, int sig) {
+  const struct dkl_ids *a = &by->ids, *b = &q->ids;
+  if (!a->e_uid || (sig == 18 && by->sid == q->sid)) return 1;
+  return a->r_uid == b->r_uid || a->r_uid == b->s_uid || a->e_uid == b->r_uid || a->e_uid == b->s_uid;
+}
+// 0, -EPERM for targets none of which the caller may signal, -ESRCH for none
 int64_t do_kill(vtask_t *t, int pid, int sig) {
   if (sig < 0 || sig > 64) return -EINVAL;
   pthread_mutex_lock(&proc_lock);
-  int hit = 0;
+  int found = 0, sent = 0;
   for (int i = 0; i < MAXPROC; i++) {
     proc_t *p = procs[i];
     if (!p || p->zombie) continue;
     if (pid > 0 ? p->pid != pid : pid == 0 ? p->pgid != t->proc->pgid : pid == -1 ? p == init_proc : p->pgid != -pid) continue;
-    hit = 1;
+    found = 1;
+    if (!may_signal(t->proc, p, sig)) continue;
+    sent = 1;
     if (sig) signal_proc_locked(p, sig);
   }
   pthread_mutex_unlock(&proc_lock);
-  return hit ? 0 : -3;
+  return !found ? -3 : sent ? 0 : -1;
 }
 
-// tkill (tgid 0) and tgkill: the thread tid, of process tgid for tgkill
-int64_t do_tkill(int tgid, int tid, int sig) {
+// tkill (tgid 0) and tgkill: the thread tid, of process tgid for tgkill, if by may signal it
+int64_t do_tkill(vtask_t *by, int tgid, int tid, int sig) {
   if (sig < 0 || sig > 64 || tid <= 0 || tgid < 0) return -EINVAL;
   pthread_mutex_lock(&proc_lock);
   vtask_t *hit = NULL;
   for (int i = 0; i < MAXPROC && !hit; i++)
     if (procs[i] && !procs[i]->zombie && (!tgid || procs[i]->pid == tgid))
       for (vtask_t *t = procs[i]->tasks; t; t = t->next) if (t->tid == tid && !t->dead) { hit = t; break; }
-  if (hit && sig) signal_task_locked(hit, sig);
+  int64_t r = !hit ? -3 : !may_signal(by->proc, hit->proc, sig) ? -1 : 0;
+  if (!r && sig) signal_task_locked(hit, sig);
   pthread_mutex_unlock(&proc_lock);
-  return hit ? 0 : -3;
+  return r;
 }
 // host fds sys/ just made inside a call (pipe2, socketpair, SCM_RIGHTS received): their guest
 // numbers, decided before anything reaches guest memory, where another thread could rewrite them. All

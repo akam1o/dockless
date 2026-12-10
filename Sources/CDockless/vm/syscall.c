@@ -272,8 +272,8 @@ int vm_syscall(vtask_t *t) {
     }
     case 98: r = do_futex(t, a); if (vm_log && (vm_log > 2 || (r < 0 && (vm_log > 1 || (r != -11 && r != -110 && r != -4))))) fprintf(stderr, "[dockless] pid %d tid %d futex %llx op %llx val %llx ts %llx -> %lld\n", p->pid, t->tid, a[0], a[1], a[2], a[3], r); break;
     case 129: r = do_kill(t, (int)a[0], (int)a[1]); break;
-    case 130: r = do_tkill(0, (int)a[0], (int)a[1]); break;
-    case 131: r = (int)a[0] <= 0 ? -EINVAL : do_tkill((int)a[0], (int)a[1], (int)a[2]); break;
+    case 130: r = do_tkill(t, 0, (int)a[0], (int)a[1]); break;
+    case 131: r = (int)a[0] <= 0 ? -EINVAL : do_tkill(t, (int)a[0], (int)a[1], (int)a[2]); break;
     case 134: {  // rt_sigaction
       int sig = (int)a[0];
       if (sig < 1 || sig > 64 || ((sig == 9 || sig == 19) && a[1])) { r = -EINVAL; break; }
