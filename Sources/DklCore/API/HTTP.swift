@@ -57,8 +57,9 @@ final class Conn: @unchecked Sendable {
     static let pendingMax = 8 << 20
     static let queueMax = 64 << 20
     @discardableResult
-    func send(_ d: Data, slow: Slow = .drop) -> Bool {
+    func send(_ d: Data, slow asked: Slow = .drop) -> Bool {
         room.lock()
+        let slow = asked == .wait && noWaiting ? Slow.queue : asked  // (stopWaiting: a wait is a queue from then on, its cap too)
         if slow == .wait { while !closed && !noWaiting && pending > 0 && pending + d.count > Conn.pendingMax { room.wait() } }
         if closed || (slow == .drop && pending + d.count > Conn.pendingMax) || (slow == .queue && pending + d.count > Conn.queueMax) {
             room.unlock()

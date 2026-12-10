@@ -907,6 +907,7 @@ import Testing
         #expect(
             r.stdout
                 == "kill             code=0 from=1 uid=0\nraise            code=-6 from=1 uid=0\nsigqueue         code=-1 from=1 value=42\nchild exit       code=1 from=1 status=7\nchild stop       code=5 from=1 status=19\nchild killed     code=2 from=1 status=9\nsigtimedwait     sig=10 code=0 first=1\nsignalfd         sig=12 code=-1 from=1 int=99\ntimer            code=-2 value=7\npdeathsig        code=0 from=1\n"
+                + "realtime         count=3 sum=6\n"  // (a real-time signal sent three times while blocked: each, its own value)
         )
     }
 

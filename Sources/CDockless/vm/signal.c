@@ -109,17 +109,37 @@ int dropped(proc_t *p, int sig) {
   uint64_t h = p->act[sig].handler;
   return h == 1 || (h == 0 && default_ignored(sig));
 }
-static void si_keep(struct sinfo *at, uint64_t pending, int sig, const struct sinfo *si) {
-  if (pending & SIGBIT(sig)) return;  // (one pending already: its own kept, as Linux keeps a standard signal's first)
-  if (si) *at = *si; else memset(at, 0, sizeof *at);
+// a signal sent while one of it is pending: a standard one's first kept (Linux coalesces them), a real-time one's
+// queued after it (up to 1024 of it, as many as Linux's RLIMIT_SIGPENDING would let one sender queue here)
+static void si_keep(struct sinfo *at, struct rtq *q, uint64_t pending, int sig, const struct sinfo *si) {
+  struct sinfo z = {0};
+  if (!(pending & SIGBIT(sig))) { *at = si ? *si : z; return; }
+  if (sig < 32) return;
+  if (q->n == q->cap) {
+    int c = q->cap ? q->cap * 2 : 8;
+    struct sinfo *v = c <= 1024 ? realloc(q->v, (size_t)c * sizeof *v) : NULL;
+    if (!v) return;
+    q->v = v; q->cap = c;
+  }
+  q->v[q->n++] = si ? *si : z;
+}
+// a pending signal's siginfo taken: its bit cleared, but for a real-time one with more queued (the next one's then)
+static struct sinfo si_take(uint64_t *pending, struct sinfo *at, struct rtq *q, int sig) {
+  struct sinfo s = *at;
+  if (sig >= 32 && q->n) {
+    *at = q->v[0];
+    memmove(q->v, q->v + 1, (size_t)(--q->n) * sizeof *q->v);
+  } else *pending &= ~SIGBIT(sig);
+  return s;
 }
 void signal_task_locked(vtask_t *t, int sig) { signal_task_from(t, sig, NULL); }
 void signal_proc_locked(proc_t *p, int sig) { signal_proc_from(p, sig, NULL); }
 struct sinfo sig_take_locked(vtask_t *t, int sig) {
   proc_t *p = t->proc;
   struct sinfo s;
-  if (t->pending & SIGBIT(sig)) { s = t->si[sig]; t->pending &= ~SIGBIT(sig); t->guest_sent &= ~SIGBIT(sig); }
-  else { s = p->si[sig]; p->pending &= ~SIGBIT(sig); p->guest_sent &= ~SIGBIT(sig); }  // (its mark with it)
+  int q = sig >= 32 ? sig - 32 : 0;
+  if (t->pending & SIGBIT(sig)) { s = si_take(&t->pending, &t->si[sig], &t->rtq[q], sig); if (!(t->pending & SIGBIT(sig))) t->guest_sent &= ~SIGBIT(sig); }
+  else { s = si_take(&p->pending, &p->si[sig], &p->rtq[q], sig); if (!(p->pending & SIGBIT(sig))) p->guest_sent &= ~SIGBIT(sig); }  // (its mark with it)
   return s;
 }
 static int cld(int sig, const struct sinfo *s) { return sig == 17 && s->code >= 1 && s->code <= 6; }
@@ -143,7 +163,7 @@ void sig_ssi(uint8_t *o, int sig, const struct sinfo *s) {
 void signal_task_from(vtask_t *t, int sig, const struct sinfo *si) {
   job_control(t->proc, sig);
   if (!sfd_wants(t->proc, sig) && dropped(t->proc, sig)) return;
-  si_keep(&t->si[sig], t->pending, sig, si);
+  si_keep(&t->si[sig], &t->rtq[sig >= 32 ? sig - 32 : 0], t->pending, sig, si);
   t->pending |= SIGBIT(sig);
   if (!(t->blocked & SIGBIT(sig)) || sig == 9) kick(t);  // (one it blocks ends no wait of its: signalfd's and sigtimedwait's see it as woken)
   wake_waiters();
@@ -152,7 +172,7 @@ void signal_proc_from(proc_t *p, int sig, const struct sinfo *si) {
   if (p->zombie) return;
   job_control(p, sig);
   if (!sfd_wants(p, sig) && dropped(p, sig)) return;
-  si_keep(&p->si[sig], p->pending, sig, si);
+  si_keep(&p->si[sig], &p->rtq[sig >= 32 ? sig - 32 : 0], p->pending, sig, si);
   p->pending |= SIGBIT(sig);
   for (vtask_t *t = p->tasks; t; t = t->next) if (!(t->blocked & SIGBIT(sig)) || sig == 9) { kick(t); break; }
   wake_waiters();
@@ -239,8 +259,8 @@ int deliver(vtask_t *t, int restart) {
   int sig = __builtin_ctzll(d) + 1;
   // pid 1's, from its own processes, as marked where it was pending: dropped if still unhandled (vm/process.c)
   uint64_t *mark = (t->pending & SIGBIT(sig)) ? &t->guest_sent : &p->guest_sent;
-  struct sinfo si = (t->pending & SIGBIT(sig)) ? t->si[sig] : p->si[sig];
-  if (t->pending & SIGBIT(sig)) t->pending &= ~SIGBIT(sig); else p->pending &= ~SIGBIT(sig);
+  int qi = sig >= 32 ? sig - 32 : 0;
+  struct sinfo si = (t->pending & SIGBIT(sig)) ? si_take(&t->pending, &t->si[sig], &t->rtq[qi], sig) : si_take(&p->pending, &p->si[sig], &p->rtq[qi], sig);
   uint64_t handler = p->act[sig].handler, flags = p->act[sig].flags, restorer = p->act[sig].restorer, amask = p->act[sig].mask;
   int guest = (*mark & SIGBIT(sig)) != 0;
   *mark &= ~SIGBIT(sig);

@@ -15,6 +15,8 @@ static void on(int s, siginfo_t *i, void *u) {
   (void)s; (void)u;
   code = i->si_code; sender = i->si_pid; uid = (int)i->si_uid; status = i->si_status; value = i->si_value.sival_int; hits++;
 }
+static volatile int rt_n, rt_sum;
+static void on_rt(int s, siginfo_t *i, void *u) { (void)s; (void)u; rt_n++; rt_sum += i->si_value.sival_int; }
 static void handle(int s) {
   struct sigaction a = {0};
   a.sa_sigaction = on; a.sa_flags = SA_SIGINFO | SA_RESTART;
@@ -107,5 +109,16 @@ int main(void) {
   sscanf(line, "%d %d", &pc, &pp);
   printf("%-16s code=%d from=%d\n", "pdeathsig", pc, pp == mid);
   (void)b;
+  // a real-time signal sent three times while blocked: three, each with its value (a standard one: one)
+  rt_n = rt_sum = 0;
+  struct sigaction ra = {0};
+  ra.sa_sigaction = on_rt; ra.sa_flags = SA_SIGINFO;
+  sigaction(SIGRTMIN, &ra, NULL);
+  sigset_t rt;
+  sigemptyset(&rt); sigaddset(&rt, SIGRTMIN);
+  sigprocmask(SIG_BLOCK, &rt, NULL);
+  for (int k = 1; k <= 3; k++) sigqueue(me, SIGRTMIN, (union sigval){.sival_int = k});
+  sigprocmask(SIG_UNBLOCK, &rt, NULL);
+  printf("%-16s count=%d sum=%d\n", "realtime", rt_n, rt_sum);
   return 0;
 }

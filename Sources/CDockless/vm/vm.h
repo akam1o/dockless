@@ -114,6 +114,8 @@ typedef struct proc proc_t;
 // uid of who sent it (a timer's id and overrun, SI_TIMER), its value (sigqueue's, a timer's) or a child's
 // status (SIGCHLD's CLD_*)
 struct sinfo { int32_t code, pid, uid, status; uint64_t value; };
+// a real-time signal's instances after the first (pending with si[sig]), each its own, as Linux queues them
+struct rtq { struct sinfo *v; int n, cap; };
 typedef struct regs { uint64_t x[31], sp, pc, pstate, tpidr, tpidrro, fpcr, fpsr; uint8_t q[32][16]; } regs_t;
 typedef struct vtask {
   int tid;
@@ -129,6 +131,7 @@ typedef struct vtask {
   uint32_t persona;    // personality(2): the task's, inherited on clone
   char comm[16];       // PR_SET_NAME's, a thread but its process's first (that one's is its process's name); "" none
   struct sinfo si[65]; // what each signal pending on it carries (the first, while it stays pending; proc_lock)
+  struct rtq rtq[33];  // its real-time signals' (32 to 64) further instances
   int pdeath_sig;      // PR_SET_PDEATHSIG: sent to the process when the thread that made it ends (0: none; never inherited; proc_lock)
   uint32_t pdeath_gen; // the ids' generation it was set under: one changed since (setuid and its kin) has it gone
   int has_vcpu;        // a vCPU is held only while the task runs guest code or a call that does not wait
@@ -210,6 +213,7 @@ struct proc {
   int exit_signal;      // sent to the parent at exit (clone's low byte)
   int parent_tid;       // the parent's thread that made it (fork's caller; 0: CLONE_PARENT's, the parent's process only)
   struct sinfo si[65];  // what each signal pending on it carries (the first, while it stays pending; proc_lock)
+  struct rtq rtq[33];   // its real-time signals' (32 to 64) further instances
   int itimer[3];        // setitimer's three timers: their slots in vtimers, +1
   struct dkl_ids ids;   // uid and gid, real, effective and saved: its first thread's, as /proc and the others see it
   struct dkl_pflags pflags;  // what prctl keeps of it (dumpable, THP)

@@ -357,6 +357,7 @@ static void task_done(vtask_t *t) {
   pthread_mutex_unlock(&proc_lock);
   vcpu_give(t);
   mm_put(t->mm);
+  for (int k = 0; k < 33; k++) free(t->rtq[k].v);
   free(t);
 }
 
