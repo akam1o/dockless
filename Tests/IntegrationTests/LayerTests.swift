@@ -155,6 +155,9 @@ import Testing
         #expect(try layered(upper("eaccess"), ["/tmp/dockless-tests/eaccess"]).stdout == "access=0 eaccess=-13 x=-13 other=0 back=0\n")
     }
 
+    // a program in a directory mounted twice, run from each place: its /proc/self/exe that place's
+    static let execTwice = "mkdir /m/bb; cp /bin/busybox /m/bb/readlink; /tmp/n/bb/readlink /proc/self/exe; /m/bb/readlink /proc/self/exe; rm -r /m/bb"
+
     @Test func outOfAMount() throws {
         let vol = upper("vol")
         let r = try layered(
@@ -175,13 +178,22 @@ import Testing
                 mkdir /tmp/bd && cp /bin/busybox /tmp/bd/ && cd /tmp/n && ../bd/busybox sh -c 'readlink /proc/$$/exe; :' && cd /
                 /tmp/dockless-tests/dirplace /tmp/n ../n ../bd/busybox /m
                 mkdir /m/sd; ln -s ../m/sd /m/sl; stat -c %F /m/sl/; mv /m/sl/ /m/x 2>&1 | grep -c 'Not a directory'
+                \(Self.execTwice)
                 """,
             ], options: ["-v", "\(vol):/m", "-v", "\(vol):/tmp/n"])
         let want =
             "3 same-root NAME NAME NAME NAME ../../bin / no-loop loop-refused notdir rmdir Not a directory target-kept mkdir File exists open Is a directory none-made open-missing No such file or directory"
             + " open-file Is a directory open-loop Is a directory open-below-file Not a directory rename-file Not a directory rename-dir done own-parent"
-            + " /tmp/n /m /tmp/n/../bd/busybox /tmp/n found found /tmp/n /m found /tmp/n /m empty-ENOENT flags-own append-opened append-set async-ENOTTY file-async-ENOTTY /m /m /m /tmp/n after-dropped /tmp/n /tmp/n /tmp/bd/busybox directory 1"
+            + " /tmp/n /m /tmp/bd/busybox /tmp/n found found /tmp/n /m found /tmp/n /m empty-ENOENT flags-own append-opened append-set async-ENOTTY file-async-ENOTTY /m /m /m /tmp/n after-dropped /tmp/n /tmp/n /tmp/bd/busybox directory 1 /tmp/n/bb/readlink /m/bb/readlink"
         #expect(r.status == 0 && F.words(r.stdout) == want, "\(r.stdout) \(r.stderr.prefix(300))")
+        // without the layers too (the place the lookup reached, not the layers' walk), on a copy of the root: a
+        // mount's place made in the shared one would go into the layers later tests make of it
+        let clone = "\(F.data)/layers-store/clone-\(UUID().uuidString.prefix(8))"
+        try F.check(F.run("/bin/cp", ["-c", "-R", F.root, clone]), "cloning the root")
+        defer { try? FileManager.default.removeItem(atPath: clone) }
+        let plain = upper("vol3")
+        let u = F.run(F.binary, ["run", "-v", "\(plain):/m", "-v", "\(plain):/tmp/n", clone, "/bin/sh", "-c", Self.execTwice])
+        #expect(F.words(u.stdout) == "/tmp/n/bb/readlink /m/bb/readlink", "\(u.stdout) \(u.stderr.prefix(300))")
     }
 
     // a directory mounted twice without the layers (an unpacked root): "..", getcwd, a directory's descriptor and
@@ -266,9 +278,9 @@ import Testing
             try layered(upper("rendir"), ["/tmp/dockless-tests/renamedir", "/etc/apk", "world", "/etc/apk2"]).stdout
                 == "found\nread\n/etc/apk2\n/etc/apk2/world\n")
         // paths relative to the working directory, an image's directory: chdir, statfs, a program run (and the
-        // unpacked root's, for the program's /proc/self/exe)
-        #expect(try layered(upper("rel"), ["/tmp/dockless-tests/relpaths"]).stdout == "/usr/lib\n/usr/../bin/busybox\n")
-        #expect(F.run(F.binary, ["run", F.root, "/tmp/dockless-tests/relpaths"]).stdout == "/usr/lib\n/usr/../bin/busybox\n")
+        // unpacked root's, for the program's /proc/self/exe, its .. gone as d_path has it)
+        #expect(try layered(upper("rel"), ["/tmp/dockless-tests/relpaths"]).stdout == "/usr/lib\n/bin/busybox\n")
+        #expect(F.run(F.binary, ["run", F.root, "/tmp/dockless-tests/relpaths"]).stdout == "/usr/lib\n/bin/busybox\n")
         // execveat: a link in the image is still a link to AT_SYMLINK_NOFOLLOW; AT_EMPTY_PATH runs the
         // image's file opened; names below an image's directory's descriptor (unpacked, the same)
         let execat =

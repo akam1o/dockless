@@ -141,11 +141,10 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
   load_rie = self && (self->persona & 0x0400000) && !exec_setid;
   ids->s_uid = ids->e_uid; ids->s_gid = ids->e_gid;
   ids->fs_uid = ids->e_uid; ids->fs_gid = ids->e_gid;  // (the fs ones too, as Linux's)
-  // (a program exec had by a descriptor, or by /proc's or /dev/fd's name for one: the file's own path,
-  // as Linux has it, not a name that leads to it only through the descriptor)
-  if (ran && (byfd || !strncmp(path, "/proc/", 6) || !strncmp(path, "/dev/fd/", 8))) {
-    if (sys_fd_guest(fd, ran, rn) < 0) strlcpy(ran, path, rn);
-  } else if (ran) strlcpy(ran, path, rn);
+  // the file loaded, as /proc/<pid>/exe names it: its own path, from the descriptor the loader has it by (as
+  // Linux's d_path of it), not the name looked up again (a link changed meanwhile would lead elsewhere); the
+  // name only where the descriptor tells none
+  if (ran && sys_fd_guest(fd, ran, rn) < 0) strlcpy(ran, path, rn);
   image_t exe, ld = {0};
   vma_add(m, STACK_TOP - STACK_SIZE, STACK_TOP, PROT_READ | PROT_WRITE, MAP_PRIVATE, -1, 0, 0);
   vma_add(m, TRAMP_VA, TRAMP_VA + PG, PROT_READ | PROT_EXEC, MAP_PRIVATE, -1, 0, 0);

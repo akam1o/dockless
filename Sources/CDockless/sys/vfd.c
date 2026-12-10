@@ -564,9 +564,11 @@ int sys_exec_open(const char *guest, int *fd, uint32_t *mode, uint32_t *uid, uin
     *fd = h; *mode = l.mode; *uid = l.uid; *gid = l.gid;
     return 0;
   }
+  char place[4096] = "";  // (in a directory mounted twice: the place the program was found at, as openat notes it)
   if (r == 0) snprintf(host, sizeof host, "%s%s", root, o.cl > 1 ? o.canon : "");
-  else if (sys_ov_on() && o.host[0]) strlcpy(host, o.host, sizeof host);  // (in a mount, walked already)
+  else if (sys_ov_on() && o.host[0]) { strlcpy(host, o.host, sizeof host); strlcpy(place, o.canon, sizeof place); }  // (in a mount, walked already)
   else if ((r = sys_resolve(guest, host, follow))) return r;
+  if (!place[0] && !sys_ov_on() && sys_mount_aliased(host) && !sys_resolved_place(host, place, sizeof place)) place[0] = 0;
   // (stat'ed first: a FIFO or a device is refused without being opened; O_NONBLOCK for one put there since)
   struct stat st;
   if (fstatat(AT_FDCWD, host, &st, AT_SYMLINK_NOFOLLOW_ANY)) return -2;
@@ -575,6 +577,7 @@ int sys_exec_open(const char *guest, int *fd, uint32_t *mode, uint32_t *uid, uin
   int h = open(host, O_RDONLY | O_NONBLOCK | O_NOFOLLOW_ANY | O_CLOEXEC);
   if (h < 0) return -lerr(errno);
   if (fstat(h, &st) || !S_ISREG(st.st_mode) || (need_x && !(st.st_mode & 0111))) { close(h); return -13; }
+  if (place[0]) sys_fd_place_note(h, host, place);  // (its /proc/<pid>/exe that place's, not the other's; cleared at its close)
   *fd = h; *mode = guest_mode(&st, NULL, h);
   guest_owner(&st, NULL, h, uid, gid);
   return 0;

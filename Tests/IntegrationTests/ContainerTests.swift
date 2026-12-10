@@ -135,12 +135,15 @@ import Testing
     }
 
     // a script's /proc/<pid>/exe is its interpreter, as Linux has it (uutils' coreutils check it against
-    // the utility asked for, so #!/usr/bin/env bash failed on the script's path); its name stays the script's
+    // the utility asked for, so #!/usr/bin/env bash failed on the script's path); its name stays the script's.
+    // An interpreter named by a link (/bin/sh, busybox's) is the file the link reaches, as d_path has it.
     @Test func scriptExeIsItsInterpreter() throws {
         let r = try F.dockless([
-            "/bin/sh", "-c", "printf '#!/bin/busybox sh\\nreadlink /proc/$$/exe; cat /proc/$$/comm; cut -d\" \" -f2 /proc/$$/stat\\n' >/tmp/s; chmod +x /tmp/s; /tmp/s",
+            "/bin/sh", "-c",
+            "printf '#!/bin/busybox sh\\nreadlink /proc/$$/exe; cat /proc/$$/comm; cut -d\" \" -f2 /proc/$$/stat\\n' >/tmp/s; chmod +x /tmp/s; /tmp/s"
+                + "; printf '#!/bin/sh\\nreadlink /proc/$$/exe\\n' >/tmp/exe-via-link; chmod +x /tmp/exe-via-link; /tmp/exe-via-link; rm /tmp/exe-via-link",
         ])
-        #expect(r.stdout == "/bin/busybox\ns\n(s)\n", "\(r.stderr)")
+        #expect(r.stdout == "/bin/busybox\ns\n(s)\n/bin/busybox\n", "\(r.stderr)")
     }
 
     // children that run code their parent already ran, a few times over

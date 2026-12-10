@@ -524,3 +524,73 @@ void sys_host_to_guest(const char *host, char *out, size_t n) {
   if (dkl_tty_path() && !strcmp(host, dkl_tty_path())) { strlcpy(out, "/dev/pts/0", n); return; }  // the terminal's name inside, as Docker's
   host_to_guest(host, out, n);
 }
+
+// readlink of a guest path, as readlinkat(AT_FDCWD) answers it (an image's link from its table): its
+// length, -EINVAL for what is not a link, or another -errno
+int64_t sys_guest_readlink(const char *guest, char *out, size_t n) {
+  char host[4096];
+  int walked = 0;
+  if (sys_ov_on()) {
+    struct ovr o;
+    int ir = ov_at(-100, guest, 0, &o);
+    if (ir < 0) return ir;
+    if (ir == 1 && o.host[0]) { strlcpy(host, o.host, sizeof host); walked = 1; }
+    if (ir == 0 && o.where == 0) return -2;
+    if (ir == 0 && o.where == 2) {
+      if (!S_ISLNK(idx_mode(o.e))) return -22;
+      size_t k;
+      const char *t = idx_link(o.e, &k);
+      if (k > n) k = n;
+      memcpy(out, t, k);
+      return (int64_t)k;
+    }
+  }
+  int r;
+  if (!walked && (r = at_path(-100, guest, host, 0))) return r;
+  ssize_t k = readlink_nfa(host, out, n);
+  return k < 0 ? -(int64_t)lerr(errno) : k;
+}
+
+// A guest path as Linux's d_path gives a file's: absolute, its links followed and its . and .. gone (.. the
+// parent of what is there, a link before it followed first). 0, or -ELOOP, -ENAMETOOLONG; a part that is not
+// there is kept as given.
+int sys_guest_canon(const char *path, char *out, size_t n) {
+  char todo[8192], res[4096] = "";
+  size_t rl = 0;
+  int links = 0;
+  if (strlcpy(todo, path, sizeof todo) >= sizeof todo) return -36;
+  const char *p = todo;
+  while (*p) {
+    while (*p == '/') p++;
+    if (!*p) break;
+    const char *e = strchr(p, '/');
+    size_t k = e ? (size_t)(e - p) : strlen(p);
+    if (k == 1 && p[0] == '.') { p += k; continue; }
+    if (k == 2 && p[0] == '.' && p[1] == '.') {
+      char *s = strrchr(res, '/');
+      if (s) { *s = 0; rl = (size_t)(s - res); }
+      p += k;
+      continue;
+    }
+    if (rl + 1 + k >= sizeof res) return -36;
+    res[rl++] = '/';
+    memcpy(res + rl, p, k);
+    rl += k;
+    res[rl] = 0;
+    p += k;
+    char t[4096];
+    int64_t tl = sys_guest_readlink(res, t, sizeof t - 1);
+    if (tl < 0) continue;  // not a link (or not there): as it is
+    if (++links > 40) return -40;
+    t[tl] = 0;
+    char rest[8192];
+    if ((size_t)snprintf(rest, sizeof rest, "%s/%s", t, p) >= sizeof rest) return -36;
+    if (t[0] == '/') { rl = 0; res[0] = 0; }
+    else { char *s = strrchr(res, '/'); *s = 0; rl = (size_t)(s - res); }  // the link's directory
+    strlcpy(todo, rest, sizeof todo);
+    p = todo;
+  }
+  if (!rl) strcpy(res, "/");
+  if (strlcpy(out, res, n) >= n) return -36;
+  return 0;
+}

@@ -1,6 +1,6 @@
 // paths relative to the working directory, on an image's directories (no host directory behind them):
 // chdir from one to another, statfs, and a program run by a relative path, as coreutils' mkdir -p and a
-// ./program do; the program's /proc/self/exe absolute, as Linux has it
+// ./program do; the program's /proc/self/exe absolute, its .. gone, as Linux's d_path has it
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>

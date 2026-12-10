@@ -482,6 +482,7 @@ int vm_start(const char *path, char **argv, char **envp) {
   char ran[4096];  // what was loaded (for a script, its interpreter), whole until /proc normalizes it
   int r = setup_exec(m, path, argv, envp, &entry, &sp, &p->ids, ran, sizeof ran);
   if (r) { fprintf(stderr, "dockless: %s: %s\n", path, strerror(r == -2 ? ENOENT : r == -13 ? EACCES : r == -8 ? ENOEXEC : r == -40 ? ELOOP : -r)); return 127; }
+  exe_canon(p->cwd, p->gcwd, ran, sizeof ran);
   regs_t *start = calloc(1, sizeof *start);
   start->sp = sp; start->pc = entry;
   pthread_mutex_lock(&proc_lock);

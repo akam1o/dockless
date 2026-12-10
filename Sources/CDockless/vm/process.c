@@ -44,6 +44,20 @@ static void exe_path(const char *cwd, const char *gcwd, const char *exe, char *o
   out[o] = 0;
 }
 
+// the program loaded, as /proc/<pid>/exe names it: Linux's d_path of the file, its links followed and its
+// . and .. gone (the place a relative one is from, the process's); kept as it was where that cannot be had.
+// Not with proc_lock held: following the links may look in /proc.
+void exe_canon(const char *cwd, const char *gcwd, char *ran, size_t n) {
+  char abs[4096], canon[4096];
+  // the loader's own path for it (absolute, no . or .., no doubled slash) is d_path's already: not looked up
+  // again, which would follow a link changed since the load
+  if (ran[0] == '/' && !strstr(ran, "//") && !strstr(ran, "/./") && !strstr(ran, "/../") && strcmp(ran + strlen(ran) - (strlen(ran) > 1 ? 2 : 0), "/.") &&
+      (strlen(ran) < 3 || strcmp(ran + strlen(ran) - 3, "/..")))
+    return;
+  exe_path(cwd, gcwd, ran, abs, sizeof abs);
+  if (!sys_guest_canon(abs, canon, sizeof canon)) strlcpy(ran, canon, n);
+}
+
 void proc_set_args(proc_t *p, const char *exe, char **av, char **ev) { proc_set_args_cwd(p, p->cwd, p->gcwd, exe, exe, av, ev); }
 // exe: the program loaded; given: the file exec was given (a script, for one), whose last part names the process
 void proc_set_args_cwd(proc_t *p, const char *cwd, const char *gcwd, const char *exe, const char *given, char **av, char **ev) {
@@ -302,6 +316,7 @@ int64_t do_execve_path(vtask_t *t, const char *gp, uint64_t gargv, uint64_t genv
   dkl_cwd = cwd; dkl_gcwd = gcwd;
   char ran[4096];  // what was loaded (for a script, its interpreter), whole until /proc normalizes it
   int r = setup_exec(m, path, av, ev, &entry, &sp, &ids, ran, sizeof ran);
+  if (!r) exe_canon(cwd, gcwd, ran, sizeof ran);
   dkl_cwd = was_cwd; dkl_gcwd = was_gcwd;
   if (!r) { pthread_mutex_lock(&proc_lock); proc_set_args_cwd(t->proc, cwd, gcwd, ran, path, av, ev); pthread_mutex_unlock(&proc_lock); }
   for (int k = 0; av[k]; k++) free(av[k]);
