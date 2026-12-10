@@ -5,7 +5,14 @@
 static int msgf_d2l(int d);
 
 int64_t sockaddr_l2d(const void *la, socklen_t len, struct sockaddr_storage *ss, socklen_t *dl) {
-  uint16_t fam = *(uint16_t *)la;
+  // the address copied once, zeros after it: a path is the bytes len gives, ended there as Linux ends it
+  // (not read on as a string past them), and another thread changing it meanwhile changes nothing here
+  _Alignas(8) uint8_t own[sizeof(struct sockaddr_storage) + 1] = {0};
+  if (len > sizeof own - 1) len = sizeof own - 1;
+  memcpy(own, la, len);
+  la = own;
+  uint16_t fam;
+  memcpy(&fam, own, sizeof fam);
   memset(ss, 0, sizeof *ss);
   if (len > sizeof *ss) len = sizeof *ss;
   memcpy(ss, la, len);

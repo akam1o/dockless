@@ -317,6 +317,16 @@ import Testing
         #expect(accepted.n == 4)
     }
 
+    // a unix socket's path is the bytes addrlen gives: one without a NUL there, other bytes after it,
+    // binds and connects at that path
+    @Test func unixPathsByAddrlen() throws {
+        let dir = "/tmp/dkl-sun-\(getpid())"
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let r = try F.dockless(["/tmp/dockless-tests/sunpath", "/run/s/sunpath.sock"], options: ["-v", "\(dir):/run/s"])
+        #expect(r.stdout == "bound exact\nconnect ok\n")
+    }
+
     @Test func guestBoundary() throws {
         let r = try F.dockless(["/tmp/dockless-tests/boundary"])
         #expect(
