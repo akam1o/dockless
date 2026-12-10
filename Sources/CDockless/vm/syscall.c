@@ -368,6 +368,22 @@ int vm_syscall(vtask_t *t) {
     case 94:  // exit_group
       pthread_mutex_lock(&proc_lock); p->exiting = 1; proc_exit_locked(p, ((int)a[0] & 255) << 8); pthread_mutex_unlock(&proc_lock);
       return 2;
+    case 167:  // prctl: PR_SET_PDEATHSIG and PR_GET_PDEATHSIG, the thread's; the rest in sys/
+      if (a[0] == 1) {
+        if (a[1] > 64) { r = -EINVAL; break; }
+        pthread_mutex_lock(&proc_lock);
+        t->pdeath_sig = (int)a[1];
+        pthread_mutex_lock(&dkl_ids_mu); t->pdeath_gen = p->ids.cred_gen; pthread_mutex_unlock(&dkl_ids_mu);  // (proc_lock, then this, as exec)
+        pthread_mutex_unlock(&proc_lock);
+        r = 0;
+        break;
+      }
+      if (a[0] == 2) {  // (one the ids have changed since: gone, as its delivery decides it)
+        pthread_mutex_lock(&proc_lock); int32_t v = pdeath_live_locked(t); pthread_mutex_unlock(&proc_lock);
+        r = user_write(m, a[1], &v, sizeof v);
+        break;
+      }
+      goto through;
     case 92:  // personality: the task's own, returned as it was (0xffffffff only reads it); ENOSYS before
       if ((uint32_t)a[0] != 0xffffffff && (a[0] & 0xff) == 0x0008) { r = -EINVAL; break; }  // PER_LINUX32: no AArch32 here, as arm64 Linux without it
       r = t->persona;

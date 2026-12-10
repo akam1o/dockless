@@ -127,6 +127,7 @@ int64_t ids_change(int nr, uint64_t a0, uint64_t a1, uint64_t a2, uint32_t moved
   // unless capset dropped it)
   int root = dkl_cap(CAPS, u ? 7 : 6);
   uint32_t r0 = ruid, e0 = euid, s0 = suid, fs0 = fsuid;  // (the capabilities follow the uids' change)
+  uint32_t ef0 = *ef, fsb = *fs;  // (the generation follows the effective and fs ones', the gids' too)
   int64_t r = 0;
   switch (nr) {
     case 146: case 144:  // setuid, setgid: root all three; another the effective one, to its real or saved one
@@ -163,6 +164,7 @@ int64_t ids_change(int nr, uint64_t a0, uint64_t a1, uint64_t a2, uint32_t moved
       break;
     case 159: r = root ? 0 : -1; break;  // setgroups: root's (CAP_SETGID) only
   }
+  if (*ef != ef0 || *fs != fsb) IDS->cred_gen++;  // (PR_SET_PDEATHSIG's: gone with them, vm/task.c)
   uint32_t m[8] = {r0, e0, s0, fs0, ruid, euid, suid, fsuid};
   if (u && (nr == 151 || r >= 0)) caps_fix(CAPS, nr == 151, m);  // (the calling thread's; the others', caps_follow)
   if (moved) memcpy(moved, m, sizeof m);

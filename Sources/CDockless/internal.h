@@ -94,7 +94,8 @@ int sys_ov_on(void);
 int ov_mount_point(const char *guest, int dir);
 // (inherited and kept across exec; fs_*: the ids files are reached as, the effective ones' but by setfsuid and setfsgid)
 // (capabilities: those not permitted and not effective, so that all zero is root's every one; the inheritable held)
-struct dkl_ids { uint32_t r_uid, e_uid, s_uid, r_gid, e_gid, s_gid, no_new_privs, fs_uid, fs_gid; };
+// (cred_gen: moved by each change of the effective or fs ids, under dkl_ids_mu: PR_SET_PDEATHSIG's, vm/task.c)
+struct dkl_ids { uint32_t r_uid, e_uid, s_uid, r_gid, e_gid, s_gid, no_new_privs, fs_uid, fs_gid, cred_gen; };
 // capabilities, a thread's own, as Linux keeps them (each thread its own, a new one its creator's): those not
 // permitted and not effective, so that all zero is root's every one; the inheritable held
 struct dkl_caps { uint64_t noprm, noeff, inh; uint32_t securebits; };  // (securebits: Linux's SECBIT_*, the thread's)

@@ -787,6 +787,15 @@ import Testing
     // EINTR all the same, as Linux's do; a read runs again. A signal pending as ppoll starts: a ready fd is
     // its result. ppoll and pselect6 write back what is left of their timeout (not into a page only readable,
     // the result kept; one of 10^10 s whole)
+    // PR_SET_PDEATHSIG: sent as the thread that made the child ends (its process exiting, or that thread only),
+    // the thread's own (none in a fork's child), cleared by setuid and setfsuid, never sent if set after the parent
+    // went
+    @Test func parentDeathSignal() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/pdeath"], timeout: 30)
+        #expect(
+            r.stdout == "process 10\nthread 10\nget 12 fork 0 bad -1 1\nsetuid 10 0\nsetfsuid 10 0 1000\nlate 0\n")
+    }
+
     @Test func restartOnlyWhatLinuxRestarts() throws {
         let r = try F.dockless(["/tmp/dockless-tests/eintr"], timeout: 30)
         #expect(

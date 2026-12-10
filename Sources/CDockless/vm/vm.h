@@ -123,6 +123,8 @@ typedef struct vtask {
   int dead;            // its process exited: stop at the next exit
   regs_t *start;       // the EL0 state a new task begins with
   uint32_t persona;    // personality(2): the task's, inherited on clone
+  int pdeath_sig;      // PR_SET_PDEATHSIG: sent to the process when the thread that made it ends (0: none; never inherited; proc_lock)
+  uint32_t pdeath_gen; // the ids' generation it was set under: one changed since (setuid and its kin) has it gone
   int has_vcpu;        // a vCPU is held only while the task runs guest code or a call that does not wait
   regs_t parked;       // the EL0 state while it is not
   struct vtask *next;  // in its process
@@ -197,6 +199,7 @@ struct proc {
   struct { uint64_t handler, flags, restorer, mask; } act[65];
   uint64_t pending;     // process-directed signals
   int exit_signal;      // sent to the parent at exit (clone's low byte)
+  int parent_tid;       // the parent's thread that made it (fork's caller; 0: CLONE_PARENT's, the parent's process only)
   struct { int timer; uint64_t value; } sigtimer[65];  // a timer's signal carries SI_TIMER and its value
   int itimer[3];        // setitimer's three timers: their slots in vtimers, +1
   struct dkl_ids ids;   // uid and gid, real, effective and saved (sys/ reads them through dkl_ids_cur)
@@ -323,6 +326,7 @@ void call_fds_close(void);
 int setup_process(mm_t *m, const char *path, char **argv, char **envp, uint64_t *entry, uint64_t *sp_out);
 // the same for a process with identities ids, which a setuid or setgid program changes (on success only)
 int setup_exec(mm_t *m, const char *path, char **argv, char **envp, uint64_t *entry, uint64_t *sp_out, struct dkl_ids *ids, char *ran, size_t rn);
+int pdeath_live_locked(vtask_t *u);  // u's PR_SET_PDEATHSIG, none once its process's ids changed since (proc_lock held)
 int exec_took_setid(void);  // the last setup_exec on this thread took its program's set-ID bits
 void exec_first(int fd, int dir, int cloexec, int nofollow);  // the next setup_exec on this thread, as execveat asks: the file host fd fd has open, or a name below host fd dir (path /dev/fd/N/name); the guest fd close-on-exec; AT_SYMLINK_NOFOLLOW
 void park(vtask_t *t);

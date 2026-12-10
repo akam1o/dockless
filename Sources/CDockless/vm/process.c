@@ -210,6 +210,7 @@ int64_t do_clone(vtask_t *t, uint64_t flags, uint64_t newsp, uint64_t ptid, uint
   if (!(flags & 0x10000)) {  // a new process
     np = calloc(1, sizeof *np);
     np->parent = (flags & 0x8000) && p->parent ? p->parent : p;  // CLONE_PARENT
+    np->parent_tid = (flags & 0x8000) && p->parent ? p->parent_tid : t->tid;  // (PR_SET_PDEATHSIG's: that thread's end; CLONE_PARENT's the caller's)
     np->pgid = p->pgid; np->sid = p->sid;
     strlcpy(np->cwd, p->cwd, sizeof np->cwd);
     strlcpy(np->gcwd, p->gcwd, sizeof np->gcwd);
@@ -337,7 +338,7 @@ int64_t do_execve_path(vtask_t *t, const char *gp, uint64_t gargv, uint64_t genv
   for (vtask_t *o = p->tasks; o; o = o->next) if (o != t && !o->dead) { o->dead = 1; kick(o); }
   // a set-ID program's (its bits taken, whatever ids it gave): personality's flags that would weaken it
   // go (PER_CLEAR_ON_SETID), as Linux has it
-  if (exec_took_setid()) t->persona &= ~0x0740000u;
+  if (exec_took_setid()) { t->persona &= ~0x0740000u; t->pdeath_sig = 0; }  // (PR_SET_PDEATHSIG too, as secure execution clears it)
   pthread_mutex_lock(&dkl_ids_mu); p->ids = ids; ids_exec_caps(&ids, &t->caps); pthread_mutex_unlock(&dkl_ids_mu);
   peer_publish(p);  // the new program and its ids, together (vm/peers.c)
   mm_t *old_p = p->mm;

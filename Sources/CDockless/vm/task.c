@@ -266,6 +266,33 @@ int task_start(vtask_t *t) {
 proc_t *init_proc;
 static int container_status = -1;
 
+// u's PR_SET_PDEATHSIG as it stands: none once its process's ids have changed since it was set (setuid's or
+// setfsuid's, however far along its call is: their generation, read in a hold of dkl_ids_mu as the change made
+// it, after proc_lock as exec takes them), as Linux's commit_creds clears it (proc_lock held)
+int pdeath_live_locked(vtask_t *u) {
+  pthread_mutex_lock(&dkl_ids_mu);
+  uint32_t gen = u->proc->ids.cred_gen;
+  pthread_mutex_unlock(&dkl_ids_mu);
+  if (u->pdeath_sig && u->pdeath_gen != gen) u->pdeath_sig = 0;
+  return u->pdeath_sig;
+}
+
+// PR_SET_PDEATHSIG: p's thread tid (0: any of p's, the process ending) is gone; each child process it made
+// whose threads asked for a signal then is sent it, as Linux sends it as the child is handed on. A child a
+// thread of a process still running made is then another live thread's (as Linux hands it to one of the
+// group), its signal sent again if that one ends too (proc_lock held; tid's task off p's list already)
+static void pdeath_locked(proc_t *p, int tid) {
+  for (int i = 0; i < MAXPROC; i++) {
+    proc_t *q = procs[i];
+    if (!q || q->parent != p || q->zombie || (tid && q->parent_tid != tid)) continue;
+    for (vtask_t *u = q->tasks; u; u = u->next) {
+      int sig = pdeath_live_locked(u);
+      if (sig) signal_proc_locked(q, sig);
+    }
+    if (tid) q->parent_tid = p->tasks ? p->tasks->tid : 0;
+  }
+}
+
 // the process is gone: wake its parent, hand its children to init (proc_lock held)
 void proc_exit_locked(proc_t *p, int status) {
   if (p->zombie || p->exiting > 1) return;
@@ -277,7 +304,13 @@ void proc_exit_locked(proc_t *p, int status) {
   files_put(p->files);
   p->files = NULL;
   for (int i = 0; i < MAXVTIMERS; i++) if (vtimers[i].used && vtimers[i].p == p) vtimer_free(i);
-  for (int i = 0; i < MAXPROC; i++) if (procs[i] && procs[i]->parent == p) { procs[i]->parent = init_proc != p ? init_proc : NULL; peer_publish(procs[i]); }
+  pdeath_locked(p, 0);  // (every child's PR_SET_PDEATHSIG, as its parent goes)
+  for (int i = 0; i < MAXPROC; i++)
+    if (procs[i] && procs[i]->parent == p) {
+      procs[i]->parent = init_proc != p ? init_proc : NULL;
+      procs[i]->parent_tid = procs[i]->parent && procs[i]->parent->tasks ? procs[i]->parent->tasks->tid : 0;  // (init's thread that took it)
+      peer_publish(procs[i]);
+    }
   p->zombie = 1;
   peer_publish(p);
   if (p->vfork_waiting) p->vfork_waiting = 0;
@@ -299,7 +332,7 @@ static void task_done(vtask_t *t) {
   for (vtask_t **pp = &p->tasks; *pp; pp = &(*pp)->next) if (*pp == t) { *pp = t->next; break; }
   peer_tid_gone(t->peer);  // (its tid free again, in every engine)
   if (--p->ntasks == 0 && !p->zombie) proc_exit_locked(p, p->exiting ? p->status : 0);
-  else if (!p->zombie) peer_publish(p);
+  else if (!p->zombie) { pdeath_locked(p, t->tid); peer_publish(p); }  // (a thread's end: the children it made)
   pthread_cond_broadcast(&proc_cond);  // a waiter may have seen the zombie with this task still counted
   pthread_mutex_unlock(&proc_lock);
   vcpu_give(t);
