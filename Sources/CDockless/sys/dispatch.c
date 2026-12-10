@@ -47,6 +47,22 @@ void sys_init(const char *r, const char *self) {
   ov_setup();
 }
 
+// what a host descriptor is, for the socket options dockless answers itself: 'T' a TCP socket, 'U' a UDP one,
+// 'u' a unix one, 'o' another; ENOTSOCK (-88) or EBADF (-9) as Linux's setsockopt says them first
+static int sock_kind(int fd) {
+  struct stat st;
+  if (fstat(fd, &st)) return -9;
+  if (!S_ISSOCK(st.st_mode)) return -88;
+  int type = 0;
+  socklen_t tl = sizeof type;
+  struct sockaddr_storage ss;
+  socklen_t sl = sizeof ss;
+  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tl) || getsockname(fd, (struct sockaddr *)&ss, &sl)) return 'o';
+  if (ss.ss_family == AF_UNIX) return 'u';
+  if (ss.ss_family != AF_INET && ss.ss_family != AF_INET6) return 'o';
+  return type == SOCK_STREAM ? 'T' : type == SOCK_DGRAM ? 'U' : 'o';
+}
+
 // a descriptor never ready: the read end of a pipe nothing writes to (its write end kept open, so never
 // at its end either), made when first wanted, and again by a later call if it could not be then (no
 // descriptor free); -1 while it cannot be
@@ -706,6 +722,33 @@ void sys_dispatch(ctx_t *c) {
       r = R(recvfrom((int)A0, PTR(A1), A2, msgf_l2d((int)A3), A4 ? (void *)&ss : NULL, A4 ? &dl : NULL));
       if (r >= 0 && A4) sockaddr_d2l(&ss, dl, PTR(A4), PTR(A5)); break; }
     case 208: case 209: { int lv = sockopt_level((int)A1), on = sockopt_name((int)A1, (int)A2);
+      // kernel TLS: none here, as a Linux without its tls module (TCP_ULP "tls" ENOENT, SOL_TLS ENOPROTOOPT).
+      // Never accepted and ignored: a TLS library told it took would hand the kernel its records to encrypt,
+      // and they would go out as they are
+      // (getsockopt TCP_ULP: none, an empty name, as Linux's for a socket with no ULP)
+      // UDP's segmentation offload (UDP_SEGMENT 103, UDP_GRO 104): none here, ENOPROTOOPT as a kernel before
+      // them. Never accepted and ignored: a sender told it took passes one buffer for many datagrams (QUIC's),
+      // and it would go out as a single one
+      // TCP's MD5 signatures (TCP_MD5SIG 14, TCP_MD5SIG_EXT 32): none here, ENOPROTOOPT as a Linux without
+      // CONFIG_TCP_MD5SIG. Never accepted and ignored: a peer that is to sign would be talked to unsigned
+      // Each after what Linux says first: not a socket (ENOTSOCK), a unix one (EOPNOTSUPP: no options but its
+      // own), not of the option's protocol (ENOPROTOOPT)
+      int ulp = (int)A1 == 6 && (int)A2 == 31, tls = (int)A1 == 282, gso = (int)A1 == 17 && ((int)A2 == 103 || (int)A2 == 104);
+      int md5 = (int)A1 == 6 && ((int)A2 == 14 || (int)A2 == 32);
+      if (ulp || tls || gso || md5) {
+        int k = sock_kind((int)A0);
+        if (k < 0) r = k;
+        else if (k == 'u') r = -95;
+        else if (ulp && k == 'T' && nr == 209) {
+          if (!A4) r = -14;  // (vm/ has checked it writable: a caller of sys/ alone may not have)
+          else { *(uint32_t *)PTR(A4) = 0; r = 0; }
+        } else if (ulp && k == 'T') r = -2;
+        // (getsockopt at a level not the socket's protocol's, SOL_TLS with no ULP too: EOPNOTSUPP, as Linux's
+        // ip_getsockopt answers it; setsockopt there ENOPROTOOPT)
+        else if (nr == 209 && (tls || ((int)A1 == 6 && k != 'T') || ((int)A1 == 17 && k != 'U'))) r = -95;
+        else r = -92;
+        break;
+      }
       if (on < 0) { r = nr == 208 ? 0 : -92; break; }
       r = R(nr == 208 ? setsockopt((int)A0, lv, on, PTR(A3), (socklen_t)A4) : getsockopt((int)A0, lv, on, PTR(A3), PTR(A4)));
       if (!r && nr == 208 && lv == SOL_SOCKET && on == SO_RCVBUF) sp_rcvbuf((int)A0);  // never the size that marks a SEQPACKET socket (seqpacket.c)

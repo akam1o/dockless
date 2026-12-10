@@ -2,6 +2,8 @@
 // priorities, fadvise, sync_file_range, personality.
 #define _GNU_SOURCE
 #include <errno.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <stdint.h>
@@ -61,6 +63,63 @@ int main(int argc, char **argv) {
     return zero[0];
   }
   if (argc > 1 && !strcmp(argv[1], "page0-run")) { printf("page0=%s\n", page0_exec(argv[0])); return 0; }
+  if (argc > 1 && !strcmp(argv[1], "ktls")) {  // kernel TLS as OpenSSL asks for it: none (ENOENT, ENOPROTOOPT)
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    char ulp[16] = "x";
+    socklen_t ul = sizeof ulp;
+    int g = getsockopt(s, 6, 31, ulp, &ul);  // TCP_ULP: none yet
+    printf("ulp get %d %u\n", g, (unsigned)ul);
+    errno = 0;
+    int u = setsockopt(s, 6, 31, "tls", 4);
+    printf("ulp tls %d %s\n", u, strerror(errno));
+    unsigned char info[56] = {0x03, 0x03, 51, 0};  // (TLS 1.2, AES-GCM-128: as tls12_crypto_info starts)
+    errno = 0;
+    int t = setsockopt(s, 282, 1, info, sizeof info);  // SOL_TLS, TLS_TX
+    printf("tls tx %d %s\n", t, strerror(errno));
+    // UDP's segmentation offload as QUIC stacks probe it: none (ENOPROTOOPT), so they send datagram by datagram
+    int d = socket(AF_INET, SOCK_DGRAM, 0), seg = 1200, one = 1;
+    errno = 0;
+    int gs = setsockopt(d, 17, 103, &seg, sizeof seg);  // UDP_SEGMENT
+    int ge = errno;
+    errno = 0;
+    int gr = setsockopt(d, 17, 104, &one, sizeof one);  // UDP_GRO
+    printf("udp gso %d %s gro %d %s\n", gs, strerror(ge), gr, strerror(errno));
+    // TCP MD5 signatures, as haproxy's tcp-md5sig sets them (a struct tcp_md5sig, 216 bytes): none either
+    unsigned char md5[216] = {0};
+    errno = 0;
+    int m5 = setsockopt(s, 6, 14, md5, sizeof md5);  // TCP_MD5SIG
+    int me = errno;
+    errno = 0;
+    int mx = setsockopt(s, 6, 32, md5, sizeof md5);  // TCP_MD5SIG_EXT
+    printf("tcp md5 %d %s ext %d %s\n", m5, strerror(me), mx, strerror(errno));
+    // what is not a TCP socket: a pipe ENOTSOCK, a unix socket EOPNOTSUPP, a UDP one ENOPROTOOPT (its ULP too)
+    int pp[2], us[2];
+    pipe(pp);
+    socketpair(AF_UNIX, SOCK_STREAM, 0, us);
+    errno = 0;
+    int a1 = setsockopt(pp[0], 6, 31, "tls", 4);
+    int e1 = errno;
+    errno = 0;
+    int a2 = setsockopt(us[0], 6, 31, "tls", 4);
+    int e2 = errno;
+    errno = 0;
+    ul = sizeof ulp;
+    int a3 = getsockopt(d, 6, 31, ulp, &ul);
+    printf("not tcp %d %s %d %s %d %s\n", a1, strerror(e1), a2, strerror(e2), a3, strerror(errno));
+    // another protocol's level: set on a UDP socket, get on a TCP one (SOL_TLS, SOL_UDP)
+    errno = 0;
+    int b1 = setsockopt(d, 6, 31, "tls", 4);
+    int f1 = errno;
+    errno = 0;
+    ul = sizeof ulp;
+    int b2 = getsockopt(s, 282, 1, ulp, &ul);
+    int f2 = errno;
+    errno = 0;
+    ul = sizeof ulp;
+    int b3 = getsockopt(s, 17, 103, ulp, &ul);
+    printf("other level %d %s %d %s %d %s\n", b1, strerror(f1), b2, strerror(f2), b3, strerror(errno));
+    return 0;
+  }
   // timerfd: a 20 ms timer repeating every 10 ms, read after ~55 ms: several expirations
   int t = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC);
   struct itimerspec its = {{0, 10000000}, {0, 20000000}}, cur;

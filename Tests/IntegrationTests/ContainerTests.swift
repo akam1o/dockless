@@ -570,6 +570,15 @@ import Testing
         // personality's MMAP_PAGE_ZERO across exec: page 0 mapped for root (CAP_SYS_RAWIO), as Linux's loader
         // maps it; not for another user, the exec going on all the same
         #expect(try F.dockless(["/tmp/dockless-tests/calls", "page0-run"]).stdout == "page0=readable\n")
+        // kernel TLS: none, as Linux without its tls module (a TLS library told it took would send its records as
+        // they are); UDP's segmentation offload none either (one buffer for many datagrams would go out as one),
+        // nor TCP's MD5 signatures (a peer that is to sign would be talked to unsigned)
+        #expect(
+            try F.dockless(["/tmp/dockless-tests/calls", "ktls"]).stdout
+                == "ulp get 0 0\nulp tls -1 No such file or directory\ntls tx -1 Protocol not available\n"
+                + "udp gso -1 Protocol not available gro -1 Protocol not available\ntcp md5 -1 Protocol not available ext -1 Protocol not available\n"
+                + "not tcp -1 Not a socket -1 Not supported -1 Not supported\n"
+                + "other level -1 Protocol not available -1 Not supported -1 Not supported\n")
         let user = try F.dockless(["/tmp/dockless-tests/calls", "page0-run"], options: ["--ids", "1000:1000:1000:1000:1000:1000"])
         #expect(user.stdout == "page0=fault\n")
     }
