@@ -67,6 +67,9 @@ int sys_fd_fstat(int h, struct stat *st);
 int sys_fd_getfl(int h);
 int sys_fd_cloexec(int h);
 int sys_fd_path(int h, char *out);
+extern __thread char dkl_call_name[256];  // sys/dispatch.c: memfd_create's name as the VM copied it from guest memory
+extern __thread int dkl_call_name_set;     // (set: that copy, for this call; not: tests, guest memory read here)
+const char *sys_fd_anon(int h);  // an eventfd's or timerfd's /proc link: anon_inode:[eventfd], [timerfd]; NULL else
 int sys_fd_guest(int h, char *out, size_t n);  // its guest path: the place it was opened through (a directory mounted twice)
 void sys_fd_place(int h, const char *hp, char *out, size_t n);  // the same, its host path hp given
 void sys_fd_place_note(int h, const char *host, const char *g);

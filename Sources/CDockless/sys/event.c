@@ -7,20 +7,97 @@ static void its_put(int64_t *o, uint64_t interval, uint64_t remaining);
 struct efds_entry efds[MAXEFD];
 int nefd;
 pthread_mutex_t efd_lock = PTHREAD_MUTEX_INITIALIZER;
-int efd_index(int fd) { for (int i = 0; i < nefd; i++) if (efds[i].rfd == fd) return i; return -1; }
+// A host fd for an entry is its pipe's read end: rfd, or another of the same pipe (the same open file, as
+// SCM_RIGHTS brings it back: another fd number, Linux's one eventfd still). alias[h]: that entry's, +1.
+// refs counts its fds here. An entry lasts while its pipe has a reader anywhere, as the host counts them:
+// one in a message still on its way (the sender closed its own), or another process's; it is over when its
+// write end sees none (EOF: the message read and closed, or dropped unread). An entry is in use while its
+// write end is open (wfd >= 0); rfd -1 while none of its fds is here. Each of its fds here is in alias, rfd
+// too (one mapping per fd, set and cleared whole: a lookup never misses one, whichever goes meanwhile).
+#define EFD_ALIASES 65536
+static int alias[EFD_ALIASES];
+int efd_index(int fd) {
+  if (fd >= 0 && fd < EFD_ALIASES) { int a = __atomic_load_n(&alias[fd], __ATOMIC_ACQUIRE); return a ? a - 1 : -1; }
+  for (int i = 0; i < nefd; i++) if (efds[i].refs && efds[i].rfd == fd) return i;  // (an fd past the table: none, as the host's are)
+  return -1;
+}
+// whether a pipe's write end w has no reader left anywhere (the host's count, in-flight ones too); one kqueue
+// kept for it (efd_lock held), so the check needs no fd of its own when fds run short
+static int readers_gone(int w) {
+  static int kq = -1;
+  if (kq < 0 && (kq = kqueue()) >= 0) fcntl(kq, F_SETFD, FD_CLOEXEC);
+  if (kq < 0) return 0;
+  struct kevent ch, ev;
+  EV_SET(&ch, w, EVFILT_WRITE, EV_ADD | EV_ONESHOT, 0, 0, NULL);
+  struct timespec z = {0, 0};
+  int n = kevent(kq, &ch, 1, &ev, 1, &z);
+  if (n != 1) { EV_SET(&ch, w, EVFILT_WRITE, EV_DELETE, 0, 0, NULL); kevent(kq, &ch, 1, NULL, 0, &z); }
+  return n == 1 && (ev.flags & EV_EOF);
+}
+// (efd_lock held) over
+static void efd_free(int i) {
+  if (efds[i].timer) { dispatch_source_cancel(efds[i].timer); dispatch_release(efds[i].timer); efds[i].timer = NULL; }
+  close(efds[i].wfd); efds[i].wfd = -1; efds[i].rfd = -1; efds[i].refs = 0;
+}
+void efd_adopt(int h) {
+  struct stat st;
+  if (!nefd || h < 0 || h >= EFD_ALIASES || fstat(h, &st) || !S_ISFIFO(st.st_mode)) return;
+  pthread_mutex_lock(&efd_lock);
+  for (int i = 0; i < nefd; i++) {
+    if (efds[i].wfd < 0 || efds[i].rfd == h || efds[i].ino != st.st_ino) continue;
+    efds[i].refs++;
+    if (efds[i].rfd < 0) efds[i].rfd = h;  // (none of its fds here: this one is its read end)
+    __atomic_store_n(&alias[h], i + 1, __ATOMIC_RELEASE);
+    break;
+  }
+  pthread_mutex_unlock(&efd_lock);
+}
+// h about to be closed (sys_close): no longer one of its entry's fds; that entry (-1: none), for
+// efd_after_close once h is closed
+int efd_closing(int h) {
+  pthread_mutex_lock(&efd_lock);
+  int i = efd_index(h);
+  if (i >= 0) {
+    if (h < EFD_ALIASES) __atomic_store_n(&alias[h], 0, __ATOMIC_RELEASE);
+    if (efds[i].rfd == h) {  // another of its fds is its read end from now on (drained), if one is here
+      efds[i].rfd = -1;
+      // (its last fd here: none other to look for)
+      for (int k = 0; efds[i].refs > 1 && k < EFD_ALIASES; k++) if (__atomic_load_n(&alias[k], __ATOMIC_RELAXED) == i + 1) { efds[i].rfd = k; break; }
+    }
+    efds[i].refs--;
+  }
+  pthread_mutex_unlock(&efd_lock);
+  return i;
+}
+// entry i's fd closed: none of its fds here, and no reader of its pipe anywhere, it is over
+void efd_after_close(int i) {
+  if (i < 0) return;
+  pthread_mutex_lock(&efd_lock);
+  if (efds[i].wfd >= 0 && !efds[i].refs && readers_gone(efds[i].wfd)) efd_free(i);
+  pthread_mutex_unlock(&efd_lock);
+}
 
 int64_t do_eventfd(unsigned init, int flags) {
   int p[2];
+  // those kept with no fd here whose pipe no reader has any more (the one sent dropped unread): over, their
+  // write ends closed, before a pipe is asked for
+  pthread_mutex_lock(&efd_lock);
+  for (int k = 0; k < nefd; k++) if (efds[k].wfd >= 0 && !efds[k].refs && readers_gone(efds[k].wfd)) efd_free(k);
+  pthread_mutex_unlock(&efd_lock);
   if (pipe(p) < 0) return R(-1);
   fcntl(p[0], F_SETFL, O_NONBLOCK); fcntl(p[1], F_SETFL, O_NONBLOCK);
   fcntl(p[1], F_SETFD, FD_CLOEXEC);
   if (flags & 02000000) fcntl(p[0], F_SETFD, FD_CLOEXEC);
   pthread_mutex_lock(&efd_lock);
   int i = -1;
-  for (int k = 0; k < nefd; k++) if (efds[k].rfd < 0) { i = k; break; }
+  for (int k = 0; k < nefd; k++) if (efds[k].wfd < 0) { i = k; break; }
+  // none free: EMFILE (one held in flight is not taken: its message may yet be read)
   if (i < 0) { if (nefd == MAXEFD) { pthread_mutex_unlock(&efd_lock); close(p[0]); close(p[1]); return -24; } i = nefd++; }
   efds[i].timer = NULL;
+  if (p[0] < EFD_ALIASES) __atomic_store_n(&alias[p[0]], i + 1, __ATOMIC_RELEASE);
   efds[i].rfd = p[0]; efds[i].wfd = p[1]; efds[i].sem = flags & 1; efds[i].nonblock = (flags & 04000) != 0; efds[i].count = init;
+  struct stat st;
+  efds[i].refs = 1; efds[i].ino = fstat(p[0], &st) ? 0 : st.st_ino;
   if (init) { char b = 1; write(p[1], &b, 1); }
   pthread_mutex_unlock(&efd_lock);
   return p[0];
@@ -37,7 +114,9 @@ int64_t eventfd_write(int i, const void *buf, size_t n) {
   pthread_mutex_unlock(&efd_lock);
   return 8;
 }
-int64_t eventfd_read(int i, void *buf, size_t n) {
+int64_t eventfd_read(int i, void *buf, size_t n) { return eventfd_read_on(i, efds[i].rfd, buf, n); }
+// read by fd (the one the call holds: waited on, whatever happens to the entry's other fds meanwhile)
+int64_t eventfd_read_on(int i, int fd, void *buf, size_t n) {
   if (n < 8) return -22;
   for (;;) {
     pthread_mutex_lock(&efd_lock);
@@ -45,15 +124,15 @@ int64_t eventfd_read(int i, void *buf, size_t n) {
       uint64_t v = efds[i].sem ? 1 : efds[i].count;
       efds[i].count -= v;
       char drain[256];
-      if (!efds[i].count) while (read(efds[i].rfd, drain, sizeof drain) > 0) {}
+      if (!efds[i].count) while (read(fd, drain, sizeof drain) > 0) {}
       pthread_mutex_unlock(&efd_lock);
       memcpy(buf, &v, 8);
       return 8;
     }
-    int rfd = efds[i].rfd, nb = efds[i].nonblock;
+    int nb = efds[i].nonblock;
     pthread_mutex_unlock(&efd_lock);
     if (nb) return -11;
-    struct pollfd pf = {rfd, POLLIN, 0};
+    struct pollfd pf = {fd, POLLIN, 0};
     if (poll(&pf, 1, -1) < 0 && errno == EINTR) return -4;
   }
 }
@@ -72,12 +151,11 @@ int64_t do_timerfd_create(int clock, int flags) {
   int i = efd_index((int)fd);
   efds[i].clock = clock; efds[i].next_ns = efds[i].interval_ns = 0;
   efds[i].timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0));
-  int rfd = efds[i].rfd;
+  int k = i;  // (its entry, while its timer is this one: its fds may change, SCM_RIGHTS bringing others back)
   dispatch_source_t self_timer = efds[i].timer;
   dispatch_source_set_event_handler(efds[i].timer, ^{
     pthread_mutex_lock(&efd_lock);
-    int k = efd_index(rfd);
-    if (k >= 0 && efds[k].timer == self_timer && efds[k].next_ns) {  // (the fd number may be another's by now)
+    if (efds[k].wfd >= 0 && efds[k].timer == self_timer && efds[k].next_ns) {
       // every period that has passed counts, however many dispatch folded into this one call
       uint64_t now = clock_ns(efds[k].clock), n = 1;
       if (efds[k].interval_ns) {

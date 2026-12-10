@@ -53,6 +53,71 @@ import Testing
         #expect(r.stdout == want + sent + "unconnected=0,-1,-1 tcp=0,-1,-1 pipe=ENOTSOCK short=4,1\n", "\(r.stderr)")
     }
 
+    // SO_PEERCRED across a container's engines: the container's server, docker exec's client as another uid
+    // (psql to postgres's peer authentication); each sees the other as it is
+    @Test func peerCredentialsAcrossEngines() throws {
+        try F.ready.get()
+        let dir = "/tmp/dockless-pe-\(getpid())"  // (the socket file's host path within macOS's 104 bytes)
+        try? FileManager.default.removeItem(atPath: dir)
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: F.binary)
+        p.arguments = ["run", "--shared-pids", "-v", "\(dir):/run/pc", F.root, "/tmp/dockless-tests/crossfds", "serve", "/run/pc/s"]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        try p.run()
+        let pid = p.processIdentifier
+        DispatchQueue.global().asyncAfter(deadline: .now() + 30) { if p.isRunning { kill(pid, SIGKILL) } }  // (no client came: not a hang)
+        defer { if p.isRunning { kill(pid, SIGKILL) } }
+        let h = out.fileHandleForReading
+        var seen = Data()
+        while !String(decoding: seen, as: UTF8.self).contains("listening") {
+            let d = h.availableData
+            if d.isEmpty { break }
+            seen += d
+        }
+        let c = try F.dockless(
+            ["/tmp/dockless-tests/crossfds", "connect", "/run/pc/s"], options: ["--join-pids", "--ids", "1000:1000:1000:1000:1000:1000", "-v", "\(dir):/run/pc"],
+            timeout: 30)
+        if c.status != 0 { kill(pid, SIGKILL) }  // (the server waits for none then)
+        seen += h.readDataToEndOfFile()
+        p.waitUntilExit()
+        #expect(c.stdout == "peer pid=1 uid=0 gid=0\n")
+        #expect(String(decoding: seen, as: UTF8.self) == "listening\npeer pid=other uid=1000 gid=1000\n")
+    }
+
+    // another engine's connect as soon as the container's server listens (before the listen's call has returned
+    // to it: DKL_PEERCRED_LISTEN_PAUSE holds it there) still sees that server, and is seen by it
+    @Test func peerCredentialsRightAsItListens() throws {
+        try F.ready.get()
+        let dir = "/tmp/dockless-pl-\(getpid())"  // (the socket file's host path within macOS's 104 bytes)
+        try? FileManager.default.removeItem(atPath: dir)
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: F.binary)
+        p.arguments = ["run", "--shared-pids", "-v", "\(dir):/run/pc", F.root, "/tmp/dockless-tests/crossfds", "serve", "/run/pc/s"]
+        p.environment = ProcessInfo.processInfo.environment.merging(["DKL_PEERCRED_LISTEN_PAUSE": "2000"]) { $1 }
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        try p.run()
+        let pid = p.processIdentifier
+        DispatchQueue.global().asyncAfter(deadline: .now() + 30) { if p.isRunning { kill(pid, SIGKILL) } }
+        defer { if p.isRunning { kill(pid, SIGKILL) } }
+        // (not waiting for "listening": the client connects, retrying, while the listen is still held)
+        let c = try F.dockless(
+            ["/tmp/dockless-tests/crossfds", "connect", "/run/pc/s"], options: ["--join-pids", "--ids", "1000:1000:1000:1000:1000:1000", "-v", "\(dir):/run/pc"],
+            timeout: 30)
+        if c.status != 0 { kill(pid, SIGKILL) }
+        let seen = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        #expect(c.stdout == "peer pid=1 uid=0 gid=0\n")
+        #expect(String(decoding: seen, as: UTF8.self) == "listening\npeer pid=other uid=1000 gid=1000\n")
+    }
+
     // tgkill and tkill from docker exec at a thread of the container's process but its first (a JVM's, a Go
     // runtime's), as Linux reaches it in the one pid namespace; at that tid as another process's, ESRCH
     @Test func threadsReachedAcrossEngines() throws {
@@ -92,6 +157,14 @@ import Testing
         let none = "0000000000000000"
         #expect(try F.dockless(sh).stdout == "CapPrm:\t\(all)\nCapEff:\t\(all)\nCapBnd:\t\(all)\n")
         #expect(try F.dockless(sh, options: ["--ids", "1000:1000:1000:1000:1000:1000"]).stdout == "CapPrm:\t\(none)\nCapEff:\t\(none)\nCapBnd:\t\(all)\n")
+    }
+
+    // an eventfd, a timerfd and a memfd passed by SCM_RIGHTS stay what they were (an eventfd's 8-byte counter,
+    // its original closed first); /proc names each as Linux does
+    @Test func fdsStayWhatTheyAreThroughScmRights() throws {
+        let want = "links anon_inode:[eventfd] anon_inode:[timerfd] /memfd:crossfds (deleted)\neventfd read=8 value=5\nagain write=8 read=8 value=7\n"
+        let more = "timerfd read=8 value=1\nmemfd pread=5 hello\nin flight read=8 value=9 anon_inode:[eventfd]\ndropped ok=1\nmemfd names -14 -22\n"
+        #expect(try F.dockless(["/tmp/dockless-tests/crossfds"]).stdout == want + more)
     }
 
     // the interface ioctls (Java's NetworkInterface lists interfaces by them; Elasticsearch could not pick

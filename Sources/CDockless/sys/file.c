@@ -102,13 +102,9 @@ int64_t sys_close(int fd) {
   if (vfd_is(fd)) return vfd_close(fd);
   fd_closed(fd);
   sp_forget(fd);
-  int ei = nefd ? efd_index(fd) : -1;
-  if (ei >= 0) {
-    pthread_mutex_lock(&efd_lock);
-    if (efds[ei].timer) { dispatch_source_cancel(efds[ei].timer); dispatch_release(efds[ei].timer); efds[ei].timer = NULL; }
-    close(efds[ei].wfd); efds[ei].rfd = -1;
-    pthread_mutex_unlock(&efd_lock);
-  }
+  int ei = nefd ? efd_closing(fd) : -1;  // (an eventfd's or timerfd's: over once its pipe has no reader)
   int ni = nnl ? nl_index(fd) : -1; if (ni >= 0) { close(nls[ni].peer); nls[ni].fd = -1; }
-  return R(close(fd));
+  int64_t r = R(close(fd));
+  efd_after_close(ei);
+  return r;
 }

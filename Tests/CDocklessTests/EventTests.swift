@@ -74,7 +74,9 @@ extension Engine {
             #expect(sys_close(a) == 0)
             #expect(efd_index(a) == -1 || efd_index(a) != i)
             let c = Int32(do_eventfd(0, 0))
-            #expect(efd_index(c) == i)  // the slot again
+            // the lowest free slot: that one again, or one below it that another test's eventfd left (freed as
+            // a new one is made, once its pipe has no reader: sent and dropped)
+            #expect(efd_index(c) >= 0 && efd_index(c) <= i)
             sys_close(c)
         }
 

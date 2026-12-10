@@ -182,7 +182,7 @@ static void maps_lines(FILE *f, proc_t *p, int smaps) {
   pthread_mutex_lock(&m->lock);
   for (vma_t *v = m->vmas; v; v = v->next) {
     char path[4096] = "";
-    if (v->fd >= 0) { char h[4096]; if (sys_fd_path(v->fd, h) >= 0) sys_host_to_guest(h, path, sizeof path); }
+    if (v->fd >= 0) sys_fd_guest(v->fd, path, sizeof path);  // (a memfd's "/memfd:NAME (deleted)" too)
     else if (v->start <= STACK_TOP - 1 && v->end >= STACK_TOP) strcpy(path, "[stack]");
     else if (v->start >= m->brk_base && v->start < PG_ROUND(m->brk_cur) + PG) strcpy(path, "[heap]");
     else if (v->tramp) strcpy(path, "[vdso]");
@@ -362,7 +362,11 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
       if (h < 0) continue;
       char target[4096];
       struct stat st;
-      if (sys_fd_guest(h, target, sizeof target) >= 0) {}
+      const char *anon = sys_fd_anon(h);
+      if (anon) strlcpy(target, anon, sizeof target);  // (an eventfd's, a timerfd's: no pipe, as Linux names them)
+      else if (vsfd_of(h) >= 0) strlcpy(target, "anon_inode:[signalfd]", sizeof target);
+      else if (vino_of(h) >= 0) strlcpy(target, "anon_inode:inotify", sizeof target);
+      else if (sys_fd_guest(h, target, sizeof target) >= 0) {}
       else snprintf(target, sizeof target, "%s:[%d]", !fstat(h, &st) && S_ISSOCK(st.st_mode) ? "socket" : "pipe", h);
       snprintf(x, sizeof x, "%s/%d", d, g);
       if (symlink(target, x)) {}

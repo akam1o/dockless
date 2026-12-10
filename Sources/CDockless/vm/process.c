@@ -168,7 +168,7 @@ void fd_drop(proc_t *p, int g) {
 }
 // a host fd sys/ just made: its first guest number
 int fd_adopt(proc_t *p, int h, int min) {
-  if (h < 0 || (h >= MAXHOSTFD && !(h >= VFD_BASE && h < HREF_MAX))) { if (h >= 0) close(h); return h < 0 ? -9 : -24; }
+  if (h < 0 || (h >= MAXHOSTFD && !(h >= VFD_BASE && h < HREF_MAX))) { if (h >= 0) sys_close(h); return h < 0 ? -9 : -24; }
   int g = fd_install(p, h, min, sys_fd_cloexec(h));
   if (g < 0) { sys_close(h); return g; }
   hrefs[h] = 1;
@@ -540,7 +540,7 @@ int vm_adopt(const int *h, int n, int *g) {
   for (k = 0; k < n; k++) if ((g[k] = fd_adopt(self->proc, hs[k], 0)) < 0) { r = g[k]; break; }  // (fd_adopt closes hs[k])
   if (r) {
     for (int j = 0; j < k; j++) fd_drop(self->proc, g[j]);
-    for (int j = k + 1; j < n; j++) close(hs[j]);
+    for (int j = k + 1; j < n; j++) sys_close(hs[j]);  // (what sys/ noted of each going with it: an eventfd's hold)
   }
   for (int j = 0; !r && j < n; j++) proc_noted_open(hs[j]);  // one received on a coredump_filter is one still (SCM_RIGHTS)
   // a socketpair's ends: this process's, each the other's peer (SO_PEERCRED), noted before the guest sees them

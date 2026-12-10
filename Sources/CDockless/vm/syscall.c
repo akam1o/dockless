@@ -249,6 +249,11 @@ static int prefault_msg(mm_t *m, uint64_t msg, int write) {
 }
 static int prefault_args(mm_t *m, int nr, const uint64_t *a) {
   switch (nr) {
+    case 279: {  // memfd_create: its name readable and ended within Linux's 249 bytes (EINVAL past them), copied once
+      int r = user_str(m, a[0], dkl_call_name, 250);
+      dkl_call_name_set = !r;
+      return r == -36 ? -EINVAL : r;
+    }
     case 63: case 67: return prefault(m, a[1], a[2], 1);            // read, pread64
     case 64: case 68: return prefault(m, a[1], a[2], 0);            // write, pwrite64
     case 65: case 69: case 286: return prefault_iov(m, a[1], a[2], 1);  // readv, preadv, preadv2
@@ -939,9 +944,10 @@ int vm_syscall(vtask_t *t) {
       if (nr == 63 || nr == 67 || nr == 207 || nr == 61) {
         pthread_mutex_lock(&proc_lock); t->busy_start = a[1]; t->busy_end = a[1] + a[2]; pthread_mutex_unlock(&proc_lock);
       }
-      if (prefault_args(m, nr, a) || strict_args(m, nr, a)) {
+      int pe = prefault_args(m, nr, a);
+      if (pe || strict_args(m, nr, a)) {
         t->busy_start = t->busy_end = 0;
-        r = -EFAULT;
+        r = pe == -EINVAL ? -EINVAL : -EFAULT;  // (EINVAL: memfd_create's name too long)
         if (npin) { pthread_mutex_lock(&proc_lock); while (npin) href_put(pinned[--npin]); pthread_mutex_unlock(&proc_lock); }
         if (nr == 73) { sys_pollfds = NULL; pthread_mutex_lock(&proc_lock); for (int k = 0; k < npfd; k++) href_put(hpf[k].fd); pthread_mutex_unlock(&proc_lock); if (hpf != hpf_s) free(hpf); }
         break;

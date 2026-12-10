@@ -347,9 +347,37 @@ void sys_fd_place(int h, const char *hp, char *out, size_t n) {
   }
   sys_host_to_guest(hp, out, n);  // (the terminal's own name inside too)
 }
+// memfd_create's files: unlinked files in dockless's private directory, which Linux names "/memfd:NAME
+// (deleted)" (a /proc/self/fd link, an exec's /proc/self/exe): the name kept on the file itself (an xattr),
+// as long as it is, wherever its fds go (another engine's too)
+#define MEMFD_XATTR "dev.tnayuki.dockless.memfd"
+void memfd_named(int fd, const char *name) {
+  size_t l = strnlen(name, 249);  // (Linux's longest; the VM checked it ends within: vm/syscall.c)
+  fsetxattr(fd, MEMFD_XATTR, name, l, 0, 0);
+}
+static int memfd_guest(int h, char *out, size_t n) {
+  struct stat st;
+  char name[256];
+  if (fstat(h, &st) || !S_ISREG(st.st_mode) || st.st_nlink) return -1;
+  ssize_t l = fgetxattr(h, MEMFD_XATTR, name, sizeof name - 1, 0, 0);
+  if (l < 0) return -1;
+  name[l] = 0;
+  snprintf(out, n, "/memfd:%s (deleted)", name);
+  return 0;
+}
+// what an fd that is no file is, as /proc's link to it says: anon_inode:[eventfd] or [timerfd] (NULL: none here)
+const char *sys_fd_anon(int h) {
+  if (!nefd) return NULL;
+  pthread_mutex_lock(&efd_lock);
+  int i = efd_index(h);
+  const char *a = i < 0 ? NULL : efds[i].timer ? "anon_inode:[timerfd]" : "anon_inode:[eventfd]";
+  pthread_mutex_unlock(&efd_lock);
+  return a;
+}
 // the same from the fd alone: -1 if it has no path
 int sys_fd_guest(int h, char *out, size_t n) {
   char hp[4096];
+  if (!memfd_guest(h, out, n)) return 0;
   if (sys_fd_path(h, hp) < 0) return -1;
   sys_fd_place(h, hp, out, n);
   return 0;

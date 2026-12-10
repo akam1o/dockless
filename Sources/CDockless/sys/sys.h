@@ -65,7 +65,7 @@ struct lstat {
 #define XC_SIZE 16384
 #define MODE_XATTR "dev.tnayuki.dockless.mode"
 #define ORIGIN_XATTR "dev.tnayuki.dockless.origin"  // a file copied up: the image's entry it came from (its inode, hex)
-#define MAXEFD 64
+#define MAXEFD 1024  // eventfds and timerfds (one sent and never received holds its place: event.c)
 
 struct lutsname { char s[6][65]; };
 
@@ -97,6 +97,8 @@ extern int dc_wanted;
 extern DIR *dirs[4096];
 struct efds_entry {
   int rfd, wfd, sem, nonblock;
+  int refs;      // host fds here standing for it: rfd, and those SCM_RIGHTS brought back (efd_adopt)
+  uint64_t ino;  // its pipe's read end (fstat): the same pipe wherever an fd of it arrives
   uint64_t count;
   dispatch_source_t timer;  // a timerfd: expirations add to count
   int clock;
@@ -161,9 +163,14 @@ void stat_d2l(const struct stat *s, struct lstat *l, const char *path, int fd);
 int64_t do_getdents64(int fd, char *buf, size_t n);
 void fd_closed(int fd);
 int efd_index(int fd);
+void memfd_named(int fd, const char *name);  // memfd_create's file, its name (path.c)
+void efd_adopt(int h);   // a host fd SCM_RIGHTS brought: one of an eventfd's or timerfd's here, it is that one too
+int efd_closing(int h);       // a host fd going (sys_close): an eventfd's or timerfd's, its entry
+void efd_after_close(int i);  // that fd closed: no reader of the pipe left anywhere, the entry ends
 int64_t do_eventfd(unsigned init, int flags);
 int64_t eventfd_write(int i, const void *buf, size_t n);
 int64_t eventfd_read(int i, void *buf, size_t n);
+int64_t eventfd_read_on(int i, int fd, void *buf, size_t n);
 int64_t do_timerfd_create(int clock, int flags);
 int64_t do_timerfd_settime(int fd, int flags, const int64_t *nvp, int64_t *old);
 int64_t do_timerfd_gettime(int fd, int64_t *cur);

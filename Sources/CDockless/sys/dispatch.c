@@ -1,6 +1,8 @@
 // The hooks vm/ gives this layer, its setup, and sys_dispatch: every call vm/ passes on.
 #include "sys.h"
 
+__thread char dkl_call_name[256];  // (internal.h)
+__thread int dkl_call_name_set;
 int (*dkl_proc_hook)(const char *guest, char *out, int follow, const char *dir);  // vm/procfs.c: a VM's processes
 int (*dkl_fd_hook)(int fd);  // vm/: the host fd behind a guest fd number
 __thread char dkl_open_host[4096];  // vm/: the host path the open in this call opens, resolved already (else none)
@@ -333,7 +335,7 @@ void sys_dispatch(ctx_t *c) {
     }
     case 61: r = do_getdents64((int)A0, PTR(A1), A2); break;
     case 62: r = R(lseek((int)A0, (off_t)A1, (int)A2)); if (r == 0 && A1 == 0 && A2 == 0 && A0 < 4096 && dirs[A0]) rewinddir(dirs[A0]); break;
-    case 63: { int ei = nefd ? efd_index((int)A0) : -1; r = ei >= 0 ? eventfd_read(ei, PTR(A1), A2) : R(read((int)A0, PTR(A1), A2)); break; }
+    case 63: { int ei = nefd ? efd_index((int)A0) : -1; r = ei >= 0 ? eventfd_read_on(ei, (int)A0, PTR(A1), A2) : R(read((int)A0, PTR(A1), A2)); break; }
     case 64: { int ei = nefd ? efd_index((int)A0) : -1; r = ei >= 0 ? eventfd_write(ei, PTR(A1), A2) : R(write((int)A0, PTR(A1), A2)); break; }
     case 65: { struct iovec v[1024], *pv = iov_in(A1, (int)A2, v, 1024); r = pv ? R(readv((int)A0, pv, (int)A2)) : -22; break; }
     case 66: { struct iovec v[1024], *pv = iov_in(A1, (int)A2, v, 1024); r = pv ? R(writev((int)A0, pv, (int)A2)) : -22; break; }
@@ -470,6 +472,8 @@ void sys_dispatch(ctx_t *c) {
       int fd = mkstemp(path);
       if (fd < 0) { r = R(-1); break; }
       unlink(path);
+      memfd_named(fd, dkl_call_name_set ? dkl_call_name : PTR(A0));  // (its name, as /proc shows it: path.c; the VM's copy)
+      dkl_call_name_set = 0;
       if (A1 & 1) fcntl(fd, F_SETFD, FD_CLOEXEC);  // MFD_CLOEXEC
       r = fd; break;
     }

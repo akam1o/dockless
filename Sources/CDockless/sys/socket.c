@@ -151,15 +151,17 @@ int64_t do_msg(int fd, struct lmsghdr *lm, int flags, int send) {
         int rights = h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_RIGHTS;
         if (rights && dkl_rights_hook) dkl_rights_hook(fd, NULL, (int *)CMSG_DATA(h), (int)(dlen / 4), 0);  // here now, taken or not
         if (o + 16 + dlen > lm->controllen) {
-          if (rights) for (size_t k = 0; k < dlen / 4; k++) close(((int *)CMSG_DATA(h))[k]);
+          // (dropped, the guest's buffer too small: received and closed, so an eventfd it was the last fd of is over)
+          if (rights) for (size_t k = 0; k < dlen / 4; k++) { efd_adopt(((int *)CMSG_DATA(h))[k]); sys_close(((int *)CMSG_DATA(h))[k]); }
           m.msg_flags |= MSG_CTRUNC;
           continue;
         }
         int hs[sizeof cbuf / 4], nh = rights ? (int)(dlen / 4) : 0;
         uint64_t refs[sizeof cbuf / 4];
-        for (int k = 0; k < nh; k++) { hs[k] = ((int *)CMSG_DATA(h))[k]; sp_adopt(hs[k]); refs[k] = sp_ref(hs[k]); }  // a SEQPACKET socket back
+        // a SEQPACKET socket back; an eventfd or timerfd of this engine's back (its pipe: the same one still)
+        for (int k = 0; k < nh; k++) { hs[k] = ((int *)CMSG_DATA(h))[k]; sp_adopt(hs[k]); refs[k] = sp_ref(hs[k]); efd_adopt(hs[k]); }
         if (rights && adopt((int *)CMSG_DATA(h), nh, (int *)CMSG_DATA(h))) {  // none taken: dropped, as a truncation
-          for (int k = 0; k < nh; k++) sp_forget_if(hs[k], refs[k]);  // (closed already: their numbers may be another's)
+          for (int k = 0; k < nh; k++) sp_forget_if(hs[k], refs[k]);  // (closed already: their numbers may be another's; what was noted of an eventfd went with the close)
           m.msg_flags |= MSG_CTRUNC;
           continue;
         }
