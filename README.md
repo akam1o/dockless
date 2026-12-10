@@ -33,8 +33,8 @@ Nothing to boot, nothing to size in advance, and a stopped container's memory is
   inotify sees your editor's changes, so hot reload just works.
 - **Nothing running when nothing runs.** launchd starts the server when a client connects, and it
   ends once idle.
-- **Docker's own tools, unchanged**: compose, `docker build`, Testcontainers. 24 widely used images,
-  postgres, mysql, redis, nginx, node, python and java among them, pass `make compat`.
+- **Docker's own tools, unchanged**: compose, `docker build`, Testcontainers. 33 widely used images,
+  postgres, mysql, redis, nginx, node, python, java, grafana and kafka among them, pass `make compat`.
 - **Sandboxed.** Each container runs in a Hypervisor.framework VM of its own, and dockless itself in a
   Seatbelt profile limited to the container's files ([Security](#security)).
 
