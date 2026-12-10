@@ -77,10 +77,17 @@ void proc_set_args_cwd(proc_t *p, const char *cwd, const char *gcwd, const char 
 proc_t *procs[MAXPROC];
 pthread_mutex_t proc_lock = PTHREAD_MUTEX_INITIALIZER;  // procs, families, fd tables, task lists
 pthread_cond_t proc_cond = PTHREAD_COND_INITIALIZER;   // a process changed state
-static int next_tid_ = 1;
+int next_tid_ = 1;  // (vm/testing.c sets it)
 
+// a pid a process here has, or a thread, or a group or a session (which outlive their leader): none given
+// again while it is there, as on Linux
 static int pid_used_here(int pid) {
-  for (int i = 0; i < MAXPROC; i++) if (procs[i] && procs[i]->pid == pid) return 1;
+  for (int i = 0; i < MAXPROC; i++) {
+    proc_t *p = procs[i];
+    if (!p) continue;
+    if (p->pid == pid || p->pgid == pid || p->sid == pid) return 1;
+    for (vtask_t *t = p->tasks; t; t = t->next) if (t->tid == pid) return 1;
+  }
   return 0;
 }
 int alloc_pid(void) {  // under proc_lock; tids and pids come from one counter as on Linux

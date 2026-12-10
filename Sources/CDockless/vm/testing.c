@@ -60,6 +60,8 @@ void dkl_test_proc_set_cwd(proc_t *p, const char *host) { strlcpy(p->cwd, host, 
 uint64_t dkl_test_task_altstack(vtask_t *t) { return t->alt_sp; }
 uint64_t dkl_test_task_clear_tid(vtask_t *t) { return t->clear_tid; }
 int dkl_test_proc_nice(proc_t *p) { return p->nice; }
+extern int next_tid_;
+void dkl_test_set_next_pid(int pid) { pthread_mutex_lock(&proc_lock); next_tid_ = pid; pthread_mutex_unlock(&proc_lock); }
 int dkl_test_proc_ids(proc_t *p, int *pgid, int *sid) { *pgid = p->pgid; *sid = p->sid; return p->pid; }
 void dkl_test_proc_exit(proc_t *p, int status, int exit_signal) {  // as exit_group would, with clone's exit signal
   p->exit_signal = exit_signal;

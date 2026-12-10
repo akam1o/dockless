@@ -181,6 +181,7 @@ int64_t do_shmdt(struct vtask *t, uint64_t addr);
 int64_t do_shmctl(int id, int cmd, uint64_t buf);
 int64_t dkl_test_futex(struct vtask *t, uint64_t *a);  // do_futex with the task's address space as the thread's (gx)
 void dkl_test_proc_set_cwd(struct proc *p, const char *host);
+void dkl_test_set_next_pid(int pid);
 int dkl_test_proc_ids(struct proc *p, int *pgid, int *sid);  // its pid, and its group and session
 int dkl_test_proc_nice(struct proc *p);
 uint64_t dkl_test_task_altstack(struct vtask *t);

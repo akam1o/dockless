@@ -60,6 +60,16 @@ extension Engine {
             proc_set_args(p, "/bin/sh", &av, &ev)  // (again: the old copies go)
         }
 
+        // the counter come round: a pid a process, a thread, a group or a session has (a group or a session
+        // outliving its leader) is passed over, as on Linux
+        @Test func pidsInUsePassedOver() {
+            let p = dkl_test_proc_new(9100, 9101, 9102, nil, nil)!
+            _ = dkl_test_task_new(p, 9103)
+            defer { dkl_test_proc_free(p) }
+            dkl_test_set_next_pid(9100)
+            #expect(alloc_pid() == 9104)
+        }
+
         // a server's control fd: a Linux signal number a line, for the first process; any of the 64
         @Test func controlFdSignalsTheFirstProcess() {
             let p = dkl_test_proc_new(9020, 9020, 9020, nil, nil)!

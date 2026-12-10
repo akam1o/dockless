@@ -199,7 +199,7 @@ static void peer_try(void) {
 static int tid_live(const struct peer_tid *e, const char *alive) {
   return e->tid > 0 && e->epoch == my_epoch && e->engine >= 0 && e->engine < PEER_ENGINES && alive[e->engine] && e->token == pf->engine_token[e->engine];
 }
-// a pid (or tid) no process or thread of any engine on the root has (proc_lock held)
+// a pid (or tid) no process of any engine on the root has, nor a group or a session, nor a thread (proc_lock held)
 int peer_alloc_pid(int (*used_here)(int)) {
   if (reserved) { int r = reserved; reserved = 0; return r; }
   char alive[PEER_ENGINES];
@@ -212,7 +212,12 @@ int peer_alloc_pid(int (*used_here)(int)) {
     if (pf->next_pid >= 4194304) pf->next_pid = 2;
     if (c < 1 || used_here(c)) continue;
     int taken = 0;
-    for (int i = 0; i < PEER_PROCS && !taken; i++) taken = pf->procs[i].pid == c && pf->procs[i].engine != me && slot_live(&pf->procs[i], alive);
+    // (another engine's process's pid, or its group's or session's, which outlive their leader, or a thread's:
+    // none is given again while it is there, as on Linux)
+    for (int i = 0; i < PEER_PROCS && !taken; i++) {
+      struct peer_proc *q = &pf->procs[i];
+      taken = (q->pid == c || q->pgid == c || q->sid == c) && q->engine != me && slot_live(q, alive);
+    }
     for (int i = 0; pt && i < PEER_TIDS && !taken; i++) taken = pt[i].tid == c && pt[i].engine != me && tid_live(&pt[i], alive);
     if (!taken) pid = c;
   }
