@@ -403,6 +403,7 @@ public enum Store {
 
     public static func removeContainer(_ id: String) {
         dropPathCache(root: "\(containerDir(id))/rootfs")
+        dropSharedPids(root: "\(containerDir(id))/rootfs")
         rmrf(containerDir(id))
     }
 
@@ -412,5 +413,23 @@ public enum Store {
         for b in root.utf8 { h = (h ^ UInt64(b)) &* 1_099_511_628_211 }
         shm_unlink(String(format: "/dkl.%016llx", h))
         shm_unlink(String(format: "/dklo.%016llx", h))  // (the layers' generation: sys/overlay.c)
+    }
+
+    // the pids a removed container's engines shared and the FIFOs a killed one left (CDockless's vm/peers.c
+    // names them so, in dockless's private directory). Only once no engine runs: a running one's go on with it.
+    static func dropSharedPids(root: String) {
+        // named after the root as the engine has it, resolved (realpath: a DOCKLESS_HOME under /tmp is /private/tmp's)
+        var real = root
+        if let p = realpath(root, nil) {
+            real = String(cString: p)
+            free(p)
+        }
+        var h: UInt64 = 1_469_598_103_934_665_603
+        for b in real.utf8 { h = (h ^ UInt64(b)) &* 1_099_511_628_211 }
+        var tmp = [CChar](repeating: 0, count: 1024)
+        guard confstr(_CS_DARWIN_USER_TEMP_DIR, &tmp, tmp.count) > 0 else { return }
+        let dir = String(decoding: tmp.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self) + "dockless"
+        let name = String(format: "pids.%016llx", h)
+        for f in (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? [] where f == name || f.hasPrefix(name + ".") { unlink("\(dir)/\(f)") }
     }
 }

@@ -39,7 +39,7 @@ enum TestEnv {
             ctl=
             while [ $# -gt 0 ]; do
               case "$1" in
-                -t|-it|-ti|-i) shift ;;
+                -t|-it|-ti|-i|--shared-pids|--join-pids) shift ;;
                 --env-fd) env_fd=$2; shift 2 ;;
                 --control-fd) ctl=$2; shift 2 ;;
                 -*) shift 2 ;;

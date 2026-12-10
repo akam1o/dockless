@@ -36,6 +36,16 @@ extension API {
         l.cwd = try Run.workdir(c.rootfs, e?.workdir ?? (c.config["WorkingDir"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "/", lower: c.lower)
 
         var a: [String] = (e?.tty ?? c.tty) ? ["-t"] : []
+        // its pid namespace: the container's engine makes it, an exec joins it; a healthcheck (an Exec of no id,
+        // made with the run it is for) too. Not a container whose engine did not make one: one started by a
+        // dockless before the namespace, still running after the server's upgrade (its exec is on its own, as then).
+        if let e = e {
+            let running = (try? Data(contentsOf: URL(fileURLWithPath: c.specPath))).flatMap { try? JSONDecoder().decode(MonitorSpec.self, from: $0) }
+            let options = running?.args.prefix { $0 != c.rootfs }  // (the engine's: the guest's command comes after the root)
+            if e.id.isEmpty || options?.contains("--shared-pids") == true { a.append("--join-pids") }
+        } else {
+            a.append("--shared-pids")
+        }
         a += [
             "--path-cache", "1", "--ids", "\(uid):\(uid):\(uid):\(gid):\(gid):\(gid)", "--net", netDir, "--ip", c.ip, "--hosts", "hosts.\(c.short)", "--hostname",
             c.config["Hostname"] as? String ?? c.short,

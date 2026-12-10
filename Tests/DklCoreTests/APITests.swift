@@ -116,6 +116,30 @@ enum Wire {
     }
     func remove(_ name: String) { _ = Wire.call("DELETE", "/containers/\(name)?force=1&v=1") }
 
+    // a container's engine makes its pid namespace, an exec and a healthcheck join it: not the namespace of
+    // a container whose running engine did not make one (started by a dockless before it, the server since upgraded)
+    @Test func execsJoinThePidNamespaceTheirContainerMade() throws {
+        _ = create("unit-pidns", ["Cmd": ["true"]])
+        defer { remove("unit-pidns") }
+        API.lock.lock()
+        defer { API.lock.unlock() }
+        let c = try #require(API.container("unit-pidns"))
+        func args(_ e: Exec?) throws -> [String] { try API.launch(c, exec: e).args }
+        func running(_ a: [String]) throws {
+            try JSONEncoder().encode(MonitorSpec(args: a, env: [], cwd: "/", log: "", state: "", socket: "")).write(to: URL(fileURLWithPath: c.specPath))
+        }
+        #expect(try args(nil).contains("--shared-pids"))
+        let exec = Exec(id: "e1", ctr: c.id, body: ["Cmd": ["true"]])
+        let probe = Exec(id: "", ctr: c.id, body: ["Cmd": ["true"]])
+        try running(try args(nil))
+        #expect(try args(exec).contains("--join-pids") && !args(exec).contains("--shared-pids"))
+        try running(["--path-cache", "1"])  // an engine of a dockless before the namespace
+        #expect(try !args(exec).contains("--join-pids"))
+        try running(["--path-cache", "1", c.rootfs, "sh", "--shared-pids"])  // (the guest's argument, not the engine's option)
+        #expect(try !args(exec).contains("--join-pids"))
+        #expect(try args(probe).contains("--join-pids"))  // (made with the run it is for: a new one's)
+    }
+
     @Test func systemEndpoints() {
         let ping = Wire.call("GET", "/_ping")
         #expect(ping.status == 200 && ping.text == "OK" && ping.headers["api-version"] == API.version)
