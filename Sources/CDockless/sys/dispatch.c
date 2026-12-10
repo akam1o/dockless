@@ -248,7 +248,26 @@ void sys_dispatch(ctx_t *c) {
       int trunc = (A2 & 01000) && (held || via_fd || !(A2 & 3));
       if (trunc) fl &= ~O_TRUNC;
       if (held) fl = (fl & ~(O_CREAT | O_EXCL)) | O_NONBLOCK;  // (nonblocking: a FIFO put there is not waited on)
-      if ((A2 & 0100) && !(A2 & 0200) && !held) {  // O_CREAT alone: whether this call made the file, from an exclusive try
+      if (via_fd) fl &= ~(O_CREAT | O_EXCL);
+      if ((A2 & 0100) && !held && !via_fd && read_only(p1)) {  // O_CREAT on a read-only mount: nothing made, as Linux has it
+        struct stat es;
+        if (fstatat(AT_FDCWD, p1, &es, NFA)) {  // EROFS where it would be made: in a directory there (no parent: ENOENT)
+          int e = errno;
+          char par[PATH_MAX];
+          strlcpy(par, p1, sizeof par);
+          char *sl = strrchr(par, '/');
+          if (sl && sl != par) *sl = 0;
+          struct stat ps;
+          r = e != ENOENT ? -lerr(e) : fstatat(AT_FDCWD, par, &ps, NFA) ? -lerr(errno) : !S_ISDIR(ps.st_mode) ? -20 : -30;
+        }
+        else if (A2 & 0200) r = -17;                                                    // O_EXCL: EEXIST, nothing opened
+        else if (S_ISDIR(es.st_mode)) r = -21;                                          // EISDIR, as O_CREAT on a directory is
+        else {
+          r = R(open(p1, fl & ~(O_CREAT | O_EXCL)));
+          if (r == -2) r = -30;  // (gone meanwhile: it would be made)
+          if (r >= 0 && !fstat((int)r, &es) && S_ISDIR(es.st_mode)) { close((int)r); r = -21; }  // (a directory swapped in meanwhile)
+        }
+      } else if ((A2 & 0100) && !(A2 & 0200) && !held && !via_fd) {  // O_CREAT alone: whether this call made the file, from an exclusive try
         for (int tries = 0; tries < 8; tries++) {  // (an entry removed between the two: try again)
           int h = open(p1, fl | O_EXCL, (int)A3);
           if (h >= 0) { r = h; created = 1; break; }

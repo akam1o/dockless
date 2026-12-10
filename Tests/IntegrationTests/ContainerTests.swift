@@ -338,6 +338,39 @@ import Testing
             ["/bin/sh", "-c", "rm -f /tmp/truncro.new; /tmp/dockless-tests/truncro /tmp/truncro.new create; rm -f /tmp/truncro.new"],
             options: ["--ids", "1000:1000:1000:1000:1000:1000"])
         #expect(c.stdout == "ro 0\n")
+        // O_CREAT there: nothing made (EROFS)
+        let n = try F.dockless(["/tmp/dockless-tests/truncro", "/run/ro/new", "create"], options: ["-v", "\(dir):/run/ro:ro"])
+        #expect(n.stdout == "Read-only file system\n" && !FileManager.default.fileExists(atPath: "\(dir)/new"))
+        // and of one there: a FIFO opened (not waited on), a directory EISDIR
+        let fp = try F.dockless(["/tmp/dockless-tests/truncro", "/run/ro/p", "create"], options: ["-v", "\(dir):/run/ro:ro"])
+        let dd = try F.dockless(["/tmp/dockless-tests/truncro", "/run/ro", "create"], options: ["-v", "\(dir):/run/ro:ro"])
+        #expect(fp.stdout == "ro 0\n" && dd.stdout == "Is a directory\n")
+        // and below a directory not there: ENOENT, nothing to make it in
+        let np = try F.dockless(["/tmp/dockless-tests/truncro", "/run/ro/none/f", "create"], options: ["-v", "\(dir):/run/ro:ro"])
+        #expect(np.stdout == "No such file or directory\n")
+        // /proc/self/fd/N of a host file open only to read: the file opened anew, as Linux has it (truncated,
+        // the new descriptor read-only); one on the read-only mount EROFS, kept
+        let fd = try F.dockless(
+            [
+                "/bin/sh", "-c",
+                "echo data > /tmp/rofd; exec 3</tmp/rofd; /tmp/dockless-tests/truncro /proc/self/fd/3; wc -c < /tmp/rofd; rm -f /tmp/rofd"
+                    + "; exec 4</run/ro/f; /tmp/dockless-tests/truncro /proc/self/fd/4",
+            ], options: ["-v", "\(dir):/run/ro:ro"])
+        #expect(fd.stdout == "ro 0\n0\nRead-only file system\n" && (try? String(contentsOfFile: "\(dir)/f", encoding: .utf8)) == "kept\n")
+        // and opened to write (O_WRONLY, O_APPEND, O_RDWR) through it: the file opened anew, as Linux has it,
+        // whatever the descriptor's mode; on the read-only mount EROFS, kept
+        let wr = try F.dockless(
+            [
+                "/bin/sh", "-c",
+                "echo data > /tmp/rwfd; exec 3</tmp/rwfd; echo new > /proc/self/fd/3; echo more >> /proc/self/fd/3; cat /tmp/rwfd"
+                    + "; exec 5<>/proc/self/fd/3 && echo rdwr; rm -f /tmp/rwfd"
+                    + "; exec 4</run/ro/f; { echo x > /proc/self/fd/4; } 2>&1 | grep -c 'Read-only file system'"
+                    // opened to read, the file anew too: an offset of its own, the descriptor's left where it was
+                    + "; printf 'a\\nb\\n' > /tmp/offs; exec 6</tmp/offs; read x <&6; cat /proc/self/fd/6; read y <&6; echo $x$y; rm -f /tmp/offs"
+                    // O_CREAT through it, the file removed: nothing made at its old name
+                    + "; echo d > /tmp/gone; exec 7<>/tmp/gone; rm /tmp/gone; echo x >> /proc/self/fd/7; [ -e /tmp/gone ] && echo made; rm -f /tmp/gone",
+            ], options: ["-v", "\(dir):/run/ro:ro"])
+        #expect(wr.stdout == "new\nmore\nrdwr\n1\na\nb\nab\n" && (try? String(contentsOfFile: "\(dir)/f", encoding: .utf8)) == "kept\n")
     }
 
     // a unix socket's path is the bytes addrlen gives: one without a NUL there, other bytes after it,
