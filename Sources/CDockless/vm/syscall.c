@@ -264,6 +264,7 @@ int vm_syscall(vtask_t *t) {
   uint64_t *a = c->x;
   int nr = (int)a[8];
   int64_t r;
+  dkl_uname26 = (t->persona & 0x0020000) != 0;  // (uname's release as personality's UNAME26 has it: sys/dispatch.c)
   t->orig_x0 = a[0];
   t->last_nr = nr; t->in_call = 1;
   DBG("vm sys %d (%llx, %llx, %llx, %llx) tid %d\n", nr, a[0], a[1], a[2], a[3], t->tid);
@@ -273,10 +274,20 @@ int vm_syscall(vtask_t *t) {
     case 94:  // exit_group
       pthread_mutex_lock(&proc_lock); p->exiting = 1; proc_exit_locked(p, ((int)a[0] & 255) << 8); pthread_mutex_unlock(&proc_lock);
       return 2;
-    case 214: pthread_mutex_lock(&m->lock); r = vm_brk(m, a[0]); pthread_mutex_unlock(&m->lock); break;
+    case 92:  // personality: the task's own, returned as it was (0xffffffff only reads it); ENOSYS before
+      if ((uint32_t)a[0] != 0xffffffff && (a[0] & 0xff) == 0x0008) { r = -EINVAL; break; }  // PER_LINUX32: no AArch32 here, as arm64 Linux without it
+      r = t->persona;
+      if ((uint32_t)a[0] != 0xffffffff) t->persona = (uint32_t)a[0];
+      break;
+    case 214: {  // brk (personality's READ_IMPLIES_EXEC: the new pages executable too)
+      int prot = PROT_READ | PROT_WRITE | ((t->persona & 0x0400000) ? PROT_EXEC : 0);
+      pthread_mutex_lock(&m->lock); r = vm_brk_prot(m, a[0], prot); pthread_mutex_unlock(&m->lock);
+      break;
+    }
     case 222: {
       int fd = (int)a[4];
       if (!(a[3] & 0x20)) { pthread_mutex_lock(&proc_lock); fd = fd_host(p, fd); pthread_mutex_unlock(&proc_lock); if (fd < 0) { r = -9; break; } }
+      if ((t->persona & 0x0400000) && (a[2] & PROT_READ)) a[2] |= PROT_EXEC;  // personality's READ_IMPLIES_EXEC
       pthread_mutex_lock(&m->lock); r = vm_mmap(m, a[0], a[1], (int)a[2], (int)a[3], fd, a[5]); pthread_mutex_unlock(&m->lock);
       break;
     }
@@ -284,7 +295,9 @@ int vm_syscall(vtask_t *t) {
       if ((a[0] & (PG - 1)) || !va_range_ok(a[0], a[1])) { r = -EINVAL; break; }
       pthread_mutex_lock(&m->lock); writeback(m, a[0], PG_ROUND(a[0] + a[1])); vma_cut(m, a[0], PG_ROUND(a[0] + a[1])); unmap_range(m, a[0], PG_ROUND(a[0] + a[1])); pthread_mutex_unlock(&m->lock);
       r = 0; break;
-    case 226: if (!va_range_ok(a[0], a[1])) { r = -ENOMEM; break; } pthread_mutex_lock(&m->lock); r = vm_mprotect(m, a[0], a[1], (int)a[2]); pthread_mutex_unlock(&m->lock); break;
+    case 226: if (!va_range_ok(a[0], a[1])) { r = -ENOMEM; break; }
+      if ((t->persona & 0x0400000) && (a[2] & PROT_READ)) a[2] |= PROT_EXEC;  // (READ_IMPLIES_EXEC)
+      pthread_mutex_lock(&m->lock); r = vm_mprotect(m, a[0], a[1], (int)a[2]); pthread_mutex_unlock(&m->lock); break;
     case 233: if (!va_range_ok(a[0], a[1])) { r = -EINVAL; break; } pthread_mutex_lock(&m->lock); r = vm_madvise(m, a[0], a[1], (int)a[2]); pthread_mutex_unlock(&m->lock); break;
     case 216: pthread_mutex_lock(&m->lock); r = vm_mremap(m, a[0], a[1], a[2], (int)a[3], a[4]); pthread_mutex_unlock(&m->lock); break;
     case 227: if (!va_range_ok(a[0], a[1])) { r = -ENOMEM; break; } pthread_mutex_lock(&m->lock); writeback(m, a[0], a[0] + a[1]); pthread_mutex_unlock(&m->lock); r = 0; break;  // msync

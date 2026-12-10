@@ -516,12 +516,14 @@ int64_t vm_mprotect(mm_t *m, uint64_t addr, uint64_t len, int prot) {
 // alias a low address
 int va_range_ok(uint64_t va, uint64_t len) { return va < VA_SIZE && len <= VA_SIZE - va && PG_ROUND(va + len) <= VA_SIZE; }
 
-int64_t vm_brk(mm_t *m, uint64_t want) {
+int64_t vm_brk(mm_t *m, uint64_t want) { return vm_brk_prot(m, want, PROT_READ | PROT_WRITE); }
+// prot: the new pages' (personality's READ_IMPLIES_EXEC: executable too, as Linux's data default)
+int64_t vm_brk_prot(mm_t *m, uint64_t want, int prot) {
   if (want < m->brk_base || want > VA_SIZE) return m->brk_cur;
   uint64_t old_end = PG_ROUND(m->brk_cur), new_end = PG_ROUND(want);
   if (new_end > old_end) {
     for (vma_t *v = m->vmas; v; v = v->next) if (v->start < new_end && v->end > old_end) return m->brk_cur;
-    vma_add(m, old_end, new_end, PROT_READ | PROT_WRITE, MAP_PRIVATE, -1, 0, 0);
+    vma_add(m, old_end, new_end, prot, MAP_PRIVATE, -1, 0, 0);
   } else if (new_end < old_end) {
     vma_cut(m, new_end, old_end);
     unmap_range(m, new_end, old_end);

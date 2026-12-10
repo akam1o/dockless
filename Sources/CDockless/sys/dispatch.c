@@ -7,6 +7,7 @@ int (*dkl_adopt_hook)(const int *h, int n, int *g);  // vm/: host fds made insid
 void (*dkl_rights_hook)(int via, const char *to, const int *h, int n, int sent);  // vm/: host fds sent in SCM_RIGHTS on via (sent), or received (not)
 __thread struct pollfd *sys_pollfds;  // set by vm/ around a ppoll
 int adopt(const int *h, int n, int *g) { if (dkl_adopt_hook) return dkl_adopt_hook(h, n, g); memcpy(g, h, n * sizeof *g); return 0; }
+__thread int dkl_uname26;
 int host_fd(int fd) { return dkl_fd_hook ? dkl_fd_hook(fd) : fd; }
 const char *sys_proc_dir(void) { return proc_dir_ready() ? proc_dir : NULL; }
 
@@ -507,7 +508,7 @@ void sys_dispatch(ctx_t *c) {
     case 155: r = R(getpgid((pid_t)A0)); break;
     case 157: r = R(setsid()); break;
     case 160: { struct lutsname *u = PTR(A0); memset(u, 0, sizeof *u);
-      strcpy(u->s[0], "Linux"); sys_hostname(u->s[1], 65); strcpy(u->s[2], "6.8.0-dockless"); strcpy(u->s[3], "#1 SMP dockless"); strcpy(u->s[4], "aarch64"); strcpy(u->s[5], "(none)"); r = 0; break; }
+      strcpy(u->s[0], "Linux"); sys_hostname(u->s[1], 65); strcpy(u->s[2], dkl_uname26 ? DKL_RELEASE26 : DKL_RELEASE); strcpy(u->s[3], "#1 SMP dockless"); strcpy(u->s[4], "aarch64"); strcpy(u->s[5], "(none)"); r = 0; break; }
     case 163: case 261: { // getrlimit / prlimit64
       int res = nr == 163 ? (int)A0 : (int)A1; uint64_t *newl = nr == 261 ? PTR(A2) : NULL, *old = nr == 163 ? PTR(A1) : PTR(A3);
       (void)newl;

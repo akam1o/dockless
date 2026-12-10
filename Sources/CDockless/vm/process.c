@@ -228,6 +228,7 @@ int64_t do_clone(vtask_t *t, uint64_t flags, uint64_t newsp, uint64_t ptid, uint
   nt->caps = t->caps;  // (its creator's capabilities, as Linux's: a thread's own from then on)
   nt->peer = tslot;
   nt->blocked = t->blocked;
+  nt->persona = t->persona;
   if (np == p) { nt->alt_sp = 0; nt->alt_size = 0; } else { nt->alt_sp = t->alt_sp; nt->alt_size = t->alt_size; }
   if (flags & 0x200000) nt->clear_tid = ctid;       // CLONE_CHILD_CLEARTID
   int vfork = (flags & 0x4000) && np != p;
@@ -311,7 +312,10 @@ int64_t do_execve_path(vtask_t *t, const char *gp, uint64_t gargv, uint64_t genv
   pthread_mutex_lock(&proc_lock);
   proc_t *p = t->proc;
   for (vtask_t *o = p->tasks; o; o = o->next) if (o != t && !o->dead) { o->dead = 1; kick(o); }
-  pthread_mutex_lock(&dkl_ids_mu); p->ids = ids; pthread_mutex_unlock(&dkl_ids_mu);
+  // a set-ID program's (its bits taken, whatever ids it gave): personality's flags that would weaken it
+  // go (PER_CLEAR_ON_SETID), as Linux has it
+  if (exec_took_setid()) t->persona &= ~0x0740000u;
+  pthread_mutex_lock(&dkl_ids_mu); p->ids = ids; ids_exec_caps(&ids, &t->caps); pthread_mutex_unlock(&dkl_ids_mu);
   peer_publish(p);  // the new program and its ids, together (vm/peers.c)
   mm_t *old_p = p->mm;
   __atomic_add_fetch(&m->users, 1, __ATOMIC_SEQ_CST);  // m's first reference is the process's, this one the task's

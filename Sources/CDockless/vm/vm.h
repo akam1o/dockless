@@ -122,6 +122,7 @@ typedef struct vtask {
   uint64_t clear_tid;  // CLONE_CHILD_CLEARTID / set_tid_address
   int dead;            // its process exited: stop at the next exit
   regs_t *start;       // the EL0 state a new task begins with
+  uint32_t persona;    // personality(2): the task's, inherited on clone
   int has_vcpu;        // a vCPU is held only while the task runs guest code or a call that does not wait
   regs_t parked;       // the EL0 state while it is not
   struct vtask *next;  // in its process
@@ -321,6 +322,7 @@ void call_fds_close(void);
 int setup_process(mm_t *m, const char *path, char **argv, char **envp, uint64_t *entry, uint64_t *sp_out);
 // the same for a process with identities ids, which a setuid or setgid program changes (on success only)
 int setup_exec(mm_t *m, const char *path, char **argv, char **envp, uint64_t *entry, uint64_t *sp_out, struct dkl_ids *ids, char *ran, size_t rn);
+int exec_took_setid(void);  // the last setup_exec on this thread took its program's set-ID bits
 void exec_first(int fd, int dir, int cloexec, int nofollow);  // the next setup_exec on this thread, as execveat asks: the file host fd fd has open, or a name below host fd dir (path /dev/fd/N/name); the guest fd close-on-exec; AT_SYMLINK_NOFOLLOW
 void park(vtask_t *t);
 void park_keep(vtask_t *t);
@@ -331,6 +333,7 @@ int64_t vm_mremap(mm_t *m, uint64_t old, uint64_t olen, uint64_t nlen, int flags
 int64_t vm_mprotect(mm_t *m, uint64_t addr, uint64_t len, int prot);
 int va_range_ok(uint64_t va, uint64_t len);
 int64_t vm_brk(mm_t *m, uint64_t want);
+int64_t vm_brk_prot(mm_t *m, uint64_t want, int prot);
 int64_t vm_madvise(mm_t *m, uint64_t addr, uint64_t len, int advice);
 void regs_get(hv_vcpu_t c, regs_t *r);
 void regs_set(hv_vcpu_t c, const regs_t *r);

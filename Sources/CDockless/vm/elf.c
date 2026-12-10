@@ -6,6 +6,12 @@ static int load_elf_fd(mm_t *m, int fd, uint64_t want_base, image_t *im, char *i
 static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint64_t *entry, uint64_t *sp_out, int depth, struct dkl_ids *ids,
                        char *ran, size_t rn);
 
+// the last file loaded's PT_GNU_STACK: 1 executable, 0 not, -1 none (the program's decides its stack)
+static __thread int load_gnu_stack = -1;
+// personality's READ_IMPLIES_EXEC for what this exec loads (the task's, unless a set-ID program's exec
+// clears it)
+static __thread int load_rie;
+
 static int load_elf(mm_t *m, const char *guest, uint64_t want_base, image_t *im, char *interp, size_t ilen) {
   int fd; uint32_t mode, u, g;
   int r = sys_exec_open(guest, &fd, &mode, &u, &g, 0);  // (a host fd, or the image's file: sys/vfd.c)
@@ -32,6 +38,7 @@ static int load_elf_fd(mm_t *m, int fd, uint64_t want_base, image_t *im, char *i
       if (sys_fd_pread(fd, interp, n, ph[i].p_offset) != (ssize_t)n) return -ENOEXEC;
       interp[n] = 0;
     } else if (ph[i].p_type == 6) phdr = ph[i].p_vaddr;
+    else if (ph[i].p_type == 0x6474e551) load_gnu_stack = (ph[i].p_flags & 1) != 0;  // PT_GNU_STACK
   }
   if (hi <= lo) return -ENOEXEC;
   if (eh.e_type == 3 && !want_base) want_base = vma_gap(m, PG_ROUND(hi) - PG_TRUNC(lo));
@@ -39,6 +46,7 @@ static int load_elf_fd(mm_t *m, int fd, uint64_t want_base, image_t *im, char *i
   for (int i = 0; i < eh.e_phnum; i++) {
     if (ph[i].p_type != 1) continue;
     int prot = (ph[i].p_flags & 4 ? PROT_READ : 0) | (ph[i].p_flags & 2 ? PROT_WRITE : 0) | (ph[i].p_flags & 1 ? PROT_EXEC : 0);
+    if (load_rie && (prot & PROT_READ)) prot |= PROT_EXEC;  // personality's READ_IMPLIES_EXEC, as for its mmap
     uint64_t start = PG_TRUNC(ph[i].p_vaddr + bias), end = PG_ROUND(ph[i].p_vaddr + bias + ph[i].p_memsz);
     uint64_t lead = (ph[i].p_vaddr + bias) - start;
     vma_add(m, start, end, prot, MAP_PRIVATE, fd, ph[i].p_offset - lead, ph[i].p_filesz + lead);
@@ -52,6 +60,10 @@ static int load_elf_fd(mm_t *m, int fd, uint64_t want_base, image_t *im, char *i
   if (end > m->brk_base) m->brk_base = end;
   return 0;
 }
+
+// whether the last setup_exec on this thread took its program's set-ID bits (exec runs on the task's thread)
+static __thread int exec_setid;
+int exec_took_setid(void) { return exec_setid; }
 
 // how execveat asked for the next exec on this thread (exec_first; exec runs on the task's own thread)
 static __thread int from_fd = -1, from_dir = -1, from_cloexec, from_nofollow;
@@ -120,10 +132,13 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
   // setgid only with group execute, and neither once no_new_privs is set); the saved ids follow the
   // effective ones
   int su = (mode & S_ISUID) != 0, sg = (mode & (S_ISGID | S_IXGRP)) == (S_ISGID | S_IXGRP);
+  exec_setid = 0;
   if ((su || sg) && !ids->no_new_privs) {
     if (su) ids->e_uid = fu;
     if (sg) ids->e_gid = fg;
+    exec_setid = 1;
   }
+  load_rie = self && (self->persona & 0x0400000) && !exec_setid;
   ids->s_uid = ids->e_uid; ids->s_gid = ids->e_gid;
   ids->fs_uid = ids->e_uid; ids->fs_gid = ids->e_gid;  // (the fs ones too, as Linux's)
   // (a program exec had by a descriptor, or by /proc's or /dev/fd's name for one: the file's own path,
@@ -135,9 +150,26 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
   vma_add(m, STACK_TOP - STACK_SIZE, STACK_TOP, PROT_READ | PROT_WRITE, MAP_PRIVATE, -1, 0, 0);
   vma_add(m, TRAMP_VA, TRAMP_VA + PG, PROT_READ | PROT_EXEC, MAP_PRIVATE, -1, 0, 0);
   vma_find(m, TRAMP_VA)->tramp = 1;
+  load_gnu_stack = -1;
   r = load_elf_fd(m, fd, 0xAAAAAAAA0000ull, &exe, interp, sizeof interp);
   sys_fd_close(fd);
   if (r) return r;
+  // the stack executable as Linux makes it: PT_GNU_STACK's X; without one, personality's READ_IMPLIES_EXEC
+  if (load_gnu_stack == 1 || (load_gnu_stack < 0 && load_rie)) {
+    pthread_mutex_lock(&m->lock);
+    vm_mprotect(m, STACK_TOP - STACK_SIZE, STACK_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC);
+    pthread_mutex_unlock(&m->lock);
+  }
+  // personality's MMAP_PAGE_ZERO (kept by an exec that took no set-ID bits): page 0 mapped, to read and run,
+  // as Linux's loader maps it, for a program the new ids give CAP_SYS_RAWIO (an address below mmap_min_addr
+  // asks for it); without, nothing mapped and the exec goes on, as Linux's does
+  struct dkl_caps nc;
+  ids_exec_caps(ids, &nc);  // (the ones the exec gives: its task's, once it is done)
+  if (self && (self->persona & 0x0100000) && !exec_setid && dkl_cap(&nc, 17)) {
+    pthread_mutex_lock(&m->lock);
+    vma_add(m, 0, PG, PROT_READ | PROT_EXEC, MAP_PRIVATE, -1, 0, 0);
+    pthread_mutex_unlock(&m->lock);
+  }
   *entry = exe.entry;
   if (interp[0]) {
     if ((r = load_elf(m, interp, 0, &ld, NULL, 0))) return r;

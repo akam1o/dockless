@@ -349,15 +349,44 @@ import Testing
         ])
         #expect(r.stdout == "4755\n")
         let u = try F.dockless(
-            ["/bin/sh", "-c", "/tmp/dockless-tests/setuid-root; /tmp/dockless-tests/setuid; /tmp/dockless-tests/setuid nnp /tmp/dockless-tests/setuid-root"],
+            [
+                "/bin/sh", "-c",
+                "/tmp/dockless-tests/setuid-root; /tmp/dockless-tests/setuid; /tmp/dockless-tests/setuid nnp /tmp/dockless-tests/setuid-root"
+                    + "; /tmp/dockless-tests/setuid aslr /tmp/dockless-tests/setuid-root; /tmp/dockless-tests/setuid aslr /tmp/dockless-tests/setuid",
+            ],
             options: ["--ids", "1000:1000:1000:1000:1000:1000"])
-        #expect(u.stdout == "r=1000 e=0 s=0 aux=1000,0 secure=1\nr=1000 e=1000 s=1000 aux=1000,1000 secure=0\nr=1000 e=1000 s=1000 aux=1000,1000 secure=0\n")
+        #expect(
+            u.stdout
+                == "r=1000 e=0 s=0 aux=1000,0 secure=1 persona=0\nr=1000 e=1000 s=1000 aux=1000,1000 secure=0 persona=0\n"
+                + "r=1000 e=1000 s=1000 aux=1000,1000 secure=0 persona=0\nr=1000 e=0 s=0 aux=1000,0 secure=1 persona=0\n"
+                + "r=1000 e=1000 s=1000 aux=1000,1000 secure=0 persona=40000\n")
+        // (its bits taken without changing the ids, root running root's program: gone all the same)
+        let same = try F.dockless(["/tmp/dockless-tests/setuid", "aslr", "/tmp/dockless-tests/setuid-root"])
+        #expect(same.stdout.hasSuffix("persona=0\n"))
+    }
+
+    // the first stack's permissions, as Linux (arm64) sets them: PT_GNU_STACK's X; none without it, unless
+    // there is no PT_GNU_STACK and personality's READ_IMPLIES_EXEC is set
+    @Test func stackPermissions() throws {
+        let t = "/tmp/dockless-tests/"
+        var out: [String] = []
+        for p in ["stackperm", "stackperm-x", "stackperm-none"] {
+            out.append(try F.dockless([t + p]).stdout.trimmingCharacters(in: .whitespacesAndNewlines))
+            out.append(try F.dockless([t + "stackperm", "rie", t + p]).stdout.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        #expect(out == ["rw-p", "rw-p", "rwxp", "rwxp", "rw-p", "rwxp"])
     }
 
     @Test func timerfdMemfdAndFriends() throws {
         #expect(
             try F.dockless(["/tmp/dockless-tests/calls"]).stdout
-                == "timer=1,1,1 idle=-1 memfd=memfd,W,memfd,fresh trunc=1,0 copy=4,emfd,5 prio=0,5 overlap=-1 advise=0 sync=0\n")
+                == "timer=1,1,1 idle=-1 memfd=memfd,W,memfd,fresh trunc=1,0 copy=4,emfd,5 prio=0,5 overlap=-1 advise=0 sync=0 persona=0,0,40000 uname26=2.6.68 rie=r-xp linux32=EINVAL rie-exec=r-x rie-brk=rwxp\n"
+        )
+        // personality's MMAP_PAGE_ZERO across exec: page 0 mapped for root (CAP_SYS_RAWIO), as Linux's loader
+        // maps it; not for another user, the exec going on all the same
+        #expect(try F.dockless(["/tmp/dockless-tests/calls", "page0-run"]).stdout == "page0=readable\n")
+        let user = try F.dockless(["/tmp/dockless-tests/calls", "page0-run"], options: ["--ids", "1000:1000:1000:1000:1000:1000"])
+        #expect(user.stdout == "page0=fault\n")
     }
 
     // O_NONBLOCK set with fcntl on inotify and signalfd fds (Java's WatchService sets it so): an empty

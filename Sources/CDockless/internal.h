@@ -53,6 +53,9 @@ struct stat;
 // The image as a lower layer (sys/overlay.c). Its open files are numbers past the host's
 // fds (sys/vfd.c); vm/ holds them in its tables as host fds and uses these on them.
 #define VFD_BASE 65536
+#define DKL_RELEASE "6.8.0-dockless"     // uname's release
+#define DKL_RELEASE26 "2.6.68-dockless"  // the same as personality's UNAME26 has it (2.6.<minor + 60>)
+extern __thread int dkl_uname26;         // the calling task's personality has UNAME26 (vm/syscall.c sets it)
 void sys_set_lower(const char *path);
 const char *sys_lower_path(void);
 const char *sys_lower_layers(void);
