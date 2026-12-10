@@ -95,10 +95,52 @@ import Testing
         return out
     }
 
+    // the running server's pid and the test process's, while a server runs: a test run ended from outside
+    // (a timeout's SIGKILL) leaves its server running, holding the store, and every server after it would
+    // end at once ("another dockless serve"). Gone when the server is stopped (stopServer).
+    static var serverPid: String { "\(home)/test-server.pid" }
+    // that server ended, if it is one a test process now dead left: the test process gone, the server's
+    // command line this store's server's for that process's socket (a pid that came round, or the server
+    // of another test run going on in this checkout, is left alone). True when it was: its run's tests
+    // ended without their cleanup, what they made is still there.
+    static func endLeftServer() -> Bool {
+        guard let s = try? String(contentsOfFile: serverPid, encoding: .utf8) else { return false }
+        let ids = s.split(separator: " ").compactMap { pid_t($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        guard ids.count == 2, ids[0] > 0, ids[1] > 0, ids[1] != getpid() else { return false }
+        let (pid, runner) = (ids[0], ids[1])
+        if kill(runner, 0) == 0 { return false }  // (its run goes on)
+        let cmd = Fixture.run("/bin/ps", ["-o", "command=", "-p", "\(pid)"]).stdout
+        guard cmd.contains("dockless serve --socket /tmp/dockless-api-test-\(runner).sock") else {
+            try? FileManager.default.removeItem(atPath: serverPid)  // (gone, or another process now)
+            return false
+        }
+        kill(pid, SIGTERM)
+        for _ in 0..<50 where kill(pid, 0) == 0 { usleep(100_000) }
+        if kill(pid, 0) == 0 { kill(pid, SIGKILL) }
+        try? FileManager.default.removeItem(atPath: serverPid)
+        return true
+    }
+    static func stopServer(_ server: Process) {
+        server.terminate()
+        server.waitUntilExit()
+        // (the note this server's only: another run's, noted since, stays)
+        if let s = try? String(contentsOfFile: serverPid, encoding: .utf8), s.split(separator: " ").first.map(String.init) == "\(server.processIdentifier)" {
+            try? FileManager.default.removeItem(atPath: serverPid)
+        }
+    }
+    // the containers and networks a run ended from outside left (its tests' cleanup never ran), removed
+    static func removeLeft() {
+        let cs = (try? JSONSerialization.jsonObject(with: (try? call("GET", "/containers/json?all=1").body) ?? Data())) as? [[String: Any]] ?? []
+        for c in cs { if let id = c["Id"] as? String { _ = try? call("DELETE", "/containers/\(id)?force=1&v=1") } }
+        let ns = (try? JSONSerialization.jsonObject(with: (try? call("GET", "/networks").body) ?? Data())) as? [[String: Any]] ?? []
+        for n in ns { if let name = n["Name"] as? String, !["bridge", "host", "none"].contains(name) { _ = try? call("DELETE", "/networks/\(name)") } }
+    }
+
     // a server on the test store, up until the returned process is ended
     static func startServer() throws -> Process {
         try Fixture.ready.get()
         try FileManager.default.createDirectory(atPath: home, withIntermediateDirectories: true)
+        let left = endLeftServer()
         let server = Process()
         server.executableURL = URL(fileURLWithPath: Fixture.binary)
         server.arguments = ["serve", "--socket", sock]
@@ -106,6 +148,11 @@ import Testing
         server.standardError = FileHandle.nullDevice
         try server.run()
         for _ in 0..<50 where (try? connect()).map({ close($0) }) == nil { usleep(100_000) }
+        // noted once it serves (one that could not take the store, another run's server holding it, notes nothing)
+        if server.isRunning, (try? connect()).map({ close($0) }) != nil {
+            try? "\(server.processIdentifier) \(getpid())\n".write(toFile: serverPid, atomically: true, encoding: .utf8)
+        }
+        if left { removeLeft() }
         return server
     }
 
@@ -114,14 +161,13 @@ import Testing
         defer {
             for n in ["web", "client"] { _ = try? Self.call("DELETE", "/containers/\(n)?force=1") }
             _ = try? Self.call("DELETE", "/networks/app")
-            server.terminate()
-            server.waitUntilExit()
+            Self.stopServer(server)
         }
 
         #expect(String(decoding: try Self.call("GET", "/_ping").body, as: UTF8.self) == "OK")
         #expect(try Self.json("GET", "/version")["ApiVersion"] as? String == "1.52")
-        let pull = try Self.call("POST", "/images/create?fromImage=alpine&tag=3.22")
-        #expect(String(decoding: pull.body, as: UTF8.self).contains("Downloaded newer image for alpine:3.22"))
+        if let pulled = try Self.alpine() { #expect(pulled.contains("Downloaded newer image for alpine:3.22"), "\(pulled)") }  // (a pull's answer, when one was made)
+        #expect(try Self.call("GET", "/images/alpine:3.22/json").status == 200)
 
         #expect(try Self.call("POST", "/networks/create", ["Name": "app"]).status == 201)
         let web: [String: Any] = [
@@ -172,10 +218,12 @@ import Testing
         #expect(try Self.call("GET", "/containers/web/json").status == 404)
     }
 
-    // alpine:3.22 in the store: pulled only when it is not (a pull each time asks the registry, which limits them)
-    static func alpine() throws {
-        if (try? call("GET", "/images/alpine:3.22/json"))?.status == 200 { return }
-        _ = try call("POST", "/images/create?fromImage=alpine&tag=3.22")
+    // alpine:3.22 in the store, every test's image: pulled only when it is not there (a pull asks Docker
+    // Hub each time, which answers 429 after many); what the pull answered, nil when there was none
+    @discardableResult
+    static func alpine() throws -> String? {
+        if (try? call("GET", "/images/alpine:3.22/json"))?.status == 200 { return nil }
+        return String(decoding: try call("POST", "/images/create?fromImage=alpine&tag=3.22").body, as: UTF8.self)
     }
 
     // the output bytes a container's log holds (its records: stream, time, length, then the bytes)
@@ -267,10 +315,9 @@ import Testing
         let server = try Self.startServer()
         defer {
             _ = try? Self.call("DELETE", "/containers/norun?force=1")
-            server.terminate()
-            server.waitUntilExit()
+            Self.stopServer(server)
         }
-        _ = try Self.call("POST", "/images/create?fromImage=alpine&tag=3.22")
+        try Self.alpine()
         let body: [String: Any] = ["Image": "alpine:3.22", "Cmd": ["true"], "WorkingDir": "/etc/hostname", "HostConfig": ["AutoRemove": true]]
         #expect(try Self.call("POST", "/containers/create?name=norun", body).status == 201)
         let start = try Self.call("POST", "/containers/norun/start")
@@ -390,10 +437,9 @@ import Testing
         let server = try Self.startServer()
         defer {
             _ = try? Self.call("DELETE", "/containers/sig?force=1")
-            server.terminate()
-            server.waitUntilExit()
+            Self.stopServer(server)
         }
-        _ = try Self.call("POST", "/images/create?fromImage=alpine&tag=3.22")
+        try Self.alpine()
         let body: [String: Any] = [
             "Image": "alpine:3.22", "Cmd": ["sh", "-c", "trap 'echo usr2' USR2; trap 'echo rt40' 40; i=0; while :; do i=$((i+1)); echo $i > /n; sleep 0.05; done"],
         ]
@@ -439,16 +485,14 @@ import Testing
         var server = try Self.startServer()
         defer {
             _ = try? Self.call("DELETE", "/containers/tick?force=1")
-            server.terminate()
-            server.waitUntilExit()
+            Self.stopServer(server)
         }
-        _ = try Self.call("POST", "/images/create?fromImage=alpine&tag=3.22")
+        try Self.alpine()
         let body: [String: Any] = ["Image": "alpine:3.22", "Cmd": ["sh", "-c", "i=0; while :; do i=$((i+1)); echo $i; sleep 0.1; done"]]
         #expect(try Self.call("POST", "/containers/create?name=tick", body).status == 201)
         #expect(try Self.call("POST", "/containers/tick/start").status == 204)
         usleep(500_000)
-        server.terminate()
-        server.waitUntilExit()
+        Self.stopServer(server)
         func last() throws -> Int { Int(Self.text(try Self.call("GET", "/containers/tick/logs?stdout=1&tail=1").body).trimmingCharacters(in: .whitespacesAndNewlines)) ?? -1 }
         usleep(1_000_000)  // no server: the log grows on
         server = try Self.startServer()
@@ -468,8 +512,7 @@ import Testing
         try Fixture.check(Fixture.run("/bin/sh", ["\(Fixture.repo)/scripts/fetch-docker-tools.sh", tools]), "fetching the docker CLI")
         let server = try Self.startServer()
         defer {
-            server.terminate()
-            server.waitUntilExit()
+            Self.stopServer(server)
         }
         let project = "\(Fixture.data)/api-project"
         try? FileManager.default.removeItem(atPath: project)
