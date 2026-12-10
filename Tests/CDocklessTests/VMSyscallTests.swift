@@ -151,6 +151,18 @@ extension Engine {
 
         // kill(-1): every process but pid 1 and the caller's own (the suite is serialized: no other test's
         // processes are in the table)
+        // a zombie is there until reaped: kill of it 0 (nothing comes of it), as Linux's
+        @Test func killAZombie() {
+            let b = Box()
+            let parent = GuestProcess(b, pid: 7600)
+            let z = GuestProcess(b, pid: 7601, parent: parent.p, forkedFrom: 7600)
+            dkl_test_proc_state(z.p, 1, 0)
+            #expect(parent.call(129, 7601, 0) == 0)
+            #expect(parent.call(129, 7601, 15) == 0)
+            #expect(dkl_test_proc_pending(z.p) & bit(15) == 0)
+            #expect(parent.call(129, 7602, 0) == -3)
+        }
+
         @Test func killEveryProcess() {
             let b = Box()
             let initp = GuestProcess(b, pid: 1)

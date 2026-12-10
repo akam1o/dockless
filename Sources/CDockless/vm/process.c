@@ -426,13 +426,13 @@ int64_t do_kill(vtask_t *t, int pid, int sig) {
   pthread_mutex_lock(&proc_lock);
   int found = 0, sent = 0;
   for (int i = 0; i < MAXPROC; i++) {
-    proc_t *p = procs[i];
-    if (!p || p->zombie) continue;
+    proc_t *p = procs[i];  // (a zombie too, until reaped: there, taking a signal and nothing coming of it)
+    if (!p) continue;
     if (pid > 0 ? p->pid != pid : pid == 0 ? p->pgid != t->proc->pgid : pid == -1 ? p->pid == 1 || p == t->proc : p->pgid != -pid) continue;
     found = 1;
     if (!may_signal(t->proc, p, sig)) continue;
     sent = 1;
-    if (sig && !init_shielded(p, NULL, sig)) signal_proc_locked(p, sig);
+    if (sig && !p->zombie && !init_shielded(p, NULL, sig)) signal_proc_locked(p, sig);
   }
   pthread_mutex_unlock(&proc_lock);
   return !found ? -3 : sent || pid == -1 ? 0 : -1;
