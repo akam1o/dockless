@@ -128,7 +128,7 @@ int64_t do_msg(int fd, struct lmsghdr *lm, int flags, int send) {
       p += (len + 7) & ~7ull;
     }
     m.msg_control = cbuf; m.msg_controllen = (socklen_t)o;
-  } else if (!send && lm->control) { m.msg_control = cbuf; m.msg_controllen = sizeof cbuf; }
+  } else if (!send) { m.msg_control = cbuf; m.msg_controllen = sizeof cbuf; }  // (none asked for: what comes is dropped here)
   // the fds it sends are on their way (SO_PEERCRED's notes keep theirs): said before the send, so a receiver
   // cannot take them first, and taken back if it fails
   #define RIGHTS(sent) \
@@ -170,6 +170,14 @@ int64_t do_msg(int fd, struct lmsghdr *lm, int flags, int send) {
         o += (16 + dlen + 7) & ~7ul;
       }
       lm->controllen = o;
+    } else if (m.msg_controllen) {  // no buffer for it: descriptors closed, as Linux drops them (MSG_CTRUNC)
+      for (struct cmsghdr *h = CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m, h)) {
+        if (h->cmsg_level != SOL_SOCKET || h->cmsg_type != SCM_RIGHTS) continue;
+        int *fds = (int *)CMSG_DATA(h), nf = (int)((h->cmsg_len - CMSG_LEN(0)) / 4);
+        if (dkl_rights_hook) dkl_rights_hook(fd, NULL, fds, nf, 0);  // (here now: SO_PEERCRED's notes no longer keep theirs)
+        for (int k = 0; k < nf; k++) { efd_adopt(fds[k]); sys_close(fds[k]); }
+        m.msg_flags |= MSG_CTRUNC;
+      }
     }
     lm->flags = msgf_d2l(m.msg_flags);
   }

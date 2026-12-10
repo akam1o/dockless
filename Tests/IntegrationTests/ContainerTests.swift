@@ -53,6 +53,13 @@ import Testing
         #expect(r.stdout == want + sent + "unconnected=0,-1,-1 tcp=0,-1,-1 pipe=ENOTSOCK short=4,1\n", "\(r.stderr)")
     }
 
+    // SCM_RIGHTS received with no control buffer: closed, MSG_CTRUNC set, as Linux has them (they were
+    // left open, a pipe's reader never at its end, and the flag not set)
+    @Test func rightsWithoutControlBuffer() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/nocontrol"])
+        #expect(r.stdout == "received 1 MSG_CTRUNC\npipe eof\n", "\(r.stderr)")
+    }
+
     // SO_PEERCRED across a container's engines: the container's server, docker exec's client as another uid
     // (psql to postgres's peer authentication); each sees the other as it is
     @Test func peerCredentialsAcrossEngines() throws {
