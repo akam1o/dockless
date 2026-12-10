@@ -220,6 +220,11 @@ struct proc {
   int peer;             // its slot in the root's shared table (vm/peers.c), +1; 0: none
   int wait_event;       // a stop (1) or a continue (2) its parent has yet to see in wait (WUNTRACED, WCONTINUED)
   int subreaper;        // PR_SET_CHILD_SUBREAPER: its descendants' orphans come to it, not to init
+  // its first thread ended (pthread_exit) while others run on: kept as Linux keeps it, a zombie counted among
+  // its threads, its capabilities and mask as they were (proc_lock), until the process ends or an exec
+  int leader_gone;
+  struct dkl_caps leader_caps;
+  uint64_t leader_blocked;
 };
 #define STOPSIGS (SIGBIT(19) | SIGBIT(20) | SIGBIT(21) | SIGBIT(22))  // SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU
 #define MAXPROC 4096

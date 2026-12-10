@@ -292,7 +292,7 @@ int peer_publish(proc_t *p) {
   if (!(q & 1)) __atomic_store_n(&s->seq, ++q, __ATOMIC_RELEASE);
   __atomic_thread_fence(__ATOMIC_RELEASE);
   s->ppid = p->parent ? p->parent->pid : 0;
-  s->pgid = p->pgid; s->sid = p->sid; s->nth = p->ntasks > 0 ? p->ntasks : 1;  // (a new one's task is not yet counted)
+  s->pgid = p->pgid; s->sid = p->sid; s->nth = p->ntasks > 0 ? p->ntasks + p->leader_gone : 1;  // (a new one's task is not yet counted)
   pthread_mutex_lock(&dkl_ids_mu);  // (one state of its ids: a thread of it may be changing them)
   struct dkl_ids id = p->ids;
   pthread_mutex_unlock(&dkl_ids_mu);

@@ -467,9 +467,12 @@ extension API {
 
     // ---- pause: the engine stopped whole (every process of the container is a thread of it), and the
     // container's execs with it
-    static func pause(_ c: Ctr, _ on: Bool) {
-        ask(c.socket, "pause \(on ? 1 : 0)")
+    // whether its monitor did it (its execs' follow, as they can)
+    @discardableResult
+    static func pause(_ c: Ctr, _ on: Bool) -> Bool {
+        guard ask(c.socket, "pause \(on ? 1 : 0)") == "ok" else { return false }
         for e in execs.values where e.ctr == c.id && e.running { ask(e.socket, "pause \(on ? 1 : 0)") }
+        return true
     }
 
     // remove: stopped first when force, its rootfs, log and record gone; anonymous volumes too with v

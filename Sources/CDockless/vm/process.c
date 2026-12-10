@@ -340,6 +340,14 @@ int64_t do_execve_path(vtask_t *t, const char *gp, uint64_t gargv, uint64_t genv
   // a set-ID program's (its bits taken, whatever ids it gave): personality's flags that would weaken it
   // go (PER_CLEAR_ON_SETID), as Linux has it
   if (exec_took_setid()) { t->persona &= ~0x0740000u; t->pdeath_sig = 0; }  // (PR_SET_PDEATHSIG too, as secure execution clears it)
+  // an exec from a thread but the first: it takes the process's pid as its tid (de_thread), the first
+  // thread's place, ended or ending now
+  if (t->tid != p->pid) {
+    peer_tid_gone(t->peer);
+    t->peer = 0;
+    t->tid = p->pid;
+  }
+  p->leader_gone = 0;
   // (dumpable again, but after a set-ID exec; the thread's name the program's)
   pthread_mutex_lock(&dkl_ids_mu); ids.undumpable = exec_took_setid() != 0; p->ids = ids; ids_exec_caps(&ids, &t->caps); pthread_mutex_unlock(&dkl_ids_mu);
   t->comm[0] = 0;

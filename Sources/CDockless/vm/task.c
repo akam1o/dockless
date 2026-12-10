@@ -342,6 +342,11 @@ static void task_done(vtask_t *t) {
   proc_t *p = t->proc;
   for (vtask_t **pp = &p->tasks; *pp; pp = &(*pp)->next) if (*pp == t) { *pp = t->next; break; }
   peer_tid_gone(t->peer);  // (its tid free again, in every engine)
+  if (t->tid == p->pid && p->ntasks > 1 && !p->zombie && !p->exiting) {  // the first thread, others running on
+    p->leader_gone = 1;
+    pthread_mutex_lock(&dkl_ids_mu); p->leader_caps = t->caps; pthread_mutex_unlock(&dkl_ids_mu);
+    p->leader_blocked = t->blocked;
+  }
   if (--p->ntasks == 0 && !p->zombie) proc_exit_locked(p, p->exiting ? p->status : 0);
   else if (!p->zombie) { pdeath_locked(p, t->tid); peer_publish(p); }  // (a thread's end: the children it made)
   pthread_cond_broadcast(&proc_cond);  // a waiter may have seen the zombie with this task still counted

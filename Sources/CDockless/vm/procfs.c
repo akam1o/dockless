@@ -372,7 +372,72 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
   const char *comm = p->name;
   proc_root = dir;
   if (!strcmp(name, "coredump_filter")) dump_looked = 1;  // an open of it, by whatever name (a link to it too), is noted
-  int nth = p->ntasks, ppid = p->parent ? p->parent->pid : 0;
+  int nth = p->ntasks + p->leader_gone, ppid = p->parent ? p->parent->pid : 0;
+  char pstate = p->zombie || p->leader_gone ? 'Z' : p->stopped ? 'T' : 'S';  // (an ended first thread's: Z, as Linux shows it)
+  // /proc/<pid>/task: a directory per thread (an ended first thread's too), each with its status, stat and
+  // comm; task/<tid>/... as that thread's own
+  int task_tid = 0;
+  if (!strcmp(name, "task") || !strncmp(name, "task/", 5)) {
+    char d[4096], x[4096];
+    snprintf(d, sizeof d, "%s/%d", dir, pid); mkdir(d, 0700);
+    snprintf(d, sizeof d, "%s/%d/task", dir, pid); mkdir(d, 0700);
+    DIR *dd = opendir(d); struct dirent *de;
+    while (dd && (de = readdir(dd))) {
+      if (de->d_name[0] == '.') continue;
+      int k = atoi(de->d_name), live = p->leader_gone && k == pid;
+      for (vtask_t *u = p->tasks; u && !live; u = u->next) live = u->tid == k && !u->dead;
+      if (live) continue;
+      snprintf(x, sizeof x, "%s/%s", d, de->d_name);
+      DIR *in = opendir(x); struct dirent *fe; char f2[4096];
+      while (in && (fe = readdir(in))) if (fe->d_name[0] != '.') { snprintf(f2, sizeof f2, "%s/%s", x, fe->d_name); unlink(f2); }
+      if (in) closedir(in);
+      rmdir(x);
+    }
+    if (dd) closedir(dd);
+    for (vtask_t *u = p->tasks; u; u = u->next) if (!u->dead) { snprintf(x, sizeof x, "%s/%d", d, u->tid); mkdir(x, 0700); }
+    if (p->leader_gone) { snprintf(x, sizeof x, "%s/%d", d, pid); mkdir(x, 0700); }
+    if (!name[4]) { strlcpy(out, d, 4096); pthread_mutex_unlock(&proc_lock); return 0; }
+    char *e;
+    task_tid = (int)strtol(name + 5, &e, 10);
+    vtask_t *u = NULL;
+    for (vtask_t *v = p->tasks; v; v = v->next) if (v->tid == task_tid && !v->dead) u = v;
+    if (!u && !(p->leader_gone && task_tid == pid)) { pthread_mutex_unlock(&proc_lock); return -2; }
+    snprintf(x, sizeof x, "%s/%d", d, task_tid);
+    if (!*e || !strcmp(e, "/")) {
+      static const char *files[] = {"status", "stat", "comm"};
+      for (unsigned k = 0; k < 3; k++) { char f2[4096]; snprintf(f2, sizeof f2, "%s/%s", x, files[k]); int fd = open(f2, O_CREAT | O_WRONLY, 0600); if (fd >= 0) close(fd); }
+      strlcpy(out, x, 4096);
+      pthread_mutex_unlock(&proc_lock);
+      return 0;
+    }
+    const char *file = e + 1;
+    snprintf(out, 4096, "%s/%s", x, file);
+    FILE *tf = !strcmp(file, "status") || !strcmp(file, "stat") || !strcmp(file, "comm") ? fopen(out, "w") : NULL;
+    if (!tf) { pthread_mutex_unlock(&proc_lock); return -2; }
+    char ts = u ? (p->zombie ? 'Z' : p->stopped ? 'T' : 'S') : 'Z';
+    const char *tcomm = u && u->comm[0] ? u->comm : comm;
+    if (file[1] == 'o') fprintf(tf, "%.15s\n", tcomm);
+    else if (file[3] == 't' && file[4] == 0) stat_line(tf, task_tid, tcomm, ts, ppid, p->pgid, p->sid, nth, p->start_ns, 0, 0);
+    else {
+      pthread_mutex_lock(&dkl_ids_mu);
+      struct dkl_ids id = p->ids;
+      pthread_mutex_unlock(&dkl_ids_mu);
+      uint32_t uu[4] = {id.r_uid, id.e_uid, id.s_uid, id.fs_uid}, gg[4] = {id.r_gid, id.e_gid, id.s_gid, id.fs_gid};
+      status_lines(tf, pid, task_tid, tcomm, ts, ppid, uu, gg, u ? proc_rss_pages(p) * 4 : 0, nth);
+      struct thread_state s;
+      if (u) thread_state_of(p, u, &s);
+      else {  // (the ended first thread's, as it was)
+        thread_state_of(p, NULL, &s);
+        s.sigblk = p->leader_blocked;
+        ids_caps(&p->leader_caps, &s.cap_eff, &s.cap_prm, &s.cap_inh);
+        ids_caps_bnd(&p->leader_caps, &s.cap_nobnd, &s.cap_amb);
+      }
+      status_sig_caps(tf, &s);
+    }
+    fclose(tf);
+    pthread_mutex_unlock(&proc_lock);
+    return 0;
+  }
   if (!name[0]) {  // the process's directory
     snprintf(out, 4096, "%s/%d", dir, pid);
     mkdir(out, 0700);
@@ -434,7 +499,7 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
     else if (!strcmp(name, "stat")) {
       uint64_t rss = proc_rss_pages(p), vsize = 0;
       for (vma_t *v = p->mm ? p->mm->vmas : NULL; v; v = v->next) vsize += v->end - v->start;
-      stat_line(f, pid, comm, p->zombie ? 'Z' : p->stopped ? 'T' : 'S', ppid, p->pgid, p->sid, nth, p->start_ns, vsize, rss);
+      stat_line(f, pid, comm, thread ? (p->stopped ? 'T' : 'S') : pstate, ppid, p->pgid, p->sid, nth, p->start_ns, vsize, rss);
     } else if (!strcmp(name, "statm")) {
       uint64_t rss = proc_rss_pages(p), vsize = 0;
       for (vma_t *v = p->mm ? p->mm->vmas : NULL; v; v = v->next) vsize += v->end - v->start;
@@ -444,12 +509,18 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
       struct dkl_ids id = p->ids;
       pthread_mutex_unlock(&dkl_ids_mu);
       uint32_t u[4] = {id.r_uid, id.e_uid, id.s_uid, id.fs_uid}, g[4] = {id.r_gid, id.e_gid, id.s_gid, id.fs_gid};
-      status_lines(f, pid, thread ? thread->tid : pid, comm, p->zombie ? 'Z' : p->stopped ? 'T' : 'S', ppid, u, g, proc_rss_pages(p) * 4, nth);
-      // its signals and capabilities: the first thread's (thread-self's: the calling thread's own)
+      status_lines(f, pid, thread ? thread->tid : pid, comm, thread ? (p->stopped ? 'T' : 'S') : pstate, ppid, u, g, proc_rss_pages(p) * 4, nth);
+      // its signals and capabilities: the first thread's (thread-self's: the calling thread's own; an ended
+      // first thread's as they were)
       vtask_t *lead = thread ? thread : p->tasks;
       for (vtask_t *k = p->tasks; k && !thread; k = k->next) if (k->tid == pid) { lead = k; break; }
       struct thread_state s;
       thread_state_of(p, lead, &s);
+      if (!thread && p->leader_gone) {
+        s.sigblk = p->leader_blocked;
+        ids_caps(&p->leader_caps, &s.cap_eff, &s.cap_prm, &s.cap_inh);
+        ids_caps_bnd(&p->leader_caps, &s.cap_nobnd, &s.cap_amb);
+      }
       status_sig_caps(f, &s);
     } else if (!fixed_file(f, name)) { fclose(f); f = NULL; unlink(out); r = -2; }
     if (f) fclose(f);

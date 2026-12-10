@@ -106,22 +106,23 @@ int resolv_path(char *out) {
   return 0;
 }
 
-// written before the sandbox closes /etc off, by the process a container starts with
+// written before the sandbox closes /etc off, by the process a container starts with: put in place whole
+// (another engine's container may be reading it meanwhile: never missing, never half written)
+static void put_file(const char *path, const char *text);
 void sys_prepare_resolv(void) {
   char out[4096];
   if (resolv_path(out)) return;
-  FILE *f = open_private(out), *in = fopen("/etc/resolv.conf", "r");
-  if (!f) { if (in) fclose(in); return; }
-  int n = 0;
-  char line[512];
+  FILE *in = fopen("/etc/resolv.conf", "r");
+  char text[4096] = "", line[512];
+  size_t used = 0;
   while (in && fgets(line, sizeof line, in)) {
     char ip[256];
     struct in_addr a;
-    if (sscanf(line, "nameserver %255s", ip) == 1 && inet_pton(AF_INET, ip, &a) == 1) { fprintf(f, "nameserver %s\n", ip); n++; }
+    if (sscanf(line, "nameserver %255s", ip) == 1 && inet_pton(AF_INET, ip, &a) == 1 && used < sizeof text - 300)
+      used += (size_t)snprintf(text + used, sizeof text - used, "nameserver %s\n", ip);
   }
   if (in) fclose(in);
-  if (!n) fputs("nameserver 1.1.1.1\nnameserver 8.8.8.8\n", f);
-  fclose(f);
+  put_file(out, used ? text : "nameserver 1.1.1.1\nnameserver 8.8.8.8\n");
 }
 
 // path holding text: left as it is when it does, else replaced at once (written aside, renamed over it),

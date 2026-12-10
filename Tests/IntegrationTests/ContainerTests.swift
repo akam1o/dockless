@@ -185,9 +185,8 @@ import Testing
     }
 
     // the container's process whose first thread has ended (its second going on), seen from docker exec's engine:
-    // its status's signal and capability lines still there, answered by the thread still running (its blocked
-    // SIGUSR2), as dockless's own /proc answers for one. (Linux keeps the ended first thread: Threads: 2, and its
-    // mask, which musl's pthread_exit left blocking every signal.)
+    // its status's signal and capability lines still there, as Linux keeps the ended first thread (Threads: 2,
+    // and its mask as it was, which musl's pthread_exit left blocking every signal: SIGUSR2 too)
     @Test func stateOfAProcessWhoseFirstThreadEnded() throws {
         try F.ready.get()
         let dir = "\(F.data)/peerlead-\(getpid())"
@@ -205,7 +204,7 @@ import Testing
         defer { if p.isRunning { kill(pid, SIGKILL) } }
         let c = try F.dockless(["/tmp/dockless-tests/peerstate", "led", "/run/ps/f"], options: ["--join-pids", "-v", "\(dir):/run/ps"], timeout: 30)
         p.waitUntilExit()
-        #expect(c.stdout == "led threads=1 lines=3 blk-usr2=1\n", "\(c.stderr)")
+        #expect(c.stdout == "led threads=2 lines=3 blk-usr2=1\n", "\(c.stderr)")
         #expect(p.terminationStatus == 0)
     }
 
@@ -892,6 +891,16 @@ import Testing
             r.stdout
                 == "open       1000:1000 644\nmkdir      1000:1000 755\nsymlink    1000:1000 777\nsymlinkat  1000:1000 777\nmkfifo     1000:1000 644\nmknod-sgid 1000:1000 2755\nmknod-suid 1000:1000 4755\nmknod-reg  1000:1000 640\nbind-abs   1000:1000 755\nbind-rel   1000:1000 755\nrenamed    1000:1000 600\nlink       1000:1000 644\nopenat     1000:1000 640\nmkdirat    1000:1000 700\n",
             "\(r.stderr.prefix(300))")
+    }
+
+    // a process whose first thread ended (pthread_exit) while another runs on, as Linux keeps it (Docker's, the
+    // same): a zombie in its status, counted among its threads and in its task directory, capget of it still
+    // answered; an exec from the other thread takes the pid as its tid
+    @Test func anEndedFirstThread() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/leader"], timeout: 60)
+        #expect(
+            r.stdout
+                == "State:\tZ (zombie)\nThreads:\t2\ntasks 2\nState:\tZ (zombie)\ncapget-leader 0 some=1\nafter exec tid==pid 1\nThreads:\t1\n")
     }
 
     @Test func restartOnlyWhatLinuxRestarts() throws {

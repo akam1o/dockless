@@ -398,10 +398,15 @@ public enum Store {
             let id = chain.trimmingCharacters(in: .whitespacesAndNewlines)  // (empty: an image without layers)
             try "\(isID(id) ? "\(home)/chains/\(id)" : "")\n".write(toFile: "\(cdir)/lower", atomically: true, encoding: .utf8)
         }
-        // /dev/shm and /dev/pts as Docker provides them (POSIX shared memory lives in /dev/shm)
+        // /dev, /dev/shm, /dev/mqueue and /dev/pts with Docker's modes (POSIX shared memory lives in /dev/shm;
+        // mkdirs makes them 0700)
         mkdirs("\(tmp)/dev/shm")
+        chmod("\(tmp)/dev", 0o755)
         chmod("\(tmp)/dev/shm", 0o1777)
+        mkdirs("\(tmp)/dev/mqueue")
+        chmod("\(tmp)/dev/mqueue", 0o1777)
         mkdirs("\(tmp)/dev/pts")
+        chmod("\(tmp)/dev/pts", 0o755)
         if rename(tmp, rootfs) != 0 { throw Failure("\(rootfs): \(String(cString: strerror(errno)))") }
         return (id, rootfs)
     }

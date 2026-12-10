@@ -447,11 +447,12 @@ final class Monitor: @unchecked Sendable {
             while !finished && cond.wait(until: done) {}
             cond.unlock()
             reply(conn, "ok")
-        case "pause":
+        case "pause":  // ok, or "not running" (the run over meanwhile: nothing paused)
             cond.lock()
-            if child != nil { pause(w.count > 1 && w[1] == "1") }
+            let running = child != nil
+            if running { pause(w.count > 1 && w[1] == "1") }
             cond.unlock()
-            reply(conn, "ok")
+            reply(conn, running ? "ok" : "not running")
         case "resize":
             cond.lock()
             if spec.tty, let ch = child, ch.stdin >= 0, w.count > 2, let h = Int(w[1]), let wd = Int(w[2]) {

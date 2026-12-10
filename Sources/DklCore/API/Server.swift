@@ -313,7 +313,8 @@ extension API {
             guard c.state == "running", c.pid > 0 else { throw APIError(409, "Container \(c.id) is not running") }
             let on = action == "pause"
             if c.paused == on { throw APIError(409, "Container \(c.id) is \(on ? "already paused" : "not paused")") }
-            pause(c, on)
+            // (its run over meanwhile, or its monitor gone: not running, nothing paused)
+            guard pause(c, on) else { throw APIError(409, "Container \(c.id) is not running") }
             event("container", action, id: c.id, attrs: c.attrs)
             conn.respond(204)
         default: throw APIError(404, "page not found: \(m) \(r.path)")

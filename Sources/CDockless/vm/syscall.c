@@ -555,7 +555,9 @@ int vm_syscall(vtask_t *t) {
         for (int k = 0; hp[1] && (int)hp[1] != t->tid && k < MAXPROC && !o; k++)
           for (vtask_t *x = procs[k] && !procs[k]->reaped ? procs[k]->tasks : NULL; x && !o; x = x->next) if (x->tid == (int)hp[1] && !x->dead) o = x;
         int none = hp[1] && (int)hp[1] != t->tid && !o;
-        if (!none) ids_caps(o ? &o->caps : &t->caps, &e, &q, &i);
+        // (a first thread ended while others run on: its capabilities as they were, as Linux's zombie leader's)
+        if (none && p->leader_gone && (int)hp[1] == p->pid) { none = 0; ids_caps(&p->leader_caps, &e, &q, &i); }
+        else if (!none) ids_caps(o ? &o->caps : &t->caps, &e, &q, &i);
         pthread_mutex_unlock(&proc_lock);
         struct thread_state ts;  // (another engine's on the root: asked of it, vm/peers.c; ESRCH if none comes)
         if (none && !peer_state((int)hp[1], &ts, 1)) { none = 0; e = ts.cap_eff; q = ts.cap_prm; i = ts.cap_inh; }

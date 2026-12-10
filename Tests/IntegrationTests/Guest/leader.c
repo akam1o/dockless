@@ -36,7 +36,7 @@ static void *other(void *x) {
   struct __user_cap_header_struct h = {_LINUX_CAPABILITY_VERSION_3, pid};
   struct __user_cap_data_struct c[2];
   long r = syscall(SYS_capget, &h, c);
-  printf("capget-leader %ld eff=%x\n", r, r ? 0 : c[0].effective);
+  printf("capget-leader %ld some=%d\n", r, !r && c[0].effective != 0);  // (Docker's set is not all of them)
   fflush(stdout);
   execl(argv[0], argv[0], "after", (char *)NULL);
   return NULL;
