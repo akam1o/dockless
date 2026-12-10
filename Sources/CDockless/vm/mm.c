@@ -87,7 +87,7 @@ void unmap_range(mm_t *m, uint64_t start, uint64_t end) {
   for (uint64_t va16 = CH_TRUNC(start); va16 < end; va16 += CH) {
     uint64_t *e;
     uint64_t pa = chunk_of(m, va16, &e);
-    if (!e) { va16 = (((va16 >> 21) + 1) << 21) - CH; continue; }  // no table for this 2 MB: nothing in it
+    if (!e) { va16 = pte_skip(m, va16) - CH; continue; }  // no table here: nothing in it, as far as one is missing
     if (!pa) continue;
     for (int k = 0; k < 4; k++) {
       uint64_t va = va16 + k * PG;
@@ -387,7 +387,7 @@ mm_t *mm_fork(mm_t *p) {
     for (uint64_t va16 = CH_TRUNC(v->start); va16 < v->end; va16 += CH) {
       uint64_t *e;
       uint64_t pa16 = chunk_of(p, va16, &e);
-      if (!e) { va16 = (((va16 >> 21) + 1) << 21) - CH; continue; }  // no table for this 2 MB
+      if (!e) { va16 = pte_skip(p, va16) - CH; continue; }  // no table here: as far as one is missing
       if (!pa16 || chunk_of(c, va16, NULL)) continue;  // nothing there, or done for a neighbouring area
       int busy_here = 0;
       if (busy_all) busy_here = busy_in(p, va16);
@@ -498,7 +498,7 @@ int64_t vm_mprotect(mm_t *m, uint64_t addr, uint64_t len, int prot) {
   // the entries: no cache maintenance here (as on Linux, code writers clean caches themselves)
   for (uint64_t va = addr; va < end; va += PG) {
     uint64_t *e = pte_walk(m, m->root, va, 0);
-    if (!e) { va = ((((va >> 21) + 1) << 21)) - PG; continue; }  // no table for this 2 MB
+    if (!e) { va = pte_skip(m, va) - PG; continue; }  // no table here: as far as one is missing
     if (!(*e & PTE_VALID)) continue;
     m->tlb_dirty = 1;
     if (!prot) { *e = (*e & (PTE_ADDR | PTE_COW)) | PTE_SWF; continue; }
@@ -530,6 +530,8 @@ int64_t vm_madvise(mm_t *m, uint64_t addr, uint64_t len, int advice) {
   if (advice != 4 || (addr & (PG - 1))) return 0;
   uint64_t end = PG_ROUND(addr + len);
   for (uint64_t va = addr; va < end; va += PG) {
+    uint64_t nx = pte_skip(m, va);  // (a reservation of terabytes is nearly all without tables)
+    if (nx != va) { va = nx - PG; continue; }
     vma_t *v = vma_find(m, va);
     if (!v || v->fd >= 0 || (v->flags & MAP_SHARED)) continue;
     uint64_t *e = pte_walk(m, m->root, va, 0);

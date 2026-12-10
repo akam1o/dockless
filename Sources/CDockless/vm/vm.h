@@ -292,6 +292,7 @@ uint64_t win_va(mm_t *m, uint64_t va, int alloc);
 uint64_t win_guest(mm_t *m, uint64_t h);
 uint64_t table_alloc(mm_t *m);
 uint64_t *pte_walk(mm_t *m, uint64_t root, uint64_t va, int alloc);
+uint64_t pte_skip(mm_t *m, uint64_t va);
 uint64_t pte_bits(int prot, int cow);
 void win_protect(mm_t *m, uint64_t va16, int ro);
 void win_map(mm_t *m, uint64_t va16, uint64_t pa16, int ro);

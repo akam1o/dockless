@@ -247,6 +247,18 @@ uint64_t *pte_walk(mm_t *m, uint64_t root, uint64_t va, int alloc) {
   return (uint64_t *)pa_host(table) + ((va >> 12) & 511);
 }
 
+// va, if a last-level table covers it; else where the next could (the end of the missing table's span)
+uint64_t pte_skip(mm_t *m, uint64_t va) {
+  uint64_t table = m->root;
+  for (int level = 0; level < 3; level++) {
+    unsigned shift = 39 - 9 * level, idx = (va >> shift) & 511;
+    uint64_t *t = pa_host(table);
+    if (!(t[idx] & PTE_VALID)) return ((va >> shift) + 1) << shift;
+    table = t[idx] & PTE_ADDR;
+  }
+  return va;
+}
+
 uint64_t pte_bits(int prot, int cow) {
   uint64_t b = PTE_PAGE | PTE_AF | PTE_SH | PTE_NG | PTE_AP_EL0 | PTE_PXN;  // attr index 0: normal memory
   if (!(prot & PROT_WRITE) || cow) b |= PTE_AP_RO;

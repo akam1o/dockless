@@ -32,9 +32,10 @@ static void maps_lines(FILE *f, proc_t *p, int smaps) {
     if (!smaps) continue;
     uint64_t rss = 0, shared = 0;
     for (uint64_t va = v->start; va < v->end; va += PG) {
+      uint64_t nx = pte_skip(m, va);  // no table here: as far as one is missing (a reservation of terabytes)
+      if (nx != va) { va = nx - PG; continue; }
       if (!(va & (CH - 1)) && !chunk_of(m, va, NULL)) { va += CH - PG; continue; }
       uint64_t *e = pte_walk(m, m->root, va, 0);
-      if (!e) { va = ((((va >> 21) + 1) << 21)) - PG; continue; }  // no table for this 2 MB
       if (!has_frame(*e)) continue;
       rss++;
       if (*refs(CH_TRUNC((*e & PTE_ADDR) - RAM_IPA) + RAM_IPA) > 1) shared++;
@@ -52,7 +53,7 @@ static uint64_t proc_rss_pages(proc_t *p) {
   for (vma_t *v = p->mm->vmas; v; v = v->next)
     for (uint64_t va16 = CH_TRUNC(v->start); va16 < v->end; va16 += CH) {
       uint64_t *e = pte_walk(p->mm, p->mm->root, va16, 0);
-      if (!e) { va16 = ((((va16 >> 21) + 1) << 21)) - CH; continue; }
+      if (!e) { va16 = pte_skip(p->mm, va16) - CH; continue; }
       for (int k = 0; k < 4; k++) if (has_frame(e[k])) n++;
     }
   return n;
