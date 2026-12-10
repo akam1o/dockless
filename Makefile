@@ -48,10 +48,15 @@ integration: dockless
 .PHONY: verify
 verify: all test integration
 
-# the widely used images, each pulled, checked and removed: on a release build
+# the widely used images, each pulled (once, kept for the next run) and checked: on a release build
 .PHONY: compat
 compat: release
 	@DOCKLESS="$(CURDIR)/bin/dockless" scripts/compat.sh $(IMAGES)
+
+# the compatibility run's store of images, this checkout's store format's, gone
+.PHONY: compat-clean
+compat-clean:
+	@scripts/compat.sh --clean
 
 # where time goes: the general and the file-call benchmarks, on a release build
 .PHONY: bench

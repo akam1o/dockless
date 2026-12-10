@@ -1,14 +1,18 @@
 #!/bin/bash
 # Compatibility run over widely used images, through Docker's own CLI and dockless serve: each image is
-# pulled, checked with a command that does real work, then removed again, so only one image is on
-# disk at a time.
+# pulled (once: kept in a store for the next run, ~/.cache/dockless/compat-<its format>, every checkout's
+# whose store has that format) and checked with a command that does real work.
 #
 #   make compat                 all of them (a release build)
 #   make compat IMAGES="redis php"  the ones whose name matches; scripts/compat.sh runs it directly
+#   COMPAT_PULL=1               pull again what the store has (a tag moved since)
+#   COMPAT_RM=1                 remove each image once checked (one on disk at a time)
+#   make compat-clean           the store gone (scripts/compat.sh --clean)
 #
-# The server is one of its own on a socket of its own, unless one already has the store (dockless service
-# install's): then that one. Official images come from ECR Public's mirror of Docker Hub's library,
-# which allows far more anonymous pulls than Docker Hub does.
+# The server is one of its own, on a socket of its own and that store (DOCKLESS_HOME), never another
+# dockless's (dockless service install's would be checked in its place); a run of another checkout on
+# the store is waited for (WAIT seconds, 7200). Official images come from ECR
+# Public's mirror of Docker Hub's library, which allows far more anonymous pulls than Docker Hub does.
 set -u
 cd "$(dirname "$0")/.."
 DOCKLESS=${DOCKLESS:-$PWD/bin/dockless}
@@ -16,15 +20,37 @@ L=public.ecr.aws/docker/library
 OUT=.test-data/compat.md
 TIMEOUT=${TIMEOUT:-300}
 mkdir -p .test-data
+# the images' store: one for every checkout whose store has this format (the source's markers of it),
+# shared by their runs one at a time, so an image is pulled once whichever checkout runs
+FORMAT=$(grep -rhoE '"(DK|DL)[A-Z]+[0-9]+"' Sources/CDockless Sources/DklCore | tr -d '"' | sort -u | tr '\n' '-' | sed 's/-$//')
+export DOCKLESS_HOME=${DOCKLESS_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/dockless/compat-${FORMAT:-unknown}}
+if [ "${1:-}" = --clean ]; then  # (make compat-clean: that store, and only a store of these runs')
+  case "$DOCKLESS_HOME" in
+    */dockless/compat-?*) echo "removing $DOCKLESS_HOME"; rm -rf -- "$DOCKLESS_HOME"; exit 0 ;;
+    *) echo "compat: $DOCKLESS_HOME is not a compatibility run's store; not removing it" >&2; exit 1 ;;
+  esac
+fi
+mkdir -p "$DOCKLESS_HOME"
 TMPD=$(mktemp -d)
 sh scripts/fetch-docker-tools.sh .test-data/tools
 export DOCKER_CONFIG=$PWD/.test-data/tools/config
-"$DOCKLESS" serve --socket "$TMPD/d.sock" --idle 3600 2>"$TMPD/serve.log" &
-SERVER=$!
-disown $SERVER
+SERVER=
 trap 'kill $SERVER 2>/dev/null; rm -rf "$TMPD"' EXIT
-for _ in $(seq 50); do [ -S "$TMPD/d.sock" ] && break; kill -0 $SERVER 2>/dev/null || break; sleep 0.1; done
-if [ -S "$TMPD/d.sock" ]; then export DOCKER_HOST=unix://$TMPD/d.sock; else export DOCKER_HOST=unix://${DOCKLESS_HOME:-$HOME/.dockless}/docker.sock; fi
+# (another checkout's run on the store: its turn first; waited for, up to WAIT seconds)
+waited=0
+while :; do
+  "$DOCKLESS" serve --socket "$TMPD/d.sock" --idle 3600 2>"$TMPD/serve.log" &
+  SERVER=$!
+  disown $SERVER
+  for _ in $(seq 50); do [ -S "$TMPD/d.sock" ] && break; kill -0 $SERVER 2>/dev/null || break; sleep 0.1; done
+  [ -S "$TMPD/d.sock" ] && break
+  if grep -q "another dockless serve is using" "$TMPD/serve.log" && [ $waited -lt "${WAIT:-7200}" ]; then
+    [ $waited = 0 ] && echo "compat: $DOCKLESS_HOME is another run's; waiting for it" >&2
+    sleep 15; waited=$((waited + 15)); continue
+  fi
+  echo "compat: dockless serve did not start on $DOCKLESS_HOME:" >&2; cat "$TMPD/serve.log" >&2; exit 1
+done
+export DOCKER_HOST=unix://$TMPD/d.sock
 docker() { .test-data/tools/docker "$@"; }
 
 # name | image | docker run options | check (run by sh in the container) | expected output (grep -E)
@@ -71,7 +97,7 @@ while IFS='|' read -r name image opts check expect; do
   [ -z "$name" ] && continue
   if [ $# -gt 0 ]; then hit=0; for w in "$@"; do [[ $name == *$w* ]] && hit=1; done; [ $hit = 1 ] || continue; fi
   t0=$(date +%s)
-  if ! docker pull -q "$image" > $TMPD/pull.log 2>&1; then
+  if { [ "${COMPAT_PULL:-}" = 1 ] || ! docker image inspect "$image" >/dev/null 2>&1; } && ! docker pull -q "$image" > $TMPD/pull.log 2>&1; then
     fail=$((fail + 1)); echo "FAIL $name (pull)"
     printf '| %s | fail | - | - | pull: %s |\n' "$name" "$(tail -1 $TMPD/pull.log | tr '|' '/')" >> "$OUT"
     continue
@@ -90,6 +116,6 @@ while IFS='|' read -r name image opts check expect; do
   fi
   printf '| %s | %s | %ss | %ss | %s |\n' "$name" "$res" $((t1 - t0)) $((t2 - t1)) "$note" >> "$OUT"
   docker rm -f "compat-$name" >/dev/null 2>&1  # (a timed-out run's)
-  docker rmi "$image" >/dev/null 2>&1
+  [ "${COMPAT_RM:-}" = 1 ] && docker rmi "$image" >/dev/null 2>&1
 done <<< "$CASES"
 echo "$pass passed, $fail failed (table in $OUT)"
