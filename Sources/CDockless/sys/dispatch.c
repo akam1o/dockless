@@ -431,7 +431,17 @@ void sys_dispatch(ctx_t *c) {
         case 39: r = IDS->no_new_privs; break;         // PR_GET_NO_NEW_PRIVS
         case 27: r = 0; break;                         // PR_GET_SECUREBITS
         case 47: r = (A1 == 1) ? 0 : 0; break;         // PR_CAP_AMBIENT
-        default: r = 0;                                // set name, subreaper, pdeathsig, no_new_privs, ...
+        // Linux's other options, as 6.8's arm64 answers them: those it has taken (set name, subreaper, pdeathsig,
+        // ..., PR_SET_PTRACER, PR_SET_VMA); EINVAL for a number none is (17, 18, 48, 49, past 70: programs probing
+        // the kernel, Elasticsearch's seccomp check, ask one), for another architecture's (unaligned access, FP
+        // emulation and exceptions, endianness, TSC, MPX, FP mode, RISC-V's vectors) and for SVE's and SME's
+        // vector lengths (this CPU has neither)
+        default: {
+          int o = (int)A0;
+          static const uint8_t none[] = {5, 6, 9, 10, 11, 12, 17, 18, 19, 20, 25, 26, 43, 44, 45, 46, 48, 49, 50, 51, 63, 64, 69, 70};
+          r = (o > 0 && o <= 70) || o == 0x59616d61 || o == 0x53564d41 ? 0 : -22;
+          for (unsigned k = 0; !r && k < sizeof none; k++) if (o == none[k]) r = -22;
+        }
       }
       break;
     case 90: case 91: { // capget / capset: root holds every capability, others none; capset is accepted

@@ -157,6 +157,12 @@ extension Engine {
             #expect(sys(167, 27) == 0)
             #expect(sys(167, 47, 1) == 0)
             #expect(sys(167, 15, b.c("x")) == 0)  // PR_SET_NAME: accepted
+            #expect(sys(167, 0x5961_6d61, 0) == 0)  // PR_SET_PTRACER: accepted
+            #expect(sys(167, 0) == -22 && sys(167, 0xcafe_babe) == -22)  // an option Linux has not: EINVAL
+            for o in [17, 18, 48, 49, 71, 78] { #expect(sys(167, UInt64(o)) == -22, "\(o)") }  // none (6.8's), or later
+            for o in [5, 9, 11, 19, 25, 43, 45, 50, 63, 69] { #expect(sys(167, UInt64(o)) == -22, "\(o)") }  // not arm64's, or no SVE, SME
+            for o in [1, 2, 4, 36, 37, 55, 65] { #expect(sys(167, UInt64(o)) == 0, "\(o)") }  // taken
+            #expect(sys(167, 0x5356_4d41, 0) == 0)  // PR_SET_VMA
         }
 
         @Test func memoryProbesAndRandomness() {
