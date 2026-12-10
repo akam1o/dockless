@@ -51,6 +51,9 @@ int main(void) {
   int sc = open("/tmp/execat.sh", O_RDONLY | O_CLOEXEC), so = open("/tmp/execat.sh", O_RDONLY);
   child("script cloexec", sc, "", AT_EMPTY_PATH);
   child("script open", so, "", AT_EMPTY_PATH);
+  // the image's own script (layered: no host fd behind it), its interpreter opening /dev/fd/N
+  int img = open("/sbin/ldconfig", O_RDONLY);
+  child("image script", img, "", AT_EMPTY_PATH);
   // a name below a directory descriptor (/dev/fd/N/name to the interpreter, so a close-on-exec one is
   // ENOENT for a script, not for a program); a descriptor not a directory's is ENOTDIR
   int tmp = open("/tmp", O_RDONLY | O_DIRECTORY), tmpc = open("/tmp", O_RDONLY | O_DIRECTORY | O_CLOEXEC);

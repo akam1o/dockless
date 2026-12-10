@@ -209,7 +209,7 @@ const char *idx_name(const struct idx_ent *e, size_t *n);
 uint32_t idx_nchildren(const struct idx_ent *e);
 const struct idx_ent *idx_child(const struct idx_ent *e, uint32_t i);
 ssize_t idx_pread(const struct idx_ent *e, void *buf, size_t n, uint64_t off);
-struct ovr { int where; const struct idx_ent *e; int lower_vis; struct stat ust; char canon[4096]; size_t cl; char host[4096]; };  // where: 0 missing, 1 root, 2 image; host: (not the layers', in a mount) its host path, if resolved
+struct ovr { int where; const struct idx_ent *e; int lower_vis; struct stat ust; char canon[4096]; size_t cl; char host[4096]; int held; };  // where: 0 missing, 1 root, 2 image; host: (not the layers', in a mount) its host path, if resolved
 struct ov_dent { char name[256]; uint8_t type; uint64_t ino; };
 void ov_setup(void);
 int sys_ov_on(void);
@@ -239,6 +239,7 @@ extern __thread const char *dkl_cwd, *dkl_gcwd;
 int vfd_is(int h);
 int vfd_is_dir(int h);
 const char *vfd_canon(int h);
+int vfd_entry(int h, struct ovr *o);  // an image's file h has open, as ov_resolve's entry: 1; its copy in root, o->host: 2 (-ENOENT, gone from there); 0 not one
 int vfd_open(const struct ovr *o, int lflags);
 int vfd_close(int h);
 void vfd_lstat(int h, struct lstat *l);

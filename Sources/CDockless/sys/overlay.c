@@ -172,6 +172,25 @@ static void ov_proc_link(char *path, int follow) {
   strcpy(path, t);
 }
 
+// /dev/fd/N (and /proc/self/fd/N) of an image's open file (no host fd behind it, so not the host's
+// /dev/fd/N), as Linux's /dev/fd is a link to /proc/self/fd: followed, that very file, opened anew (an offset of its own),
+// whatever has its path now (1: o says it; 2: its copy in root, at o->host); else /proc/self/fd/N in
+// path (a directory: its path; not followed: the link)
+static int ov_dev_fd(char *path, int follow, struct ovr *o) {
+  size_t at = !strncmp(path, "/dev/fd/", 8) ? 8 : !strncmp(path, "/proc/self/fd/", 14) ? 14 : 0;
+  if (!at) return 0;
+  size_t k = strspn(path + at, "0123456789");
+  if (!k || path[at + k]) return 0;
+  int h = host_fd(atoi(path + at));
+  if (h < 0 || !vfd_is(h)) return 0;
+  int e = follow ? vfd_entry(h, o) : 0;
+  if (e || at == 14) return e;
+  char p[64];
+  snprintf(p, sizeof p, "/proc/self/fd/%s", path + 8);
+  strcpy(path, p);
+  return 0;
+}
+
 // (ov_resolve) a path in a mount, looked up: not the layers', the caller acts on its host path h
 static int ov_in_mount(struct ovr *o, const char *cur, const char *r, const char *h) {
   snprintf(o->canon, sizeof o->canon, "%s%s", cur, r);
@@ -184,13 +203,16 @@ int ov_resolve(const char *guest, int follow, struct ovr *o) {
   // (a trailing slash follows the last link, unless it is the entry acted on or made)
   int entry = follow == OV_ENTRY, create = follow == OV_CREATE;
   if (follow < 0) follow = 0;
-  o->host[0] = 0;
+  o->host[0] = 0; o->held = 0;
   char path[4096];
   if (strlcpy(path, guest, sizeof path) >= sizeof path) return -36;
   int nmnt = sys_mount_count(), links = 0;
   char vok[4096];  // in a mount: the directories this lookup found no link already (after a link, walked
   size_t vl = 0;   // again from the root: not asked again)
 restart:;
+  ov_tidy(path);  // (/dev//fd/3 is /dev/fd/3)
+  int df = ov_dev_fd(path, follow, o);  // (a link's target too)
+  if (df) return df < 0 ? df : df == 1 ? 0 : 1;
   ov_proc_link(path, follow);
   if (ov_special(path)) { strlcpy(o->canon, path, sizeof o->canon); return 1; }
   ov_tidy(path);
@@ -526,6 +548,20 @@ static void ov_unwhite(const char *c, size_t n) {
   ov_bump();
 }
 
+// an image's file held (/dev/fd/N reopening it): whether its path still names it, or its copy in root,
+// so a write there is to it, not to a file put in its place
+static int ov_still(const struct ovr *h) {
+  struct ovr c;
+  if (ov_resolve(h->canon, 0, &c) || (c.where == 2 && c.e != h->e)) return 0;
+  if (c.where == 2) return 1;
+  if (c.where != 1) return 0;
+  char p[8192], o[24] = "", want[24];
+  up_host(c.canon, c.cl, p);
+  ssize_t n = getxattr(p, ORIGIN_XATTR, o, sizeof o - 1, 0, XATTR_NOFOLLOW);
+  snprintf(want, sizeof want, "%llx", (unsigned long long)h->e->st.ino);
+  return n > 0 && (o[n] = 0, !strcmp(o, want));
+}
+
 // A path for the calls that act on the host: what the image has there copied up first. write: the
 // call may make the entry (its parent made in root, a whiteout of its name removed). 1: not the
 // layers' (the caller resolves it as before).
@@ -535,6 +571,7 @@ int ov_host_path(int dirfd, const char *guest, int follow, int write, char *out)
   if (r == 1 && o.host[0]) { strlcpy(out, o.host, 4096); return 0; }  // (in a mount, walked already)
   if (r == 1 && o.canon[0] == '/') return resolve_at(root, o.canon, out, follow, 0);
   if (r) return r;
+  if (o.held && !ov_still(&o)) return -2;  // (an image's file reopened by its descriptor, gone from its path)
   if (o.where == 2 && (r = ov_copy_up(o.canon, o.cl))) return r;
   if (o.where == 0) {
     struct stat st;

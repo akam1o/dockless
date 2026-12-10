@@ -178,6 +178,12 @@ void sys_dispatch(ctx_t *c) {
       DBG("open %s\n", (char *)PTR(A1));
       { const char *gp = PTR(A1); size_t gl = strlen(gp); if ((A2 & 0100) && gl && gp[gl - 1] == '/') { r = sys_create_slash((int)A0, gp); break; } }
       char place[4096] = "";  // (in a mount: the guest path it is opened by, for a directory mounted twice)
+      // an image's file reopened by its descriptor (/dev/fd/N, ov_resolve's held): what is opened is
+      // checked to be that file (the image's entry's copy, or the copy it had) before anything of it
+      // changes, O_TRUNC only then; another file put at its path meanwhile is ENOENT, untouched
+      int held = 0;
+      uint64_t held_ino = 0;
+      struct stat held_st = {0};
       if (sys_ov_on()) {  // the layers: what only the image has, and is opened to read, is a vfd
         const char *gp = PTR(A1);
         int follow = !(A2 & 0100000) && !((A2 & 0300) == 0300), wr = (A2 & 3) || (A2 & 01100);
@@ -193,7 +199,9 @@ void sys_dispatch(ctx_t *c) {
           int merged = o.where == 1 && S_ISDIR(m) && o.e && S_ISDIR(idx_mode(o.e)) && !(o.ust.st_flags & UF_OPAQUE) && ov_lower_visible(o.canon, o.cl);
           if (!wr && ((o.where == 2 && (S_ISREG(m) || S_ISDIR(m) || S_ISLNK(m))) || merged)) { r = vfd_open(&o, (int)A2); break; }
           if ((r = ov_host_path((int)A0, gp, follow, wr, p1))) break;
+          if (o.held == 1) { held = 1; held_ino = o.e->st.ino; }
         } else if (o.host[0]) {  // (in a mount, walked already; O_CREAT|O_EXCL: a link itself, as Linux)
+          if (o.held == 2) { held = 2; held_st = o.ust; }
           strlcpy(p1, o.host, sizeof p1);
           strlcpy(place, o.canon, sizeof place);
         }
@@ -201,9 +209,35 @@ void sys_dispatch(ctx_t *c) {
       } else if ((r = at_path((int)A0, PTR(A1), p1, !(A2 & 0100000)))) break;
       if (!place[0] && !sys_ov_on() && sys_mount_aliased(p1) && !sys_resolved_place(p1, place, sizeof place)) place[0] = 0;  // (without the layers: the place reached)
       if (!dkl_tty_path() && !strcmp(p1, "/dev/tty")) { r = -6; break; }  // no controlling terminal: ENXIO (sys/path.c)
+      // /proc/self/fd/N (or /dev/fd/N) of a host file: the host's /dev/fd/N is a duplicate (its offset the
+      // descriptor's, writable only if the descriptor is), where Linux opens the file anew (an offset of its
+      // own; whatever the descriptor's mode, the file's own permissions, its mount's). The file by its own
+      // path then (its mount's read-only too), checked once open to be the same file; a file no longer
+      // there (removed, another put there) the duplicate still, as before
+      struct stat via_st;
+      int via_fd = 0;
+      char via_dev[24] = "";
+      if (!strncmp(p1, "/dev/fd/", 8) && p1[8] && strspn(p1 + 8, "0123456789") == strlen(p1 + 8)) {
+        int hn = atoi(p1 + 8);
+        char real[PATH_MAX];
+        if (!fstat(hn, &via_st) && S_ISREG(via_st.st_mode) && fcntl(hn, F_GETPATH, real) >= 0) {
+          strlcpy(via_dev, p1, sizeof via_dev);
+          strlcpy(p1, real, sizeof p1);
+          via_fd = 1;
+        }
+      }
+      // O_CREAT through it: the file is there already (O_EXCL EEXIST, as on a link), nothing made by its
+      // path, which may be gone or renamed meanwhile
+      if (via_fd && (A2 & 0300) == 0300) { r = -17; break; }
       if ((A2 & 3) && read_only(p1)) { r = -30; break; }  // EROFS
       int fl = (oflags_l2d((int)A2) & ~O_NOFOLLOW) | O_NOFOLLOW_ANY, created = 0;  // (ANY covers the last too; both together is EINVAL)
-      if ((A2 & 0100) && !(A2 & 0200)) {  // O_CREAT alone: whether this call made the file, from an exclusive try
+      // O_TRUNC with O_RDONLY, or through /dev/fd/N: the file opened first, then what it is decides, as
+      // Linux has it (a directory EISDIR, a regular file truncated, EROFS on a read-only mount, a FIFO's
+      // or a device's ignored), by the descriptor itself, whatever is put at its path meanwhile
+      int trunc = (A2 & 01000) && (held || via_fd || !(A2 & 3));
+      if (trunc) fl &= ~O_TRUNC;
+      if (held) fl = (fl & ~(O_CREAT | O_EXCL)) | O_NONBLOCK;  // (nonblocking: a FIFO put there is not waited on)
+      if ((A2 & 0100) && !(A2 & 0200) && !held) {  // O_CREAT alone: whether this call made the file, from an exclusive try
         for (int tries = 0; tries < 8; tries++) {  // (an entry removed between the two: try again)
           int h = open(p1, fl | O_EXCL, (int)A3);
           if (h >= 0) { r = h; created = 1; break; }
@@ -216,13 +250,52 @@ void sys_dispatch(ctx_t *c) {
         }
       } else {
         r = R(open(p1, fl, (int)A3));
-        created = r >= 0 && (A2 & 0100);
+        created = r >= 0 && (A2 & 0100) && !held && !via_fd;  // (a file reopened by its descriptor: made before)
+      }
+      if (via_fd && (r == -2 || r == -40 || r >= 0)) {  // (removed, or another file put at its path: the duplicate)
+        struct stat vs;
+        if (r < 0 || fstat((int)r, &vs) || vs.st_dev != via_st.st_dev || vs.st_ino != via_st.st_ino) {
+          if (r >= 0) close((int)r);
+          r = R(open(via_dev, fl & ~(O_CREAT | O_EXCL), (int)A3));
+          strlcpy(p1, via_dev, sizeof p1);
+          created = 0;
+        }
+      }
+      if (r >= 0 && held) {
+        struct stat st;
+        char got[24] = "", want[24];
+        ssize_t gn = held == 1 ? fgetxattr((int)r, ORIGIN_XATTR, got, sizeof got - 1, 0, 0) : 0;
+        snprintf(want, sizeof want, "%llx", (unsigned long long)held_ino);
+        int same = held == 1 ? gn > 0 && (got[gn] = 0, !strcmp(got, want))
+                             : !fstat((int)r, &st) && st.st_dev == held_st.st_dev && st.st_ino == held_st.st_ino;
+        if (!same) { close((int)r); r = -2; break; }
+        if (!(A2 & 04000)) fcntl((int)r, F_SETFL, fcntl((int)r, F_GETFL) & ~O_NONBLOCK);  // (the caller's blocking back)
+      }
+      if (r >= 0 && trunc && !created) {  // (one this call made: empty already, nothing to truncate)
+        struct stat st, ws;
+        // (a file of /proc's, coredump_filter's: its value is the process's, not its file's length; Linux's
+        // O_TRUNC changes nothing of one, so neither is its file truncated)
+        char fp[PATH_MAX];
+        size_t pl = strlen(proc_dir);
+        int got = fcntl((int)r, F_GETPATH, fp) >= 0;
+        int of_proc = pl && got && !strncmp(fp, proc_dir, pl) && fp[pl] == '/';
+        // (/proc/self/fd/N of a host fd is the host's /dev/fd/N, a duplicate of it, writable only if it is:
+        // the file itself by its own path then, as Linux opens the file anew, its mount by that path too)
+        const char *tp = got && !strncmp(p1, "/dev/fd/", 8) ? fp : p1;
+        int e = fstat((int)r, &st) ? errno : S_ISDIR(st.st_mode) ? EISDIR : !S_ISREG(st.st_mode) || of_proc ? -1 : read_only(tp) ? EROFS : 0;
+        if (!e) {  // (a regular file: by a descriptor that may write, checked to be the same file)
+          int w = (A2 & 3) ? (int)r : open(tp, O_WRONLY | O_NOFOLLOW_ANY | O_CLOEXEC | O_NONBLOCK);
+          e = w < 0 ? errno : (w != (int)r && (fstat(w, &ws) || ws.st_dev != st.st_dev || ws.st_ino != st.st_ino)) ? ENOENT : ftruncate(w, 0) ? errno : 0;
+          if (w >= 0 && w != (int)r) close(w);
+        }
+        if (e > 0) { close((int)r); r = -lerr(e); break; }
+        trunc = e == 0;  // (truncated: the set-ID bits as after a truncating write)
       }
       if (r >= 0) {
         fd_closed((int)r);
         if (place[0]) sys_fd_place_note((int)r, p1, place);
         if (created) { created_set_id((int)r, (mode_t)A3); owned_by_creator(NULL, (int)r); }
-        else if (A2 & 3) setid_opened((int)r, (A2 & 01000) != 0);
+        else if ((A2 & 3) || trunc) setid_opened((int)r, (A2 & 01000) != 0);  // (O_RDONLY|O_TRUNC, truncated above, too)
       }
       break;
     }

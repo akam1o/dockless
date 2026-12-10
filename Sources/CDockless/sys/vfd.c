@@ -27,6 +27,29 @@ int vfd_is(int h) { return vf_get(h) != NULL; }
 int vfd_is_dir(int h) { struct vfile *v = vf_get(h); return v && v->dir; }
 const char *vfd_canon(int h) { struct vfile *v = vf_get(h); return v ? v->canon : NULL; }
 
+static int vf_upfd(struct vfile *v);
+// the image's file h has open (not a directory), as ov_resolve gives an entry of the image's: that very
+// file opened anew, whatever has its path now (1; o->held: a write must find it still there, or its
+// copy); copied into root since (written through another open), that copy by its host path (2, in
+// o->host, as for a mount's, o->held 2 and o->ust what it is; ENOENT once that path is not the copy's:
+// unlinked, or another file put there, which is never opened in its place); 0 if not one. The open
+// that follows checks what it opened (sys/dispatch.c), so neither is a file put there meanwhile
+int vfd_entry(int h, struct ovr *o) {
+  struct vfile *v = vf_get(h);
+  if (!v || v->dir || !v->e) return 0;
+  strlcpy(o->canon, v->canon, sizeof o->canon);
+  o->cl = strlen(o->canon);
+  int u = vf_upfd(v);
+  if (u >= 0) {
+    struct stat a, b;
+    if (fcntl(u, F_GETPATH, o->host) < 0 || fstat(u, &a) || stat(o->host, &b) || a.st_dev != b.st_dev || a.st_ino != b.st_ino || !a.st_nlink) return -2;
+    o->held = 2; o->ust = a;  // (the copy itself: the open checks it is what it opened)
+    return 2;
+  }
+  o->where = 2; o->e = v->e; o->lower_vis = 1; o->host[0] = 0; o->held = 1;
+  return 1;
+}
+
 // a new open file of the image's entry o names (or a directory of both layers)
 int vfd_open(const struct ovr *o, int lflags) {
   struct vfile *v = calloc(1, sizeof *v);

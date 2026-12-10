@@ -973,8 +973,8 @@ int vm_syscall(vtask_t *t) {
         pthread_mutex_lock(&proc_lock);
         proc_t *to = proc_by_pid(proc_noted_open((int)r));
         if (to) proc_dump_mode((int)r, (int)(saved[2] & 3));  // (what the guest opened it for: the host fd may be read-write)
-        // to write it: its process's owner, or root (Linux's 0644, its owner the process's)
-        if (to && (saved[2] & 3) && p->ids.e_uid && p->ids.e_uid != to->ids.e_uid) { proc_closed_fd((int)r); close((int)r); r = -EACCES; }
+        // to write it (O_TRUNC too): its process's owner, or root (Linux's 0644, its owner the process's)
+        if (to && ((saved[2] & 3) || (saved[2] & 01000)) && p->ids.e_uid && p->ids.e_uid != to->ids.e_uid) { proc_closed_fd((int)r); close((int)r); r = -EACCES; }
         pthread_mutex_unlock(&proc_lock);
       }
       if (r >= 0 && nr < 460 && newfd[nr]) {

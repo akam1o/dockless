@@ -262,12 +262,30 @@ import Testing
         // execveat: a link in the image is still a link to AT_SYMLINK_NOFOLLOW; AT_EMPTY_PATH runs the
         // image's file opened; names below an image's directory's descriptor (unpacked, the same)
         let execat =
-            "nofollow ELOOP\nfollow ran\nemptypath ran\nscript cloexec ENOENT\nscript open ran\ndir script ran\ndir script cloexec ENOENT\n"
+            "nofollow ELOOP\nfollow ran\nemptypath ran\nscript cloexec ENOENT\nscript open ran\nimage script ran\ndir script ran\ndir script cloexec ENOENT\n"
             + "dir program cloexec ran\nfile as dir ENOTDIR\nwritable ETXTBSY\nbelow root ok\nroot program ran\nexe by fd /bin/busybox\nexe below dir /bin/busybox\nnullpath EFAULT\nbadargv EFAULT\nbigargv E2BIG\nbelow file ENOTDIR\n"
         #expect(try layered(upper("execat"), ["/tmp/dockless-tests/execat"]).stdout == execat)
         #expect(F.run(F.binary, ["run", F.root, "/tmp/dockless-tests/execat"]).stdout == execat)
         // poll on an image's file opened 100 times (no host fd behind any): all ready at once, as a regular
         // file is; the file asking for nothing, poll waits
         #expect(try layered(upper("poll"), ["/tmp/dockless-tests/pollfile", "/etc/os-release"]).stdout == "100 100 pipe-not\n0 waited\n")
+        // an image's file open, opened again by /dev/fd/N (a link to it too) and /proc/self/fd/N: anew (the
+        // descriptor's offset not moved), the very file still once another has its path, or none;
+        // /dev/fd/N a link as Linux has it
+        let reopen =
+            "exec 3</etc/alpine-release; ln -s /dev/fd/3 /tmp/l; cat /dev/fd/3 /proc/self/fd/3 /tmp/l | wc -l"
+            + "; echo new > /tmp/n; mv /tmp/n /etc/alpine-release; grep -c '^3' /dev/fd/3 /proc/self/fd/3; rm /etc/alpine-release; grep -c '^3' /dev/fd/3 /proc/self/fd/3"
+            + "; read x <&3 && echo read; stat -c %F /dev/fd/3"
+        #expect(try layered(upper("reopen"), ["/bin/sh", "-c", reopen]).stdout == "3\n/dev/fd/3:1\n/proc/self/fd/3:1\n/dev/fd/3:1\n/proc/self/fd/3:1\nread\nsymbolic link\n")
+        // and copied into root since (another open wrote it): that copy, /dev//fd/N too; replaced, not
+        // written through it (ENOENT: the file put in its place untouched); its copy gone and another file
+        // put there, not that file (ENOENT)
+        let rewrite =
+            "exec 4</etc/issue; echo appended >> /etc/issue; tail -1 /dev//fd/4; exec 3</etc/alpine-release; echo new > /tmp/n"
+            + "; mv /tmp/n /etc/alpine-release; { echo x > /dev/fd/3; } 2>/dev/null || echo refused; { echo x > /proc/self/fd/3; } 2>/dev/null || echo refused"
+            + "; cat /etc/alpine-release"
+            + "; exec 5</etc/motd; echo more >> /etc/motd; tail -1 <&5; unlink /etc/motd; echo other > /etc/motd; cat /dev/fd/5 2>/dev/null || echo gone"
+            + "; cat /proc/self/fd/5 2>/dev/null || echo gone"
+        #expect(try layered(upper("rewrite"), ["/bin/sh", "-c", rewrite]).stdout == "appended\nrefused\nrefused\nnew\nmore\ngone\ngone\n")
     }
 }
