@@ -455,6 +455,7 @@ void sys_dispatch(ctx_t *c) {
       break;
     }
     case 78: { // readlinkat
+      if (getenv("POC_RL")) fprintf(stderr, "[poc] readlinkat %d %s\n", (int)A0, (char *)PTR(A1));
       if (!dkl_proc_hook && (!strcmp(PTR(A1), "/proc/self/exe") || !strncmp(PTR(A1), "/proc/self/fd/", 14))) {
         char tgt[4096];
         if (((char *)PTR(A1))[11] == 'e') strlcpy(tgt, dkl_exe_guest, sizeof tgt);

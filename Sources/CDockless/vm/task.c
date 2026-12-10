@@ -329,6 +329,7 @@ static void task_run(vtask_t *t) {
       uint64_t cpsr, pc;
       hv_vcpu_get_reg(t->vcpu, HV_REG_CPSR, &cpsr);
       hv_vcpu_get_reg(t->vcpu, HV_REG_PC, &pc);
+      if (getenv("POC_PC")) { uint64_t lr, x0, x1; hv_vcpu_get_reg(t->vcpu, HV_REG_X30, &lr); hv_vcpu_get_reg(t->vcpu, HV_REG_X0, &x0); hv_vcpu_get_reg(t->vcpu, HV_REG_X1, &x1); uint64_t e1, s1, f1; hv_vcpu_get_sys_reg(t->vcpu, HV_SYS_REG_ELR_EL1, &e1); hv_vcpu_get_sys_reg(t->vcpu, HV_SYS_REG_ESR_EL1, &s1); hv_vcpu_get_sys_reg(t->vcpu, HV_SYS_REG_FAR_EL1, &f1); fprintf(stderr, "[poc] tid %d pc %#llx lr %#llx x0 %#llx x1 %#llx cpsr %#llx elr %#llx esr %#llx far %#llx\n", t->tid, pc, lr, x0, x1, cpsr, e1, s1, f1); }
       if ((cpsr & 0xF) && pc >= KERNEL_VA && pc < KERNEL_VA + 0x800 && !((pc - KERNEL_VA) & 0x7F)) continue;
       goto resume;
     }
@@ -348,6 +349,7 @@ static void task_run(vtask_t *t) {
       if (vm_stats) {
         uint64_t d = now_ns() - g1;
         int nr = t->last_nr >= 0 && t->last_nr < 460 ? t->last_nr : 0;
+        if (getenv("POC_RL") && d > 100000) fprintf(stderr, "[poc] slow call %d %llu us\n", nr, (unsigned long long)d / 1000);
         ST_ADD(st_nsys, 1); ST_ADD(st_sys, d); ST_ADD(st_sys_ns[nr], d); ST_ADD(st_sys_n[nr], 1);
         if (nr == 220) { ST_ADD(st_nfork, 1); ST_ADD(st_fork, d); }
         if (nr == 221) { ST_ADD(st_nexec, 1); ST_ADD(st_exec, d); }
@@ -366,7 +368,7 @@ static void task_run(vtask_t *t) {
         pthread_mutex_unlock(&t->mm->lock);
         kill_sig = 11;
         t->fault_sig = 11; t->fault_code = fv ? 2 : 1; t->fault_addr = far;  // SEGV_ACCERR, SEGV_MAPERR
-        if (vm_log || t->proc->act[11].handler <= 1) fprintf(stderr, "dockless: pid %d: segmentation fault at %#llx (pc %#llx, esr %#llx)\n", t->proc->pid, far, elr, esr);
+        if (vm_log || t->proc->act[11].handler <= 1) { uint64_t lr_; hv_vcpu_get_reg(t->vcpu, HV_REG_X30, &lr_); fprintf(stderr, "dockless: pid %d tid %d: segmentation fault at %#llx (pc %#llx, lr %#llx, esr %#llx)\n", t->proc->pid, t->tid, far, elr, lr_, esr); }
       }
     } else if (ec == 0x18 && (esr & 1) && ((esr >> 20) & 3) == 3 && !((esr >> 14) & 7) && !((esr >> 10) & 15)) {
       // MRS of an ID register, which Linux emulates for EL0: the vCPU's own value
@@ -435,7 +437,8 @@ static void vm_dump(int sig) {
     if (!p) continue;
     fprintf(stderr, "[dockless] pid %d ppid %d zombie %d exiting %d tasks %d\n", p->pid, p->parent ? p->parent->pid : 0, p->zombie, p->exiting, p->ntasks);
     for (vtask_t *t = p->tasks; t; t = t->next)
-      fprintf(stderr, "[dockless]   tid %d dead %d vcpu %d %s %d\n", t->tid, t->dead, t->has_vcpu, t->in_call ? "in call" : "last call", t->last_nr);
+    { fprintf(stderr, "[dockless]   tid %d dead %d vcpu %d %s %d\n", t->tid, t->dead, t->has_vcpu, t->in_call ? "in call" : "last call", t->last_nr);
+      if (getenv("POC_PC") && t->has_vcpu && !t->in_call) hv_vcpus_exit(&t->vcpu, 1); }
   }
 }
 

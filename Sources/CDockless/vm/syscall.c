@@ -538,6 +538,7 @@ int vm_syscall(vtask_t *t) {
         if (a[0] == 0) t->blocked |= set; else if (a[0] == 1) t->blocked &= ~set; else if (a[0] == 2) t->blocked = set;
         else { pthread_mutex_unlock(&proc_lock); r = -EINVAL; break; }
         t->blocked &= ~UNBLOCKABLE;
+        if (getenv("POC_RL")) fprintf(stderr, "[poc] pid %d tid %d sigprocmask how %llu set %#llx -> %#llx (pc %#llx lr %#llx)\n", p->pid, t->tid, a[0], set, t->blocked, c->pc, c->x[30]);
       }
       pthread_mutex_unlock(&proc_lock);
       r = 0; break;
