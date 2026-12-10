@@ -418,6 +418,8 @@ int vm_syscall(vtask_t *t) {
         int none = hp[1] && (int)hp[1] != t->tid && !o;
         if (!none) ids_caps(o ? &o->caps : &t->caps, &e, &q, &i);
         pthread_mutex_unlock(&proc_lock);
+        struct thread_state ts;  // (another engine's on the root: asked of it, vm/peers.c; ESRCH if none comes)
+        if (none && !peer_state((int)hp[1], &ts, 1)) { none = 0; e = ts.cap_eff; q = ts.cap_prm; i = ts.cap_inh; }
         if (none) { r = -ESRCH; break; }
         for (int k = 0; k < n; k++) { d[3 * k] = (uint32_t)(e >> 32 * k); d[3 * k + 1] = (uint32_t)(q >> 32 * k); d[3 * k + 2] = (uint32_t)(i >> 32 * k); }
         r = !a[1] ? 0 : user_write(m, a[1], d, 12 * (size_t)n) ? -EFAULT : 0;

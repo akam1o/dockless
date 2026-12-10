@@ -53,6 +53,29 @@ static struct peer_cred *pc;
 #define PEER_TIDS 16384
 struct peer_tid { int32_t tid, tgid, engine; uint32_t epoch; uint64_t token; };
 static struct peer_tid *pt;
+// each thread's state (vm/procfs.c's struct thread_state: its signals, capabilities, priorities), in a file of
+// its own too, written by the thread's engine when another asks (a line on its FIFO) and read under a seqlock:
+// a process's first thread at its slot's index, another at PEER_PROCS + its tid slot's. An engine before this
+// one's neither asks nor answers: the asker, no answer come, answers as it did before.
+#define PEER_STATES (PEER_PROCS + PEER_TIDS)
+// Each ask has a number from the file's counter (every engine's asks counted together); an answer carries the
+// highest number its engine has answered for that thread, and an asker takes only one at its own number or past
+// it: written after its ask was made, not an answer to another's made before.
+struct peer_state {
+  uint32_t seq;   // odd while its engine writes it
+  uint32_t live;  // a thread there (0: its process only, ended and not reaped yet: its signals, no thread's)
+  int32_t tid, engine;
+  uint32_t epoch, pad;
+  uint64_t token;
+  uint64_t asked;  // the highest ask answered
+  struct thread_state s;
+};
+struct peer_states {
+  uint64_t asks;  // the counter
+  uint64_t pad[7];
+  struct peer_state e[PEER_STATES];
+};
+static struct peer_states *ps;
 static int pfd = -1, me = -1, reserved;  // reserved: pid 1, for the namespace's first process
 static uint32_t my_epoch;  // the namespace this engine is in
 static char fifo_base[1100];
@@ -154,6 +177,14 @@ static void peer_try(void) {
     if (tm != MAP_FAILED) pt = tm;
   }
   if (tfd >= 0) close(tfd);
+  snprintf(cpath, sizeof cpath, "%s.state2", path);  // (.state2, with "Q" asks: a development build's .state and its "S" asks, laid out otherwise, apart)
+  int sfd = open(cpath, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+  size_t ssize = sizeof *ps;
+  if (sfd >= 0 && !fstat(sfd, &st) && ((size_t)st.st_size >= ssize || !ftruncate(sfd, ssize))) {
+    void *sm = mmap(NULL, ssize, PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
+    if (sm != MAP_FAILED) ps = sm;
+  }
+  if (sfd >= 0) close(sfd);
   for (int waited = 0;; waited++) {
     file_lock();
     int ours = pf->magic == PEER_MAGIC && pf->size == sizeof *pf;  // (made: not a fresh file, nor one of another dockless's)
@@ -502,6 +533,86 @@ int64_t peer_kill(int pid, int sig, const struct dkl_ids *by, int kill, int thre
   return sent ? 0 : full ? -11 : denied ? -1 : -3;
 }
 
+// one of this engine's threads asked for (a FIFO line "Q tid token ask"): its state written where the others
+// read it. A process asked for by its pid whose first thread has ended answers by a thread of it still there, and
+// one with none left (ended, not reaped yet) by its signals alone, as its own /proc shows them; either is not
+// "live", which capget asks for (the thread itself, its tid)
+static void state_answer(int tid, uint64_t asked) {
+  pthread_mutex_lock(&proc_lock);
+  vtask_t *t = NULL;
+  proc_t *p = NULL;
+  for (int i = 0; i < MAXPROC && !t; i++) {
+    proc_t *q = procs[i];
+    if (!q || q->reaped) continue;
+    if (q->pid == tid) p = q;
+    for (vtask_t *o = q->tasks; o; o = o->next) if (o->tid == tid && !o->dead) { t = o; break; }
+  }
+  if (t) p = t->proc;
+  int at = t && t->tid != p->pid ? (t->peer ? PEER_PROCS + t->peer - 1 : -1) : p && p->peer ? p->peer - 1 : -1;
+  vtask_t *by = t;  // (the thread the answer is of: its own, or for a process a thread of it still there)
+  for (vtask_t *o = !t && p ? p->tasks : NULL; o && !by; o = o->next) if (!o->dead) by = o;
+  if (at >= 0 && ps && peer_attached()) {
+    struct thread_state s;
+    thread_state_of(p, by, &s);
+    struct peer_state *e = &ps->e[at];
+    uint32_t q = __atomic_load_n(&e->seq, __ATOMIC_RELAXED) | 1;
+    __atomic_store_n(&e->seq, q, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    e->tid = tid; e->engine = me; e->epoch = my_epoch; e->token = pf->engine_token[me]; e->s = s; e->live = t != NULL;
+    if (asked > e->asked) e->asked = asked;  // (a later ask answered first: this answer is later still)
+    __atomic_store_n(&e->seq, q + 1, __ATOMIC_RELEASE);
+  }
+  pthread_mutex_unlock(&proc_lock);
+}
+// where another engine's thread tid's state is (its index in the state file), its engine and that one's token:
+// a process's first thread by its slot, another by the tid table; -1 for none
+static int state_slot(int tid, int *engine, uint64_t *token, const char *alive) {
+  for (int k = 0; k < PEER_PROCS; k++) {
+    struct peer_proc s;
+    if (__atomic_load_n(&pf->procs[k].pid, __ATOMIC_RELAXED) != tid || !slot_read(k, &s, alive) || s.pid != tid) continue;
+    *engine = s.engine; *token = s.token;
+    return k;
+  }
+  int at = -1;
+  file_lock();
+  for (int k = 0; pt && k < PEER_TIDS && at < 0; k++)
+    if (pt[k].tid == tid && pt[k].engine != me && tid_live(&pt[k], alive)) { at = PEER_PROCS + k; *engine = pt[k].engine; *token = pt[k].token; }
+  file_unlock();
+  return at;
+}
+int peer_state(int tid, struct thread_state *out, int live) {
+  if (!ps || !peer_attached() || tid <= 0) return -1;
+  char alive[PEER_ENGINES];
+  engines_alive(alive);
+  int engine;
+  uint64_t token;
+  int at = state_slot(tid, &engine, &token, alive);
+  if (at < 0) return -1;
+  struct peer_state *e = &ps->e[at];
+  uint64_t asked = __atomic_add_fetch(&ps->asks, 1, __ATOMIC_ACQ_REL);
+  char path[1200], line[80];
+  snprintf(path, sizeof path, "%s%d", fifo_base, engine);
+  int fd = open(path, O_WRONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return -1;
+  int n = snprintf(line, sizeof line, "Q %d %llu %llu\n", tid, (unsigned long long)token, (unsigned long long)asked);
+  ssize_t w = write(fd, line, n);
+  close(fd);
+  if (w != n) return -1;
+  for (int tries = 0; tries < 200; tries++) {  // (its answer, a few ms; none in 200 ms: an engine that does not answer)
+    usleep(1000);
+    uint32_t a = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+    if ((a & 1) || __atomic_load_n(&e->asked, __ATOMIC_ACQUIRE) < asked) continue;
+    struct peer_state c;
+    memcpy(&c, e, sizeof c);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&e->seq, __ATOMIC_RELAXED) != a) continue;
+    if (c.tid != tid || c.engine != engine || c.token != token || c.epoch != my_epoch || (live && !c.live)) return -1;
+    *out = c.s;
+    return 0;
+  }
+  return -1;
+}
+
 // this engine's FIFO: what the others send, delivered here as the kill they were (gone at the engine's
 // end; one a killed engine left is the next one's in its slot, or the server's to remove with the root)
 static char fifo_path[1200];
@@ -523,6 +634,14 @@ static int peer_signals(void) {  // 0, or -1 for no FIFO
     for (ssize_t i = 0; i < k; i++) {
       if (b[i] != '\n') { if (n < sizeof line - 1) line[n++] = b[i]; continue; }
       line[n] = 0; n = 0;
+      int stid;
+      unsigned long long stoken;
+      unsigned long long sasked;
+      // (a thread's state asked for: "Q tid token ask", which an engine before this one reads as no numbers and drops)
+      if (sscanf(line, "Q %d %llu %llu", &stid, &stoken, &sasked) == 3) {
+        if (peer_attached() && stoken == pf->engine_token[me]) state_answer(stid, sasked);
+        continue;
+      }
       int pid, sig, thread, tgid, kill;
       unsigned long long token;
       unsigned ruid, euid;

@@ -431,6 +431,17 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir);
 int vm_adopt(const int *h, int n, int *g);
 int vm_fd(int g);
 // the container's processes in the other engines on its root (docker exec's): vm/peers.c
+// a thread's state, as /proc/<pid>/status and capget show it and the priority calls answer it (vm/procfs.c),
+// another engine's too (vm/peers.c: asked of its engine)
+struct thread_state {
+  uint64_t sigpnd, shdpnd, sigblk, sigign, sigcgt;
+  int32_t sigq;
+  uint64_t cap_inh, cap_prm, cap_eff;
+  int32_t policy, prio, nice, ioprio, umin, umax;
+};
+void thread_state_of(proc_t *p, vtask_t *t, struct thread_state *s);  // (proc_lock held)
+void status_sig_caps(FILE *f, const struct thread_state *s);           // its Sig* and Cap* lines
+int peer_state(int tid, struct thread_state *s, int live);  // another engine's thread's (live: a thread there), fresh from it: 0, or -1 for none come
 struct peer_view { int pid, ppid, pgid, sid, nth, engine; uint32_t uid[3], gid[3]; char state, comm[16]; uint64_t start_ns; uint32_t cmdlen; char exe[1024]; char cmdline[1024]; };
 extern int peers_on;
 int peer_setup(void);

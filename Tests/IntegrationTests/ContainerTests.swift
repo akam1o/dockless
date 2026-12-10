@@ -157,6 +157,58 @@ import Testing
         #expect(String(decoding: seen, as: UTF8.self) == "ready\nthread usr1=1 usr2=1 first=1\n")
     }
 
+    // the container's process seen from docker exec's engine: its /proc/<pid>/status with its signal lines and
+    // capabilities, capget of it and of its second thread (that thread's own), a child of it ended and not reaped
+    // (its status's lines still), asked of its engine, as Docker on arm64 Linux prints peerstate.c's lines with
+    // both processes in one container
+    @Test func stateAcrossEngines() throws {
+        try F.ready.get()
+        let dir = "\(F.data)/peerstate-\(getpid())"
+        try? FileManager.default.removeItem(atPath: dir)
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: F.binary)
+        p.arguments = ["run", "--shared-pids", "-v", "\(dir):/run/ps", F.root, "/tmp/dockless-tests/peerstate", "hold", "/run/ps/f"]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        try p.run()
+        let pid = p.processIdentifier
+        DispatchQueue.global().asyncAfter(deadline: .now() + 30) { if p.isRunning { kill(pid, SIGKILL) } }
+        defer { if p.isRunning { kill(pid, SIGKILL) } }
+        let c = try F.dockless(["/tmp/dockless-tests/peerstate", "ask", "/run/ps/f"], options: ["--join-pids", "-v", "\(dir):/run/ps"], timeout: 30)
+        let seen = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        #expect(c.stdout == "status lines=4 blk-hup=1 ign-usr2=1 cgt-usr1=1\ncapget process=0 same-as-status=1 kill=1 thread=0 kill=0\nzombie state=Z lines=3\n", "\(c.stderr)")
+        #expect(String(decoding: seen, as: UTF8.self) == "held\n")
+    }
+
+    // the container's process whose first thread has ended (its second going on), seen from docker exec's engine:
+    // its status's signal and capability lines still there, answered by the thread still running (its blocked
+    // SIGUSR2), as dockless's own /proc answers for one. (Linux keeps the ended first thread: Threads: 2, and its
+    // mask, which musl's pthread_exit left blocking every signal.)
+    @Test func stateOfAProcessWhoseFirstThreadEnded() throws {
+        try F.ready.get()
+        let dir = "\(F.data)/peerlead-\(getpid())"
+        try? FileManager.default.removeItem(atPath: dir)
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: F.binary)
+        p.arguments = ["run", "--shared-pids", "-v", "\(dir):/run/ps", F.root, "/tmp/dockless-tests/peerstate", "lead", "/run/ps/f"]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try p.run()
+        let pid = p.processIdentifier
+        DispatchQueue.global().asyncAfter(deadline: .now() + 30) { if p.isRunning { kill(pid, SIGKILL) } }
+        defer { if p.isRunning { kill(pid, SIGKILL) } }
+        let c = try F.dockless(["/tmp/dockless-tests/peerstate", "led", "/run/ps/f"], options: ["--join-pids", "-v", "\(dir):/run/ps"], timeout: 30)
+        p.waitUntilExit()
+        #expect(c.stdout == "led threads=1 lines=3 blk-usr2=1\n", "\(c.stderr)")
+        #expect(p.terminationStatus == 0)
+    }
+
     // capabilities in /proc/<pid>/status, as an exec gives them: root's every one, another uid's none
     @Test func capabilitiesInStatus() throws {
         let sh = ["/bin/sh", "-c", "grep -E '^Cap(Prm|Eff|Bnd)' /proc/self/status"]

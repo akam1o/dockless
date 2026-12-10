@@ -239,6 +239,41 @@ static int fixed_file(FILE *f, const char *name) {
 
 // another engine's process on the root (docker exec's, or the main one's): what it published of itself
 // (vm/peers.c). Its memory, open files and working directory are that engine's: not shown.
+// thread t of process p (proc_lock held; t NULL: none, its fields 0): its signals, as Linux shows them after
+// Threads (its pending and blocked, the process's pending, those ignored and those caught; SigQ the signals
+// queued for p's real user, each process's and each thread's, a signal once per queue), its capabilities (as
+// setuid and its kin left them: sys/identity.c), and its priorities (vm/sched.c)
+void thread_state_of(proc_t *p, vtask_t *t, struct thread_state *s) {
+  memset(s, 0, sizeof *s);
+  s->umax = 1024;
+  pthread_mutex_lock(&dkl_ids_mu);
+  uint32_t ruid = p->ids.r_uid;
+  pthread_mutex_unlock(&dkl_ids_mu);
+  s->sigpnd = t ? __atomic_load_n(&t->pending, __ATOMIC_RELAXED) : 0;
+  s->sigblk = t ? __atomic_load_n(&t->blocked, __ATOMIC_RELAXED) : 0;
+  s->shdpnd = __atomic_load_n(&p->pending, __ATOMIC_RELAXED);
+  for (int k = 1; k <= 64; k++) {
+    if (p->act[k].handler == 1) s->sigign |= 1ull << (k - 1);  // SIG_IGN
+    else if (p->act[k].handler) s->sigcgt |= 1ull << (k - 1);  // a handler (not SIG_DFL)
+  }
+  for (int i = 0; i < MAXPROC; i++) {
+    proc_t *q = procs[i];
+    if (!q || q->reaped || __atomic_load_n(&q->ids.r_uid, __ATOMIC_RELAXED) != ruid) continue;  // (one word of another's ids, read as it is)
+    s->sigq += __builtin_popcountll(__atomic_load_n(&q->pending, __ATOMIC_RELAXED));
+    for (vtask_t *k = q->tasks; k; k = k->next) s->sigq += __builtin_popcountll(__atomic_load_n(&k->pending, __ATOMIC_RELAXED));
+  }
+  if (!t) return;
+  ids_caps(&t->caps, &s->cap_eff, &s->cap_prm, &s->cap_inh);
+  s->policy = t->sched_policy; s->prio = t->sched_prio; s->nice = t->nice; s->ioprio = t->ioprio;
+  s->umin = t->uclamp_min; s->umax = t->uclamp_max;
+}
+// /proc/<pid>/status's lines for them: every capability bounded, none ambient
+void status_sig_caps(FILE *f, const struct thread_state *s) {
+  fprintf(f, "SigQ:\t%d/18446744073709551615\nSigPnd:\t%016llx\nShdPnd:\t%016llx\nSigBlk:\t%016llx\nSigIgn:\t%016llx\nSigCgt:\t%016llx\n", s->sigq,
+          s->sigpnd, s->shdpnd, s->sigblk, s->sigign, s->sigcgt);
+  fprintf(f, "CapInh:\t%016llx\nCapPrm:\t%016llx\nCapEff:\t%016llx\nCapBnd:\t%016llx\nCapAmb:\t%016llx\n", s->cap_inh, s->cap_prm, s->cap_eff, CAP_ALL, 0ull);
+}
+
 static int peer_proc(const struct peer_view *v, const char *name, char *out, int follow, const char *dir) {
   int pid = v->pid;
   if (!name[0]) {
@@ -259,6 +294,10 @@ static int peer_proc(const struct peer_view *v, const char *name, char *out, int
     return symlink(target, out) ? -2 : 0;
   }
   if (!strcmp(name, "cwd") || !strcmp(name, "fd") || !strncmp(name, "fd/", 3) || !strcmp(name, "maps") || !strcmp(name, "smaps")) return -13;
+  // its status's signals and capabilities, asked of its engine (vm/peers.c) before its file is made anew: another
+  // reader's file not taken from under it while this one waits (none from an engine before this one's)
+  struct thread_state st;
+  int have = !strcmp(name, "status") && !peer_state(pid, &st, 0);
   FILE *f = proc_file(dir, pid, name, out);
   if (!f) return -2;
   int r = 0;
@@ -270,6 +309,7 @@ static int peer_proc(const struct peer_view *v, const char *name, char *out, int
   else if (!strcmp(name, "status")) {  // (its fs ids not published: its effective ones, which they follow but by setfsuid)
     uint32_t u[4] = {v->uid[0], v->uid[1], v->uid[2], v->uid[1]}, g[4] = {v->gid[0], v->gid[1], v->gid[2], v->gid[1]};
     status_lines(f, pid, pid, v->comm, v->state, v->ppid, u, g, 0, v->nth);
+    if (have) status_sig_caps(f, &st);
   }
   else if (!fixed_file(f, name)) { unlink(out); r = -2; }
   fclose(f);
@@ -404,31 +444,12 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
       pthread_mutex_unlock(&dkl_ids_mu);
       uint32_t u[4] = {id.r_uid, id.e_uid, id.s_uid, id.fs_uid}, g[4] = {id.r_gid, id.e_gid, id.s_gid, id.fs_gid};
       status_lines(f, pid, thread ? thread->tid : pid, comm, p->zombie ? 'Z' : p->stopped ? 'T' : 'S', ppid, u, g, proc_rss_pages(p) * 4, nth);
-      // its signals, as Linux shows them after Threads: the first thread's pending and blocked, the
-      // process's pending, those ignored and those caught; SigQ the signals queued for its real user (each
-      // process's and each thread's, a signal once per queue), against RLIMIT_SIGPENDING (unlimited here)
-      vtask_t *lead = thread ? thread : p->tasks;  // (thread-self's: the calling thread's own)
+      // its signals and capabilities: the first thread's (thread-self's: the calling thread's own)
+      vtask_t *lead = thread ? thread : p->tasks;
       for (vtask_t *k = p->tasks; k && !thread; k = k->next) if (k->tid == pid) { lead = k; break; }
-      uint64_t tpnd = lead ? __atomic_load_n(&lead->pending, __ATOMIC_RELAXED) : 0, blk = lead ? __atomic_load_n(&lead->blocked, __ATOMIC_RELAXED) : 0;
-      uint64_t shd = __atomic_load_n(&p->pending, __ATOMIC_RELAXED), ign = 0, cgt = 0;
-      for (int k = 1; k <= 64; k++) {
-        if (p->act[k].handler == 1) ign |= 1ull << (k - 1);  // SIG_IGN
-        else if (p->act[k].handler) cgt |= 1ull << (k - 1);  // a handler (not SIG_DFL)
-      }
-      int queued = 0;
-      for (int i = 0; i < MAXPROC; i++) {
-        proc_t *q = procs[i];
-        if (!q || q->reaped || __atomic_load_n(&q->ids.r_uid, __ATOMIC_RELAXED) != id.r_uid) continue;  // (one word of another's ids, read as it is)
-        queued += __builtin_popcountll(__atomic_load_n(&q->pending, __ATOMIC_RELAXED));
-        for (vtask_t *k = q->tasks; k; k = k->next) queued += __builtin_popcountll(__atomic_load_n(&k->pending, __ATOMIC_RELAXED));
-      }
-      fprintf(f, "SigQ:\t%d/18446744073709551615\nSigPnd:\t%016llx\nShdPnd:\t%016llx\nSigBlk:\t%016llx\nSigIgn:\t%016llx\nSigCgt:\t%016llx\n",
-              queued, tpnd, shd, blk, ign, cgt);
-      // its capabilities, the thread's (the first one's for the process, as Linux shows them), as setuid and its
-      // kin left them (sys/identity.c); every one bounded, none ambient
-      uint64_t ce = 0, cp = 0, ci = 0;
-      if (lead) ids_caps(&lead->caps, &ce, &cp, &ci);
-      fprintf(f, "CapInh:\t%016llx\nCapPrm:\t%016llx\nCapEff:\t%016llx\nCapBnd:\t%016llx\nCapAmb:\t%016llx\n", ci, cp, ce, CAP_ALL, 0ull);
+      struct thread_state s;
+      thread_state_of(p, lead, &s);
+      status_sig_caps(f, &s);
     } else if (!fixed_file(f, name)) { fclose(f); f = NULL; unlink(out); r = -2; }
     if (f) fclose(f);
 
