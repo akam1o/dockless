@@ -297,8 +297,23 @@ extension Engine {
             #expect(file("/proc/sys/kernel/osrelease") == "6.8.0-dockless\n")
             #expect(file("/proc/sys/vm/overcommit_memory") == "1\n")
             #expect(file("/proc/sys/net/core/somaxconn") == "4096\n")
+            #expect(file("/proc/sys/net/core/nothing") == nil)
             #expect(file("/proc/nothing") == nil)
             var out = [CChar](repeating: 0, count: 4096)
+            // /proc/sys's directories are directories, listing what is in them (a path through them resolves)
+            func dir(_ guest: String) -> [String]? {
+                var isDir: ObjCBool = false
+                guard proc_path(guest, &out, 1) == 0, FileManager.default.fileExists(atPath: str(out), isDirectory: &isDir), isDir.boolValue else { return nil }
+                return (try? FileManager.default.contentsOfDirectory(atPath: str(out)))?.sorted()
+            }
+            #expect(dir("/proc/sys") == ["kernel", "net", "vm"])
+            #expect(dir("/proc/sys/") == ["kernel", "net", "vm"])
+            #expect(dir("/proc/sys/kernel") == ["hostname", "osrelease", "ostype"])
+            #expect(dir("/proc/sys/net") == ["core"])
+            #expect(dir("/proc/sys/net/core") == ["somaxconn"])
+            #expect(dir("/proc/sys/vm") == ["overcommit_memory"])
+            #expect(dir("/proc/sys/fs") == nil)
+            #expect(proc_path("/proc/sys/net/core/somaxconn/", &out, 1) == -20)  // ENOTDIR: a file's name with a slash
             #expect(proc_path("/proc/self", &out, 1) == 0)
             #expect(str(out).hasPrefix(b.priv + "/proc-"))
             #expect(proc_path("/proc/self/fd/3", &out, 1) == 0 && str(out) == "/dev/fd/3")

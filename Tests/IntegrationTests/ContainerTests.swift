@@ -24,6 +24,13 @@ import Testing
         #expect(try F.dockless(["/bin/sh", "-c", "exit 7"]).status == 7)
     }
 
+    // /proc/sys's directories are directories: a path through them resolves (Elasticsearch takes the real
+    // path of /proc/sys/net/core/somaxconn), and they list what is in them; /proc lists sys from the first
+    @Test func procSysIsADirectoryTree() throws {
+        let r = try F.dockless(["/bin/sh", "-c", "ls /proc | grep -c '^sys$'; realpath /proc/sys/net/core/somaxconn; stat -c %F /proc/sys/net; ls /proc/sys/net/core"])
+        #expect(r.stdout == "1\n/proc/sys/net/core/somaxconn\ndirectory\nsomaxconn\n", "\(r.stderr)")
+    }
+
     // tgkill and tkill from docker exec at a thread of the container's process but its first (a JVM's, a Go
     // runtime's), as Linux reaches it in the one pid namespace; at that tid as another process's, ESRCH
     @Test func threadsReachedAcrossEngines() throws {

@@ -21,8 +21,25 @@ static FILE *open_private(const char *path) {
   return fd < 0 ? NULL : fdopen(fd, "w");
 }
 
+// a directory of generated files and what is below it
+static void remove_tree(const char *dir) {
+  DIR *d = opendir(dir);
+  struct dirent *e;
+  char p[512];
+  while (d && (e = readdir(d))) {
+    if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+    snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
+    if (e->d_type == DT_DIR) remove_tree(p); else unlink(p);
+  }
+  if (d) closedir(d);
+  rmdir(dir);
+}
+
 static void proc_cleanup(void) {
   if (!proc_dir[0]) return;
+  char sys[512];
+  snprintf(sys, sizeof sys, "%s/sys", proc_dir);
+  remove_tree(sys);
   DIR *d = opendir(proc_dir);
   if (d) {
     struct dirent *e;
@@ -103,7 +120,50 @@ void sys_prepare_resolv(void) {
   fclose(f);
 }
 
+// path holding text: left as it is when it does, else replaced at once (written aside, renamed over it),
+// so a reader never finds it missing or half written
+static void put_file(const char *path, const char *text) {
+  char now[256];
+  int fd = open(path, O_RDONLY | O_NOFOLLOW);
+  ssize_t n = fd >= 0 ? read(fd, now, sizeof now) : -1;
+  if (fd >= 0) close(fd);
+  size_t l = strlen(text);
+  if (n == (ssize_t)l && !memcmp(now, text, l)) return;
+  char tmp[512];
+  snprintf(tmp, sizeof tmp, "%s.XXXXXX", path);
+  int t = mkstemp(tmp);
+  if (t < 0) return;
+  if (write(t, text, l) != (ssize_t)l || rename(tmp, path)) unlink(tmp);
+  close(t);
+}
+
+// /proc/sys as Linux lays it out: directories, and the files in them brought up to date on each lookup
+static const char *sys_dirs[] = {"sys", "sys/kernel", "sys/net", "sys/net/core", "sys/vm", NULL};
+static int sys_tree(const char *name, char *out) {
+  char p[512], hn[256];
+  for (int k = 0; sys_dirs[k]; k++) { snprintf(p, sizeof p, "%s/%s", proc_dir, sys_dirs[k]); mkdir(p, 0700); }
+  sys_hostname(hn, sizeof hn);
+  strlcat(hn, "\n", sizeof hn);
+  const char *files[][2] = {{"sys/kernel/hostname", hn}, {"sys/kernel/ostype", "Linux\n"}, {"sys/kernel/osrelease", "6.8.0-dockless\n"},
+                            {"sys/net/core/somaxconn", "4096\n"}, {"sys/vm/overcommit_memory", "1\n"}};
+  for (unsigned k = 0; k < sizeof files / sizeof *files; k++) {
+    snprintf(p, sizeof p, "%s/%s", proc_dir, files[k][0]);
+    put_file(p, files[k][1]);
+  }
+  char n[256];
+  strlcpy(n, name, sizeof n);
+  int slash = 0;
+  for (size_t l = strlen(n); l && n[l - 1] == '/'; l--) { n[l - 1] = 0; slash = 1; }  // sys/net/ is sys/net
+  int known = 0;
+  for (int k = 0; !known && sys_dirs[k]; k++) known = !strcmp(n, sys_dirs[k]);
+  for (unsigned k = 0; !known && k < sizeof files / sizeof *files; k++) if (!strcmp(n, files[k][0])) { if (slash) return -20; known = 1; }  // a file's name/: ENOTDIR
+  if (!known) return -2;
+  snprintf(out, 4096, "%s/%s", proc_dir, n);
+  return 0;
+}
+
 int proc_path(const char *guest, char *out, int follow) {
+  if (!strcmp(guest, "/proc") && proc_dir_ready()) { char t[4096]; sys_tree("sys", t); }  // listed with /proc, found relative to it
   if (dkl_proc_hook) { if (!proc_dir_ready()) return -2; int r = dkl_proc_hook(guest, out, follow, proc_dir); if (r != 1) return r; }
   char me[32];
   snprintf(me, sizeof me, "/proc/%d/", getpid());
@@ -121,6 +181,7 @@ int proc_path(const char *guest, char *out, int follow) {
   if (rest && !strcmp(rest, "fd")) { strlcpy(out, "/dev/fd", 4096); return 0; }
   const char *name = rest ? rest : guest + 6;
   if (!proc_dir_ready()) return -2;
+  if (!rest && (!strcmp(name, "sys") || !strncmp(name, "sys/", 4))) return sys_tree(name, out);
   char flat[256];
   snprintf(flat, sizeof flat, "%s%s", rest ? "self-" : "", name);
   for (char *p = flat; *p; p++) if (*p == '/') *p = '_';
@@ -160,16 +221,6 @@ int proc_path(const char *guest, char *out, int follow) {
     if (OPEN()) { if (name[0] == 'c') fputs("0::/\n", f); else if (name[5] == 'i') fputs("1 0 0:1 / / rw - overlay overlay rw\n", f); else fputs("overlay / overlay rw 0 0\n", f); }
   } else if (!rest && !strcmp(name, "mounts")) {
     if (OPEN()) fputs("overlay / overlay rw 0 0\n", f);
-  } else if (!rest && !strcmp(name, "sys/kernel/hostname")) {
-    char hn[256]; sys_hostname(hn, sizeof hn); if (OPEN()) fprintf(f, "%s\n", hn);
-  } else if (!rest && !strcmp(name, "sys/kernel/ostype")) {
-    if (OPEN()) fputs("Linux\n", f);
-  } else if (!rest && !strcmp(name, "sys/kernel/osrelease")) {
-    if (OPEN()) fputs("6.8.0-dockless\n", f);
-  } else if (!rest && !strcmp(name, "sys/vm/overcommit_memory")) {
-    if (OPEN()) fputs("1\n", f);
-  } else if (!rest && !strcmp(name, "sys/net/core/somaxconn")) {
-    if (OPEN()) fputs("4096\n", f);
   }
   #undef OPEN
   if (!f) return -2;
