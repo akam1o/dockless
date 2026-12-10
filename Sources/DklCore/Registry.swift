@@ -250,8 +250,22 @@ public enum Registry {
         }
     }
 
+    // the architecture a pull takes from an index: the one platform asks for (linux/arm64, linux/amd64), else
+    // arm64, else amd64 when a FEX bundle can run it
+    static func pickArch(_ archs: [String], platform: String?) -> String? {
+        if let p = platform, !p.isEmpty {
+            let want = p.lowercased().split(separator: "/").dropFirst().first.map(String.init) ?? ""
+            let arch = want == "aarch64" ? "arm64" : want == "x86_64" ? "amd64" : want
+            guard arch == "arm64" || (arch == "amd64" && Fex.bundle != nil) else { return nil }
+            return archs.contains(arch) ? arch : nil
+        }
+        if archs.contains("arm64") { return "arm64" }
+        if archs.contains("amd64") && Fex.bundle != nil { return "amd64" }
+        return nil
+    }
+
     @discardableResult
-    public static func pull(_ refstr: String) throws -> String {
+    public static func pull(_ refstr: String, platform: String? = nil) throws -> String {
         sweep()
         let ref = Store.Ref(refstr)
         let c = Client(ref)
@@ -261,14 +275,14 @@ public enum Registry {
             throw Failure("\(refstr): manifest digest mismatch")
         }
         guard var m = try? JSONSerialization.jsonObject(with: g.body) as? [String: Any] else { throw Failure("\(refstr): unreadable manifest") }
-        if let list = m["manifests"] as? [[String: Any]] {  // an index: pick linux/arm64
-            let entry = list.first { e in
-                let p = e["platform"] as? [String: Any]
-                return p?["os"] as? String == "linux" && p?["architecture"] as? String == "arm64"
-            }
+        if let list = m["manifests"] as? [[String: Any]] {  // an index: pick linux/arm64 (or amd64: pickArch)
+            let linux = list.filter { (($0["platform"] as? [String: Any])?["os"] as? String) == "linux" }
+            let arch = pickArch(linux.compactMap { ($0["platform"] as? [String: Any])?["architecture"] as? String }, platform: platform)
+            let entry = linux.first { ($0["platform"] as? [String: Any])?["architecture"] as? String == arch }
             let pick = entry?["digest"] as? String
             guard let pick else {
-                throw Failure("\(refstr) has no linux/arm64 image; dockless runs arm64 images only (run this one with a VM-based runtime)")
+                let what = Fex.bundle == nil ? "linux/arm64" : "linux/arm64 or linux/amd64"
+                throw Failure("\(refstr) has no \(platform.map { $0.isEmpty ? what : $0 } ?? what) image")
             }
             guard Store.validDigest(pick) else { throw Failure("\(refstr): bad manifest digest") }
             g = try c.get("\(ref.base)/v2/\(ref.repo)/manifests/\(pick)", accept: acceptAny, limit: Registry.size(entry))

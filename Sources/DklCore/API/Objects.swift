@@ -125,7 +125,8 @@ extension API {
         let cfg = imageConfigJSON(id)
         return [
             "Id": "sha256:\(id)", "RepoTags": refs, "RepoDigests": [String](), "Parent": "", "Comment": "", "Created": cfg["created"] as? String ?? now(),
-            "DockerVersion": "", "Author": cfg["author"] as? String ?? "", "Config": cfg["config"] ?? [String: Any](), "Architecture": "arm64", "Os": "linux",
+            "DockerVersion": "", "Author": cfg["author"] as? String ?? "", "Config": cfg["config"] ?? [String: Any](), "Architecture": cfg["architecture"] as? String ?? "arm64",
+            "Os": "linux",
             "Size": imageSize(id), "GraphDriver": ["Name": "dockless", "Data": [String: String]()],
             "RootFS": ["Type": "layers", "Layers": (cfg["rootfs"] as? [String: Any])?["diff_ids"] ?? [String]()], "Metadata": ["LastTagTime": now()],
         ]

@@ -135,6 +135,14 @@ int dkl_main(int argc, char **argv) {
     if (!strcmp(a, "--join-pids")) { dkl_shared_pids = 2; i++; continue; }  // the one the container's first engine made (an exec)
     if (!strcmp(a, "--path-cache")) { sys_path_cache(atoi(v)); i += 2; continue; }  // a root only dockless changes (see sys/path.c)
     if (!strcmp(a, "--lower")) { sys_set_lower(v); i += 2; continue; }  // the image, under ROOT (sys/overlay.c)
+    if (!strcmp(a, "--fex")) {  // a FEX bundle (bin/FEX, lib/, share/): x86-64 programs run by it, at /.dockless/fex (vm/elf.c)
+      char *m = NULL;
+      if (asprintf(&m, "%s:/.dockless/fex:ro", v) < 0 || o.nmounts >= 32) return 2;
+      mnts[o.nmounts++] = m;
+      setenv("DOCKLESS_FEX", "/.dockless/fex/bin/FEX", 1);
+      i += 2;
+      continue;
+    }
     if (!strcmp(a, "--env-fd")) {  // the environment, NUL-separated, from an inherited fd: values stay off the command line
       int fd = atoi(v);
       size_t cap = 1 << 16, n = 0;

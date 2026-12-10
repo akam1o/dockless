@@ -128,6 +128,27 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
     free(nv);
     return r;
   }
+  // an x86-64 program: run by FEX (DOCKLESS_FEX, its guest path), the container's root as FEX's root, as a
+  // binfmt_misc entry would have it (the program's path in front of its arguments; argv[0] is not kept)
+  const char *fex = getenv("DOCKLESS_FEX");
+  if (fex && hn >= 20 && !memcmp(head, "\177ELF", 4) && head[4] == 2 && (uint8_t)head[18] == 62 && !head[19]) {
+    sys_fd_close(fd);
+    if (depth >= 4) return -40;
+    if (name_goes) return -ENOENT;
+    int argc = 0, envc = 0, has_root = 0;
+    while (argv[argc]) argc++;
+    while (envp[envc]) has_root |= !strncmp(envp[envc++], "FEX_ROOTFS=", 11);
+    char **nv = calloc(argc + 3, sizeof *nv), **ne = calloc(envc + 2, sizeof *ne);
+    int k = 0;
+    nv[k++] = (char *)fex;
+    nv[k++] = (char *)path;
+    for (int i = 1; i < argc; i++) nv[k++] = argv[i];
+    for (int i = 0; i < envc; i++) ne[i] = envp[i];
+    if (!has_root) ne[envc] = "FEX_ROOTFS=/";
+    r = setup_depth(m, fex, nv, ne, entry, sp_out, depth + 1, ids, ran, rn);
+    free(nv); free(ne);
+    return r;
+  }
   // a setuid or setgid program runs as its owner (as Linux, not a script: its interpreter is what runs;
   // setgid only with group execute, and neither once no_new_privs is set); the saved ids follow the
   // effective ones

@@ -123,13 +123,16 @@ extension API {
         if m == "POST" && p.count == 2 && p[1] == "create" {
             guard var from = r.q("fromImage"), !from.isEmpty else { throw APIError(400, "importing images (fromSrc) is not supported") }
             if let t = r.q("tag"), !t.isEmpty { from += t.hasPrefix("sha256:") ? "@\(t)" : ":\(t)" }
-            if let pl = r.q("platform"), !pl.isEmpty, !pl.hasPrefix("linux/arm64") { throw APIError(400, "dockless runs linux/arm64 images only (asked for \(pl))") }
+            let platform = r.q("platform")
+            if let pl = platform, !pl.isEmpty, !pl.hasPrefix("linux/arm64"), !(pl.hasPrefix("linux/amd64") && Fex.bundle != nil) {
+                throw APIError(400, "dockless runs linux/arm64 images\(Fex.bundle == nil ? "" : " and, by FEX, linux/amd64") only (asked for \(pl))")
+            }
             conn.startChunked()
             conn.chunkJSON(["status": "Pulling from \(familiar(from).split(separator: ":").first ?? "")", "id": Store.Ref(from).tag])
             pullLock.lock()
             defer { pullLock.unlock() }
             do {
-                let id = try Registry.pull(from)
+                let id = try Registry.pull(from, platform: platform)
                 conn.chunkJSON(["status": "Digest: sha256:\(id)"])
                 conn.chunkJSON(["status": "Status: Downloaded newer image for \(familiar(from))"])
                 lock.lock()

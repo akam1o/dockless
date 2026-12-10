@@ -53,6 +53,12 @@ extension API {
         if e == nil { for p in c.ports where p.proto == "tcp" { a += ["-p", "\(p.guest):\(p.host)"] } }
         for m in try mounts(c) { a += ["-v", m] }
         if let lw = c.lower { a += ["--lower", lw] }  // an image of layers under the container's own root
+        // a linux/amd64 image: its programs run by FEX (Fex.swift)
+        let iid = c.imageID.hasPrefix("sha256:") ? String(c.imageID.dropFirst(7)) : c.imageID
+        if imageConfigJSON(iid)["architecture"] as? String == "amd64" {
+            guard let fex = Fex.bundle else { throw APIError(400, "\(c.image) is a linux/amd64 image: no FEX bundle to run it with") }
+            a += ["--fex", fex]
+        }
         a.append(c.rootfs)
         if let e {
             a += e.cmd
