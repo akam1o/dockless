@@ -125,6 +125,7 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
     if (sg) ids->e_gid = fg;
   }
   ids->s_uid = ids->e_uid; ids->s_gid = ids->e_gid;
+  ids->fs_uid = ids->e_uid; ids->fs_gid = ids->e_gid;  // (the fs ones too, as Linux's)
   // (a program exec had by a descriptor, or by /proc's or /dev/fd's name for one: the file's own path,
   // as Linux has it, not a name that leads to it only through the descriptor)
   if (ran && (byfd || !strncmp(path, "/proc/", 6) || !strncmp(path, "/dev/fd/", 8))) {

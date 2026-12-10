@@ -153,9 +153,17 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
       for (vma_t *v = p->mm ? p->mm->vmas : NULL; v; v = v->next) vsize += v->end - v->start;
       fprintf(f, "%llu %llu 0 0 0 0 0\n", vsize / PG, rss);
     } else if (!strcmp(name, "status")) {
+      pthread_mutex_lock(&dkl_ids_mu);  // (one state of its ids: a thread of it may be changing them)
+      struct dkl_ids id = p->ids;
+      pthread_mutex_unlock(&dkl_ids_mu);
       fprintf(f, "Name:\t%.15s\nState:\t%s\nTgid:\t%d\nPid:\t%d\nPPid:\t%d\nUid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\nVmRSS:\t%llu kB\nThreads:\t%d\n",
-              comm, p->zombie ? "Z (zombie)" : "S (sleeping)", pid, pid, ppid, p->ids.r_uid, p->ids.e_uid, p->ids.s_uid, p->ids.e_uid,
-              p->ids.r_gid, p->ids.e_gid, p->ids.s_gid, p->ids.e_gid, proc_rss_pages(p) * 4, nth);
+              comm, p->zombie ? "Z (zombie)" : "S (sleeping)", pid, pid, ppid, id.r_uid, id.e_uid, id.s_uid, id.fs_uid, id.r_gid, id.e_gid, id.s_gid,
+              id.fs_gid, proc_rss_pages(p) * 4, nth);
+      // its capabilities, the thread's (the first one's for the process, as Linux shows them), as setuid and its
+      // kin left them (sys/identity.c); every one bounded, none ambient
+      uint64_t ce = 0, cp = 0, ci = 0;
+      if (p->tasks) ids_caps(&p->tasks->caps, &ce, &cp, &ci);
+      fprintf(f, "CapInh:\t%016llx\nCapPrm:\t%016llx\nCapEff:\t%016llx\nCapBnd:\t%016llx\nCapAmb:\t%016llx\n", ci, cp, ce, CAP_ALL, 0ull);
     } else if (!strcmp(name, "cgroup")) fputs("0::/\n", f);
     else if (!strcmp(name, "mountinfo")) fputs("1 0 0:1 / / rw - overlay overlay rw\n", f);
     else if (!strcmp(name, "mounts")) fputs("overlay / overlay rw 0 0\n", f);

@@ -125,6 +125,7 @@ typedef struct vtask {
   int has_vcpu;        // a vCPU is held only while the task runs guest code or a call that does not wait
   regs_t parked;       // the EL0 state while it is not
   struct vtask *next;  // in its process
+  struct dkl_caps caps;  // its capabilities (sys/identity.c), its own as Linux's (a new one its creator's)
   pthread_t host;
   uint64_t blocked, pending;     // signal masks (bit n-1: signal n)
   uint64_t suspend_mask; int in_suspend;  // rt_sigsuspend: the mask to restore after the handler

@@ -80,7 +80,27 @@ int sys_same_file(int h, const char *guest);  // a guest path names what host fd
 int sys_chdir_path(const char *g, char *out, char *gout);
 int sys_ov_on(void);
 int ov_mount_point(const char *guest, int dir);
-struct dkl_ids { uint32_t r_uid, e_uid, s_uid, r_gid, e_gid, s_gid, no_new_privs; };  // (inherited and kept across exec)
+// (inherited and kept across exec; fs_*: the ids files are reached as, the effective ones' but by setfsuid and setfsgid)
+// (capabilities: those not permitted and not effective, so that all zero is root's every one; the inheritable held)
+struct dkl_ids { uint32_t r_uid, e_uid, s_uid, r_gid, e_gid, s_gid, no_new_privs, fs_uid, fs_gid; };
+// capabilities, a thread's own, as Linux keeps them (each thread its own, a new one its creator's): those not
+// permitted and not effective, so that all zero is root's every one; the inheritable held
+struct dkl_caps { uint64_t noprm, noeff, inh; };
+extern __thread struct dkl_caps *dkl_caps_cur;  // a VM thread's while its task runs (sys/identity.c's own else)
+#define CAP_ALL 0x1ffffffffffull  // Linux's 41 (to CAP_CHECKPOINT_RESTORE)
+#define CAP_FSETID 4
+#define CAP_KILL 5
+// whether ids have capability c effective
+static inline int dkl_cap(const struct dkl_caps *c, int cap) { return (int)(((CAP_ALL & ~c->noeff) >> cap) & 1); }
+// (sys/identity.c) an exec's, its ids decided; capget's (c, or the calling thread's for NULL); capset's (the
+// calling thread's: 0, or -EPERM); setuid and its kin (moved: the uids before and after, r, e, s and fs, for the
+// others of the calling thread's process to follow with caps_follow)
+void ids_exec_caps(const struct dkl_ids *id, struct dkl_caps *c);
+void ids_caps(const struct dkl_caps *c, uint64_t *eff, uint64_t *prm, uint64_t *inh);
+int64_t ids_capset(uint64_t eff, uint64_t prm, uint64_t inh);
+int64_t ids_change(int nr, uint64_t a0, uint64_t a1, uint64_t a2, uint32_t moved[8]);
+void caps_follow(struct dkl_caps *c, int fs_only, const uint32_t moved[8]);
+extern pthread_mutex_t dkl_ids_mu;  // sys/identity.c: held while a process's ids change, or are copied (one state of them)
 extern __thread struct dkl_ids *dkl_ids_cur;  // a VM process's identities while its task runs
 struct dkl_ids *sys_ids(void);  // the container's starting identities
 struct stat;

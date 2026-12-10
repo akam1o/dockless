@@ -6,7 +6,8 @@ import Testing
 
 extension Engine {
     @Suite struct ProcessCallTests {
-        @Test func identitiesAreTrackedNeverRefused() {
+        // tracked, and changed as Linux allows: root to anything, another only among the ids it has
+        @Test func identitiesChangeAsLinuxAllows() {
             let b = Box()
             let r = b.buf(4)
             let e = b.buf(4)
@@ -20,40 +21,67 @@ extension Engine {
                 return [r, e, s].map { $0.load(as: UInt32.self) }
             }
             #expect(resuid() == [0, 0, 0])
-            #expect(sys(147, 1, 2, 3) == 0)  // setresuid
-            #expect(resuid() == [1, 2, 3])
-            #expect(sys(147, reg(-1), reg(-1), 9) == 0)  // -1 keeps
-            #expect(resuid() == [1, 2, 9])
-            #expect(sys(146, 5) == 0)  // setuid, not root: the effective one only
-            #expect(resuid() == [1, 5, 9])
-            #expect(sys(145, 0, 0) == 0)  // setreuid: back to root
-            #expect(resuid() == [0, 0, 0])
+            // root: anything
             #expect(sys(146, 7) == 0)  // setuid as root: all three
             #expect(resuid() == [7, 7, 7])
-            #expect(sys(174) == 7 && sys(175) == 7)
-            #expect(sys(151, 8) == 7)  // setfsuid: the old one
-            #expect(sys(175) == 8)
-            #expect(sys(149, 1, 2, 3) == 0)
+            sys_set_ids("0:0:0:0:0:0")
+            #expect(sys(145, reg(-1), 5) == 0)  // setreuid: the saved one follows an effective one not the real one
+            #expect(resuid() == [0, 5, 5])
+            sys_set_ids("0:0:0:0:0:0")
+            #expect(sys(146, reg(-1)) == -22)  // no such uid
+            #expect(sys(151, 1000) == 0)  // setfsuid: the fs one only, root's the rest (a file server reaching files as a user)
+            #expect(sys(175) == 0 && sys(159, 0, 0) == 0)
+            let caps = b.buf(24)
+            let capHdr = b.buf(8)
+            capHdr.storeBytes(of: UInt32(0x2008_0522), as: UInt32.self)
+            #expect(sys(90, addr(capHdr), addr(caps)) == 0)  // capget: the filesystem ones not effective, still permitted
+            #expect(caps.load(as: UInt32.self) == 0xffff_ffff & ~0x0800_021f && caps.load(fromByteOffset: 4, as: UInt32.self) == 0xffff_ffff)
+            #expect(sys(151, reg(-1)) == 1000)  // -1: a query, nothing changed
+            #expect(sys(147, reg(-1), reg(-1), reg(-1)) == 0)  // setresuid with nothing to change: nor the fs one
+            #expect(sys(151, reg(-1)) == 1000)
+            #expect(sys(147, reg(-1), 0, reg(-1)) == 0)  // the effective one given: the fs one follows it again
+            #expect(sys(151, reg(-1)) == 0)
+            #expect(sys(149, 1, 2, 3) == 0)  // setresgid as root
             #expect(resgid() == [1, 2, 3])
-            #expect(sys(144, 4) == 0)  // setgid, not root (euid 8)
-            #expect(resgid() == [1, 4, 3])
-            #expect(sys(143, reg(-1), 6) == 0)  // setregid
-            #expect(resgid() == [1, 6, 6])
-            #expect(sys(176) == 1 && sys(177) == 6)
-            #expect(sys(152, 3) == 6)
+            #expect(sys(147, 1, 2, 3) == 0)  // setresuid as root
+            #expect(resuid() == [1, 2, 3])
+            // not root (euid 2): only among the ids it has
+            #expect(sys(147, reg(-1), reg(-1), 9) == -1)  // setresuid: 9 it has not
+            #expect(resuid() == [1, 2, 3])
+            #expect(sys(147, reg(-1), 3, 2) == 0)  // its own, -1 keeping
+            #expect(resuid() == [1, 3, 2])
+            #expect(sys(146, 5) == -1)  // setuid: not its real nor saved one
+            #expect(sys(146, 1) == 0)  // its real one: the effective one only
+            #expect(resuid() == [1, 1, 2])
+            #expect(sys(145, reg(-1), 2) == 0)  // setreuid: the effective to the saved one, which follows
+            #expect(resuid() == [1, 2, 2])
+            #expect(sys(145, 2, reg(-1)) == 0)  // the real one to the effective one
+            #expect(resuid() == [2, 2, 2])
+            #expect(sys(145, 0, 0) == -1)  // no way back to root
+            #expect(sys(174) == 2 && sys(175) == 2)
+            #expect(sys(151, 8) == 2)  // setfsuid: the old one, and not 8, one it has not
+            #expect(sys(175) == 2)
+            #expect(sys(144, 4) == -1)  // setgid: 4 it has not
+            #expect(sys(144, 1) == 0)  // its real one: the effective one only
+            #expect(resgid() == [1, 1, 3])
+            #expect(sys(143, reg(-1), 3) == 0)  // setregid: the effective to the saved one
+            #expect(resgid() == [1, 3, 3])
+            #expect(sys(149, 9, reg(-1), reg(-1)) == -1)  // setresgid: 9 it has not
+            #expect(sys(176) == 1 && sys(177) == 3)
+            #expect(sys(152, 6) == 3)  // setfsgid: the old one, unchanged
+            #expect(sys(177) == 3)
             let groups = b.buf(8)
             #expect(sys(158, 2, addr(groups)) == 1)
             #expect(groups.load(as: UInt32.self) == 3)
             #expect(sys(158, 0, 0) == 1)
-            #expect(sys(159, 0, 0) == 0)  // setgroups
+            #expect(sys(159, 0, 0) == -1)  // setgroups: root's only
             // capabilities: none for a non-root guest
             let hdr = b.buf(8)
             let data = b.buf(24)
             hdr.storeBytes(of: UInt32(0x2008_0522), as: UInt32.self)
             #expect(sys(90, addr(hdr), addr(data)) == 0)
             #expect(data.load(as: UInt32.self) == 0)
-            sys(147, 0, 0, 0)
-            sys(149, 0, 0, 0)
+            sys_set_ids("0:0:0:0:0:0")  // (root again: no call does that for a process that is not)
             #expect(sys(90, addr(hdr), addr(data)) == 0)
             #expect(data.load(as: UInt32.self) == 0xffff_ffff)
             #expect(data.load(fromByteOffset: 12, as: UInt32.self) == 0x1ff)
@@ -67,6 +95,60 @@ extension Engine {
             #expect(sys(90, addr(hdr), addr(data)) == -22)
             sys_set_ids("10:11:12:13:14:15")
             #expect(resuid() == [10, 11, 12] && resgid() == [13, 14, 15])
+        }
+
+        // capabilities as Linux's root has them: an effective uid leaving 0 takes the effective ones, coming back
+        // gives them again while permitted; all three uids leaving 0, none permitted; an fs uid leaving 0 the
+        // filesystem ones; capset only lowers them; an exec's by its real and effective uids
+        @Test func capabilitiesFollowTheUids() {
+            let b = Box()
+            let hdr = b.buf(8)
+            let data = b.buf(24)
+            hdr.storeBytes(of: UInt32(0x2008_0522), as: UInt32.self)
+            func caps() -> [UInt64] {  // effective, permitted, inheritable
+                #expect(sys(90, addr(hdr), addr(data)) == 0)
+                return (0..<3).map { k in UInt64(data.load(fromByteOffset: 4 * k, as: UInt32.self)) | UInt64(data.load(fromByteOffset: 12 + 4 * k, as: UInt32.self)) << 32 }
+            }
+            func set(_ e: UInt64, _ p: UInt64, _ i: UInt64) -> Int64 {
+                for (k, v) in [e, p, i].enumerated() {
+                    data.storeBytes(of: UInt32(truncatingIfNeeded: v), toByteOffset: 4 * k, as: UInt32.self)
+                    data.storeBytes(of: UInt32(truncatingIfNeeded: v >> 32), toByteOffset: 12 + 4 * k, as: UInt32.self)
+                }
+                return sys(91, addr(hdr), addr(data))
+            }
+            let all: UInt64 = 0x1ff_ffff_ffff
+            let fs: UInt64 = 0x1_0800_021f
+            defer { sys_set_ids("0:0:0:0:0:0") }
+            sys_set_ids("0:0:0:0:0:0")
+            #expect(caps() == [all, all, 0])
+            #expect(sys(147, reg(-1), 1000, reg(-1)) == 0)  // seteuid(1000): none effective, all still permitted
+            #expect(caps() == [0, all, 0])
+            #expect(sys(147, reg(-1), 0, reg(-1)) == 0)  // back to 0: those permitted effective again
+            #expect(caps() == [all, all, 0])
+            #expect(sys(151, 1000) == 0)  // setfsuid(1000): the filesystem ones not effective
+            #expect(caps() == [all & ~fs, all, 0])
+            #expect(sys(151, 0) == 1000)  // back: effective again
+            #expect(caps() == [all, all, 0])
+            let setuid: UInt64 = 1 << 7
+            #expect(set(all & ~setuid, all & ~setuid, setuid) == 0)  // capset: CAP_SETUID dropped, inheritable as permitted
+            #expect(caps() == [all & ~setuid, all & ~setuid, setuid])
+            #expect(set(all, all, 0) == -1)  // not raised again
+            #expect(set(all & ~setuid, all & ~setuid & ~1, 0) == -1)  // none effective that is not permitted
+            #expect(sys(146, 1000) == -1)  // no CAP_SETUID, though uid 0: only among the ids it has
+            #expect(sys(144, 1000) == 0)  // CAP_SETGID still
+            #expect(set(0, all & ~setuid, 0) == 0)
+            #expect(caps() == [0, all & ~setuid, 0])
+            #expect(sys(146, 0) == 0)  // (its own: allowed)
+            sys_set_ids("0:0:0:0:0:0")
+            #expect(sys(146, 1000) == 0)  // setuid(1000) as root: all three leave 0, none permitted
+            #expect(caps() == [0, 0, 0])
+            #expect(sys(147, reg(-1), 0, reg(-1)) == -1)
+            sys_set_ids("1000:0:0:0:0:0")  // a setuid-root program: all of them
+            #expect(caps() == [all, all, 0])
+            sys_set_ids("0:1000:1000:0:0:0")  // root running a set-user-ID program of 1000: permitted, not effective
+            #expect(caps() == [0, all, 0])
+            #expect(sys(147, 1000, reg(-1), reg(-1)) == 0)  // its real one leaving 0 too: none
+            #expect(caps() == [0, 0, 0])
         }
 
         @Test func unameIsLinuxOnTheContainersHost() {

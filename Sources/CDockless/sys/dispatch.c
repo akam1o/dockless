@@ -405,19 +405,14 @@ void sys_dispatch(ctx_t *c) {
     case 123: { int n = 0; size_t l = sizeof n; sysctlbyname("hw.ncpu", &n, &l, NULL, 0);
       if (A1 < 8) { r = -22; break; } uint64_t m = n >= 64 ? ~0ull : ((1ull << n) - 1); memcpy(PTR(A2), &m, 8); r = 8; break; }
     case 153: { struct tms t; clock_t v = times(&t); if (A0) { int64_t *o = PTR(A0); o[0] = t.tms_utime; o[1] = t.tms_stime; o[2] = t.tms_cutime; o[3] = t.tms_cstime; } r = v; break; }
-    // identities: tracked, never refused (the Mac user can do whatever the guest's root can)
-    case 146: if (euid == 0) ruid = euid = suid = (uint32_t)A0; else euid = (uint32_t)A0; r = 0; break;  // setuid
-    case 144: if (euid == 0) rgid = egid = sgid = (uint32_t)A0; else egid = (uint32_t)A0; r = 0; break;  // setgid
-    case 145: if ((int32_t)A0 != -1) ruid = (uint32_t)A0; if ((int32_t)A1 != -1) euid = suid = (uint32_t)A1; r = 0; break;  // setreuid
-    case 143: if ((int32_t)A0 != -1) rgid = (uint32_t)A0; if ((int32_t)A1 != -1) egid = sgid = (uint32_t)A1; r = 0; break;  // setregid
-    case 147: if ((int32_t)A0 != -1) ruid = (uint32_t)A0; if ((int32_t)A1 != -1) euid = (uint32_t)A1; if ((int32_t)A2 != -1) suid = (uint32_t)A2; r = 0; break;
-    case 149: if ((int32_t)A0 != -1) rgid = (uint32_t)A0; if ((int32_t)A1 != -1) egid = (uint32_t)A1; if ((int32_t)A2 != -1) sgid = (uint32_t)A2; r = 0; break;
-    case 148: *(uint32_t *)PTR(A0) = ruid; *(uint32_t *)PTR(A1) = euid; *(uint32_t *)PTR(A2) = suid; r = 0; break;
-    case 150: *(uint32_t *)PTR(A0) = rgid; *(uint32_t *)PTR(A1) = egid; *(uint32_t *)PTR(A2) = sgid; r = 0; break;
-    case 151: r = euid; euid = (uint32_t)A0; break;  // setfsuid: the fs identity follows euid here
-    case 152: r = egid; egid = (uint32_t)A0; break;
+    // identities: tracked, and changed as Linux lets a process (sys/identity.c)
+    case 143: case 144: case 145: case 146: case 147: case 149: case 151: case 152: case 159: r = ids_change(nr, A0, A1, A2, NULL); break;
+    case 148: case 150: {  // getresuid, getresgid: one state of them, however another thread changes them
+      uint32_t v[3];
+      ids_snapshot(nr == 148, v);
+      *(uint32_t *)PTR(A0) = v[0]; *(uint32_t *)PTR(A1) = v[1]; *(uint32_t *)PTR(A2) = v[2]; r = 0; break;
+    }
     case 158: { if (A0 >= 1) ((uint32_t *)PTR(A1))[0] = egid; r = 1; break; }
-    case 159: r = 0; break;  // setgroups
     case 154: r = R(setpgid((pid_t)A0, (pid_t)A1)); break;
     case 155: r = R(getpgid((pid_t)A0)); break;
     case 157: r = R(setsid()); break;
@@ -455,13 +450,22 @@ void sys_dispatch(ctx_t *c) {
         }
       }
       break;
-    case 90: case 91: { // capget / capset: root holds every capability, others none; capset is accepted
+    case 90: case 91: { // capget / capset: the process's own (sys/identity.c), as setuid and its kin left them
       uint32_t *hdr = PTR(A0);
       if (hdr[0] != 0x20080522 && hdr[0] != 0x20071026 && hdr[0] != 0x19980330) { hdr[0] = 0x20080522; r = A1 ? -22 : 0; break; }
+      int n = hdr[0] == 0x19980330 ? 1 : 2;  // (version 1: the low 32 alone; capset's high ones none then)
       if (nr == 90 && A1) {
         uint32_t *d = PTR(A1);
-        int n = hdr[0] == 0x19980330 ? 1 : 2;
-        for (int k = 0; k < n; k++) { uint32_t all = euid == 0 ? (k ? 0x1ff : 0xffffffff) : 0; d[3 * k] = all; d[3 * k + 1] = all; d[3 * k + 2] = 0; }
+        uint64_t e, p, i;
+        ids_caps(NULL, &e, &p, &i);
+        for (int k = 0; k < n; k++) { d[3 * k] = (uint32_t)(e >> 32 * k); d[3 * k + 1] = (uint32_t)(p >> 32 * k); d[3 * k + 2] = (uint32_t)(i >> 32 * k); }
+      }
+      if (nr == 91) {
+        if (!A1) { r = -14; break; }
+        const uint32_t *d = PTR(A1);
+        uint64_t e = 0, p = 0, i = 0;
+        for (int k = 0; k < n; k++) { e |= (uint64_t)d[3 * k] << 32 * k; p |= (uint64_t)d[3 * k + 1] << 32 * k; i |= (uint64_t)d[3 * k + 2] << 32 * k; }
+        r = ids_capset(e, p, i); break;
       }
       r = 0; break;
     }

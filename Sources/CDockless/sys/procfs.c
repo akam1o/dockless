@@ -131,8 +131,12 @@ int proc_path(const char *guest, char *out, int follow) {
     if (OPEN()) fprintf(f, "%d (%s) R %d %d %d 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0\n", getpid(),
                         strrchr(dkl_exe_guest, '/') ? strrchr(dkl_exe_guest, '/') + 1 : "dockless", getppid(), getpgrp(), getsid(0));
   } else if (rest && !strcmp(name, "status")) {
+    pthread_mutex_lock(&dkl_ids_mu);  // (one state of the ids)
+    struct dkl_ids id = *IDS;
+    pthread_mutex_unlock(&dkl_ids_mu);
     if (OPEN()) fprintf(f, "Name:\t%s\nState:\tR (running)\nPid:\t%d\nPPid:\t%d\nUid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\nThreads:\t1\n",
-                        strrchr(dkl_exe_guest, '/') ? strrchr(dkl_exe_guest, '/') + 1 : "dockless", getpid(), getppid(), ruid, euid, suid, euid, rgid, egid, sgid, egid);
+                        strrchr(dkl_exe_guest, '/') ? strrchr(dkl_exe_guest, '/') + 1 : "dockless", getpid(), getppid(), id.r_uid, id.e_uid, id.s_uid,
+                        id.fs_uid, id.r_gid, id.e_gid, id.s_gid, id.fs_gid);
   } else if (rest && !strcmp(name, "cmdline")) {
     if (OPEN()) fputs(dkl_exe_guest, f), fputc(0, f);
   } else if (!rest && !strcmp(name, "meminfo")) {

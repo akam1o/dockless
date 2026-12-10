@@ -153,7 +153,7 @@ extension Engine {
         }
 
         // a non-root guest's write or truncation takes setuid away (and setgid with group execute), as
-        // Linux does without CAP_FSETID; root's keeps them
+        // Linux does without CAP_FSETID; root's keeps them, unless capset dropped CAP_FSETID
         @Test func writesTakeSetIDBitsAway() {
             let b = Box()
             _ = b.file("/w")
@@ -161,30 +161,42 @@ extension Engine {
             #expect(sys(53, atFdcwd, b.c("/w"), 0o6777) == 0)
             let fd = b.open("/w", 1)  // O_WRONLY
             #expect(sys(64, reg(fd), x, 1) == 1 && b.stat("/w")?.mode == UInt32(S_IFREG) | 0o6777)
-            #expect(sys(147, 1000, 1000, 1000) == 0)
+            #expect(sys(147, 1000, 1000, 0) == 0)  // (the saved one kept 0: back to root later, as Linux lets it)
             #expect(sys(64, reg(fd), x, 1) == 1 && b.stat("/w")?.mode == UInt32(S_IFREG) | 0o777)
             #expect(sys(147, 0, 0, 0) == 0)
             #expect(sys(53, atFdcwd, b.c("/w"), 0o4777) == 0)  // given them again while open: the next write too
-            #expect(sys(147, 1000, 1000, 1000) == 0)
+            #expect(sys(147, 1000, 1000, 0) == 0)
             #expect(sys(68, reg(fd), x, 1, 0) == 1 && b.stat("/w")?.mode == UInt32(S_IFREG) | 0o777)
             sys_close(fd)
             #expect(sys(147, 0, 0, 0) == 0)
             #expect(sys(53, atFdcwd, b.c("/w"), 0o2777) == 0)
-            #expect(sys(147, 1000, 1000, 1000) == 0)
+            #expect(sys(147, 1000, 1000, 0) == 0)
             #expect(sys(45, b.c("/w"), 0) == 0 && b.stat("/w")?.mode == UInt32(S_IFREG) | 0o777)  // truncate
             #expect(sys(147, 0, 0, 0) == 0)
             #expect(sys(53, atFdcwd, b.c("/w"), 0o4777) == 0)
-            #expect(sys(147, 1000, 1000, 1000) == 0)
+            #expect(sys(147, 1000, 1000, 0) == 0)
             let t = b.open("/w", 0o1001)  // O_WRONLY | O_TRUNC
             #expect(t >= 0 && b.stat("/w")?.mode == UInt32(S_IFREG) | 0o777)
             sys_close(t)
             #expect(sys(147, 0, 0, 0) == 0)
             #expect(sys(53, atFdcwd, b.c("/w"), 0o2767) == 0)  // setgid without group execute: kept
-            #expect(sys(147, 1000, 1000, 1000) == 0)
+            #expect(sys(147, 1000, 1000, 0) == 0)
             let k = b.open("/w", 1)
             #expect(sys(64, reg(k), x, 1) == 1 && b.stat("/w")?.mode == UInt32(S_IFREG) | 0o2767)
             sys_close(k)
             #expect(sys(147, 0, 0, 0) == 0)
+            // root without CAP_FSETID (capset dropped it): its write takes them away too, its fs uid 0
+            defer { sys_set_ids("0:0:0:0:0:0") }
+            #expect(sys(53, atFdcwd, b.c("/w"), 0o4777) == 0)
+            let hdr = b.buf(8)
+            let caps = b.buf(24)
+            hdr.storeBytes(of: UInt32(0x2008_0522), as: UInt32.self)
+            #expect(sys(90, addr(hdr), addr(caps)) == 0)
+            caps.storeBytes(of: caps.load(as: UInt32.self) & ~(1 << 4), as: UInt32.self)  // CAP_FSETID not effective
+            #expect(sys(91, addr(hdr), addr(caps)) == 0)
+            let r = b.open("/w", 1)
+            #expect(sys(64, reg(r), x, 1) == 1 && b.stat("/w")?.mode == UInt32(S_IFREG) | 0o777)
+            sys_close(r)
         }
 
         @Test func ownersAreRecordedNotApplied() {
@@ -204,7 +216,7 @@ extension Engine {
             #expect(sys(53, atFdcwd, b.c("/f"), 0o6755) == 0)
             #expect(sys(54, atFdcwd, b.c("/f"), 0, 0, 0) == 0 && b.stat("/f")?.mode == UInt32(S_IFREG) | 0o755)
             // a file a non-root guest creates setuid stays so: recording its owner is no chown
-            #expect(sys(147, 1000, 1000, 1000) == 0)
+            #expect(sys(147, 1000, 1000, 0) == 0)
             let was = sys(166, 0o22)  // umask
             #expect(b.open("/g", 0o101, 0o4755) >= 0)  // O_CREAT | O_WRONLY
             #expect(b.stat("/g")?.uid == 1000 && b.stat("/g")?.mode == UInt32(S_IFREG) | 0o4755)

@@ -14,10 +14,131 @@ static uint32_t guest_mode_m(const struct stat *st, const char *path, int fd, in
 // guest identities (see below); in a VM each process has its own set (dkl_ids_cur)
 struct dkl_ids ids_global;
 __thread struct dkl_ids *dkl_ids_cur;
+static struct dkl_caps caps_global;  // (sys/ without a VM: the one thread's)
+__thread struct dkl_caps *dkl_caps_cur;
+#define CAPS (dkl_caps_cur ? dkl_caps_cur : &caps_global)
 struct dkl_ids *sys_ids(void) { return &ids_global; }
 
 void sys_set_ids(const char *spec) {
   sscanf(spec, "%u:%u:%u:%u:%u:%u", &ruid, &euid, &suid, &rgid, &egid, &sgid);
+  fsuid = euid; fsgid = egid;
+  ids_exec_caps(IDS, CAPS);  // (the first process's, as an exec gives them)
+}
+// Capabilities, as Linux's root has them (no file capabilities, no securebits): an exec gives a program
+// every one permitted if its real or effective uid is 0, effective if the effective one is, none otherwise
+// (the inheritable kept, none of a file's to take them); setuid and its kin drop them as root leaves.
+void ids_exec_caps(const struct dkl_ids *id, struct dkl_caps *c) {
+  c->noprm = id->r_uid && id->e_uid ? CAP_ALL : 0;
+  c->noeff = id->e_uid ? CAP_ALL : c->noprm;
+}
+// CAP_CHOWN, DAC_OVERRIDE, DAC_READ_SEARCH, FOWNER, FSETID, LINUX_IMMUTABLE, MKNOD, MAC_OVERRIDE: what an fs
+// uid of 0 has effective
+#define CAP_FS 0x10800021full
+// (dkl_ids_mu held) a thread's after a change of the uids (moved: r, e, s and fs before, then after), as
+// Linux's cap_task_fix_setuid: all three left root (none 0 now, one was): none permitted, none effective; the
+// effective one left root: none effective; come to it: those permitted. setfsuid alone: the fs ones dropped
+// leaving 0, raised (as permitted) coming to it.
+static void caps_fix(struct dkl_caps *c, int fs_only, const uint32_t m[8]) {
+  uint32_t r0 = m[0], e0 = m[1], s0 = m[2], fs0 = m[3], r1 = m[4], e1 = m[5], s1 = m[6], fs1 = m[7];
+  uint64_t prm = CAP_ALL & ~c->noprm, eff = CAP_ALL & ~c->noeff;
+  if (fs_only) {
+    if (!fs0 && fs1) eff &= ~CAP_FS;
+    if (fs0 && !fs1) eff |= prm & CAP_FS;
+  } else {
+    if ((!r0 || !e0 || !s0) && r1 && e1 && s1) prm = eff = 0;
+    if (!e0 && e1) eff = 0;
+    if (e0 && !e1) eff = prm;
+  }
+  c->noprm = CAP_ALL & ~prm; c->noeff = CAP_ALL & ~eff;
+}
+// another thread of the process whose uids just moved (as the calling thread's did): its capabilities as its
+// own change of them would have left them, as Linux's are when libc makes every thread's call
+void caps_follow(struct dkl_caps *c, int fs_only, const uint32_t moved[8]) {
+  pthread_mutex_lock(&dkl_ids_mu);
+  caps_fix(c, fs_only, moved);
+  pthread_mutex_unlock(&dkl_ids_mu);
+}
+// capget (a thread's: c, or the calling one's) and capset (the calling thread's, as Linux lets a thread change
+// its own: none permitted that was not, none effective that is not permitted, none inheritable that was
+// neither, but with CAP_SETPCAP effective)
+void ids_caps(const struct dkl_caps *c, uint64_t *eff, uint64_t *prm, uint64_t *inh) {
+  pthread_mutex_lock(&dkl_ids_mu);
+  if (!c) c = CAPS;
+  *eff = CAP_ALL & ~c->noeff; *prm = CAP_ALL & ~c->noprm; *inh = c->inh;
+  pthread_mutex_unlock(&dkl_ids_mu);
+}
+int64_t ids_capset(uint64_t eff, uint64_t prm, uint64_t inh) {
+  pthread_mutex_lock(&dkl_ids_mu);
+  struct dkl_caps *c = CAPS;
+  uint64_t p0 = CAP_ALL & ~c->noprm, e0 = CAP_ALL & ~c->noeff;
+  int setpcap = (e0 >> 8) & 1;
+  int64_t r = (prm & ~p0) || (eff & ~prm) || (!setpcap && (inh & ~(c->inh | p0))) || ((eff | prm | inh) & ~CAP_ALL) ? -1 : 0;
+  if (!r) { c->noprm = CAP_ALL & ~prm; c->noeff = CAP_ALL & ~eff; c->inh = inh; }
+  pthread_mutex_unlock(&dkl_ids_mu);
+  return r;
+}
+// setuid and its kin (their numbers), as Linux lets them change the ids: one with CAP_SETUID effective (the
+// uids) or CAP_SETGID (the gids), as root has them, to anything; another only among the ids it has. A process's threads share
+// its ids here: one call at a time, each checking and changing one state of them. The fs ids follow the
+// effective ones but by setfsuid and setfsgid.
+pthread_mutex_t dkl_ids_mu = PTHREAD_MUTEX_INITIALIZER;  // (a copy of them taken under it too: vm/process.c)
+// the real, effective and saved uids (u) or gids, as one state of them
+void ids_snapshot(int u, uint32_t *out) {
+  pthread_mutex_lock(&dkl_ids_mu);
+  out[0] = u ? ruid : rgid; out[1] = u ? euid : egid; out[2] = u ? suid : sgid;
+  pthread_mutex_unlock(&dkl_ids_mu);
+}
+int64_t ids_change(int nr, uint64_t a0, uint64_t a1, uint64_t a2, uint32_t moved[8]) {
+  pthread_mutex_t *mu = &dkl_ids_mu;
+  pthread_mutex_lock(mu);
+  int u = nr == 146 || nr == 145 || nr == 147 || nr == 151;  // the uids' (else the gids')
+  uint32_t *re = u ? &ruid : &rgid, *ef = u ? &euid : &egid, *sv = u ? &suid : &sgid, *fs = u ? &fsuid : &fsgid;
+  uint32_t none = (uint32_t)-1, a = (uint32_t)a0, b = (uint32_t)a1, c = (uint32_t)a2;
+  // (privileged: CAP_SETUID effective for the uids, CAP_SETGID for the gids and setgroups, as Linux asks; root's
+  // unless capset dropped it)
+  int root = dkl_cap(CAPS, u ? 7 : 6);
+  uint32_t r0 = ruid, e0 = euid, s0 = suid, fs0 = fsuid;  // (the capabilities follow the uids' change)
+  int64_t r = 0;
+  switch (nr) {
+    case 146: case 144:  // setuid, setgid: root all three; another the effective one, to its real or saved one
+      if (a == none) r = -22;
+      else if (root) *re = *ef = *sv = a;
+      else if (a == *re || a == *sv) *ef = a;
+      else r = -1;
+      if (!r) *fs = *ef;
+      break;
+    case 145: case 143: {  // setreuid, setregid: the real one to the real or effective; the effective to any of the three
+      if (!root && !((a == none || a == *re || a == *ef) && (b == none || b == *re || b == *ef || b == *sv))) { r = -1; break; }
+      uint32_t was = *re;
+      if (a != none) *re = a;
+      if (b != none) *ef = b;
+      if (a != none || (b != none && b != was)) *sv = *ef;  // the saved one follows, as Linux's
+      *fs = *ef;
+      break;
+    }
+    case 147: case 149: {  // setresuid, setresgid: each given one to any of the three it has
+      uint32_t v[3] = {a, b, c}, *id[3] = {re, ef, sv};
+      for (int k = 0; k < 3 && !root; k++)
+        if (v[k] != none && v[k] != *re && v[k] != *ef && v[k] != *sv) r = -1;
+      if (r) break;
+      int same = b == none || b == *fs;  // (nothing to change: nothing changed, the fs one either, as Linux's;
+      for (int k = 0; k < 3; k++) same &= v[k] == none || v[k] == *id[k];  // an effective one given takes it back)
+      if (same) break;
+      for (int k = 0; k < 3; k++) if (v[k] != none) *id[k] = v[k];
+      *fs = *ef;
+      break;
+    }
+    case 151: case 152:  // setfsuid, setfsgid: the one before; changed only by root or to one of the ids it has (-1: a query)
+      r = *fs;
+      if (a != none && (root || a == *re || a == *ef || a == *sv || a == *fs)) *fs = a;
+      break;
+    case 159: r = root ? 0 : -1; break;  // setgroups: root's (CAP_SETGID) only
+  }
+  uint32_t m[8] = {r0, e0, s0, fs0, ruid, euid, suid, fsuid};
+  if (u && (nr == 151 || r >= 0)) caps_fix(CAPS, nr == 151, m);  // (the calling thread's; the others', caps_follow)
+  if (moved) memcpy(moved, m, sizeof m);
+  pthread_mutex_unlock(mu);
+  return r;
 }
 static void ids_spec(char *out, size_t n) { snprintf(out, n, "%u:%u:%u:%u:%u:%u", ruid, euid, suid, rgid, egid, sgid); }
 
@@ -106,10 +227,10 @@ int set_owner(const char *path, int fd, int64_t u, int64_t g) {
   return r;
 }
 
-// A write or a truncation by a process without CAP_FSETID (a non-root guest here) takes the set-ID
+// A write or a truncation by a process without CAP_FSETID effective (one whose fs uid is not 0, or that capset dropped it) takes the set-ID
 // bits away too. The bits are only recorded (the Mac never sees them), so dockless does it: a file that has
-// them is remembered by identity when it is opened for writing or given them, and a non-root guest's
-// write to it takes them away. Nearly always none is remembered, and a write costs one load.
+// them is remembered by identity when it is opened for writing or given them, and a write to it by such
+// a process takes them away. Nearly always none is remembered, and a write costs one load.
 #define SW_SIZE 32
 static struct { dev_t dev; ino_t ino; } swatch[SW_SIZE];
 static int swatch_n, swatch_next;  // remembered; once full, the slot the next one takes (the oldest's)
@@ -139,19 +260,19 @@ static int setid_forget(const struct stat *st) {  // whether it was remembered
 void setid_opened(int fd, int truncated) {
   struct stat st;
   if (fstat(fd, &st) || !S_ISREG(st.st_mode) || !setid_kill(guest_mode(&st, NULL, fd))) return;
-  if (truncated && euid) setid_take(NULL, fd, &st);
+  if (truncated && !dkl_cap(CAPS, CAP_FSETID)) setid_take(NULL, fd, &st);  // (kept by CAP_FSETID effective, as Linux's)
   else setid_remember(&st);
 }
 // fd was just written to or truncated
 void setid_written(int fd) {
   struct stat st;
-  if (!__atomic_load_n(&swatch_n, __ATOMIC_ACQUIRE) || !euid || fstat(fd, &st) || !setid_forget(&st)) return;
+  if (!__atomic_load_n(&swatch_n, __ATOMIC_ACQUIRE) || dkl_cap(CAPS, CAP_FSETID) || fstat(fd, &st) || !setid_forget(&st)) return;
   setid_take(NULL, fd, &st);
 }
 // path was just truncated
 void setid_truncated(const char *path) {
   struct stat st;
-  if (!euid || lstat(path, &st) || !S_ISREG(st.st_mode)) return;
+  if (dkl_cap(CAPS, CAP_FSETID) || lstat(path, &st) || !S_ISREG(st.st_mode)) return;
   setid_forget(&st);
   setid_take(path, -1, &st);
 }
@@ -164,7 +285,10 @@ void created_set_id(int fd, mode_t m) {
 // a file a non-root guest made: its owner, its mode as asked
 void owned_by_creator(const char *path, int fd) {
   struct stat st;
-  if (euid || egid) record_owner(path, fd, euid, egid, &st);
+  pthread_mutex_lock(&dkl_ids_mu);  // (the fs ids, as Linux gives a new file: one state of them)
+  uint32_t u = fsuid, g = fsgid;
+  pthread_mutex_unlock(&dkl_ids_mu);
+  if (u || g) record_owner(path, fd, u, g, &st);
 }
 
 // Modes the Mac user could not work with (a 0444 file, a 0555 directory) are kept writable on the

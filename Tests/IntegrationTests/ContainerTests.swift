@@ -24,6 +24,15 @@ import Testing
         #expect(try F.dockless(["/bin/sh", "-c", "exit 7"]).status == 7)
     }
 
+    // capabilities in /proc/<pid>/status, as an exec gives them: root's every one, another uid's none
+    @Test func capabilitiesInStatus() throws {
+        let sh = ["/bin/sh", "-c", "grep -E '^Cap(Prm|Eff|Bnd)' /proc/self/status"]
+        let all = "000001ffffffffff"
+        let none = "0000000000000000"
+        #expect(try F.dockless(sh).stdout == "CapPrm:\t\(all)\nCapEff:\t\(all)\nCapBnd:\t\(all)\n")
+        #expect(try F.dockless(sh, options: ["--ids", "1000:1000:1000:1000:1000:1000"]).stdout == "CapPrm:\t\(none)\nCapEff:\t\(none)\nCapBnd:\t\(all)\n")
+    }
+
     // a script's /proc/<pid>/exe is its interpreter, as Linux has it (uutils' coreutils check it against
     // the utility asked for, so #!/usr/bin/env bash failed on the script's path); its name stays the script's
     @Test func scriptExeIsItsInterpreter() throws {

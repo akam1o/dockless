@@ -70,6 +70,23 @@ int user_read(mm_t *m, uint64_t va, void *out, size_t n) {
   }
   return 0;
 }
+// n bytes from in into guest memory, as user_read reads it (each page written with the address space locked
+// from its fault to its copy): -EFAULT where not writable
+static int user_write(mm_t *m, uint64_t va, const void *in, size_t n) {
+  for (size_t k = 0; k < n;) {
+    uint64_t p = va + k;
+    if (!va || !span_ok(m, p, 1)) return -EFAULT;
+    size_t c = PG - (p & (PG - 1));
+    if (c > n - k) c = n - k;
+    pthread_mutex_lock(&m->lock);
+    int r = fault_in_locked(m, PG_TRUNC(p), 1);
+    if (!r) memcpy((void *)gx(p), (const char *)in + k, c);
+    pthread_mutex_unlock(&m->lock);
+    if (r) return -EFAULT;
+    k += c;
+  }
+  return 0;
+}
 // a guest string into buf (n bytes, NUL included), page by page as each is found readable: -EFAULT for
 // one that is not (a null pointer too), ENAMETOOLONG for one longer than buf
 int user_str(mm_t *m, uint64_t va, char *buf, size_t n) {
@@ -217,6 +234,49 @@ int vm_syscall(vtask_t *t) {
     case 227: if (!va_range_ok(a[0], a[1])) { r = -ENOMEM; break; } pthread_mutex_lock(&m->lock); writeback(m, a[0], a[0] + a[1]); pthread_mutex_unlock(&m->lock); r = 0; break;  // msync
     case 96: t->clear_tid = a[0]; r = t->tid; break;  // set_tid_address
     case 172: r = p->pid; break;
+    case 90: case 91: {  // capget, capset: the header and the data copied in and out once here, as Linux's (EFAULT
+      // for either nowhere, not a fault of the engine's; another thread changing them meanwhile changes nothing)
+      uint32_t hp[2], d[6] = {0};
+      if (user_read(m, a[0], hp, sizeof hp)) { r = -EFAULT; break; }
+      int n = hp[0] == 0x19980330 ? 1 : hp[0] == 0x20080522 || hp[0] == 0x20071026 ? 2 : 0;  // (version 1: the low 32)
+      if (!n) {  // a version not known: the one to use put there (a probe, with no data, has it so)
+        uint32_t v = 0x20080522;
+        r = user_write(m, a[0], &v, sizeof v) ? -EFAULT : a[1] ? -EINVAL : 0;
+        break;
+      }
+      if ((int)hp[1] < 0) { r = -EINVAL; break; }
+      if (nr == 91 && hp[1] && (int)hp[1] != t->tid) { r = -EPERM; break; }  // another thread's (before its data is looked at)
+      if (nr == 90) {  // a thread's, by its tid (0: the calling one's), each its own as Linux's; ESRCH for none here
+        uint64_t e = 0, q = 0, i = 0;
+        vtask_t *o = NULL;
+        pthread_mutex_lock(&proc_lock);
+        for (int k = 0; hp[1] && (int)hp[1] != t->tid && k < MAXPROC && !o; k++)
+          for (vtask_t *x = procs[k] && !procs[k]->reaped ? procs[k]->tasks : NULL; x && !o; x = x->next) if (x->tid == (int)hp[1] && !x->dead) o = x;
+        int none = hp[1] && (int)hp[1] != t->tid && !o;
+        if (!none) ids_caps(o ? &o->caps : &t->caps, &e, &q, &i);
+        pthread_mutex_unlock(&proc_lock);
+        if (none) { r = -ESRCH; break; }
+        for (int k = 0; k < n; k++) { d[3 * k] = (uint32_t)(e >> 32 * k); d[3 * k + 1] = (uint32_t)(q >> 32 * k); d[3 * k + 2] = (uint32_t)(i >> 32 * k); }
+        r = !a[1] ? 0 : user_write(m, a[1], d, 12 * (size_t)n) ? -EFAULT : 0;
+        break;
+      }
+      if (user_read(m, a[1], d, 12 * (size_t)n)) { r = -EFAULT; break; }
+      uint64_t e = 0, q = 0, i = 0;
+      for (int k = 0; k < n; k++) { e |= (uint64_t)d[3 * k] << 32 * k; q |= (uint64_t)d[3 * k + 1] << 32 * k; i |= (uint64_t)d[3 * k + 2] << 32 * k; }
+      r = ids_capset(e, q, i);
+      break;
+    }
+    case 145: case 146: case 147: case 151: {  // setreuid, setuid, setresuid, setfsuid (sys/identity.c): the process's
+      // uids, as libc makes every thread's call; each other thread's capabilities follow as its own call would
+      // have left them (each thread its own, as Linux's), all under proc_lock (no thread made or gone meanwhile)
+      uint32_t moved[8];
+      pthread_mutex_lock(&proc_lock);
+      r = ids_change(nr, a[0], a[1], a[2], moved);
+      if (nr == 151 || r >= 0)
+        for (vtask_t *o = p->tasks; o; o = o->next) if (o != t) caps_follow(&o->caps, nr == 151, moved);
+      pthread_mutex_unlock(&proc_lock);
+      break;
+    }
     case 178: r = t->tid; break;
     case 173: pthread_mutex_lock(&proc_lock); r = p->parent ? p->parent->pid : 0; pthread_mutex_unlock(&proc_lock); break;
     case 155: { pthread_mutex_lock(&proc_lock); proc_t *q = a[0] ? proc_by_pid((int)a[0]) : p; r = q ? q->pgid : -3; pthread_mutex_unlock(&proc_lock); break; }
@@ -629,7 +689,7 @@ int vm_syscall(vtask_t *t) {
         int *fl = ino >= 0 ? &vinos[ino].fl : sfd >= 0 ? &vsfds[sfd].fl : NULL;
         if (fl && a[1] == 3) r = __atomic_load_n(fl, __ATOMIC_RELAXED) | (sfd >= 0 ? 02 : 0);
         else if (fl && (a[2] & 0200000)) r = -EINVAL;
-        else if (fl && (a[2] & 01000000) && !(__atomic_load_n(fl, __ATOMIC_RELAXED) & 01000000) && p->ids.e_uid) r = -EPERM;  // O_NOATIME added: the owner (root) or CAP_FOWNER only
+        else if (fl && (a[2] & 01000000) && !(__atomic_load_n(fl, __ATOMIC_RELAXED) & 01000000) && p->ids.fs_uid) r = -EPERM;  // O_NOATIME added: the owner (root) or CAP_FOWNER only (the fs uid's, as Linux's)
         else if (fl) { __atomic_store_n(fl, (int)(a[2] & (02000 | 01000000 | 04000)), __ATOMIC_RELAXED); r = 0; }
         pthread_mutex_unlock(&proc_lock);
         if (fl) break;

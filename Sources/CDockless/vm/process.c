@@ -189,7 +189,7 @@ int64_t do_clone(vtask_t *t, uint64_t flags, uint64_t newsp, uint64_t ptid, uint
     np->mm = m;  // the process's reference: the fork's own, or a new one on a shared address space
     if (flags & 0x100) __atomic_add_fetch(&m->users, 1, __ATOMIC_SEQ_CST);
     memcpy(np->act, p->act, sizeof np->act);
-    np->ids = p->ids;
+    pthread_mutex_lock(&dkl_ids_mu); np->ids = p->ids; pthread_mutex_unlock(&dkl_ids_mu);  // (one state of them: another thread may be changing them)
     strlcpy(np->exe, p->exe, sizeof np->exe);
     strlcpy(np->name, p->name, sizeof np->name);
     if (p->cmdline) { np->cmdline = malloc(p->cmdlen + 1); memcpy(np->cmdline, p->cmdline, p->cmdlen); np->cmdlen = p->cmdlen; }
@@ -265,7 +265,8 @@ int64_t do_execve_path(vtask_t *t, const char *gp, uint64_t gargv, uint64_t genv
   DBG("vm exec tid %d: %s\n", t->tid, path);
   mm_t *m = mm_new();
   uint64_t entry, sp;
-  struct dkl_ids ids = t->proc->ids;  // the new program's, in force once the old image's other threads are gone
+  struct dkl_ids ids;  // the new program's, in force once the old image's other threads are gone
+  pthread_mutex_lock(&dkl_ids_mu); ids = t->proc->ids; pthread_mutex_unlock(&dkl_ids_mu);
   // one working directory for the program looked up and for /proc's path to it (another thread's chdir
   // meanwhile changes neither)
   char cwd[sizeof t->proc->cwd], gcwd[sizeof t->proc->gcwd];
@@ -285,7 +286,7 @@ int64_t do_execve_path(vtask_t *t, const char *gp, uint64_t gargv, uint64_t genv
   pthread_mutex_lock(&proc_lock);
   proc_t *p = t->proc;
   for (vtask_t *o = p->tasks; o; o = o->next) if (o != t && !o->dead) { o->dead = 1; kick(o); }
-  p->ids = ids;
+  pthread_mutex_lock(&dkl_ids_mu); p->ids = ids; pthread_mutex_unlock(&dkl_ids_mu);
   mm_t *old_p = p->mm;
   __atomic_add_fetch(&m->users, 1, __ATOMIC_SEQ_CST);  // m's first reference is the process's, this one the task's
   t->mm = m;
@@ -389,11 +390,11 @@ int64_t do_waitid(vtask_t *t, int idtype, int id, uint64_t infop, int options) {
   return 0;
 }
 
-// whether by may signal q, as Linux decides: root; a real or effective uid of by's that is q's real or
-// saved one; or SIGCONT within the session
-static int may_signal(const proc_t *by, const proc_t *q, int sig) {
+// whether by (its thread's capabilities bc) may signal q, as Linux decides: CAP_KILL effective (root's, unless
+// capset dropped it); a real or effective uid of by's that is q's real or saved one; or SIGCONT within the session
+static int may_signal(const proc_t *by, const struct dkl_caps *bc, const proc_t *q, int sig) {
   const struct dkl_ids *a = &by->ids, *b = &q->ids;
-  if (!a->e_uid || (sig == 18 && by->sid == q->sid)) return 1;
+  if (dkl_cap(bc, CAP_KILL) || (sig == 18 && by->sid == q->sid)) return 1;
   return a->r_uid == b->r_uid || a->r_uid == b->s_uid || a->e_uid == b->r_uid || a->e_uid == b->s_uid;
 }
 // a signal the container's processes send its pid 1 that Linux takes and drops: one it has no handler for
@@ -430,7 +431,7 @@ int64_t do_kill(vtask_t *t, int pid, int sig) {
     if (!p) continue;
     if (pid > 0 ? p->pid != pid : pid == 0 ? p->pgid != t->proc->pgid : pid == -1 ? p->pid == 1 || p == t->proc : p->pgid != -pid) continue;
     found = 1;
-    if (!may_signal(t->proc, p, sig)) continue;
+    if (!may_signal(t->proc, &t->caps, p, sig)) continue;
     sent = 1;
     if (sig && !p->zombie && !init_shielded(p, NULL, sig)) signal_proc_locked(p, sig);
   }
@@ -446,7 +447,7 @@ int64_t do_tkill(vtask_t *by, int tgid, int tid, int sig) {
   for (int i = 0; i < MAXPROC && !hit; i++)
     if (procs[i] && !procs[i]->zombie && (!tgid || procs[i]->pid == tgid))
       for (vtask_t *t = procs[i]->tasks; t; t = t->next) if (t->tid == tid && !t->dead) { hit = t; break; }
-  int64_t r = !hit ? -3 : !may_signal(by->proc, hit->proc, sig) ? -1 : 0;
+  int64_t r = !hit ? -3 : !may_signal(by->proc, &by->caps, hit->proc, sig) ? -1 : 0;
   if (!r && sig && !init_shielded(hit->proc, hit, sig)) signal_task_locked(hit, sig);
   pthread_mutex_unlock(&proc_lock);
   return r;

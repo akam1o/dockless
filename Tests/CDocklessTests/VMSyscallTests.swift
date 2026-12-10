@@ -113,6 +113,17 @@ extension Engine {
             #expect(user.call(129, reg(-7300), 0) == 0)  // a group: those of it it may
             #expect(root.call(129, 7302, 0) == 0)
             #expect(root.call(130, 7301, 0) == 0)
+            // root without CAP_KILL (capset dropped it): only as another uid may, though its uid is 0
+            let hdr = root.alloc(8)
+            let data = root.alloc(24)
+            root.host(hdr).storeBytes(of: UInt32(0x2008_0522), as: UInt32.self)
+            #expect(root.call(90, hdr, data) == 0)
+            let eff = root.host(data).load(as: UInt32.self)
+            root.host(data).storeBytes(of: eff & ~(1 << 5), as: UInt32.self)  // CAP_KILL not effective
+            #expect(root.call(91, hdr, data) == 0)
+            #expect(root.call(129, 7302, 0) == -1)
+            #expect(root.call(131, 7301, 7301, 0) == -1)
+            #expect(root.call(129, 7302, 18) == 0)  // SIGCONT, in the session, still
         }
 
         // the container's pid 1 takes from its own processes only what it has a handler for (or has blocked)
@@ -523,6 +534,57 @@ extension Engine {
             #expect(g.call(95, 7, 0, info, 4) == -22)
             #expect(g.call(95, 0, 0, 0x5000_0000, 4) == -14)
             #expect(g.call(95, 0, 0, 0, 4 | 1) == -10)
+        }
+
+        // capget and capset: a header or data nowhere EFAULT (not a fault of the engine's); capset of another
+        // thread EPERM, of its own (0 or its tid) as asked
+        @Test func capabilitiesThroughCalls() {
+            let b = Box()
+            let g = GuestProcess(b)
+            let hdr = g.alloc(8)
+            let data = g.alloc(24)
+            g.host(hdr).storeBytes(of: UInt32(0x2008_0522), as: UInt32.self)
+            #expect(g.call(90, 0x5000_0000, data) == -14)
+            #expect(g.call(90, hdr, 0x5000_0000) == -14)
+            #expect(g.call(91, hdr, 0x5000_0000) == -14)
+            #expect(g.call(90, hdr, data) == 0)
+            g.host(hdr).storeBytes(of: UInt32(7001), toByteOffset: 4, as: UInt32.self)
+            #expect(g.call(91, hdr, data) == -1)  // another thread's
+            #expect(g.call(91, hdr, 0x5000_0000) == -1)  // (its data not looked at)
+            g.host(hdr).storeBytes(of: UInt32(7000), toByteOffset: 4, as: UInt32.self)
+            #expect(g.call(91, hdr, data) == 0)  // its own, by its tid
+        }
+
+        // capabilities are each thread's own, as Linux's: capset in one leaves another's as they were; capget reads
+        // any by its tid (ESRCH for none); a uid change (libc's makes every thread's call) moves every thread's
+        @Test func capabilitiesPerThread() {
+            let b = Box()
+            let g = GuestProcess(b, pid: 7600)
+            let t2 = dkl_test_task_new(g.p, 7601)!
+            let hdr = g.alloc(8)
+            let data = g.alloc(24)
+            func caps(_ tid: UInt32, from t: OpaquePointer? = nil) -> (Int64, UInt32, UInt32) {  // the result, effective and permitted (low 32)
+                g.host(hdr).storeBytes(of: UInt32(0x2008_0522), as: UInt32.self)
+                g.host(hdr).storeBytes(of: tid, toByteOffset: 4, as: UInt32.self)
+                let r = dkl_test_vm_syscall(t ?? g.t, 90, hdr, data, 0, 0, 0, 0, nil)
+                return (r, g.host(data).load(as: UInt32.self), g.host(data).load(fromByteOffset: 4, as: UInt32.self))
+            }
+            let all: UInt32 = 0xffff_ffff
+            #expect(caps(0) == (0, all, all))
+            g.host(hdr).storeBytes(of: UInt32(0), toByteOffset: 4, as: UInt32.self)
+            g.host(data).storeBytes(of: all & ~(1 << 5), as: UInt32.self)  // CAP_KILL not effective, in the first thread
+            #expect(g.call(91, hdr, data) == 0)
+            #expect(caps(0) == (0, all & ~(1 << 5), all))
+            #expect(caps(7601) == (0, all, all))  // the other thread's: as they were
+            #expect(caps(0, from: t2) == (0, all, all))
+            #expect(caps(7600, from: t2) == (0, all & ~(1 << 5), all))
+            #expect(caps(9999).0 == -3)  // no such thread: ESRCH
+            #expect(caps(0x8000_0000).0 == -22)  // a negative pid: EINVAL
+            #expect(g.call(147, reg(-1), 1000, reg(-1)) == 0)  // seteuid(1000): every thread's effective ones go
+            #expect(caps(7601) == (0, 0, all))
+            #expect(g.call(147, reg(-1), 0, reg(-1)) == 0)  // back: each thread's permitted ones effective again
+            #expect(caps(7601) == (0, all, all))
+            #expect(caps(0) == (0, all, all))
         }
 
         @Test func sysvSegmentsThroughCalls() {

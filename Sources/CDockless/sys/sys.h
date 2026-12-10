@@ -50,6 +50,8 @@
 #define rgid (IDS->r_gid)
 #define egid (IDS->e_gid)
 #define sgid (IDS->s_gid)
+#define fsuid (IDS->fs_uid)
+#define fsgid (IDS->fs_gid)
 #define MAXMNT 32
 #define DC_SIZE 8192
 #define dc_gen (*dcg)
@@ -143,6 +145,7 @@ void rdev_d2l(dev_t d, uint32_t *ma, uint32_t *mi);  // a device's number as Lin
 uint64_t rdev_d2l64(dev_t d);
 void guest_owner(const struct stat *st, const char *path, int fd, uint32_t *u, uint32_t *g);
 int set_owner(const char *path, int fd, int64_t u, int64_t g);
+void ids_snapshot(int u, uint32_t *out);
 void created_set_id(int fd, mode_t m);
 void owned_by_creator(const char *path, int fd);
 void setid_opened(int fd, int truncated);  // a non-root guest's write takes set-ID bits away (identity.c)

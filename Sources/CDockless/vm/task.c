@@ -310,6 +310,7 @@ static void task_run(vtask_t *t) {
     dkl_cwd = t->proc->cwd;
     dkl_gcwd = t->proc->gcwd;
     dkl_ids_cur = &t->proc->ids;
+    dkl_caps_cur = &t->caps;
     if (t->dead) return;
     uint64_t g0 = vm_stats ? now_ns() : 0;
     HV(hv_vcpu_run(t->vcpu));
