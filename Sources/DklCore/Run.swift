@@ -55,10 +55,11 @@ public enum Run {
         var gid = 0
         var home: String?
         var found = false
+        let n = Int(user)  // (a number is a uid, matched by uid only; a name by name, as Docker's runc reads them)
         for line in rootFile(rootfs, lower: lower, "/etc/passwd").split(separator: "\n") {
             let f = line.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
             guard f.count > 2 else { continue }
-            if f[0] == user || f[2] == user {
+            if n.map({ Int(f[2]) == $0 }) ?? (f[0] == user) {
                 uid = Int(f[2]) ?? 0
                 gid = f.count > 3 ? Int(f[3]) ?? 0 : 0
                 if f.count > 5 { home = f[5] }
@@ -66,7 +67,7 @@ public enum Run {
                 break
             }
         }
-        if !found, let n = Int(user) { uid = n }
+        if !found, let n { uid = n }
         if !group.isEmpty {
             if let n = Int(group) {
                 gid = n

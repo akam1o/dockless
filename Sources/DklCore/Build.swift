@@ -297,17 +297,9 @@ public enum Build {
         // ---- RUN: dockless run [--ids ...] [-v HOST:GUEST[:ro]]... ROOT ARGV... in the stage's working directory
         func run(_ st: Stage, _ argv: [String], volumes: [String] = [], env extra: [String] = []) throws {
             var a = ["run", "--path-cache", "1"]  // a stage's root is dockless's own
-            if !st.user.isEmpty {
-                let parts = st.user.split(separator: ":", maxSplits: 1).map(String.init)
-                var uid = 0
-                var gid = parts.count > 1 ? Int(parts[1]) ?? 0 : 0
-                if let n = Int(parts[0]) {
-                    uid = n
-                } else if let ids = Builder.passwdIDs(st.root, parts[0], lower: st.lower) {
-                    uid = ids.0
-                    if parts.count == 1 { gid = ids.1 }
-                }
-                a += ["--ids", "\(uid):\(uid):\(uid):\(gid):\(gid):\(gid)"]
+            if !st.user.isEmpty {  // its ids as a container's (Run.lookupUser: a uid's passwd group, a group's name)
+                let u = Run.lookupUser(st.root, st.user, lower: st.lower)
+                a += ["--ids", "\(u.uid):\(u.uid):\(u.uid):\(u.gid):\(u.gid):\(u.gid)"]
             }
             for v in volumes { a += ["-v", v] }
             var env: [String] = []

@@ -236,6 +236,31 @@ import Testing
 
     // steps over the base's chain, each step's changes a layer of its own, the image naming
     // its diff IDs; the cache gives the same image again; a sweep keeps what the cache names, a prune not
+    // RUN's ids under USER as a container's: a uid's group its passwd line's, a group by its name
+    @Test func runAsUsersIDs() throws {
+        TestEnv.image(
+            "unit/ids-base:1",
+            files: ["etc/passwd": "root:x:0:0::/root:/bin/sh\nweb:x:33:34::/var/www:/bin/sh\n", "etc/group": "root:x:0:\nwww:x:50:\n"],
+            config: ["Env": ["PATH=/usr/bin:/bin"], "WorkingDir": "/"])
+        let ctx = context([
+            "Dockerfile": """
+            FROM unit/ids-base:1
+            USER 33
+            RUN echo $STANDIN_IDS > uid
+            USER web:www
+            RUN echo $STANDIN_IDS > named
+            USER 33:50
+            RUN echo $STANDIN_IDS > both
+
+            """
+        ])
+        #expect(try build(["-t", "unit/ids:1", ctx]) == 0)
+        let (root, _) = image("unit/ids:1")
+        #expect(read("\(root)/uid") == "33:33:33:34:34:34\n")
+        #expect(read("\(root)/named") == "33:33:33:50:50:50\n")
+        #expect(read("\(root)/both") == "33:33:33:50:50:50\n")
+    }
+
     @Test func buildsOnLayers() throws {
         let base = TestEnv.image("unit/layered-base:1", files: ["etc/os": "base\n", "srv/keep": "k"])
         let ctx = context([
