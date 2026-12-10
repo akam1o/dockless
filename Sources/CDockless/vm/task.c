@@ -445,7 +445,10 @@ static void task_run(vtask_t *t) {
   resume:
     if (t->dead) return;
     if (stop_wait(t)) return;
-    if (t->restartable && !deliverable(t)) {  // a kick interrupted the call but nothing is to be handled: run it again
+    // a kick interrupted the call but nothing is to be handled: run it again. (A call the host keeps ending with
+    // EINTR, no signal behind it: given the EINTR after a thousand runs in a row, not run for ever.)
+    if (t->restartable && !deliverable(t) && ++t->reruns > 1000) t->restartable = 0;
+    if (t->restartable && !deliverable(t)) {
       to_el1(t);  // a call that waited came back on a new vCPU, already at EL0
       uint64_t elr;
       hv_vcpu_get_sys_reg(t->vcpu, HV_SYS_REG_ELR_EL1, &elr);

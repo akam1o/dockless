@@ -317,6 +317,7 @@ int64_t do_execve_path(vtask_t *t, const char *gp, uint64_t gargv, uint64_t genv
   uint64_t entry, sp;
   struct dkl_ids ids;  // the new program's, in force once the old image's other threads are gone
   pthread_mutex_lock(&dkl_ids_mu); ids = t->proc->ids; pthread_mutex_unlock(&dkl_ids_mu);
+  uint32_t gen0 = ids.cred_gen;  // (another thread's setuid meanwhile: a generation after it, not before)
   // one working directory for the program looked up and for /proc's path to it (another thread's chdir
   // meanwhile changes neither)
   char cwd[sizeof t->proc->cwd], gcwd[sizeof t->proc->gcwd];
@@ -349,7 +350,13 @@ int64_t do_execve_path(vtask_t *t, const char *gp, uint64_t gargv, uint64_t genv
   }
   p->leader_gone = 0;
   // (dumpable again, but after a set-ID exec; the thread's name the program's)
-  pthread_mutex_lock(&dkl_ids_mu); ids.undumpable = exec_took_setid() != 0; p->ids = ids; ids_exec_caps(&ids, &t->caps); pthread_mutex_unlock(&dkl_ids_mu);
+  pthread_mutex_lock(&dkl_ids_mu);
+  ids.undumpable = exec_took_setid() != 0;
+  // ids changed by another thread while this exec read the program (setuid and its kin): their generation
+  // never turned back (PR_SET_PDEATHSIG set since would count as set under the ids exec started with)
+  if (p->ids.cred_gen != gen0) ids.cred_gen = (ids.cred_gen > p->ids.cred_gen ? ids.cred_gen : p->ids.cred_gen) + 1;
+  p->ids = ids; ids_exec_caps(&ids, &t->caps);
+  pthread_mutex_unlock(&dkl_ids_mu);
   t->comm[0] = 0;
   peer_publish(p);  // the new program and its ids, together (vm/peers.c)
   mm_t *old_p = p->mm;

@@ -60,21 +60,40 @@ static int reg_read(const char *path, char *buf, size_t n) {
   int fd = open(path, O_RDONLY); if (fd < 0) return -1;
   ssize_t k = read(fd, buf, n - 1); close(fd); if (k <= 0) return -1; buf[k] = 0; return 0;
 }
+// Each record names the engine that made it (its pid and when it started, last on its line): one whose engine
+// has ended (killed, never removing its own) is dropped as it is read, not taken for a socket still there
+static uint64_t start_time(pid_t pid);
 static void reg_put(const char *proto, uint32_t vip, uint32_t baddr, int vport, int hport) {
-  char ip[16], p[1200], v[64]; ipstr(vip, ip);
-  snprintf(p, sizeof p, "%s/ports/%s-%s-%d", net_dir, proto, ip, vport); snprintf(v, sizeof v, "%d\n", hport); reg_write(p, v);
-  snprintf(p, sizeof p, "%s/rev/%s-%d", net_dir, proto, hport); snprintf(v, sizeof v, "%u %d %u\n", baddr, vport, vip); reg_write(p, v);
+  char ip[16], p[1200], v[96]; ipstr(vip, ip);
+  unsigned long long me = start_time(getpid());
+  snprintf(p, sizeof p, "%s/ports/%s-%s-%d", net_dir, proto, ip, vport); snprintf(v, sizeof v, "%d %d %llu\n", hport, (int)getpid(), me); reg_write(p, v);
+  snprintf(p, sizeof p, "%s/rev/%s-%d", net_dir, proto, hport); snprintf(v, sizeof v, "%u %d %u %d %llu\n", baddr, vport, vip, (int)getpid(), me); reg_write(p, v);
+}
+// a record's engine (pid, start): ended (0), or there or not known (1)
+static int reg_live(int pid, unsigned long long rec) {
+  if (pid <= 0 || !rec) return 1;  // (an older dockless's record: none named)
+  errno = 0;
+  uint64_t st = start_time(pid);
+  if (!st && errno != ESRCH) return 1;  // (not to be read: not known to have ended)
+  return st == rec;
 }
 static int reg_get(const char *proto, uint32_t vip, int vport) {
-  char ip[16], p[1200], v[64]; ipstr(vip, ip);
+  char ip[16], p[1200], v[96]; ipstr(vip, ip);
   snprintf(p, sizeof p, "%s/ports/%s-%s-%d", net_dir, proto, ip, vport);
-  return reg_read(p, v, sizeof v) ? -1 : atoi(v);
+  if (reg_read(p, v, sizeof v)) return -1;
+  int hport = -1, pid = 0;
+  unsigned long long rec = 0;
+  if (sscanf(v, "%d %d %llu", &hport, &pid, &rec) < 1) return -1;
+  if (!reg_live(pid, rec)) { unlink(p); return -1; }
+  return hport;
 }
 // (vip, if asked for: the address of the container the socket is in; 0 in a record an older dockless wrote)
 static int reg_rev(const char *proto, int hport, uint32_t *addr, int *vport, uint32_t *vip) {
-  char p[1200], v[64]; snprintf(p, sizeof p, "%s/rev/%s-%d", net_dir, proto, hport);
+  char p[1200], v[96]; snprintf(p, sizeof p, "%s/rev/%s-%d", net_dir, proto, hport);
   if (reg_read(p, v, sizeof v)) return -1;
-  unsigned a, ip = 0; int vp; if (sscanf(v, "%u %d %u", &a, &vp, &ip) < 2) return -1;
+  unsigned a, ip = 0; int vp, pid = 0; unsigned long long rec = 0;
+  if (sscanf(v, "%u %d %u %d %llu", &a, &vp, &ip, &pid, &rec) < 2) return -1;
+  if (!reg_live(pid, rec)) { unlink(p); return -1; }
   *addr = a; *vport = vp; if (vip) *vip = ip; return 0;
 }
 // rewrite an outgoing destination; returns 0, or -errno (Linux) when nothing listens there

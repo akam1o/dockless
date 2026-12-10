@@ -1310,5 +1310,6 @@ call_done:
   hv_vcpu_set_reg(t->vcpu, HV_REG_X0, (uint64_t)r);
   c->x[0] = (uint64_t)r;  // (read by nothing else: where tests, which have no vCPU, find the result)
   t->restartable = r != -4 ? 0 : never_restarted(nr, a) ? 2 : 1;
+  if (r != -4) t->reruns = 0;
   return 0;
 }

@@ -153,7 +153,8 @@ import Testing
         let c = try F.dockless(["/tmp/dockless-tests/peertids", "send", "/run/pt/t"], options: ["--join-pids", "-v", "\(dir):/run/pt"], timeout: 30)
         seen += h.readDataToEndOfFile()
         p.waitUntilExit()
-        #expect(c.stdout == "tgkill=0 tkill=0 wrong=-3\npriority set=-3 get=-3\n")  // (its priority: not another engine's to change, ESRCH)
+        // (its priority read, asked of its engine; not another engine's to change: ESRCH)
+        #expect(c.stdout == "tgkill=0 tkill=0 wrong=-3\npriority set=-3 get=0\n")
         #expect(String(decoding: seen, as: UTF8.self) == "ready\nthread usr1=1 usr2=1 first=1\n")
     }
 
@@ -209,7 +210,7 @@ import Testing
     }
 
     // a kill from docker exec's engine to the container's process: its siginfo names the sender (SI_USER, its pid),
-    // as Linux's in one pid namespace
+    // as Linux's in one pid namespace; getpriority of it, its nice
     @Test func aSignalFromAnotherEngineCarriesItsSender() throws {
         try F.ready.get()
         let dir = "\(F.data)/xkill-\(getpid())"
@@ -227,8 +228,10 @@ import Testing
         defer { if p.isRunning { kill(pid, SIGKILL) } }
         let c = try F.dockless(["/tmp/dockless-tests/xkill", "send", "/run/xk/pid"], options: ["--join-pids", "-v", "\(dir):/run/xk"], timeout: 30)
         p.waitUntilExit()
-        let sender = c.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lines = c.stdout.split(separator: "\n").map(String.init)
+        let sender = lines.last ?? ""
         let got = (try? String(contentsOfFile: "\(dir)/pid.out", encoding: .utf8)) ?? ""
+        #expect(lines.first == "nice=7 ", "\(c.stdout)")  // (getpriority of it: its nice, asked of its engine)
         #expect(!sender.isEmpty && got == "0 \(sender)\n", "\(got) \(sender) \(c.stderr)")
     }
 

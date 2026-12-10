@@ -1,10 +1,12 @@
 // a signal from another engine's process on the same root (docker exec's): what it carries. "wait FILE":
 // its pid into FILE, then a SIGUSR1 waited for, its si_code and sender into FILE.out; "send FILE": that
 // pid sent SIGUSR1, its own pid printed
+#include <errno.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 static volatile int code = 99, from = -1;
@@ -18,6 +20,7 @@ int main(int argc, char **argv) {
     struct sigaction a = {0};
     a.sa_sigaction = on; a.sa_flags = SA_SIGINFO;
     sigaction(SIGUSR1, &a, NULL);
+    setpriority(PRIO_PROCESS, 0, 7);  // (its nice, for the other engine's getpriority)
     FILE *f = fopen(argv[2], "w");
     fprintf(f, "%d\n", getpid());
     fclose(f);
@@ -33,6 +36,9 @@ int main(int argc, char **argv) {
     if (f) { if (fscanf(f, "%d", &pid) != 1) pid = 0; fclose(f); }
     if (!pid) usleep(50000);
   }
+  errno = 0;
+  int nice = getpriority(PRIO_PROCESS, pid);
+  printf("nice=%d %s\n", nice, errno ? strerror(errno) : "");
   if (kill(pid, SIGUSR1)) { perror("kill"); return 1; }
   printf("%d\n", getpid());
   return 0;

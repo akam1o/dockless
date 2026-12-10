@@ -143,6 +143,10 @@ static int64_t priority(vtask_t *t, int nr, int which, int who, int value) {
       else if (!may_change(t, &g, 0)) r = -EPERM;
       else if (g.o && nice < g.o->nice && !may_lower(t)) r = -EACCES;
       else { if (g.o) g.o->nice = nice; r = 0; }
+    } else if (nr == 141 && who > 0) {  // another engine's (docker exec's): its nice, asked of it (vm/peers.c)
+      pthread_mutex_unlock(&proc_lock);
+      struct thread_state ts;
+      return peer_state(who, &ts, 1) ? -ESRCH : 20 - ts.nice;
     }
   } else {
     int pgid = who ? who : t->proc->pgid;

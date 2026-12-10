@@ -73,7 +73,7 @@ struct lstat {
 #define XC_SIZE 16384
 #define MODE_XATTR "dev.tnayuki.dockless.mode"
 #define ORIGIN_XATTR "dev.tnayuki.dockless.origin"  // a file copied up: the image's entry it came from (its inode, hex)
-#define MAXEFD 1024  // eventfds and timerfds (one sent and never received holds its place: event.c)
+#define MAXEFD 16384  // eventfds and timerfds (one sent and never received holds its place: event.c); two host fds each
 
 struct lutsname { char s[6][65]; };
 
