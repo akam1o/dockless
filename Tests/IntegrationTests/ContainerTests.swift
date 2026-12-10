@@ -648,4 +648,16 @@ import Testing
         #expect(F.words(r.stdout) == "pselect=-1,1 eventfd=-1,1 fifo=-1,1 pause=-1,1 futexwake0=1")
         #expect(r.status == 0)
     }
+
+    // a handler with SA_RESTART (signal()'s): the waits for readiness, for a signal and the sleeps end with
+    // EINTR all the same, as Linux's do; a read runs again. A signal pending as ppoll starts: a ready fd is
+    // its result. ppoll and pselect6 write back what is left of their timeout (not into a page only readable,
+    // the result kept; one of 10^10 s whole)
+    @Test func restartOnlyWhatLinuxRestarts() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/eintr"], timeout: 30)
+        #expect(
+            r.stdout
+                == "ppoll-none EINTR\nppoll-pipe EINTR\npselect6 EINTR\nepoll_pwait EINTR\nnanosleep EINTR\nrt_sigsuspend EINTR\nfutex-timeout EINTR\n"
+                + "ready 1 1\nleft ppoll -1 1 pselect6 -1 1 timed-out 0 1\nread-only 1 1 huge 1 1\nbad-timeout -1 1 -1 1\nread 1 z 1\n")
+    }
 }

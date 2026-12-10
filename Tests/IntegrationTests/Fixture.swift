@@ -25,6 +25,7 @@ enum Fixture {
             for p in [
                 "signals", "boundary", "waitid", "calls", "vcpus", "wakeups", "mremap", "unixconnect", "sunpath", "truncro", "setuid", "pollfile", "seqpacket", "relpaths",
                 "trailslash", "execat", "nonblock", "dirplace", "eaccess", "sigstatus", "peercred", "ifioctl", "dumpio", "renamedir", "replaced", "procat", "crossfds", "peertids",
+                "eintr",
             ] {
                 try check(run(zig, pie + ["-o", "\(out)/\(p)", "\(guest)/\(p).c"]), "building \(p)")
             }

@@ -133,7 +133,7 @@ typedef struct vtask {
   uint64_t suspend_mask; int in_suspend;  // rt_sigsuspend: the mask to restore after the handler
   uint64_t alt_sp, alt_size;     // sigaltstack
   uint64_t orig_x0;              // for restarting an interrupted call
-  int restartable;               // the last call returned EINTR
+  int restartable;               // the last call returned EINTR: 1, SA_RESTART runs it again; 2, not (vm/syscall.c)
   int last_nr, in_call;          // for the SIGINFO dump
   int rekicking;                 // a retry chain for this task is running (atomic)
   uint64_t serial;               // unique for the dockless process's life: a tid may come back

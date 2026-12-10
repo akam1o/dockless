@@ -404,7 +404,7 @@ static void task_run(vtask_t *t) {
       hv_vcpu_set_reg(t->vcpu, HV_REG_X0, t->orig_x0);
       t->restartable = 0;
     }
-    int dv = deliver(t, t->restartable);
+    int dv = deliver(t, t->restartable == 1);  // (2: one a handler ends, SA_RESTART or not)
     if (dv == 1) return;
     if (dv == 2) goto resume;  // stopped: wait, then the interrupted call runs again
     if (t->mm->tlb_dirty) { t->mm->tlb_dirty = 0; to_el1(t); hv_vcpu_set_reg(t->vcpu, HV_REG_PC, KERNEL_VA + FLUSH_STUB); }

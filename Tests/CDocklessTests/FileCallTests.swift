@@ -545,6 +545,9 @@ extension Engine {
             pf.storeBytes(of: Int16(POLLIN), toByteOffset: 4, as: Int16.self)
             let ts = b.buf(16)
             #expect(sys(73, addr(pf), 1, addr(ts)) == 0)  // ppoll: nothing to read
+            let bad = b.buf(16)
+            bad.storeBytes(of: Int64(2_000_000_000), toByteOffset: 8, as: Int64.self)
+            #expect(sys(73, addr(pf), 1, addr(bad)) == -22)  // a timeout's nanoseconds past a second: EINVAL
             close(w)
             #expect(sys(73, addr(pf), 1, 0) == 1)  // without a timeout: the hang-up
             #expect(sys(63, reg(r), addr(c), 1) == 0)

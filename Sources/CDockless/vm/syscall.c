@@ -87,6 +87,21 @@ static int user_write(mm_t *m, uint64_t va, const void *in, size_t n) {
   }
   return 0;
 }
+// what is left of a timeout (sec, nsec) once elapsed ns have gone, written back where it was read from
+// (ppoll's, pselect6's, as Linux's poll_select_finish writes it): seconds and nanoseconds apart, so a
+// timeout as long as a timespec holds is not overflowed; none once it is up (up: the call timed out).
+// Written as other results are (user_write); one that cannot be leaves the call's result as it is
+static void timeout_left(mm_t *m, uint64_t va, const int64_t ts[2], uint64_t elapsed, int up) {
+  int64_t left[2] = {0, 0};
+  if (!up) {
+    int64_t es = (int64_t)(elapsed / 1000000000), en = (int64_t)(elapsed % 1000000000);
+    left[0] = ts[0] - es;
+    left[1] = ts[1] - en;
+    if (left[1] < 0) { left[1] += 1000000000; left[0]--; }
+    if (left[0] < 0) left[0] = left[1] = 0;
+  }
+  (void)user_write(m, va, left, sizeof left);
+}
 // a guest string into buf (n bytes, NUL included), page by page as each is found readable: -EFAULT for
 // one that is not (a null pointer too), ENAMETOOLONG for one longer than buf
 int user_str(mm_t *m, uint64_t va, char *buf, size_t n) {
@@ -287,11 +302,28 @@ static int fd_waits(int h, short ev) {
   struct pollfd pf = {h, ev, 0};
   return poll(&pf, 1, 0) == 0;
 }
+// a call a handled signal ends with EINTR whatever SA_RESTART says, as Linux's (ERESTARTNOHAND, and
+// ERESTART_RESTARTBLOCK's with a handler): the waits for readiness, for a signal, the sleeps, a futex
+// wait with a timeout
+static int never_restarted(int nr, const uint64_t *a) {
+  switch (nr) {
+    case 73: case 72: case 22: case 441:  // ppoll, pselect6, epoll_pwait (2)
+    case 133: case 137:                   // rt_sigsuspend, rt_sigtimedwait
+    case 101: case 115:                   // nanosleep, clock_nanosleep
+    case 4: case 292:                     // io_getevents, io_pgetevents
+      return 1;
+    case 98: {  // futex: a wait with a timeout
+      int op = (int)a[1] & 0x7f;
+      return (op == 0 || op == 9) && a[3];  // FUTEX_WAIT, FUTEX_WAIT_BITSET
+    }
+  }
+  return 0;
+}
 static int may_wait(int nr, const uint64_t *a) {
   switch (nr) {
     case 63: case 65: case 207: case 212: case 243: case 202: case 242: return fd_waits((int)a[0], POLLIN);   // reads, accept
     case 64: case 66: case 206: case 211: case 269: return fd_waits((int)a[0], POLLOUT);                    // writes
-    case 73: return !a[2] || ((int64_t *)gx(a[2]))[0] || ((int64_t *)gx(a[2]))[1];                       // ppoll with a timeout
+    case 73: return sys_poll_timed != 2 || sys_poll_ts[0] || sys_poll_ts[1];                               // ppoll with a timeout (read)
     case 22: case 441: return (int)a[3] != 0;                                                              // epoll_pwait
     case 72: case 101: case 115: case 203: case 32: case 137: case 98: return 1;                           // pselect, sleeps, connect, flock
     case 25: return a[1] == 7 || a[1] == 38;                                                               // F_SETLKW, F_OFD_SETLKW
@@ -811,12 +843,19 @@ int vm_syscall(vtask_t *t) {
       }
       pthread_mutex_unlock(&proc_lock);
       if (bad) { r = -9; break; }
-      int ms = -1;
-      if (a[4]) { int64_t *ts = (int64_t *)gx(a[4]); ms = (int)(ts[0] * 1000 + (ts[1] + 999999) / 1000000); }
+      int64_t ts[2] = {0, 0};
+      if (a[4]) {
+        if (user_read(m, a[4], ts, sizeof ts)) { r = -EFAULT; break; }
+        if (ts[0] < 0 || ts[1] < 0 || ts[1] >= 1000000000) { r = -EINVAL; break; }
+      }
+      int ms = a[4] && !ts[0] && !ts[1] ? 0 : -1;
+      uint64_t t0 = mono_ns();
       if (ms) park(t);
-      int got = poll(pf, n, ms);
+      int got = sys_poll_until(pf, n, a[4] ? ts : NULL);
       int e = errno;
+      uint64_t t1 = mono_ns();  // (before unpark, which may wait for a vCPU: not the call's time)
       if (ms) unpark(t);
+      if (a[4]) timeout_left(m, a[4], ts, t1 - t0, got == 0);
       if (got < 0) { r = -sys_lerr(e); break; }
       for (int k = 0; k < 3; k++) if (sets[k]) memset(sets[k], 0, ((nfds + 63) / 64) * 8);
       r = 0;
@@ -917,8 +956,17 @@ int vm_syscall(vtask_t *t) {
       // memory reaches the host call
       struct pollfd hpf_s[1024], *hpf = hpf_s; int npfd = 0;
       if (nr == 73) {
-        if (a[1] > FD_MAX || (a[1] && user_ok(m, a[0], a[1] * 8))) {
-          r = a[1] > FD_MAX ? -EINVAL : -EFAULT;
+        // its timeout read once: the one waited for and the one what is left of is written back from
+        sys_poll_timed = 1;
+        int bad_ts = 0;
+        if (a[2]) {
+          bad_ts = user_read(m, a[2], sys_poll_ts, sizeof sys_poll_ts) ? -EFAULT
+                   : sys_poll_ts[0] < 0 || sys_poll_ts[1] < 0 || sys_poll_ts[1] >= 1000000000 ? -EINVAL : 0;
+          sys_poll_timed = 2;
+        }
+        if (bad_ts || a[1] > FD_MAX || (a[1] && user_ok(m, a[0], a[1] * 8))) {
+          r = bad_ts ? bad_ts : a[1] > FD_MAX ? -EINVAL : -EFAULT;
+          sys_poll_timed = 0;
           if (npin) { pthread_mutex_lock(&proc_lock); while (npin) href_put(pinned[--npin]); pthread_mutex_unlock(&proc_lock); }
           break;
         }
@@ -997,9 +1045,23 @@ int vm_syscall(vtask_t *t) {
                         ~(__atomic_load_n(&t->blocked, __ATOMIC_RELAXED) & ~UNBLOCKABLE);
         interrupted = pend || __atomic_load_n(&t->dead, __ATOMIC_RELAXED);
       }
-      if (interrupted) c->x[0] = (uint64_t)-4;  // EINTR, as the host call would have returned
+      // ppoll's timeout, as it was read: what is left of it written back after (the clock read for it only)
+      int has_pts = nr == 73 && sys_poll_timed == 2;
+      int64_t pts[2] = {has_pts ? sys_poll_ts[0] : 0, has_pts ? sys_poll_ts[1] : 0};
+      uint64_t w0 = has_pts ? mono_ns() : 0, w1 = 0;
+      // (ppoll and epoll_pwait: a look first, as Linux's goes over the fds before it sees the signal; what is
+      // ready, or POLLNVAL, is the result, EINTR only if nothing is)
+      if (interrupted && (nr == 73 || nr == 22)) {
+        sys_poll_now = 1;
+        sys_dispatch_fds(c, fdargs[nr]);
+        sys_poll_now = 0;
+        if ((int64_t)c->x[0] == 0) c->x[0] = (uint64_t)-4;
+      } else if (interrupted) c->x[0] = (uint64_t)-4;  // EINTR, as the host call would have returned
       else sys_dispatch_fds(c, nr >= 0 && nr < 460 ? fdargs[nr] : 0);
+      if (has_pts) w1 = mono_ns();  // (before unpark, which may wait for a vCPU: not the call's time)
+      if (nr == 73) sys_poll_timed = 0;
       if (parked) unpark(t);
+      if (has_pts && !interrupted && (int64_t)c->x[0] != -EINVAL && (int64_t)c->x[0] != -EFAULT) timeout_left(m, saved[2], pts, w1 - w0, (int64_t)c->x[0] == 0);
       t->busy_start = t->busy_end = 0;
       r = (int64_t)c->x[0];
       dkl_open_host[0] = 0;  // (one an open did not take: not the next's)
@@ -1082,6 +1144,6 @@ int vm_syscall(vtask_t *t) {
   if (vm_log && r < 0 && (nr == 134 || nr == 132 || nr == 135)) fprintf(stderr, "[dockless] tid %d: call %d (%llx, %llx, %llx) -> %lld pc %llx lr %llx\n", t->tid, nr, a[0], a[1], a[2], r, c->pc, c->x[30]);
   hv_vcpu_set_reg(t->vcpu, HV_REG_X0, (uint64_t)r);
   c->x[0] = (uint64_t)r;  // (read by nothing else: where tests, which have no vCPU, find the result)
-  t->restartable = r == -4;
+  t->restartable = r != -4 ? 0 : never_restarted(nr, a) ? 2 : 1;
   return 0;
 }

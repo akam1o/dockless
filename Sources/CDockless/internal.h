@@ -27,6 +27,10 @@ extern __thread const char *dkl_cwd;  // the current process's working directory
 extern __thread const char *dkl_gcwd;  // the same, its guest path
 uint64_t vm_gx(uint64_t a);
 extern __thread struct pollfd *sys_pollfds;  // vm/: a ppoll's host copy
+extern __thread int sys_poll_now;            // vm/: ppoll and epoll_pwait look without waiting (a signal pending)
+extern __thread int sys_poll_timed;          // vm/: ppoll's timeout read already: 1 none, 2 sys_poll_ts (0: not read)
+extern __thread int64_t sys_poll_ts[2];
+int sys_poll_until(struct pollfd *pf, unsigned int n, const int64_t *ts);  // poll until a timeout (sec, nsec) is up
 static inline uint64_t gx(uint64_t a) { return a ? vm_gx(a) : 0; }
 
 // vm/tty.c: the caller's terminal as the container's (-t), opened before the sandbox

@@ -9,6 +9,30 @@ __thread char dkl_open_host[4096];  // vm/: the host path the open in this call 
 int (*dkl_adopt_hook)(const int *h, int n, int *g);  // vm/: host fds made inside a call become the process's, all or none
 void (*dkl_rights_hook)(int via, const char *to, const int *h, int n, int sent);  // vm/: host fds sent in SCM_RIGHTS on via (sent), or received (not)
 __thread struct pollfd *sys_pollfds;  // set by vm/ around a ppoll
+__thread int sys_poll_now;
+__thread int sys_poll_timed;
+__thread int64_t sys_poll_ts[2];
+
+// poll until ts (seconds, nanoseconds; none: NULL) is up, the timeout's end on the monotonic clock and
+// waited for a day at most at a time, so one longer than the host's int of milliseconds holds (some 24.9
+// days, up to a timespec's) still ends when it should; its milliseconds rounded up, as Linux rounds a sleep
+int sys_poll_until(struct pollfd *pf, unsigned int n, const int64_t *ts) {
+  if (!ts) return poll(pf, n, -1);
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  int64_t end_s = ts[0] > INT64_MAX - now.tv_sec - 1 ? INT64_MAX - 1 : now.tv_sec + ts[0], end_n = now.tv_nsec + ts[1];
+  if (end_n >= 1000000000) { end_n -= 1000000000; end_s++; }
+  for (int first = 1;; first = 0) {
+    if (!first) clock_gettime(CLOCK_MONOTONIC, &now);
+    int64_t ls = end_s - now.tv_sec, ln = end_n - now.tv_nsec;
+    if (ln < 0) { ln += 1000000000; ls--; }
+    if (ls < 0) ls = ln = 0;
+    int whole = ls < 86400;
+    int ms = whole ? (int)(ls * 1000 + (ln + 999999) / 1000000) : 86400000;
+    int r = poll(pf, n, ms);
+    if (r != 0 || whole) return r;
+  }
+}
 int adopt(const int *h, int n, int *g) { if (dkl_adopt_hook) return dkl_adopt_hook(h, n, g); memcpy(g, h, n * sizeof *g); return 0; }
 __thread int dkl_uname26;
 int host_fd(int fd) { return dkl_fd_hook ? dkl_fd_hook(fd) : fd; }
@@ -21,6 +45,19 @@ void sys_init(const char *r, const char *self) {
   strlcpy(self_exe, self, sizeof self_exe);
   if (dc_wanted) dc_setup();
   ov_setup();
+}
+
+// a descriptor never ready: the read end of a pipe nothing writes to (its write end kept open, so never
+// at its end either), made when first wanted, and again by a later call if it could not be then (no
+// descriptor free); -1 while it cannot be
+static int never_fds[2] = {-1, -1};
+static pthread_mutex_t never_lock = PTHREAD_MUTEX_INITIALIZER;
+static int never_ready(void) {
+  pthread_mutex_lock(&never_lock);
+  if (never_fds[0] < 0 && !pipe(never_fds)) for (int k = 0; k < 2; k++) fcntl(never_fds[k], F_SETFD, FD_CLOEXEC);
+  int fd = never_fds[0];
+  pthread_mutex_unlock(&never_lock);
+  return fd;
 }
 
 void sys_dispatch(ctx_t *c) {
@@ -376,8 +413,13 @@ void sys_dispatch(ctx_t *c) {
       r = total ? total : err ? -lerr(err) : 0; break;
     }
     case 73: { // ppoll
-      struct timespec *lt = PTR(A2);
-      int ms = lt ? (int)(lt->tv_sec * 1000 + lt->tv_nsec / 1000000) : -1;
+      // the timeout: vm/'s copy of it (what is left of it written back by vm/), else the guest's
+      int64_t gts[2] = {0, 0};
+      const int64_t *to = sys_poll_timed == 1 ? NULL : sys_poll_timed == 2 ? sys_poll_ts : A2 ? (memcpy(gts, PTR(A2), sizeof gts), gts) : NULL;
+      if (to && (to[0] < 0 || to[1] < 0 || to[1] >= 1000000000)) { r = -22; break; }  // EINVAL (vm/ checked its copy already)
+      static const int64_t zero[2] = {0, 0};
+      if (sys_poll_now) to = zero;
+      int ms = to && !to[0] && !to[1] ? 0 : -1;  // (0: no wait; else waited for by sys_poll_until)
       struct pollfd *pf = sys_pollfds ? sys_pollfds : PTR(A0);  // vm/'s copy, host fds in it
       // an image's open file (sys/vfd.c) is a regular file: always ready, as Linux has it. The host's poll
       // leaves it out (-1), and does not wait when one asks for what it has
@@ -391,7 +433,18 @@ void sys_dispatch(ctx_t *c) {
           if (pf[k].events & (POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM)) ms = 0;
         }
       // Linux POLLRDHUP etc. differ; the common bits are shared
-      r = R(poll(pf, (nfds_t)A1, ms));
+      // nothing to wait for (no fds, or none of them open: pause, a sleep by ppoll): the Mac's poll of no
+      // fd is not ended by a signal until its time is up (never, without one), where Linux's is. A pipe
+      // nothing writes to, waited on instead
+      int any = 0;
+      for (nfds_t k = 0; !any && k < (nfds_t)A1; k++) any = pf[k].fd >= 0;
+      int nv_fd = !any && ms != 0 ? never_ready() : -1;
+      if (!any && ms != 0 && nv_fd < 0) r = -12;  // (no pipe: ENOMEM, as Linux's when it has no room, not a wait no signal ends)
+      else if (nv_fd >= 0) {
+        struct pollfd w = {nv_fd, POLLIN, 0};
+        r = R(sys_poll_until(&w, 1, to));
+        if (r > 0) r = 0;
+      } else r = R(ms == 0 ? poll(pf, (nfds_t)A1, 0) : sys_poll_until(pf, (nfds_t)A1, to));
       for (int i = 0; i < nv; i++) {
         struct pollfd *q = &pf[vat[2 * i]];
         q->fd = vat[2 * i + 1];
@@ -461,7 +514,7 @@ void sys_dispatch(ctx_t *c) {
     }
     case 20: r = R(kqueue()); if (r >= 0 && (A0 & 02000000)) fcntl((int)r, F_SETFD, FD_CLOEXEC); break;
     case 21: r = do_epoll_ctl((int)A0, (int)A1, (int)A2, PTR(A3)); break;
-    case 22: r = do_epoll_wait((int)A0, PTR(A1), (int)A2, (int)A3); break;
+    case 22: r = do_epoll_wait((int)A0, PTR(A1), (int)A2, sys_poll_now ? 0 : (int)A3); break;
     case 19: r = do_eventfd((unsigned)A0, (int)A1); break;
     case 85: r = do_timerfd_create((int)A0, (int)A1); break;
     case 86: r = do_timerfd_settime((int)A0, (int)A1, PTR(A2), A3 ? PTR(A3) : NULL); break;
