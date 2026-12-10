@@ -203,13 +203,28 @@ extension API {
             conn.respond(204)
         case ("POST", "start"):
             lock.lock()
-            defer { lock.unlock() }
-            let c = try mustContainer(ref)
+            let c: Ctr
+            do { c = try mustContainer(ref) } catch {
+                lock.unlock()
+                throw error
+            }
             if c.state == "running" {
+                lock.unlock()
                 conn.respond(304)
                 return true
             }
-            try start(c)
+            do { try start(c) } catch {
+                // as Docker's: an AutoRemove container whose start failed goes (its anonymous volumes too), or a
+                // client waiting for it to be removed (docker run --rm, after the error) waits for ever. Marked
+                // as being removed before the lock is let go: no other start can run it meanwhile, to be
+                // stopped and removed under it.
+                let auto = c.hostConfig["AutoRemove"] as? Bool == true && !c.removing
+                if auto { c.removing = true }
+                lock.unlock()
+                if auto { try? remove(c.id, force: true, volumes: true, marked: true) }
+                throw error
+            }
+            lock.unlock()
             conn.respond(204)
         case ("POST", "stop"), ("POST", "restart"):
             lock.lock()

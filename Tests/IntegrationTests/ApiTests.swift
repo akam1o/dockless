@@ -172,7 +172,68 @@ import Testing
         #expect(try Self.call("GET", "/containers/web/json").status == 404)
     }
 
-    // any Linux signal reaches the guest (real-time ones too); pause freezes it; stats count it
+    // alpine:3.22 in the store: pulled only when it is not (a pull each time asks the registry, which limits them)
+    static func alpine() throws {
+        if (try? call("GET", "/images/alpine:3.22/json"))?.status == 200 { return }
+        _ = try call("POST", "/images/create?fromImage=alpine&tag=3.22")
+    }
+
+    // the output bytes a container's log holds (its records: stream, time, length, then the bytes)
+    static func logged(_ path: String) -> Int {
+        guard let fh = FileHandle(forReadingAtPath: path) else { return 0 }
+        defer { try? fh.close() }
+        let end = (try? fh.seekToEnd()) ?? 0
+        var total = 0
+        var at: UInt64 = 0
+        while true {
+            try? fh.seek(toOffset: at)
+            let h = fh.readData(ofLength: 13)
+            if h.count < 13 { break }
+            let n = Int(h[(h.startIndex + 9)..<(h.startIndex + 13)].reduce(UInt32(0)) { $0 << 8 | UInt32($1) })
+            if at + 13 + UInt64(n) > end { break }  // (a record being written: not yet)
+            total += n
+            at += 13 + UInt64(n)
+        }
+        return total
+    }
+
+    // POST /containers/NAME/attach?QUERY, its response's head read (the server has the attach by then: a
+    // start after it waits for it); the connection, and the head
+    static func attach(_ name: String, _ query: String) throws -> (Int32, Data) {
+        let fd = try connect()
+        send(fd, "POST /v1.52/containers/\(name)/attach?\(query) HTTP/1.1\r\nHost: d\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n", Data())
+        var head = Data()
+        var c: UInt8 = 0
+        while !head.suffix(4).elementsEqual(Data("\r\n\r\n".utf8)) && read(fd, &c, 1) == 1 { head.append(c) }
+        return (fd, head)
+    }
+
+    // the payload of a response's multiplexed frames (chunked or a hijacked stream's), in bytes; -1: no response
+    static func payload(_ raw: Data, chunked: Bool) -> Int {
+        var d = [UInt8](raw)
+        guard let end = raw.range(of: Data("\r\n\r\n".utf8)) else { return -1 }
+        d = Array(d[(end.upperBound - raw.startIndex)...])
+        if chunked {
+            var out: [UInt8] = []
+            var i = 0
+            while let nl = (i..<max(i, d.count - 1)).first(where: { d[$0] == 13 && d[$0 + 1] == 10 }),
+                let n = Int(String(decoding: d[i..<nl], as: UTF8.self), radix: 16), n > 0, nl + 2 + n <= d.count
+            {
+                out += d[(nl + 2)..<(nl + 2 + n)]
+                i = nl + 2 + n + 2
+            }
+            d = out
+        }
+        var total = 0
+        var i = 0
+        while i + 8 <= d.count {
+            let n = Int(d[(i + 4)..<(i + 8)].reduce(UInt32(0)) { $0 << 8 | UInt32($1) })
+            total += min(n, d.count - i - 8)
+            i += 8 + n
+        }
+        return total
+    }
+
     // a client slower than the container's output (an attach, then logs) gets all of it, as Docker's does:
     // the output waits for it (it was dropped once 8 MB waited, the stream cut short)
     @Test func slowClientsGetAllTheOutput() throws {
@@ -200,6 +261,131 @@ import Testing
         #expect(logged == size)
     }
 
+    // an AutoRemove container whose start fails is gone after the error, as Docker's: docker run --rm
+    // waits for its removal after the error, and waited for ever
+    @Test func autoRemoveStartFailure() throws {
+        let server = try Self.startServer()
+        defer {
+            _ = try? Self.call("DELETE", "/containers/norun?force=1")
+            server.terminate()
+            server.waitUntilExit()
+        }
+        _ = try Self.call("POST", "/images/create?fromImage=alpine&tag=3.22")
+        let body: [String: Any] = ["Image": "alpine:3.22", "Cmd": ["true"], "WorkingDir": "/etc/hostname", "HostConfig": ["AutoRemove": true]]
+        #expect(try Self.call("POST", "/containers/create?name=norun", body).status == 201)
+        let start = try Self.call("POST", "/containers/norun/start")
+        #expect(start.status >= 400, "\(start.status) \(Self.text(start.body))")
+        #expect(try Self.call("GET", "/containers/norun/json").status == 404)
+    }
+
+    // logs of output with no newline (one line, tens of MB): in time its size's, not its square's (each
+    // 32 KB of it joined to all before it: 64 MB 53 times 8 MB's time)
+    @Test func logsOfOneLongLineInLinearTime() throws {
+        let server = try Self.startServer()
+        let sizes = [8_000_000, 64_000_000]
+        defer {
+            for n in sizes { _ = try? Self.call("DELETE", "/containers/line\(n)?force=1") }
+            Self.stopServer(server)
+        }
+        try Self.alpine()
+        var took: [Double] = []
+        for n in sizes {
+            _ = try? Self.call("DELETE", "/containers/line\(n)?force=1")  // (one a run cut short left)
+            #expect(try Self.call("POST", "/containers/create?name=line\(n)", ["Image": "alpine:3.22", "Cmd": ["head", "-c", "\(n)", "/dev/zero"]]).status == 201)
+            #expect(try Self.call("POST", "/containers/line\(n)/start").status == 204)
+            #expect(try Self.json("POST", "/containers/line\(n)/wait")["StatusCode"] as? Int == 0)
+            let fd = try Self.connect()
+            var tv = timeval(tv_sec: 120, tv_usec: 0)  // (a read waiting longer: the old way, failed rather than waited for)
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            let t0 = Date()
+            Self.send(fd, "GET /v1.52/containers/line\(n)/logs?stdout=1&stderr=1 HTTP/1.1\r\nHost: d\r\n\r\n", Data())
+            shutdown(fd, SHUT_WR)
+            let got = Self.payload(Self.readAll(fd), chunked: true)
+            took.append(Date().timeIntervalSince(t0))
+            close(fd)
+            #expect(got == n)
+        }
+        // 8 times the size: 8 times the time (64 the square's), a second's slack for what is fixed
+        #expect(took[1] < 24 * took[0] + 1, "\(took)")
+    }
+
+    // an attached client that does not read holds the output up, not the container's stop; and one
+    // attached with the log (logs=1) while the output goes on gets each line once, the log's then the rest
+    // an attach with the log (logs=1) by a client that does not read yet: up to 64 MB of the log wait for
+    // it, the client dropped past that, not the whole log held (80 MB here)
+    @Test func attachWithALargeLog() throws {
+        let server = try Self.startServer()
+        defer {
+            _ = try? Self.call("DELETE", "/containers/biglog?force=1")
+            Self.stopServer(server)
+        }
+        try Self.alpine()
+        _ = try? Self.call("DELETE", "/containers/biglog?force=1")  // (one a run cut short left)
+        let size = 80_000_000
+        // (running on after its output: the log sent by its monitor)
+        let body: [String: Any] = ["Image": "alpine:3.22", "Cmd": ["sh", "-c", "yes 0123456789abcdef | head -c \(size); sleep 60"]]
+        #expect(try Self.call("POST", "/containers/create?name=biglog", body).status == 201)
+        #expect(try Self.call("POST", "/containers/biglog/start").status == 204)
+        // all of its output in the log (its records' bytes counted), the container running still
+        let log = try #require(try Self.json("GET", "/containers/biglog/json")["LogPath"] as? String)
+        var logged = 0
+        for _ in 0..<600 where logged < size {
+            logged = Self.logged(log)
+            if logged < size { usleep(100_000) }
+        }
+        try #require(logged == size, "\(logged) of \(size) in the log")
+        let state = try Self.json("GET", "/containers/biglog/json")["State"] as? [String: Any]
+        try #require(state?["Running"] as? Bool == true)
+        let (slow, h1) = try Self.attach("biglog", "logs=1&stream=0&stdout=1&stderr=1")
+        sleep(3)  // (the log sent meanwhile: what does not fit dropped)
+        let late = Self.payload(h1 + Self.readAll(slow), chunked: false)
+        close(slow)
+        #expect(late > 0 && late < size, "\(late)")
+        // one that reads at once: some of it, all of it when the writes keep up (the whole log is queued
+        // at once, so past 64 MB a reader too may be dropped under load; sent in pieces: 0.2.5)
+        let (fast, h2) = try Self.attach("biglog", "logs=1&stream=0&stdout=1&stderr=1")
+        let whole = Self.payload(h2 + Self.readAll(fast), chunked: false)
+        close(fast)
+        #expect(whole > 0 && whole <= size, "\(whole)")
+    }
+
+    @Test func stopWithAStuckClientAndAttachWithTheLog() throws {
+        let server = try Self.startServer()
+        defer {
+            for n in ["stuck", "count"] { _ = try? Self.call("DELETE", "/containers/\(n)?force=1") }
+            Self.stopServer(server)
+        }
+        try Self.alpine()
+        for n in ["stuck", "count"] { _ = try? Self.call("DELETE", "/containers/\(n)?force=1") }  // (ones a run cut short left)
+        #expect(try Self.call("POST", "/containers/create?name=stuck", ["Image": "alpine:3.22", "Cmd": ["yes"]]).status == 201)
+        let (s, _) = try Self.attach("stuck", "stream=1&stdout=1&stderr=1")
+        #expect(try Self.call("POST", "/containers/stuck/start").status == 204)
+        sleep(2)  // (the client's 8 MB and more waiting by now)
+        let t0 = Date()
+        let stop = try Self.connect()
+        var tv = timeval(tv_sec: 60, tv_usec: 0)  // (a stop held up: failed, not waited for)
+        setsockopt(stop, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        Self.send(stop, "POST /v1.52/containers/stuck/stop?t=1 HTTP/1.1\r\nHost: d\r\nContent-Length: 0\r\n\r\n", Data())
+        shutdown(stop, SHUT_WR)
+        let answer = String(decoding: Self.readAll(stop), as: UTF8.self)
+        close(stop)
+        close(s)
+        #expect(answer.hasPrefix("HTTP/1.1 204") && Date().timeIntervalSince(t0) < 30, "\(answer.prefix(40)) \(Date().timeIntervalSince(t0))")
+
+        let n = 20000
+        let script = "i=0; while [ $i -lt \(n) ]; do i=$((i+1)); echo $i; [ $((i % 1000)) = 0 ] && sleep 0.2; done; true"
+        let body: [String: Any] = ["Image": "alpine:3.22", "Cmd": ["sh", "-c", script]]
+        #expect(try Self.call("POST", "/containers/create?name=count", body).status == 201)
+        #expect(try Self.call("POST", "/containers/count/start").status == 204)
+        usleep(500_000)  // (some of it in the log by now, the rest to come: 4 s of it)
+        let (c, _) = try Self.attach("count", "logs=1&stream=1&stdout=1&stderr=1")
+        let got = Self.text(Self.readAll(c))  // (the frames: the head read already)
+        close(c)
+        let want = (1...n).map { "\($0)\n" }.joined()
+        #expect(got == want, "\(got.count) bytes of \(want.count), from \(got.prefix(12))")
+    }
+
+    // any Linux signal reaches the guest (real-time ones too); pause freezes it; stats count it
     @Test func signalsPauseAndStats() throws {
         let server = try Self.startServer()
         defer {

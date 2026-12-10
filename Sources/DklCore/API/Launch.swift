@@ -305,6 +305,7 @@ extension API {
             return
         }
         if c.state == "running" || c.state == "restarting" { return }
+        if c.removing { throw APIError(409, "removal of container \(c.id) is in progress") }  // (a start that failed takes it away)
         c.starting = true
         c.startError = nil
         do { try launchMonitor(c) } catch {
@@ -441,13 +442,14 @@ extension API {
     }
 
     // remove: stopped first when force, its rootfs, log and record gone; anonymous volumes too with v
-    static func remove(_ ref: String, force: Bool, volumes: Bool) throws {
+    // marked: the caller set removing itself, under the lock (a start that failed: no other start runs it since)
+    static func remove(_ ref: String, force: Bool, volumes: Bool, marked: Bool = false) throws {
         lock.lock()
         let c = try { () throws -> Ctr in
             defer { lock.unlock() }
             let c = try mustContainer(ref)
             if c.state == "running" && !force { throw APIError(409, "You cannot remove a running container \(c.id). Stop the container before attempting removal or force remove") }
-            if c.removing { throw APIError(409, "removal of container \(c.id) is already in progress") }
+            if c.removing && !marked { throw APIError(409, "removal of container \(c.id) is already in progress") }
             c.removing = true
             return c
         }()
