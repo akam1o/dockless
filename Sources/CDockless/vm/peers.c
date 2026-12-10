@@ -1,0 +1,442 @@
+// The container's processes in every engine on its root. docker exec runs another engine on the same
+// root, and on Linux its processes are in the container's pid namespace with the main one's: numbered
+// from one counter, each in the other's /proc (ps), reachable by kill. The engines run --shared-pids (the
+// server's, for a container and its execs; not a build's RUN, nor two runs that merely share a root) share
+// a file in dockless's private directory, named after the root and mapped by each: the counter, a slot
+// per engine, and a slot per process, which its engine keeps up to date. The container's first engine
+// makes the namespace (--shared-pids: pid 1 kept for its process from then on); an exec's joins it
+// (--join-pids), waiting for the first if it is not there yet (an exec right after the start). An engine is alive while it
+// holds a lock on its slot's byte, which its end lets go however it ends: a dead one's slot and its
+// processes' are free again. A signal for another engine's process is a line on that engine's FIFO.
+#include "vm.h"
+
+#define PEER_ENGINES 64
+#define PEER_PROCS 4096
+#define PEER_MAGIC 0x706c6b64u  // "dklp"
+struct peer_proc {
+  uint32_t seq;  // odd while its engine writes it
+  int32_t engine, pid, ppid, pgid, sid, nth;
+  uint64_t token;  // its engine's token when it was claimed: a slot of an engine since gone is free
+  uint32_t epoch;  // the namespace it is of: none other's sees it
+  uint32_t uid[3], gid[3];
+  char state, comm[16];
+  uint64_t start_ns;
+  uint32_t cmdlen;
+  char exe[1024];
+  char cmdline[1024];
+};
+struct peer_file {
+  uint32_t magic, size;
+  int32_t next_pid;
+  uint32_t epoch;  // the namespace's: a new one each time a container's first engine makes it
+  uint32_t ready;  // the epoch whose pid 1 is there (published): an exec joins only then
+  int32_t primary;  // that engine's slot, and its token: the container is there while it is
+  uint64_t primary_token;
+  uint64_t tokens;
+  uint64_t engine_token[PEER_ENGINES];
+  struct peer_proc procs[PEER_PROCS];
+};
+// the file's bytes locked (fcntl, so per process: a mutex too, for this engine's threads)
+#define LOCK_FILE 0                 // the counter, the slots' owners, the reset
+#define LOCK_ENGINE(i) (1 + (i))    // held by engine i while it runs
+
+static struct peer_file *pf;
+// a process's threads but its first (whose tid is its pid: its process's slot), in a file of their own too:
+// for another engine's tgkill and tkill, and for the counter to pass over them. Under the pids' file's lock.
+#define PEER_TIDS 16384
+struct peer_tid { int32_t tid, tgid, engine; uint32_t epoch; uint64_t token; };
+static struct peer_tid *pt;
+static int pfd = -1, me = -1, reserved;  // reserved: pid 1, for the namespace's first process
+static uint32_t my_epoch;  // the namespace this engine is in
+static char fifo_base[1100];
+static pthread_mutex_t peer_mu = PTHREAD_MUTEX_INITIALIZER;
+int peers_on, dkl_shared_pids;
+
+static int range_lock(int cmd, short type, off_t at) {
+  struct flock fl = {.l_type = type, .l_whence = SEEK_SET, .l_start = at, .l_len = 1};
+  return fcntl(pfd, cmd, &fl);
+}
+static void file_lock(void) { pthread_mutex_lock(&peer_mu); while (range_lock(F_SETLKW, F_WRLCK, LOCK_FILE) && errno == EINTR) {} }
+static void file_unlock(void) { range_lock(F_SETLK, F_UNLCK, LOCK_FILE); pthread_mutex_unlock(&peer_mu); }
+static int engine_alive(int i) {
+  if (i == me) return 1;
+  if (i < 0 || i >= PEER_ENGINES) return 0;
+  struct flock fl = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = LOCK_ENGINE(i), .l_len = 1};
+  return !fcntl(pfd, F_GETLK, &fl) && fl.l_type != F_UNLCK;
+}
+static int primary_alive(void) {
+  int i = pf->primary;
+  return i >= 0 && i < PEER_ENGINES && engine_alive(i) && pf->engine_token[i] == pf->primary_token;
+}
+// whether this engine is still in the namespace: a container started again made a new one, which this
+// engine (an exec of the one before, still ending) is not in. It shares nothing from then on.
+int peer_attached(void) {
+  if (peers_on && __atomic_load_n(&pf->epoch, __ATOMIC_ACQUIRE) != my_epoch) peers_on = 0;
+  return peers_on;
+}
+// which engines are alive, asked once for a walk of the slots
+static void engines_alive(char *alive) { for (int i = 0; i < PEER_ENGINES; i++) alive[i] = engine_alive(i); }
+static int slot_live(const struct peer_proc *s, const char *alive) {
+  int e = __atomic_load_n(&s->engine, __ATOMIC_ACQUIRE);
+  return s->pid > 0 && s->epoch == my_epoch && e >= 0 && e < PEER_ENGINES && alive[e] && s->token == __atomic_load_n(&pf->engine_token[e], __ATOMIC_ACQUIRE);
+}
+// a consistent copy of another engine's slot k, if it is a live process's
+static int slot_read(int k, struct peer_proc *out, const char *alive) {
+  struct peer_proc *s = &pf->procs[k];
+  for (int tries = 0; tries < 100; tries++) {
+    uint32_t a = __atomic_load_n(&s->seq, __ATOMIC_ACQUIRE);
+    if (a & 1) continue;
+    memcpy(out, s, sizeof *out);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&s->seq, __ATOMIC_RELAXED) != a) continue;
+    return out->engine != me && slot_live(out, alive);
+  }
+  // its engine still writing it (descheduled meanwhile): read under the file's lock, which that writing
+  // holds, rather than take the process for gone (an engine that ended writing it is not alive: none)
+  file_lock();
+  memcpy(out, s, sizeof *out);
+  file_unlock();
+  return out->engine != me && slot_live(out, alive);
+}
+
+static int peer_signals(void);
+static void peer_watch(void);
+
+// set up before the first process is numbered. The container's first engine (--shared-pids) makes the
+// namespace, its counter from 1 again; an exec's (--join-pids) joins it while that engine is there. If
+// either cannot, it does not run (said on stderr): -1. A first engine on its own would have its
+// execs, which join, wait and fail; a second first engine on a root with one alive would part the
+// namespace from that one's execs.
+static void peer_try(void);
+int peer_setup(void) {
+  if (!dkl_shared_pids) return 0;
+  peer_try();
+  if (peers_on) return 0;
+  if (dkl_shared_pids == 2) fprintf(stderr, "dockless: --join-pids: the container's processes are not there to join\n");
+  else fprintf(stderr, "dockless: --shared-pids: no pid namespace for the root (one there already, or no place for it)\n");
+  return -1;
+}
+static void peer_try(void) {
+  const char *priv = sys_private_dir(), *root = sys_root_path();
+  if (!priv || !root || !root[0]) return;
+  uint64_t h = 1469598103934665603ull;
+  for (const char *s = root; *s; s++) h = (h ^ (uint8_t)*s) * 1099511628211ull;
+  char path[1100];
+  snprintf(path, sizeof path, "%s/pids.%016llx", priv, (unsigned long long)h);
+  pfd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (pfd < 0) return;
+  struct stat st;
+  if (fstat(pfd, &st) || ((size_t)st.st_size < sizeof *pf && ftruncate(pfd, sizeof *pf))) { close(pfd); pfd = -1; return; }
+  void *m = mmap(NULL, sizeof *pf, PROT_READ | PROT_WRITE, MAP_SHARED, pfd, 0);
+  if (m == MAP_FAILED) { close(pfd); pfd = -1; return; }
+  pf = m;
+  char cpath[1120];
+  snprintf(cpath, sizeof cpath, "%s.tids", path);
+  int tfd = open(cpath, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+  size_t tsize = PEER_TIDS * sizeof *pt;
+  if (tfd >= 0 && !fstat(tfd, &st) && ((size_t)st.st_size >= tsize || !ftruncate(tfd, tsize))) {
+    void *tm = mmap(NULL, tsize, PROT_READ | PROT_WRITE, MAP_SHARED, tfd, 0);
+    if (tm != MAP_FAILED) pt = tm;
+  }
+  if (tfd >= 0) close(tfd);
+  for (int waited = 0;; waited++) {
+    file_lock();
+    int ours = pf->magic == PEER_MAGIC && pf->size == sizeof *pf;  // (made: not a fresh file, nor one of another dockless's)
+    // an exec: its container's first engine, for up to 5 s (an exec right after the start)
+    if (dkl_shared_pids == 2 && !(ours && primary_alive() && pf->ready == pf->epoch)) {
+      file_unlock();
+      if (waited == 100) { munmap(pf, sizeof *pf); pf = NULL; close(pfd); pfd = -1; return; }
+      usleep(50000);
+      continue;
+    }
+    if (dkl_shared_pids == 1 && ours && primary_alive()) {  // a first engine of this root is there and running
+      file_unlock(); munmap(pf, sizeof *pf); pf = NULL; close(pfd); pfd = -1;
+      return;
+    }
+    break;
+  }
+  for (int i = 0; i < PEER_ENGINES && me < 0; i++) if (!engine_alive(i) && !range_lock(F_SETLK, F_WRLCK, LOCK_ENGINE(i))) me = i;
+  if (me < 0) { file_unlock(); munmap(pf, sizeof *pf); pf = NULL; close(pfd); pfd = -1; return; }
+  if (dkl_shared_pids == 1) {  // the container's first engine: a namespace of its own, whatever an engine of its last run left
+    for (int k = 0; k < PEER_PROCS; k++) if (pf->procs[k].pid || pf->procs[k].seq) memset(&pf->procs[k], 0, sizeof pf->procs[k]);  // (holes left holes)
+    for (int k = 0; pt && k < PEER_TIDS; k++) if (pt[k].tid) memset(&pt[k], 0, sizeof pt[k]);
+    pf->magic = PEER_MAGIC; pf->size = sizeof *pf;
+    pf->next_pid = 1;
+    reserved = pf->next_pid++;  // pid 1, before any exec can number its own
+    __atomic_store_n(&pf->engine_token[me], ++pf->tokens, __ATOMIC_RELEASE);
+    pf->primary = me; pf->primary_token = pf->engine_token[me];
+    __atomic_store_n(&pf->epoch, pf->epoch + 1, __ATOMIC_RELEASE);  // (an engine of the last run still ending is out of it)
+  } else __atomic_store_n(&pf->engine_token[me], ++pf->tokens, __ATOMIC_RELEASE);
+  my_epoch = pf->epoch;
+  file_unlock();
+  snprintf(fifo_base, sizeof fifo_base, "%s/pids.%016llx.", priv, (unsigned long long)h);
+  if (peer_signals()) {  // no FIFO: none of the others could signal its processes; out again
+    range_lock(F_SETLK, F_UNLCK, LOCK_ENGINE(me));
+    me = -1;
+    munmap(pf, sizeof *pf); pf = NULL; close(pfd); pfd = -1;
+    return;
+  }
+  peers_on = 1;
+  if (dkl_shared_pids == 2) peer_watch();
+}
+
+static int tid_live(const struct peer_tid *e, const char *alive) {
+  return e->tid > 0 && e->epoch == my_epoch && e->engine >= 0 && e->engine < PEER_ENGINES && alive[e->engine] && e->token == pf->engine_token[e->engine];
+}
+// a pid (or tid) no process or thread of any engine on the root has (proc_lock held)
+int peer_alloc_pid(int (*used_here)(int)) {
+  if (reserved) { int r = reserved; reserved = 0; return r; }
+  char alive[PEER_ENGINES];
+  file_lock();
+  if (!peer_attached()) { file_unlock(); return -2; }  // (out of the namespace since: the caller numbers its own)
+  engines_alive(alive);
+  int pid = -1;
+  for (int k = 0; k < 1 << 16 && pid < 0; k++) {
+    int c = pf->next_pid++;
+    if (pf->next_pid >= 4194304) pf->next_pid = 2;
+    if (c < 1 || used_here(c)) continue;
+    int taken = 0;
+    for (int i = 0; i < PEER_PROCS && !taken; i++) taken = pf->procs[i].pid == c && pf->procs[i].engine != me && slot_live(&pf->procs[i], alive);
+    for (int i = 0; pt && i < PEER_TIDS && !taken; i++) taken = pt[i].tid == c && pt[i].engine != me && tid_live(&pt[i], alive);
+    if (!taken) pid = c;
+  }
+  file_unlock();
+  return pid;
+}
+
+// the container's first engine: its pid 1 there, the namespace open to execs
+void peer_ready(void) {
+  if (dkl_shared_pids != 1 || !peer_attached()) return;
+  file_lock();
+  if (peer_attached()) __atomic_store_n(&pf->ready, my_epoch, __ATOMIC_RELEASE);
+  file_unlock();
+}
+
+// p as the other engines see it, its slot claimed the first time (proc_lock held): 0, or -EAGAIN for
+// the table full (a container's processes are that many at most, as a pid space runs out on Linux)
+// All of it under the file's lock, as a namespace made again is: an engine of the last run still ending
+// (no longer attached, then) writes nothing into a slot the new one's processes have.
+int peer_publish(proc_t *p) {
+  if (!peer_attached()) return 0;
+  file_lock();
+  if (!peer_attached()) { file_unlock(); return 0; }
+  if (!p->peer) {
+    char alive[PEER_ENGINES];
+    engines_alive(alive);
+    for (int k = 0; k < PEER_PROCS && !p->peer; k++) {
+      struct peer_proc *s = &pf->procs[k];
+      if (s->pid > 0 && slot_live(s, alive)) continue;
+      // odd from here until the record below is whole (odd already: an engine ended writing it)
+      __atomic_store_n(&s->seq, __atomic_load_n(&s->seq, __ATOMIC_RELAXED) | 1, __ATOMIC_RELEASE);
+      __atomic_thread_fence(__ATOMIC_RELEASE);
+      s->pid = p->pid; s->token = pf->engine_token[me]; s->epoch = my_epoch;  // (the pid with it: no other engine takes it meanwhile)
+      __atomic_store_n(&s->engine, me, __ATOMIC_RELEASE);
+      p->peer = k + 1;
+    }
+    if (!p->peer) { file_unlock(); return -11; }
+  }
+  struct peer_proc *s = &pf->procs[p->peer - 1];
+  uint32_t q = __atomic_load_n(&s->seq, __ATOMIC_RELAXED);  // (only its engine writes a live slot)
+  if (!(q & 1)) __atomic_store_n(&s->seq, ++q, __ATOMIC_RELEASE);
+  __atomic_thread_fence(__ATOMIC_RELEASE);
+  s->ppid = p->parent ? p->parent->pid : 0;
+  s->pgid = p->pgid; s->sid = p->sid; s->nth = p->ntasks > 0 ? p->ntasks : 1;  // (a new one's task is not yet counted)
+  pthread_mutex_lock(&dkl_ids_mu);  // (one state of its ids: a thread of it may be changing them)
+  struct dkl_ids id = p->ids;
+  pthread_mutex_unlock(&dkl_ids_mu);
+  s->uid[0] = id.r_uid; s->uid[1] = id.e_uid; s->uid[2] = id.s_uid;
+  s->gid[0] = id.r_gid; s->gid[1] = id.e_gid; s->gid[2] = id.s_gid;
+  s->state = p->zombie ? 'Z' : p->stopped ? 'T' : 'S';
+  strlcpy(s->comm, p->name, sizeof s->comm);  // (as /proc shows its own: vm/procfs.c)
+  strlcpy(s->exe, p->exe, sizeof s->exe);
+  s->start_ns = p->start_ns;
+  s->cmdlen = p->cmdline ? (uint32_t)(p->cmdlen < sizeof s->cmdline ? p->cmdlen : sizeof s->cmdline) : 0;
+  if (s->cmdlen) memcpy(s->cmdline, p->cmdline, s->cmdlen);
+  s->pid = p->pid;
+  __atomic_store_n(&s->seq, q + 1, __ATOMIC_RELEASE);
+  file_unlock();
+  return 0;
+}
+
+// p reaped: its slot free (proc_lock held; under the file's lock, as a claim and a new namespace are)
+void peer_gone(proc_t *p) {
+  if (!peer_attached() || !p->peer) return;
+  file_lock();
+  if (peer_attached()) {
+    struct peer_proc *s = &pf->procs[p->peer - 1];
+    __atomic_add_fetch(&s->seq, 1, __ATOMIC_ACQ_REL);
+    s->pid = 0;
+    __atomic_add_fetch(&s->seq, 1, __ATOMIC_ACQ_REL);
+  }
+  file_unlock();
+  p->peer = 0;
+}
+
+// a thread tid of process tgid, but its first, as the other engines see it (proc_lock held): its slot +1; 0 for
+// none (no namespace, or no table), or -EAGAIN for the table full (a container's threads are that many at most)
+int peer_tid_add(int tid, int tgid) {
+  if (!pt || !peer_attached()) return 0;
+  char alive[PEER_ENGINES];
+  file_lock();
+  if (!peer_attached()) { file_unlock(); return 0; }
+  engines_alive(alive);
+  int at = -1;
+  for (int k = 0; k < PEER_TIDS && at < 0; k++) if (!tid_live(&pt[k], alive)) at = k;
+  if (at >= 0) { pt[at].tgid = tgid; pt[at].engine = me; pt[at].epoch = my_epoch; pt[at].token = pf->engine_token[me]; pt[at].tid = tid; }
+  file_unlock();
+  return at < 0 ? -11 : at + 1;
+}
+// that thread gone: its slot free (under the file's lock, as a claim and a new namespace are)
+void peer_tid_gone(int slot) {
+  if (slot <= 0 || !pt || !peer_attached()) return;
+  file_lock();
+  if (peer_attached() && pt[slot - 1].engine == me) pt[slot - 1].tid = 0;
+  file_unlock();
+}
+// another engine's thread tid: its process (0: none such) and that one's engine
+static int tid_owner(int tid, int *engine, const char *alive) {
+  if (!pt) return 0;
+  int tgid = 0;
+  file_lock();
+  for (int k = 0; k < PEER_TIDS && !tgid; k++)
+    if (pt[k].tid == tid && pt[k].engine != me && tid_live(&pt[k], alive)) { tgid = pt[k].tgid; *engine = pt[k].engine; }
+  file_unlock();
+  return tgid;
+}
+
+// another engine's process pid, as /proc shows it
+int peer_find(int pid, struct peer_view *v) {
+  if (!peer_attached() || pid <= 0) return 0;
+  char alive[PEER_ENGINES];
+  engines_alive(alive);
+  struct peer_proc s;
+  for (int k = 0; k < PEER_PROCS; k++) {
+    if (__atomic_load_n(&pf->procs[k].pid, __ATOMIC_RELAXED) != pid || !slot_read(k, &s, alive) || s.pid != pid) continue;
+    v->pid = s.pid; v->ppid = s.ppid; v->pgid = s.pgid; v->sid = s.sid; v->nth = s.nth;
+    memcpy(v->uid, s.uid, sizeof v->uid); memcpy(v->gid, s.gid, sizeof v->gid);
+    v->state = s.state; v->start_ns = s.start_ns;
+    strlcpy(v->comm, s.comm, sizeof v->comm);
+    strlcpy(v->exe, s.exe, sizeof v->exe);
+    v->cmdlen = s.cmdlen < sizeof v->cmdline ? s.cmdlen : sizeof v->cmdline;
+    memcpy(v->cmdline, s.cmdline, v->cmdlen);
+    v->engine = s.engine;
+    return 1;
+  }
+  return 0;
+}
+
+// the other engines' processes: their pids, up to max
+int peer_pids(int *out, int max) {
+  if (!peer_attached()) return 0;
+  char alive[PEER_ENGINES];
+  engines_alive(alive);
+  int n = 0;
+  struct peer_proc s;
+  for (int k = 0; k < PEER_PROCS && n < max; k++) if (__atomic_load_n(&pf->procs[k].pid, __ATOMIC_RELAXED) > 0 && slot_read(k, &s, alive)) out[n++] = s.pid;
+  return n;
+}
+
+// kill for a process (pid > 0) or a group (pid < -1) none of this engine's is in, or for every process
+// (-1) but pid 1 in the others, by a process with ids by: each target sent to its engine if Linux lets by
+// signal it (root, or by's real or effective uid the target's real or saved one, as it published them).
+// 0 once the signals are on their way; -ESRCH for no such process anywhere (or its engine just ended),
+// -EPERM, or -EAGAIN for a FIFO full. thread: for the thread pid alone (tkill, tgkill), of process tgid (0:
+// whichever it is of), as checked against the process
+int64_t peer_kill(int pid, int sig, const struct dkl_ids *by, int kill, int thread, int tgid) {
+  if (!peer_attached()) return -3;
+  char alive[PEER_ENGINES];
+  engines_alive(alive);
+  int of = pid, of_engine = -1;  // the process whose slot is checked: a thread's, its first's own pid
+  if (thread) {
+    int t = tid_owner(pid, &of_engine, alive);
+    if (t) of = t;
+    if (tgid && tgid != of) return -3;
+  }
+  int fds[PEER_ENGINES];  // each engine's FIFO, opened once a target there needs it (-2: it ended)
+  for (int i = 0; i < PEER_ENGINES; i++) fds[i] = -1;
+  int found = 0, denied = 0, sent = 0, full = 0;
+  struct peer_proc s;
+  for (int k = 0; k < PEER_PROCS; k++) {
+    if (__atomic_load_n(&pf->procs[k].pid, __ATOMIC_RELAXED) <= 0 || !slot_read(k, &s, alive)) continue;
+    if (pid > 0 ? s.pid != of : pid == -1 ? s.pid == 1 : s.pgid != -pid) continue;
+    if (of != pid && s.engine != of_engine) continue;  // (a thread's process is of the thread's engine)
+    found = 1;
+    if (!kill && by->r_uid != s.uid[0] && by->r_uid != s.uid[2] && by->e_uid != s.uid[0] && by->e_uid != s.uid[2]) { denied = 1; continue; }
+    if (!sig || s.state == 'Z') { sent = 1; continue; }  // (a zombie takes a signal and nothing comes of it)
+    int *fd = &fds[s.engine];
+    if (*fd == -1) {
+      char path[1200];
+      snprintf(path, sizeof path, "%s%d", fifo_base, s.engine);
+      *fd = open(path, O_WRONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+      if (*fd < 0) *fd = -2;
+    }
+    if (*fd < 0) continue;  // the engine just ended: its processes with it
+    // each target by its pid, the one checked, and its engine's token: an engine since in that slot drops it;
+    // the sender's uids with it, for that engine to check against the process as it is when it comes
+    // (a thread's process last: an engine before this one reads six and takes the thread for its first, which a
+    // thread but the first is not, and drops it)
+    // (and whether the sender has CAP_KILL, last: an engine that reads fewer takes an effective uid of 0 for it)
+    char line[96];
+    int n = snprintf(line, sizeof line, "%d %d %llu %d %u %u %d %d\n", pid > 0 ? pid : s.pid, sig, (unsigned long long)s.token, thread ? 1 : 0, by->r_uid, by->e_uid, s.pid,
+                     kill);
+    // (one short line: written whole or not at all. EPIPE: the engine ended since the open, its processes
+    // with it; dockless ignores SIGPIPE: vm/task.c)
+    ssize_t w = write(*fd, line, n);
+    if (w == n) sent = 1;
+    else if (w < 0 && errno == EAGAIN) full = 1;
+  }
+  for (int i = 0; i < PEER_ENGINES; i++) if (fds[i] >= 0) close(fds[i]);
+  // -1: 0 for any process there, whether it may be signalled or not (Linux's), unless none could be sent to
+  if (pid == -1) return !found ? -3 : full && !sent ? -11 : 0;
+  return sent ? 0 : full ? -11 : denied ? -1 : -3;
+}
+
+// this engine's FIFO: what the others send, delivered here as the kill they were (gone at the engine's
+// end; one a killed engine left is the next one's in its slot, or the server's to remove with the root)
+static char fifo_path[1200];
+static void fifo_remove(void) { unlink(fifo_path); }
+static int peer_signals(void) {  // 0, or -1 for no FIFO
+  char *path = fifo_path;
+  snprintf(path, sizeof fifo_path, "%s%d", fifo_base, me);
+  unlink(path);
+  if (mkfifo(path, 0600)) return -1;
+  int fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);  // (a reader and a writer: never at its end)
+  if (fd < 0) { unlink(path); return -1; }
+  atexit(fifo_remove);
+  static char line[96];
+  static size_t n;
+  dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0));
+  dispatch_source_set_event_handler(src, ^{
+    char b[512];
+    ssize_t k = read(fd, b, sizeof b);
+    for (ssize_t i = 0; i < k; i++) {
+      if (b[i] != '\n') { if (n < sizeof line - 1) line[n++] = b[i]; continue; }
+      line[n] = 0; n = 0;
+      int pid, sig, thread, tgid, kill;
+      unsigned long long token;
+      unsigned ruid, euid;
+      // (for this engine: one that had its slot before sends nothing here, nor an engine out of the namespace;
+      // an engine before this one's six: the process's pid first, its first thread's for a thread)
+      int got = sscanf(line, "%d %d %llu %d %u %u %d %d", &pid, &sig, &token, &thread, &ruid, &euid, &tgid, &kill);
+      if (got < 6) continue;  // (not a signal's line: dropped, nothing of it read)
+      if (got == 6) tgid = pid;
+      if (got < 8) kill = euid == 0;
+      if (peer_attached() && token == pf->engine_token[me]) kill_here(pid, tgid, sig, thread, ruid, euid, kill);
+    }
+  });
+  dispatch_resume(src);
+  return 0;
+}
+
+// an exec's engine: its processes end with the container's pid 1, as Linux kills a pid namespace's
+// processes when its init ends (the server stops an exec's engine then too; this is the engine's own)
+static void peer_watch(void) {
+  dispatch_source_t tm = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+  dispatch_source_set_timer(tm, dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC), 200 * NSEC_PER_MSEC, 50 * NSEC_PER_MSEC);
+  dispatch_source_set_event_handler(tm, ^{
+    if (primary_alive() && __atomic_load_n(&pf->epoch, __ATOMIC_ACQUIRE) == my_epoch) return;
+    fifo_remove();
+    _exit(128 + 9);  // (as its processes would be: SIGKILL)
+  });
+  dispatch_resume(tm);
+}

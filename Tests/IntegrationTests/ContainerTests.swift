@@ -24,6 +24,38 @@ import Testing
         #expect(try F.dockless(["/bin/sh", "-c", "exit 7"]).status == 7)
     }
 
+    // tgkill and tkill from docker exec at a thread of the container's process but its first (a JVM's, a Go
+    // runtime's), as Linux reaches it in the one pid namespace; at that tid as another process's, ESRCH
+    @Test func threadsReachedAcrossEngines() throws {
+        try F.ready.get()
+        let dir = "\(F.data)/peertids-\(getpid())"
+        try? FileManager.default.removeItem(atPath: dir)
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: F.binary)
+        p.arguments = ["run", "--shared-pids", "-v", "\(dir):/run/pt", F.root, "/tmp/dockless-tests/peertids", "hold", "/run/pt/t"]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        try p.run()
+        let pid = p.processIdentifier
+        DispatchQueue.global().asyncAfter(deadline: .now() + 30) { if p.isRunning { kill(pid, SIGKILL) } }
+        defer { if p.isRunning { kill(pid, SIGKILL) } }
+        let h = out.fileHandleForReading
+        var seen = Data()
+        while !String(decoding: seen, as: UTF8.self).contains("ready") {
+            let d = h.availableData
+            if d.isEmpty { break }
+            seen += d
+        }
+        let c = try F.dockless(["/tmp/dockless-tests/peertids", "send", "/run/pt/t"], options: ["--join-pids", "-v", "\(dir):/run/pt"], timeout: 30)
+        seen += h.readDataToEndOfFile()
+        p.waitUntilExit()
+        #expect(c.stdout == "tgkill=0 tkill=0 wrong=-3\n")
+        #expect(String(decoding: seen, as: UTF8.self) == "ready\nthread usr1=1 usr2=1 first=1\n")
+    }
+
     // capabilities in /proc/<pid>/status, as an exec gives them: root's every one, another uid's none
     @Test func capabilitiesInStatus() throws {
         let sh = ["/bin/sh", "-c", "grep -E '^Cap(Prm|Eff|Bnd)' /proc/self/status"]
@@ -227,6 +259,43 @@ import Testing
 
     @Test func mremapAndEmptyPaths() throws {
         #expect(try F.dockless(["/tmp/dockless-tests/mremap"]).stdout == "move=1 inplace=1,1 across=1 shrink=1 none=1 realloc=1 empty=1\n")
+    }
+
+    // with --shared-pids and --join-pids (the server's, for a container and its execs) a second engine on the root is in
+    // the first one's pid namespace: numbered after it, its processes in ps, a signal to them delivered
+    // (nginx -s reload, pg_ctl reload: a pid file, then kill); without, a run on the same root stays apart
+    @Test func execSharesThePidNamespace() throws {
+        try F.ready.get()
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: F.binary)
+        p.arguments = [
+            "run", "--shared-pids", F.root, "/bin/sh", "-c",
+            "trap 'echo got-hup; exit 0' HUP; echo $$ > /tmp/exec-main.pid; echo ready; i=0; while [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done",
+        ]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        try p.run()
+        let h = out.fileHandleForReading
+        var seen = Data()
+        while !String(decoding: seen, as: UTF8.self).contains("ready") {
+            let d = h.availableData
+            if d.isEmpty { break }
+            seen += d
+        }
+        let apart = try F.dockless(["/bin/sh", "-c", "echo $$; ps -o args | grep -c '[e]xec-main'"])
+        let e = try F.dockless(
+            [
+                "/bin/sh", "-c",
+                "m=$(cat /tmp/exec-main.pid); [ $$ != $m ] && echo own-pid; ps -o pid,args | grep -q \"^ *$m .*exec-main\" && echo sees-main;"
+                    + " grep -q '^PPid:.0$' /proc/$m/status && echo proc-status; kill -HUP $m && echo sent; kill -0 4000000 2>/dev/null || echo esrch",
+            ], options: ["--join-pids"])
+        seen += h.readDataToEndOfFile()
+        p.waitUntilExit()
+        #expect(F.words(apart.stdout) == "1 0")
+        #expect(F.words(e.stdout) == "own-pid sees-main proc-status sent esrch")
+        #expect(F.words(String(decoding: seen, as: UTF8.self)) == "ready got-hup")
+        #expect(p.terminationStatus == 0)
     }
 
     // SIGTERM to dockless (docker stop, compose down) reaches the container's first process, which decides

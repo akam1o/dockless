@@ -73,7 +73,7 @@ static void job_control(proc_t *p, int sig) {
   if (sig == 18) {
     p->pending &= ~STOPSIGS; p->guest_sent &= ~STOPSIGS;  // (the mark goes with what was pending: vm/process.c)
     for (vtask_t *t = p->tasks; t; t = t->next) { t->pending &= ~STOPSIGS; t->guest_sent &= ~STOPSIGS; }
-    if (p->stopped) { p->stopped = 0; p->wait_event = 2; tell_parent(p); }
+    if (p->stopped) { p->stopped = 0; p->wait_event = 2; tell_parent(p); peer_publish(p); }
   } else if (STOPSIGS & SIGBIT(sig)) {
     p->pending &= ~SIGBIT(18); p->guest_sent &= ~SIGBIT(18);
     for (vtask_t *t = p->tasks; t; t = t->next) { t->pending &= ~SIGBIT(18); t->guest_sent &= ~SIGBIT(18); }
@@ -211,8 +211,10 @@ int deliver(vtask_t *t, int restart) {
   *mark &= ~SIGBIT(sig);
   if (handler == 1 || (handler == 0 && (default_ignored(sig) || guest))) { pthread_mutex_unlock(&proc_lock); return 0; }
   if (handler == 0 && (STOPSIGS & SIGBIT(sig))) {  // default: the process stops (not init, nor an orphaned group by a terminal's stop)
-    if (p != init_proc && (sig == 19 || !pgrp_orphaned(p->pgid))) {
+    // (init: the container's pid 1; an exec's first process, numbered after it with --shared-pids, stops as any)
+    if (!(p == init_proc && p->pid == 1) && (sig == 19 || !pgrp_orphaned(p->pgid))) {
       p->stopped = 1; p->stop_sig = sig; p->wait_event = 1;
+      peer_publish(p);
       for (vtask_t *o = p->tasks; o; o = o->next) if (o != t) kick(o);
       tell_parent(p);
     }

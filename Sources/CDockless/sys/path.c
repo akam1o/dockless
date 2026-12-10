@@ -12,6 +12,7 @@ static void dc_put(uint64_t h, uint32_t gen);
 static int in_any_mount(const char *host);
 
 char root[1024];
+const char *sys_root_path(void) { return root; }
 size_t rootlen;
 char self_exe[1024];
 uint64_t dkl_brk_start;

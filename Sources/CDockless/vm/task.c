@@ -248,6 +248,7 @@ vtask_t *task_new(proc_t *p, mm_t *m, regs_t *start) {
   t->next = p->tasks;
   p->tasks = t;
   p->ntasks++;
+  if (p->pid) peer_publish(p);  // (its thread count, as the other engines on the root show it)
   return t;
 }
 
@@ -276,8 +277,9 @@ void proc_exit_locked(proc_t *p, int status) {
   files_put(p->files);
   p->files = NULL;
   for (int i = 0; i < MAXVTIMERS; i++) if (vtimers[i].used && vtimers[i].p == p) vtimer_free(i);
-  for (int i = 0; i < MAXPROC; i++) if (procs[i] && procs[i]->parent == p) procs[i]->parent = init_proc != p ? init_proc : NULL;
+  for (int i = 0; i < MAXPROC; i++) if (procs[i] && procs[i]->parent == p) { procs[i]->parent = init_proc != p ? init_proc : NULL; peer_publish(procs[i]); }
   p->zombie = 1;
+  peer_publish(p);
   if (p->vfork_waiting) p->vfork_waiting = 0;
   if (p->parent && p->exit_signal) signal_proc_locked(p->parent, p->exit_signal);
   if (p == init_proc) container_status = status;
@@ -295,7 +297,9 @@ static void task_done(vtask_t *t) {
   pthread_mutex_lock(&proc_lock);
   proc_t *p = t->proc;
   for (vtask_t **pp = &p->tasks; *pp; pp = &(*pp)->next) if (*pp == t) { *pp = t->next; break; }
+  peer_tid_gone(t->peer);  // (its tid free again, in every engine)
   if (--p->ntasks == 0 && !p->zombie) proc_exit_locked(p, p->exiting ? p->status : 0);
+  else if (!p->zombie) peer_publish(p);
   pthread_cond_broadcast(&proc_cond);  // a waiter may have seen the zombie with this task still counted
   pthread_mutex_unlock(&proc_lock);
   vcpu_give(t);
@@ -449,8 +453,14 @@ int vm_start(const char *path, char **argv, char **envp) {
   p->files = calloc(1, sizeof *p->files);
   p->files->users = 1;
   for (int k = 0; k < 3; k++) fd_adopt(p, dup(k), 0);
+  if (peer_setup()) return 126;  // pids shared with the other engines on the root (docker exec's): vm/peers.c
   pthread_mutex_lock(&proc_lock);
   p->pid = p->pgid = p->sid = alloc_pid();
+  if (p->pid < 0) {  // an exec's engine, its namespace gone meanwhile (the container started again)
+    pthread_mutex_unlock(&proc_lock);
+    fprintf(stderr, "dockless: --join-pids: the container's processes are not there to join\n");
+    return 126;
+  }
   proc_add(p);
   pthread_mutex_unlock(&proc_lock);
   // the working directory, through the mounts: a directory dockless made for a mount point is the mount
@@ -477,7 +487,14 @@ int vm_start(const char *path, char **argv, char **envp) {
   p->start_ns = mono_ns();
   vtask_t *t = task_new(p, m, start);  // m's first reference stays with the process
   t->tid = p->pid;
+  ids_exec_caps(&p->ids, &t->caps);  // (as an exec gives them)
+  if (peer_publish(p)) {  // the container's table of processes full: an exec as a fork would be, refused (vm/peers.c)
+    pthread_mutex_unlock(&proc_lock);
+    fprintf(stderr, "dockless: --join-pids: the container has as many processes as it can\n");
+    return 126;
+  }
   pthread_mutex_unlock(&proc_lock);
+  peer_ready();  // (the container's first engine: its execs join from here)
   task_start(t);
   pthread_mutex_lock(&proc_lock);
   while (container_status < 0) pthread_cond_wait(&proc_cond, &proc_lock);

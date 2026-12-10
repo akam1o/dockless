@@ -65,13 +65,19 @@ pthread_mutex_t proc_lock = PTHREAD_MUTEX_INITIALIZER;  // procs, families, fd t
 pthread_cond_t proc_cond = PTHREAD_COND_INITIALIZER;   // a process changed state
 static int next_tid_ = 1;
 
+static int pid_used_here(int pid) {
+  for (int i = 0; i < MAXPROC; i++) if (procs[i] && procs[i]->pid == pid) return 1;
+  return 0;
+}
 int alloc_pid(void) {  // under proc_lock; tids and pids come from one counter as on Linux
+  if (dkl_shared_pids) {  // the counter every engine on the root shares (vm/peers.c)
+    int pid = peers_on && peer_attached() ? peer_alloc_pid(pid_used_here) : -2;
+    return pid == -2 ? -1 : pid;  // (-2: out of the namespace since, a container started again: no more pids)
+  }
   for (int k = 0; k < MAXPROC; k++) {
     int pid = next_tid_++;
     if (next_tid_ >= 4194304) next_tid_ = 2;
-    int used = 0;
-    for (int i = 0; i < MAXPROC; i++) if (procs[i] && procs[i]->pid == pid) { used = 1; break; }
-    if (!used) return pid;
+    if (!pid_used_here(pid)) return pid;
   }
   return -1;
 }
@@ -199,9 +205,26 @@ int64_t do_clone(vtask_t *t, uint64_t flags, uint64_t newsp, uint64_t ptid, uint
     if (proc_add(np)) { pthread_mutex_unlock(&proc_lock); free(np); free(r); DBG("clone: process table full\n"); return -11; }
   }
   int tid = alloc_pid();
-  if (np != p) np->pid = tid;
+  if (np != p && tid >= 0) np->pid = tid;
+  // a thread, as the other engines on the root see it (vm/peers.c)
+  int tslot = np == p && tid >= 0 ? peer_tid_add(tid, p->pid) : 0;
+  // no pid to give (an engine out of its namespace since: alloc_pid), or the container's table of processes
+  // or of threads full (vm/peers.c): EAGAIN, the new one undone
+  if (tid < 0 || tslot < 0 || (np != p && peer_publish(np))) {
+    if (np != p) {
+      for (int i = 0; i < MAXPROC; i++) if (procs[i] == np) procs[i] = NULL;
+      files_put(np->files);
+      free(np->cmdline); free(np->environ); free(np);
+    }
+    pthread_mutex_unlock(&proc_lock);
+    if (np != p || !(flags & 0x100)) mm_put(m);  // (a thread's own: none, on its process's address space)
+    free(r);
+    return -11;
+  }
   vtask_t *nt = task_new(np, m, r);  // the task's reference
   nt->tid = tid;
+  nt->caps = t->caps;  // (its creator's capabilities, as Linux's: a thread's own from then on)
+  nt->peer = tslot;
   nt->blocked = t->blocked;
   if (np == p) { nt->alt_sp = 0; nt->alt_size = 0; } else { nt->alt_sp = t->alt_sp; nt->alt_size = t->alt_size; }
   if (flags & 0x200000) nt->clear_tid = ctid;       // CLONE_CHILD_CLEARTID
@@ -287,6 +310,7 @@ int64_t do_execve_path(vtask_t *t, const char *gp, uint64_t gargv, uint64_t genv
   proc_t *p = t->proc;
   for (vtask_t *o = p->tasks; o; o = o->next) if (o != t && !o->dead) { o->dead = 1; kick(o); }
   pthread_mutex_lock(&dkl_ids_mu); p->ids = ids; pthread_mutex_unlock(&dkl_ids_mu);
+  peer_publish(p);  // the new program and its ids, together (vm/peers.c)
   mm_t *old_p = p->mm;
   __atomic_add_fetch(&m->users, 1, __ATOMIC_SEQ_CST);  // m's first reference is the process's, this one the task's
   t->mm = m;
@@ -336,7 +360,7 @@ static int64_t do_wait(vtask_t *t, int kind, int id, int *status, int options, i
       }
       if (exits && c->zombie && !c->ntasks) {
         int cpid = c->pid, st = c->status;
-        if (!(options & 0x1000000)) { c->reaped = 1; procs[i] = NULL; if (c->mm) mm_put(c->mm); free(c->cmdline); free(c->environ); free(c); }  // not WNOWAIT
+        if (!(options & 0x1000000)) { c->reaped = 1; procs[i] = NULL; peer_gone(c); if (c->mm) mm_put(c->mm); free(c->cmdline); free(c->environ); free(c); }  // not WNOWAIT
         pthread_mutex_unlock(&proc_lock);
         unpark(t);
         *status = st;
@@ -420,26 +444,56 @@ static int init_shielded(proc_t *q, vtask_t *to, int sig) {
   if (!to && !(q->pending & SIGBIT(sig))) q->guest_sent |= SIGBIT(sig);
   return 0;
 }
-// 0, -EPERM for targets none of which the caller may signal, -ESRCH for none. -1: every process but pid 1
-// and the caller's own, 0 for any there (Linux's, EPERM or not)
-int64_t do_kill(vtask_t *t, int pid, int sig) {
-  if (sig < 0 || sig > 64) return -EINVAL;
-  pthread_mutex_lock(&proc_lock);
+// kill among this engine's processes (proc_lock held): 0, -EPERM for targets none of which by may
+// signal, -ESRCH for none. -1: every process but pid 1 and by's, 0 for any there (Linux's, EPERM or not)
+static int kill_locked(proc_t *by, const struct dkl_caps *bc, int pid, int sig) {
   int found = 0, sent = 0;
   for (int i = 0; i < MAXPROC; i++) {
     proc_t *p = procs[i];  // (a zombie too, until reaped: there, taking a signal and nothing coming of it)
     if (!p) continue;
-    if (pid > 0 ? p->pid != pid : pid == 0 ? p->pgid != t->proc->pgid : pid == -1 ? p->pid == 1 || p == t->proc : p->pgid != -pid) continue;
+    if (pid > 0 ? p->pid != pid : pid == 0 ? p->pgid != by->pgid : pid == -1 ? p->pid == 1 || p == by : p->pgid != -pid) continue;
     found = 1;
-    if (!may_signal(t->proc, &t->caps, p, sig)) continue;
+    if (!may_signal(by, bc, p, sig)) continue;
     sent = 1;
     if (sig && !p->zombie && !init_shielded(p, NULL, sig)) signal_proc_locked(p, sig);
   }
-  pthread_mutex_unlock(&proc_lock);
   return !found ? -3 : sent || pid == -1 ? 0 : -1;
 }
+int64_t do_kill(vtask_t *t, int pid, int sig) {
+  if (sig < 0 || sig > 64) return -EINVAL;
+  pthread_mutex_lock(&proc_lock);
+  int r = kill_locked(t->proc, &t->caps, pid, sig);
+  pthread_mutex_unlock(&proc_lock);
+  // the other engines' on the root (docker exec's, or the main one's): every process, for -1; a process or
+  // a group not here (a group is one engine's: setpgid joins one of the caller's session only)
+  if (pid == -1) {
+    int64_t pr = peer_kill(-1, sig, &t->proc->ids, dkl_cap(&t->caps, CAP_KILL), 0, 0);
+    return !r || !pr ? 0 : pr == -11 ? -11 : r;  // (a FIFO full there: EAGAIN, not "none here")
+  }
+  if (r == -3 && pid != 0) return peer_kill(pid, sig, &t->proc->ids, dkl_cap(&t->caps, CAP_KILL), 0, 0);
+  return r;
+}
+// a kill another engine on the root passed on, for one of this engine's processes, or (thread) for the
+// thread pid of its process tgid, as tkill and tgkill reach it (vm/peers.c), by a process of real and effective
+// uids ruid and euid, CAP_KILL effective or not (kill): checked again against the process as it is now (its ids
+// may have changed since the sender looked; a session is one engine's, so no SIGCONT within one)
+void kill_here(int pid, int tgid, int sig, int thread, uint32_t ruid, uint32_t euid, int kill) {
+  if (sig < 1 || sig > 64 || pid <= 0) return;
+  pthread_mutex_lock(&proc_lock);
+  proc_t *p = proc_by_pid(thread ? tgid : pid);
+  if (p && !kill && ruid != p->ids.r_uid && ruid != p->ids.s_uid && euid != p->ids.r_uid && euid != p->ids.s_uid) p = NULL;
+  if (p && !p->zombie && !thread && !init_shielded(p, NULL, sig)) signal_proc_locked(p, sig);
+  if (p && !p->zombie && thread)
+    for (vtask_t *t = p->tasks; t; t = t->next)
+      if (t->tid == pid && !t->dead) {
+        if (!init_shielded(p, t, sig)) signal_task_locked(t, sig);
+        break;
+      }
+  pthread_mutex_unlock(&proc_lock);
+}
 
-// tkill (tgid 0) and tgkill: the thread tid, of process tgid for tgkill, if by may signal it
+// tkill (tgid 0) and tgkill: the thread tid, of process tgid for tgkill, if by may signal it; another
+// engine's too (vm/peers.c: a process's first thread by its pid, its others by the table of them)
 int64_t do_tkill(vtask_t *by, int tgid, int tid, int sig) {
   if (sig < 0 || sig > 64 || tid <= 0 || tgid < 0) return -EINVAL;
   pthread_mutex_lock(&proc_lock);
@@ -450,6 +504,7 @@ int64_t do_tkill(vtask_t *by, int tgid, int tid, int sig) {
   int64_t r = !hit ? -3 : !may_signal(by->proc, &by->caps, hit->proc, sig) ? -1 : 0;
   if (!r && sig && !init_shielded(hit->proc, hit, sig)) signal_task_locked(hit, sig);
   pthread_mutex_unlock(&proc_lock);
+  if (r == -3) return peer_kill(tid, sig, &by->proc->ids, dkl_cap(&by->caps, CAP_KILL), 1, tgid);
   return r;
 }
 // host fds sys/ just made inside a call (pipe2, socketpair, SCM_RIGHTS received): their guest

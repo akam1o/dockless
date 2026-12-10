@@ -34,6 +34,7 @@ int dkl_tty_open(void);
 const char *dkl_tty_path(void);
 
 extern int dkl_control_fd;  // vm/signal.c: a server's control fd (--control-fd), or -1
+extern int dkl_shared_pids;  // vm/peers.c: a container's engines in one pid namespace: 1 its first process's (--shared-pids), 2 an exec's (--join-pids)
 
 // sys/
 void sys_init(const char *root, const char *self);
@@ -41,6 +42,7 @@ int sys_resolve(const char *guest, char *out, int follow);
 void sys_path_cache(int on);  // remember symlink-free directories: for roots only dockless changes
 void sys_set_ids(const char *spec);
 const char *sys_private_dir(void);
+const char *sys_root_path(void);  // the container's root (host path), once sys_init has it
 void sys_set_private_dir(const char *d);  // per-user scratch directory, made before sandboxing
 const char *sys_net_dir(void);
 int sys_net_hosts(const char *name);  // --hosts: which file of the network directory is /etc/hosts

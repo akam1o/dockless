@@ -279,8 +279,13 @@ int vm_syscall(vtask_t *t) {
     }
     case 178: r = t->tid; break;
     case 173: pthread_mutex_lock(&proc_lock); r = p->parent ? p->parent->pid : 0; pthread_mutex_unlock(&proc_lock); break;
-    case 155: { pthread_mutex_lock(&proc_lock); proc_t *q = a[0] ? proc_by_pid((int)a[0]) : p; r = q ? q->pgid : -3; pthread_mutex_unlock(&proc_lock); break; }
-    case 154: {  // setpgid: the caller or a child of its, into a group of its session
+    case 155: case 156: {  // getpgid, getsid: of another engine's process on the root too, as it published them (vm/peers.c)
+      pthread_mutex_lock(&proc_lock); proc_t *q = a[0] ? proc_by_pid((int)a[0]) : p; r = !q ? -3 : nr == 155 ? q->pgid : q->sid; pthread_mutex_unlock(&proc_lock);
+      struct peer_view v;
+      if (r == -3 && peer_find((int)a[0], &v)) r = nr == 155 ? v.pgid : v.sid;
+      break;
+    }
+    case 154: {  // setpgid: the caller or a child of its, into a group of its session (so a group is one engine's, its session's)
       int who = (int)a[0], pg = (int)a[1];
       if (who < 0 || pg < 0) { r = -EINVAL; break; }
       pthread_mutex_lock(&proc_lock);
@@ -297,7 +302,6 @@ int vm_syscall(vtask_t *t) {
       pthread_mutex_unlock(&proc_lock);
       break;
     }
-    case 156: { pthread_mutex_lock(&proc_lock); proc_t *q = a[0] ? proc_by_pid((int)a[0]) : p; r = q ? q->sid : -3; pthread_mutex_unlock(&proc_lock); break; }
     case 157: {  // setsid: not while a group has the caller's pid for its id (its own, or one it left)
       pthread_mutex_lock(&proc_lock);
       int taken = 0;
@@ -842,6 +846,13 @@ int vm_syscall(vtask_t *t) {
     }
   }
   t->in_call = 0;
+  // what the other engines on the root show of the process: its group, session and ids (vm/peers.c)
+  if (peers_on && r >= 0 && (nr == 154 || nr == 157 || (nr >= 143 && nr <= 152))) {
+    pthread_mutex_lock(&proc_lock);
+    proc_t *q = nr == 154 && a[0] ? proc_by_pid((int)a[0]) : p;
+    if (q) peer_publish(q);
+    pthread_mutex_unlock(&proc_lock);
+  }
   call_fds_close();
   if (r < 0) DBG("vm sys %d tid %d -> %lld\n", nr, t->tid, r);
   if (vm_log && r == -14) fprintf(stderr, "[dockless] tid %d: call %d (%llx, %llx, %llx, %llx) -> EFAULT\n", t->tid, nr, c->x[0], c->x[1], c->x[2], c->x[3]);

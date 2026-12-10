@@ -125,6 +125,7 @@ typedef struct vtask {
   int has_vcpu;        // a vCPU is held only while the task runs guest code or a call that does not wait
   regs_t parked;       // the EL0 state while it is not
   struct vtask *next;  // in its process
+  int peer;            // a thread but its process's first: its slot in the root's shared table of them (vm/peers.c), +1
   struct dkl_caps caps;  // its capabilities (sys/identity.c), its own as Linux's (a new one its creator's)
   pthread_t host;
   uint64_t blocked, pending;     // signal masks (bit n-1: signal n)
@@ -204,6 +205,7 @@ struct proc {
   uint64_t start_ns;
   int stopped, stop_sig;  // job control: stopped by stop_sig until a SIGCONT
   uint64_t guest_sent;  // pid 1's: signals pending that its own processes sent, while it blocked them (vm/process.c)
+  int peer;             // its slot in the root's shared table (vm/peers.c), +1; 0: none
   int wait_event;       // a stop (1) or a continue (2) its parent has yet to see in wait (WUNTRACED, WCONTINUED)
 };
 #define STOPSIGS (SIGBIT(19) | SIGBIT(20) | SIGBIT(21) | SIGBIT(22))  // SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU
@@ -399,6 +401,21 @@ int vm_syscall(vtask_t *t);
 int vm_proc(const char *guest, char *out, int follow, const char *dir);
 int vm_adopt(const int *h, int n, int *g);
 int vm_fd(int g);
+// the container's processes in the other engines on its root (docker exec's): vm/peers.c
+struct peer_view { int pid, ppid, pgid, sid, nth, engine; uint32_t uid[3], gid[3]; char state, comm[16]; uint64_t start_ns; uint32_t cmdlen; char exe[1024]; char cmdline[1024]; };
+extern int peers_on;
+int peer_setup(void);
+int peer_alloc_pid(int (*used_here)(int));
+int peer_publish(proc_t *p);
+int peer_attached(void);
+void peer_ready(void);
+void peer_gone(proc_t *p);
+int peer_find(int pid, struct peer_view *v);
+int peer_pids(int *out, int max);
+int64_t peer_kill(int pid, int sig, const struct dkl_ids *by, int kill, int thread, int tgid);
+int peer_tid_add(int tid, int tgid);
+void peer_tid_gone(int slot);
+void kill_here(int pid, int tgid, int sig, int thread, uint32_t ruid, uint32_t euid, int kill);
 
 static inline void *pa_host(uint64_t pa) { return ram + (pa - RAM_IPA); }
 static inline uint32_t *refs(uint64_t pa) { return &chunk_refs[(pa - RAM_IPA) / CH]; }
