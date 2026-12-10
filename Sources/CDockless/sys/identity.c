@@ -27,9 +27,11 @@ void sys_set_ids(const char *spec) {
 // Capabilities, as Linux's root has them (no file capabilities, no securebits): an exec gives a program
 // every one permitted if its real or effective uid is 0, effective if the effective one is, none otherwise
 // (the inheritable kept, none of a file's to take them); setuid and its kin drop them as root leaves.
+// (SECBIT_NOROOT set: uid 0 gives none. SECBIT_KEEP_CAPS goes with the exec, as Linux's.)
 void ids_exec_caps(const struct dkl_ids *id, struct dkl_caps *c) {
-  c->noprm = id->r_uid && id->e_uid ? CAP_ALL : 0;
+  c->noprm = (id->r_uid && id->e_uid) || (c->securebits & SECBIT_NOROOT) ? CAP_ALL : 0;
   c->noeff = id->e_uid ? CAP_ALL : c->noprm;
+  c->securebits &= ~SECBIT_KEEP_CAPS;
 }
 // CAP_CHOWN, DAC_OVERRIDE, DAC_READ_SEARCH, FOWNER, FSETID, LINUX_IMMUTABLE, MKNOD, MAC_OVERRIDE: what an fs
 // uid of 0 has effective
@@ -38,18 +40,45 @@ void ids_exec_caps(const struct dkl_ids *id, struct dkl_caps *c) {
 // Linux's cap_task_fix_setuid: all three left root (none 0 now, one was): none permitted, none effective; the
 // effective one left root: none effective; come to it: those permitted. setfsuid alone: the fs ones dropped
 // leaving 0, raised (as permitted) coming to it.
+// SECBIT_NO_SETUID_FIXUP set: none of this; SECBIT_KEEP_CAPS (PR_SET_KEEPCAPS): those permitted kept as the
+// three leave root (the effective ones still gone with the effective uid).
 static void caps_fix(struct dkl_caps *c, int fs_only, const uint32_t m[8]) {
   uint32_t r0 = m[0], e0 = m[1], s0 = m[2], fs0 = m[3], r1 = m[4], e1 = m[5], s1 = m[6], fs1 = m[7];
+  if (c->securebits & SECBIT_NO_SETUID_FIXUP) return;
   uint64_t prm = CAP_ALL & ~c->noprm, eff = CAP_ALL & ~c->noeff;
   if (fs_only) {
     if (!fs0 && fs1) eff &= ~CAP_FS;
     if (fs0 && !fs1) eff |= prm & CAP_FS;
   } else {
-    if ((!r0 || !e0 || !s0) && r1 && e1 && s1) prm = eff = 0;
+    if ((!r0 || !e0 || !s0) && r1 && e1 && s1 && !(c->securebits & SECBIT_KEEP_CAPS)) prm = eff = 0;
     if (!e0 && e1) eff = 0;
     if (e0 && !e1) eff = prm;
   }
   c->noprm = CAP_ALL & ~prm; c->noeff = CAP_ALL & ~eff;
+}
+// prctl: PR_GET_KEEPCAPS (7) and PR_SET_KEEPCAPS (8, 0 or 1; EPERM with its lock set), PR_GET_SECUREBITS (27)
+// and PR_SET_SECUREBITS (28: CAP_SETPCAP's, no locked bit changed nor lock taken off, none Linux 6.8 has not:
+// EPERM), the calling thread's, as Linux's cap_task_prctl
+int64_t ids_prctl_caps(int option, uint64_t a2) {
+  pthread_mutex_lock(&dkl_ids_mu);
+  struct dkl_caps *c = CAPS;
+  uint32_t old = c->securebits, locks = old & SECBIT_ALL_LOCKS;
+  int64_t r = 0;
+  switch (option) {
+    case 7: r = (old & SECBIT_KEEP_CAPS) != 0; break;
+    case 8:
+      if (a2 > 1) r = -EINVAL;
+      else if (old & SECBIT_KEEP_CAPS_LOCKED) r = -EPERM;
+      else c->securebits = a2 ? old | SECBIT_KEEP_CAPS : old & ~SECBIT_KEEP_CAPS;
+      break;
+    case 27: r = old; break;
+    case 28:
+      if (((locks >> 1) & (old ^ a2)) || (locks & ~a2) || (a2 & ~(uint64_t)(SECBIT_ALL_LOCKS | SECBIT_ALL_BITS)) || !dkl_cap(c, 8)) r = -EPERM;
+      else c->securebits = (uint32_t)a2;
+      break;
+  }
+  pthread_mutex_unlock(&dkl_ids_mu);
+  return r;
 }
 // another thread of the process whose uids just moved (as the calling thread's did): its capabilities as its
 // own change of them would have left them, as Linux's are when libc makes every thread's call

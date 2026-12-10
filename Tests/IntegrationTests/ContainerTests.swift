@@ -213,6 +213,25 @@ import Testing
         #expect(r.stdout == want.joined(separator: "\n") + "\n", "\(r.stderr)")
     }
 
+    // PR_SET_KEEPCAPS and the securebits (mysql's entrypoint sets the flag before it leaves root): the permitted
+    // capabilities kept as all three uids leave 0, the effective ones gone; the flag a fork's too, an exec's
+    // not; locked, kept; SECBIT_NO_SETUID_FIXUP; the bits CAP_SETPCAP's. As Docker on arm64 Linux prints
+    // keepcaps.c's lines
+    @Test func keepCapabilities() throws {
+        let want = [
+            "root: eff=1 keep=0 bits=0",
+            "without: setresuid=0 eff=0 prm=0 keep=0",
+            "with: set=0 setresuid=0 eff=0 prm-kept=1 keep=1 bits=16",
+            "after exec: eff=0 prm=0 keep=0",
+            "fork child keep=1",
+            "securebits set=0 get=48 keep=1 unset=-1 bad=-22",
+            "no-fixup set=0 seteuid=0 eff-kept=1",
+            "unprivileged securebits=-1 keepcaps=0",
+        ]
+        let r = try F.dockless(["/tmp/dockless-tests/keepcaps"])
+        #expect(r.stdout == want.joined(separator: "\n") + "\n", "\(r.stderr)")
+    }
+
     // an eventfd, a timerfd and a memfd passed by SCM_RIGHTS stay what they were (an eventfd's 8-byte counter,
     // its original closed first); /proc names each as Linux does
     @Test func fdsStayWhatTheyAreThroughScmRights() throws {

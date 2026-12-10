@@ -44,6 +44,14 @@
 #define R(x) ({ int64_t _v = (int64_t)(x); _v < 0 ? -(int64_t)lerr(errno) : _v; })
 #define HOST_GATEWAY 0x0A59FFFEu  // 10.89.255.254: the Mac itself
 #define IDS (dkl_ids_cur ? dkl_ids_cur : &ids_global)
+// Linux's securebits (a thread's, struct dkl_caps's): the bits, and their locks one above each
+#define SECBIT_NOROOT 0x01
+#define SECBIT_NO_SETUID_FIXUP 0x04
+#define SECBIT_KEEP_CAPS 0x10
+#define SECBIT_KEEP_CAPS_LOCKED 0x20
+#define SECBIT_NO_CAP_AMBIENT_RAISE 0x40
+#define SECBIT_ALL_BITS (SECBIT_NOROOT | SECBIT_NO_SETUID_FIXUP | SECBIT_KEEP_CAPS | SECBIT_NO_CAP_AMBIENT_RAISE)
+#define SECBIT_ALL_LOCKS (SECBIT_ALL_BITS << 1)
 #define ruid (IDS->r_uid)
 #define euid (IDS->e_uid)
 #define suid (IDS->s_uid)

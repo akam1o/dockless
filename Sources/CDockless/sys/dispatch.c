@@ -620,7 +620,7 @@ void sys_dispatch(ctx_t *c) {
         case 23: r = A1 <= 40 ? 1 : -22; break;        // PR_CAPBSET_READ: every capability is bounded in
         case 38: if (A1 != 1 || A2 || A3 || A4) r = -22; else { IDS->no_new_privs = 1; r = 0; } break;  // PR_SET_NO_NEW_PRIVS: no set-ID exec from now on
         case 39: r = IDS->no_new_privs; break;         // PR_GET_NO_NEW_PRIVS
-        case 27: r = 0; break;                         // PR_GET_SECUREBITS
+        case 7: case 8: case 27: case 28: r = ids_prctl_caps((int)A0, A1); break;  // KEEPCAPS, SECUREBITS (sys/identity.c)
         case 47: r = (A1 == 1) ? 0 : 0; break;         // PR_CAP_AMBIENT
         // Linux's other options, as 6.8's arm64 answers them: those it has taken (set name, subreaper, pdeathsig,
         // ..., PR_SET_PTRACER, PR_SET_VMA); EINVAL for a number none is (17, 18, 48, 49, past 70: programs probing

@@ -97,7 +97,7 @@ int ov_mount_point(const char *guest, int dir);
 struct dkl_ids { uint32_t r_uid, e_uid, s_uid, r_gid, e_gid, s_gid, no_new_privs, fs_uid, fs_gid; };
 // capabilities, a thread's own, as Linux keeps them (each thread its own, a new one its creator's): those not
 // permitted and not effective, so that all zero is root's every one; the inheritable held
-struct dkl_caps { uint64_t noprm, noeff, inh; };
+struct dkl_caps { uint64_t noprm, noeff, inh; uint32_t securebits; };  // (securebits: Linux's SECBIT_*, the thread's)
 extern __thread struct dkl_caps *dkl_caps_cur;  // a VM thread's while its task runs (sys/identity.c's own else)
 #define CAP_ALL 0x1ffffffffffull  // Linux's 41 (to CAP_CHECKPOINT_RESTORE)
 #define CAP_FSETID 4
@@ -112,6 +112,7 @@ void ids_caps(const struct dkl_caps *c, uint64_t *eff, uint64_t *prm, uint64_t *
 int64_t ids_capset(uint64_t eff, uint64_t prm, uint64_t inh);
 int64_t ids_change(int nr, uint64_t a0, uint64_t a1, uint64_t a2, uint32_t moved[8]);
 void caps_follow(struct dkl_caps *c, int fs_only, const uint32_t moved[8]);
+int64_t ids_prctl_caps(int option, uint64_t a2);  // prctl's PR_GET/SET_KEEPCAPS and PR_GET/SET_SECUREBITS (sys/identity.c)
 extern pthread_mutex_t dkl_ids_mu;  // sys/identity.c: held while a process's ids change, or are copied (one state of them)
 extern __thread struct dkl_ids *dkl_ids_cur;  // a VM process's identities while its task runs
 struct dkl_ids *sys_ids(void);  // the container's starting identities
