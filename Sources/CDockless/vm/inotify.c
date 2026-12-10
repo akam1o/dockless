@@ -113,7 +113,7 @@ int64_t ino_init(proc_t *p, int flags) {
   vino_t *v = &vinos[i];
   memset(v, 0, sizeof *v);
   pthread_mutex_init(&v->lock, NULL);
-  v->used = 1; v->rfd = pp[0]; v->wfd = pp[1]; v->nonblock = (flags & 04000) != 0; v->next_wd = 1;
+  v->used = 1; v->rfd = pp[0]; v->wfd = pp[1]; v->fl = flags & 04000; v->next_wd = 1;
   pthread_mutex_lock(&proc_lock);
   int g = fd_install(p, pp[0], 0, (flags & 02000000) != 0);
   if (g >= 0) hrefs[pp[0]] = 1;
@@ -192,7 +192,7 @@ int64_t ino_read(vtask_t *t, int n, uint64_t buf, uint64_t size) {
     pthread_mutex_unlock(&v->lock);
     if (off) return off;
     if (empty_and_small) return -EINVAL;  // the next record does not fit
-    if (v->nonblock) return -11;
+    if (__atomic_load_n(&v->fl, __ATOMIC_RELAXED) & 04000) return -11;
     struct pollfd pf = {v->rfd, POLLIN, 0};
     park(t);
     int pr = poll(&pf, 1, -1);

@@ -166,7 +166,7 @@ typedef struct files { int users, n; int *host; uint8_t *cloexec; } files_t;  //
 #define MAXWATCH 4096
 typedef struct ino_ev { struct ino_ev *next; int wd; uint32_t mask, cookie; char name[256]; } ino_ev_t;
 typedef struct {
-  int used, rfd, wfd, nonblock, next_wd, dirty;
+  int used, rfd, wfd, fl, next_wd, dirty;  // fl: the guest's file status flags (O_NONBLOCK, ...); atomic
   int nw;
   struct { int wd; uint32_t mask; char path[1024]; char **known; int nknown, capknown; } w[MAXWATCH];  // host paths, resolved; entries seen
   ino_ev_t *head, *tail;
@@ -264,7 +264,7 @@ extern uint64_t kernel_root, vectors_pa;
 extern int vcpu_demand;
 extern int hrefs[HREF_MAX];
 extern uint8_t hkind[HREF_MAX];
-struct vsfds_entry { int used, rfd, wfd, nonblock; proc_t *p; uint64_t mask; };
+struct vsfds_entry { int used, rfd, wfd, fl; proc_t *p; uint64_t mask; };  // fl: as vino_t's
 extern struct vsfds_entry vsfds[MAXSFD];
 extern vino_t vinos[MAXINO];
 extern dispatch_queue_t ino_queue;

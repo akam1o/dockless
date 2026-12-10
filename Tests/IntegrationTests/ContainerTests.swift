@@ -205,6 +205,12 @@ import Testing
                 == "timer=1,1,1 idle=-1 memfd=memfd,W,memfd,fresh trunc=1,0 copy=4,emfd,5 prio=0,5 overlap=-1 advise=0 sync=0\n")
     }
 
+    // O_NONBLOCK set with fcntl on inotify and signalfd fds (Java's WatchService sets it so): an empty
+    // read is EAGAIN, F_GETFL says so, and clearing it takes; O_APPEND kept, O_DIRECT refused, O_ASYNC not kept, Linux's access modes; FIONBIO the same
+    @Test func nonblockingByFcntl() throws {
+        #expect(try F.dockless(["/tmp/dockless-tests/nonblock"]).stdout == "inotify=0,1,EAGAIN,0,1,0,1,0,0,1,1,EAGAIN,0,1 init1=1,EAGAIN signalfd=0,1,1,EAGAIN,128,10,0\n")
+    }
+
     // Rust's std starts a child through fork on a SEQPACKET pair, and hears of a failed exec on it
     @Test func seqpacketPairsCarryAChildsExec() throws {
         #expect(try F.dockless(["/tmp/dockless-tests/seqpacket"]).stdout == "exec=0 missing=2 msgs=3,0,5,0 inet=-1,93\n")

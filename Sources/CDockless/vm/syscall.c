@@ -345,6 +345,18 @@ int vm_syscall(vtask_t *t) {
       r = 0; break;
     }
     case 29: {  // ioctl: a terminal's (vm/tty.c); FIONREAD on an inotify fd is the size of its queued records
+      if (a[1] == 0x5421) {  // FIONBIO on an inotify or signalfd fd: its O_NONBLOCK, as F_SETFL's (the host pipe stays nonblocking);
+        // the descriptor found and its flag set in one hold of proc_lock (no close and reuse of the number between)
+        int32_t on;
+        if (user_read(m, a[2], &on, 4)) { r = -EFAULT; break; }  // (copied with the page held: no munmap meanwhile)
+        pthread_mutex_lock(&proc_lock);
+        int h = fd_host(p, (int)a[0]), ino = h >= 0 ? vino_of(h) : -1, sfd = h >= 0 && ino < 0 ? vsfd_of(h) : -1;
+        int *fl = ino >= 0 ? &vinos[ino].fl : sfd >= 0 ? &vsfds[sfd].fl : NULL;
+        if (fl && on) __atomic_or_fetch(fl, 04000, __ATOMIC_RELAXED);
+        else if (fl) __atomic_and_fetch(fl, ~04000, __ATOMIC_RELAXED);
+        pthread_mutex_unlock(&proc_lock);
+        if (fl) { r = 0; break; }
+      }
       if (a[1] == 0x5452) {  // FIOASYNC: the descriptor (EBADF), then its int copied (EFAULT), as Linux's; an image's file too
         int32_t on;
         pthread_mutex_lock(&proc_lock);
@@ -394,7 +406,7 @@ int vm_syscall(vtask_t *t) {
       for (i = 0; i < MAXSFD && vsfds[i].used; i++) {}
       if (i == MAXSFD || pipe(pp)) { pthread_mutex_unlock(&proc_lock); r = -24; break; }
       fcntl(pp[0], F_SETFL, O_NONBLOCK); fcntl(pp[1], F_SETFL, O_NONBLOCK);
-      vsfds[i].used = 1; vsfds[i].rfd = pp[0]; vsfds[i].wfd = pp[1]; vsfds[i].p = p; vsfds[i].mask = mask; vsfds[i].nonblock = (a[3] & 04000) != 0;
+      vsfds[i].used = 1; vsfds[i].rfd = pp[0]; vsfds[i].wfd = pp[1]; vsfds[i].p = p; vsfds[i].mask = mask; vsfds[i].fl = a[3] & 04000;
       r = fd_install(p, pp[0], 0, (a[3] & 02000000) != 0);
       hrefs[pp[0]] = 1;
       if (((t->pending | p->pending) & mask)) { char b = 1; if (write(pp[1], &b, 1)) {} }
@@ -522,7 +534,7 @@ int vm_syscall(vtask_t *t) {
           if ((t->pending | p->pending) & vsfds[i].mask) { char b = 1; if (write(vsfds[i].wfd, &b, 1)) {} }
           r = n; break;
         }
-        if (vsfds[i].nonblock) { r = -11; break; }
+        if (__atomic_load_n(&vsfds[i].fl, __ATOMIC_RELAXED) & 04000) { r = -11; break; }
         if (deliverable(t) || t->dead) { r = -4; break; }
         pthread_cond_wait(&proc_cond, &proc_lock);
       }
@@ -582,6 +594,21 @@ int vm_syscall(vtask_t *t) {
         else { p->files->cloexec[g] = a[2] & 1; r = 0; }
         pthread_mutex_unlock(&proc_lock);
         break;
+      }
+      // F_GETFL, F_SETFL on an inotify or signalfd fd: its status flags are the guest's own (the host pipe behind
+      // it never blocks): what F_SETFL keeps on Linux (arm64's O_APPEND, O_NOATIME, O_NONBLOCK; O_DIRECT is
+      // EINVAL, as neither can take it; O_NOATIME root's only; O_ASYNC never set, as no SIGIO comes of either here), and the access
+      // mode Linux gives it (inotify O_RDONLY, signalfd O_RDWR)
+      if (a[1] == 3 || a[1] == 4) {
+        pthread_mutex_lock(&proc_lock);
+        int h = fd_host(p, (int)a[0]), ino = h >= 0 ? vino_of(h) : -1, sfd = h >= 0 && ino < 0 ? vsfd_of(h) : -1;
+        int *fl = ino >= 0 ? &vinos[ino].fl : sfd >= 0 ? &vsfds[sfd].fl : NULL;
+        if (fl && a[1] == 3) r = __atomic_load_n(fl, __ATOMIC_RELAXED) | (sfd >= 0 ? 02 : 0);
+        else if (fl && (a[2] & 0200000)) r = -EINVAL;
+        else if (fl && (a[2] & 01000000) && !(__atomic_load_n(fl, __ATOMIC_RELAXED) & 01000000) && p->ids.e_uid) r = -EPERM;  // O_NOATIME added: the owner (root) or CAP_FOWNER only
+        else if (fl) { __atomic_store_n(fl, (int)(a[2] & (02000 | 01000000 | 04000)), __ATOMIC_RELAXED); r = 0; }
+        pthread_mutex_unlock(&proc_lock);
+        if (fl) break;
       }
       // fall through
     default: through: {
