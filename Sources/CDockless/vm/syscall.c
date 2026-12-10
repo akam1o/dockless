@@ -116,6 +116,15 @@ static int strict_args(mm_t *m, int nr, const uint64_t *a) {
       return l > 0 && user_rw(m, a[3], (uint64_t)(l < 4 ? l : 4), 1) ? -EFAULT : 0;
     }
     case 285: return (a[1] && user_rw(m, a[1], 8, 1)) || (a[3] && user_rw(m, a[3], 8, 1)) ? -EFAULT : 0;  // copy_file_range
+    case 29: {  // ioctl on a socket: the interface requests sys/ answers itself (sys/file.c), a struct ifreq of 40 bytes
+                // (on what is not a socket they are ENOTTY, the pointer unread)
+      struct stat st;
+      if (fstat((int)a[0], &st) || !S_ISSOCK(st.st_mode)) return 0;
+      switch (a[1]) {
+        case 0x8910: case 0x8913: case 0x8915: case 0x8919: case 0x891b: case 0x8921: case 0x8927: case 0x8933: return user_rw(m, a[2], 40, 1);
+      }
+      return 0;
+    }
   }
   return 0;
 }
@@ -433,6 +442,38 @@ int vm_syscall(vtask_t *t) {
       r = 0; break;
     }
     case 29: {  // ioctl: a terminal's (vm/tty.c); FIONREAD on an inotify fd is the size of its queued records
+      if (a[1] == 0x8912) {  // SIOCGIFCONF on a socket: lo and eth0 as sys/file.c answers for them, a 40-byte struct ifreq
+                             // each; struct ifconf {int len; char *buf} read once, the buffer checked as it is used
+        pthread_mutex_lock(&proc_lock);
+        int h = fd_host(p, (int)a[0]);
+        if (h >= 0) href_get(h);
+        pthread_mutex_unlock(&proc_lock);
+        if (h < 0) { r = -EBADF; break; }
+        struct stat st;
+        int sock = !fstat(h, &st) && S_ISSOCK(st.st_mode);
+        pthread_mutex_lock(&proc_lock); href_put(h); pthread_mutex_unlock(&proc_lock);
+        if (!sock) { r = -ENOTTY; break; }
+        if (user_rw(m, a[2], 16, 1)) { r = -EFAULT; break; }
+        struct { int32_t len, pad; uint64_t buf; } c;
+        memcpy(&c, (void *)gx(a[2]), sizeof c);
+        uint32_t ip = net_my_ip();
+        int nif = ip ? 2 : 1, k = 0;
+        if (!c.buf) c.len = nif * 40;
+        else {
+          int fits = c.len < 0 ? 0 : c.len / 40 < nif ? c.len / 40 : nif;
+          if (fits && user_rw(m, c.buf, (uint64_t)fits * 40, 1)) { r = -EFAULT; break; }
+          for (; k < fits; k++) {
+            char ifr[40] = {0};
+            strcpy(ifr, k ? "eth0" : "lo");
+            *(uint16_t *)(ifr + 16) = 2;  // AF_INET
+            *(uint32_t *)(ifr + 20) = htonl(k ? ip : 0x7f000001);
+            memcpy((void *)gx(c.buf + 40 * (uint64_t)k), ifr, 40);
+          }
+          c.len = k * 40;
+        }
+        *(int32_t *)gx(a[2]) = c.len;
+        r = 0; break;
+      }
       if (a[1] == 0x5421) {  // FIONBIO on an inotify or signalfd fd: its O_NONBLOCK, as F_SETFL's (the host pipe stays nonblocking);
         // the descriptor found and its flag set in one hold of proc_lock (no close and reuse of the number between)
         int32_t on;

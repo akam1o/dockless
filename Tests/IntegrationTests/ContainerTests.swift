@@ -94,6 +94,22 @@ import Testing
         #expect(try F.dockless(sh, options: ["--ids", "1000:1000:1000:1000:1000:1000"]).stdout == "CapPrm:\t\(none)\nCapEff:\t\(none)\nCapBnd:\t\(all)\n")
     }
 
+    // the interface ioctls (Java's NetworkInterface lists interfaces by them; Elasticsearch could not pick
+    // its address): lo alone, and with a network eth0 too, as netlink shows them
+    @Test func interfaceIoctls() throws {
+        let lo = "lo 127.0.0.1 flags=0x49 addr=127.0.0.1 brd=0.0.0.0 mask=255.0.0.0 mtu=65536 hw=772,00:00:00:00:00:00 index=1 name=lo\n"
+        let tail = "other=ENODEV pipe=ENOTTY bad=EFAULT conf-bad=EFAULT conf-pipe=ENOTTY\n"
+        let alone = try F.dockless(["/tmp/dockless-tests/ifioctl"])
+        #expect(alone.stdout == "need=40 got=1\n" + lo + tail, "\(alone.stderr)")
+        let net = "\(F.data)/ifnet"
+        try? FileManager.default.removeItem(atPath: net)
+        try FileManager.default.createDirectory(atPath: net, withIntermediateDirectories: true)
+        try "127.0.0.1 localhost\n10.89.0.7 a\n".write(toFile: "\(net)/hosts", atomically: true, encoding: .utf8)
+        let r = F.run(F.binary, ["run", "--net", net, "--ip", "10.89.0.7", F.root, "/tmp/dockless-tests/ifioctl"])
+        let eth0 = "eth0 10.89.0.7 flags=0x1043 addr=10.89.0.7 brd=10.89.255.255 mask=255.255.0.0 mtu=65536 hw=1,02:42:0a:59:00:07 index=2 name=eth0\n"
+        #expect(r.stdout == "need=80 got=2\n" + lo + eth0 + tail, "\(r.stderr)")
+    }
+
     // a script's /proc/<pid>/exe is its interpreter, as Linux has it (uutils' coreutils check it against
     // the utility asked for, so #!/usr/bin/env bash failed on the script's path); its name stays the script's
     @Test func scriptExeIsItsInterpreter() throws {

@@ -20,6 +20,7 @@ static size_t rta(unsigned char *b, size_t off, uint16_t type, const void *data,
 char net_dir[1024];
 char net_hosts[256] = "hosts";  // the file of net_dir that is the guest's /etc/hosts (--hosts: one per container)
 static uint32_t my_ip;  // host byte order
+uint32_t net_my_ip(void) { return my_ip; }
 static struct { int vport, hport; } pubs[32];
 static int npub;
 

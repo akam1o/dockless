@@ -110,6 +110,7 @@ uint32_t guest_mode(const struct stat *st, const char *path, int fd);  // the mo
 void guest_owner(const struct stat *st, const char *path, int fd, uint32_t *u, uint32_t *g);
 int sys_lerr(int e);  // a Darwin errno as Linux numbers it
 void sys_host_to_guest(const char *host, char *out, size_t n);
+uint32_t net_my_ip(void);  // the container's address (host byte order), 0 without one (sys/net.c)
 int sys_mount(const char *host, const char *guest, int ro);  // before sys_init's root is used: bind mounts
 int sys_mount_count(void);
 const char *sys_mount_host(int i, int *ro);

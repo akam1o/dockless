@@ -36,6 +36,42 @@ void fd_closed(int fd) {
   sys_fd_place_clear(fd);
 }
 
+// The interfaces netlink shows (sys/net.c: lo 127.0.0.1/8, and eth0 with the container's address /16;
+// indexes 1 and 2, MTU 65536), through the old ioctls on a socket: each answers for the one named in a
+// struct ifreq (ENODEV for another; SIOCGIFCONF, which lists them, is vm/syscall.c's). eth0's hardware
+// address is Docker's: 02:42 then the address.
+static int64_t if_ioctl(int fd, unsigned long req, uint64_t arg) {
+  struct stat st;
+  if (fstat(fd, &st) || !S_ISSOCK(st.st_mode)) return -25;  // ENOTTY: not a socket
+  uint32_t ip = net_my_ip();
+  int nif = ip ? 2 : 1;
+  char *r = gx(arg);
+  int k = -1;
+  if (req == 0x8910) k = *(int32_t *)(r + 16) - 1;  // SIOCGIFNAME: by index
+  else if (!strncmp(r, "lo", 16)) k = 0;
+  else if (!strncmp(r, "eth0", 16)) k = 1;
+  if (k < 0 || k >= nif) return -19;  // ENODEV
+  if (req == 0x8910) { memset(r, 0, 16); strcpy(r, k ? "eth0" : "lo"); return 0; }
+  memset(r + 16, 0, 24);
+  uint32_t addr = k ? ip : 0x7f000001, mask = k ? 0xffff0000 : 0xff000000;
+  switch (req) {
+    case 0x8913: *(int16_t *)(r + 16) = k ? 0x1043 : 0x49; break;  // SIOCGIFFLAGS: UP|BROADCAST|RUNNING|MULTICAST; UP|LOOPBACK|RUNNING
+    case 0x8915: case 0x8919: case 0x891b: {  // SIOCGIFADDR, SIOCGIFBRDADDR (none for lo: 0.0.0.0), SIOCGIFNETMASK
+      uint32_t v = req == 0x8915 ? addr : req == 0x891b ? mask : k ? (addr | ~mask) : 0;
+      *(uint16_t *)(r + 16) = AF_INET;
+      *(uint32_t *)(r + 20) = htonl(v);
+      break;
+    }
+    case 0x8921: *(int32_t *)(r + 16) = 65536; break;  // SIOCGIFMTU
+    case 0x8927:  // SIOCGIFHWADDR: ARPHRD_ETHER and the address, ARPHRD_LOOPBACK and none
+      *(uint16_t *)(r + 16) = k ? 1 : 772;
+      if (k) { r[18] = 0x02; r[19] = 0x42; uint32_t be = htonl(ip); memcpy(r + 20, &be, 4); }
+      break;
+    case 0x8933: *(int32_t *)(r + 16) = k + 1; break;  // SIOCGIFINDEX
+  }
+  return 0;
+}
+
 // FIOASYNC of descriptor h, on its int: a directory or a regular file (an image's too) has no async notice,
 // as Linux's with no fasync: on ENOTTY, off nothing to change (its host O_ASYNC is a place's mark,
 // untouched: sys/path.c)
@@ -46,6 +82,8 @@ int64_t sys_fioasync(int h, int on) {
 }
 int64_t do_ioctl(int fd, unsigned long req, uint64_t arg) {
   switch (req) {
+    case 0x8910: case 0x8913: case 0x8915: case 0x8919: case 0x891b: case 0x8921: case 0x8927: case 0x8933:
+      return if_ioctl(fd, req, arg);
     case 0x541B: { int v; if (ioctl(fd, FIONREAD, &v) < 0) return R(-1); *(int *)gx(arg) = v; return 0; }
     case 0x5421: return R(ioctl(fd, FIONBIO, (void *)gx(arg)));
     case 0x5452: return sys_fioasync(fd, *(int32_t *)gx(arg));  // FIOASYNC (the VM's, its int copied: vm/syscall.c)
