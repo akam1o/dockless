@@ -302,8 +302,12 @@ Not yet:
   the mappings hold writes those bytes to the file first (one copy, as Linux keeps), so a Mac program
   changing the same bind-mounted file at the same time can lose to them. Otherwise it reaches the
   file on `msync` and `munmap`: the Mac, other containers and a `MAP_PRIVATE` mapping of the same
-  file see the mapping's writes only after one. A shared mapping not on a 16 KB boundary (in the file
-  and in memory) is its process's alone and agrees with nothing until then. Two threads reading or
+  file see the mapping's writes only after one. Shared mappings of one file share its pages in 16 KB
+  chunks lined up by their offset modulo 16 KB: one at an address dockless picks is put where it lines
+  up with the file's others (CoreCLR's views of its memfd, at offsets of 4 KB pages, are views of each
+  other), but two fixed at addresses that line the file up differently each have their own, which
+  agree only through the file. One fixed at an address not on a 16 KB boundary is its process's alone
+  and agrees with nothing until then. Two threads reading or
   writing through one shared file offset at the same moment can have a write reach the mapping at
   the other's offset.
 - A lock on an image's file open to read does not see a lock on the same file once a write copied

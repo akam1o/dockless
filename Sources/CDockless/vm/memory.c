@@ -87,20 +87,29 @@ static sobj_t *sobjs;
 static pthread_mutex_t sobj_lock = PTHREAD_MUTEX_INITIALIZER;
 int nfile_sobjs;  // objects of files: while there are none, reads and writes skip the coherence step
 
-sobj_t *sobj_file(int fd) {
+sobj_t *sobj_file(int fd, uint64_t phase) {
   struct stat st;
   if (sys_fd_fstat(fd, &st)) return NULL;
   pthread_mutex_lock(&sobj_lock);
   sobj_t *o;
-  for (o = sobjs; o; o = o->next) if (o->ino && o->dev == (uint64_t)st.st_dev && o->ino == st.st_ino) break;
+  for (o = sobjs; o; o = o->next) if (o->ino && o->dev == (uint64_t)st.st_dev && o->ino == st.st_ino && o->phase == phase) break;
   if (o) {
     o->refs++;
     // writeback needs a writable fd: a read-only one that made the object gives way to one that can
     int acc = sys_fd_getfl(fd) & O_ACCMODE, have = o->fd >= 0 ? sys_fd_getfl(o->fd) & O_ACCMODE : -1;
     if (acc != O_RDONLY && have == O_RDONLY && o->fd_old < 0) { int d = sys_fd_dup(fd); if (d >= 0) { o->fd_old = o->fd; __atomic_store_n(&o->fd, d, __ATOMIC_RELEASE); } }
-  } else { o = calloc(1, sizeof *o); o->refs = 1; o->dev = st.st_dev; o->ino = st.st_ino; o->fd = sys_fd_dup(fd); o->fd_old = -1; o->next = sobjs; sobjs = o; __atomic_add_fetch(&nfile_sobjs, 1, __ATOMIC_RELAXED); }
+  } else { o = calloc(1, sizeof *o); o->refs = 1; o->dev = st.st_dev; o->ino = st.st_ino; o->fd = sys_fd_dup(fd); o->fd_old = -1; o->phase = phase; o->next = sobjs; sobjs = o; __atomic_add_fetch(&nfile_sobjs, 1, __ATOMIC_RELAXED); }
   pthread_mutex_unlock(&sobj_lock);
   return o;
+}
+int64_t sobj_phase(int fd) {
+  struct stat st;
+  if (sys_fd_fstat(fd, &st)) return -1;
+  int64_t r = -1;
+  pthread_mutex_lock(&sobj_lock);
+  for (sobj_t *o = sobjs; o; o = o->next) if (o->ino && o->dev == (uint64_t)st.st_dev && o->ino == st.st_ino) { r = (int64_t)o->phase; break; }
+  pthread_mutex_unlock(&sobj_lock);
+  return r;
 }
 sobj_t *sobj_anon(void) {
   sobj_t *o = calloc(1, sizeof *o);
@@ -133,7 +142,7 @@ uint64_t sobj_chunk(sobj_t *o, size_t i) {
   }
   if (!o->chunks[i]) {
     uint64_t pa = chunk_alloc();
-    if (o->fd >= 0 && sys_fd_pread(o->fd, pa_host(pa), CH, (off_t)(i * CH)) < 0) {}
+    if (o->fd >= 0 && sys_fd_pread(o->fd, pa_host(pa), CH, (off_t)(o->phase + i * CH)) < 0) {}
     o->chunks[i] = pa;
   }
   uint64_t pa = o->chunks[i];
@@ -155,14 +164,20 @@ void sobj_io(int hfd, uint64_t fileoff, uint64_t va, uint64_t len, int to_guest)
   if (!f) { pthread_mutex_unlock(&sobj_lock); return; }
   if (!to_guest && !(src = malloc(len))) { pthread_mutex_unlock(&sobj_lock); return; }
   if (src) memcpy(src, (void *)vm_gx(va), len);
-  sobj_t *o = f;
-  for (uint64_t done = 0; o && done < len;) {
-    uint64_t off = fileoff + done, i = off / CH, in = off % CH, n = CH - in < len - done ? CH - in : len - done;
-    if (i < o->nchunks && o->chunks[i]) {
-      uint8_t *c = (uint8_t *)pa_host(o->chunks[i]) + in;
-      if (to_guest) memcpy((uint8_t *)vm_gx(va + done), c, n); else memcpy(c, src + done, n);
+  // each of the file's objects (one a phase): a write lands in all of them, a read takes the first that has the bytes
+  for (sobj_t *o = f; o; o = o->next) {
+    if (!o->ino || o->dev != (uint64_t)st.st_dev || o->ino != st.st_ino) continue;
+    for (uint64_t done = 0; done < len;) {
+      uint64_t off = fileoff + done;
+      if (off < o->phase) { done += o->phase - off < len - done ? o->phase - off : len - done; continue; }
+      uint64_t i = (off - o->phase) / CH, in = (off - o->phase) % CH, n = CH - in < len - done ? CH - in : len - done;
+      if (i < o->nchunks && o->chunks[i]) {
+        uint8_t *c = (uint8_t *)pa_host(o->chunks[i]) + in;
+        if (to_guest) memcpy((uint8_t *)vm_gx(va + done), c, n); else memcpy(c, src + done, n);
+      }
+      done += n;
     }
-    done += n;
+    if (to_guest) break;
   }
   pthread_mutex_unlock(&sobj_lock);
   free(src);
@@ -176,10 +191,10 @@ void sobj_sync(int hfd, uint64_t off, uint64_t len, int reload) {
   pthread_mutex_lock(&sobj_lock);
   for (sobj_t *o = sobjs; o; o = o->next) {
     if (!o->ino || o->dev != (uint64_t)st.st_dev || o->ino != st.st_ino) continue;
-    uint64_t end = off + len, lim = (uint64_t)o->nchunks * CH;  // nothing past the object's chunks to do
+    uint64_t end = off + len, lim = o->phase + (uint64_t)o->nchunks * CH;  // nothing past the object's chunks to do
     if (end > lim) end = lim;
-    for (uint64_t at = off; at < end;) {
-      uint64_t i = at / CH, in = at % CH, n = CH - in < end - at ? CH - in : end - at;
+    for (uint64_t at = off > o->phase ? off : o->phase; at < end;) {
+      uint64_t i = (at - o->phase) / CH, in = (at - o->phase) % CH, n = CH - in < end - at ? CH - in : end - at;
       if (o->chunks[i]) {
         uint8_t *c = (uint8_t *)pa_host(o->chunks[i]) + in;
         if (reload) { ssize_t got = sys_fd_pread(o->fd, c, n, (off_t)at); if (got >= 0 && (uint64_t)got < n) memset(c + got, 0, n - got); }
@@ -197,9 +212,10 @@ void sobj_truncate_st(const struct stat *stp, uint64_t size) {
   pthread_mutex_lock(&sobj_lock);
   for (sobj_t *o = sobjs; o; o = o->next) {
     if (!o->ino || o->dev != (uint64_t)st.st_dev || o->ino != st.st_ino) continue;
-    for (size_t i = size / CH; i < o->nchunks; i++) {
+    uint64_t rel = size > o->phase ? size - o->phase : 0;  // (the object's own offsets)
+    for (size_t i = rel / CH; i < o->nchunks; i++) {
       if (!o->chunks[i]) continue;
-      uint64_t from = i == size / CH ? size % CH : 0;
+      uint64_t from = i == rel / CH ? rel % CH : 0;
       memset((uint8_t *)pa_host(o->chunks[i]) + from, 0, CH - from);
     }
   }

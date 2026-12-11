@@ -84,6 +84,8 @@ typedef struct sobj {
   uint64_t dev, ino;        // a file's identity (ino 0: a segment)
   int fd;                   // the file, or -1
   int fd_old;               // a read-only fd fd replaced, kept open until the object goes (writeback may be using it)
+  uint64_t phase;           // the file offset its chunk 0 starts at (below 16 KB): mappings at offsets of one phase
+                            // share chunks (CoreCLR maps its memfd at offsets of 4 KB pages: views of each other)
   uint64_t *chunks; size_t nchunks;
   struct sobj *next;
 } sobj_t;
@@ -151,9 +153,9 @@ typedef struct vtask {
   uint64_t suspend_mask; int in_suspend;  // rt_sigsuspend: the mask to restore after the handler
   uint64_t alt_sp, alt_size;     // sigaltstack
   uint64_t orig_x0;              // for restarting an interrupted call
+  int tlb_flush;                 // entries this thread changed: flushed before it goes back in (tlb_changed)
   int restartable;               // the last call returned EINTR: 1, SA_RESTART runs it again; 2, not (vm/syscall.c)
   int reruns;                    // the same call run again in a row for an EINTR no signal came with (vm/task.c)
-  int tlb_flush;                 // entries this thread changed: flushed before it goes back in (tlb_changed)
   int last_nr, in_call;          // for the SIGINFO dump
   int rekicking;                 // a retry chain for this task is running (atomic)
   uint64_t serial;               // unique for the dockless process's life: a tid may come back
@@ -301,8 +303,6 @@ extern uint32_t *chunk_refs;
 extern int nfile_sobjs;
 extern int next_asid;
 extern __thread vtask_t *self;
-extern int vm_log;
-extern int vm_stats;
 // a valid entry of m changed or taken away: the TLBs flushed before the thread that did it goes back in. Its
 // own flag, not the mm's: a flag another thread took down while entries were still being changed, or before its
 // flush had run, let this one back in with the old ones (FEX's watch on its code relies on a write to a page made
@@ -311,6 +311,8 @@ static inline void tlb_changed(mm_t *m) {
   if (self) self->tlb_flush = 1;
   else __atomic_store_n(&m->tlb_dirty, 1, __ATOMIC_RELEASE);
 }
+extern int vm_log;
+extern int vm_stats;
 extern uint64_t kernel_root, vectors_pa;
 extern int vcpu_demand;
 extern int hrefs[HREF_MAX];
@@ -328,7 +330,8 @@ extern vtimer_t vtimers[MAXVTIMERS];
 extern proc_t *init_proc;
 uint64_t chunk_alloc(void);
 void chunk_put(uint64_t pa);
-sobj_t *sobj_file(int fd);
+sobj_t *sobj_file(int fd, uint64_t phase);
+int64_t sobj_phase(int fd);  // the phase of the file's first object, or -1 for none
 sobj_t *sobj_anon(void);
 void sobj_get(sobj_t *o);
 void sobj_put(sobj_t *o);

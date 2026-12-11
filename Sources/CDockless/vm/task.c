@@ -198,13 +198,23 @@ int64_t vm_mmap(mm_t *m, uint64_t addr, uint64_t len, int prot, int lflags, int 
   if (len >= VA_SIZE) return -ENOMEM;
   int fixed = lflags & 0x10, anon = lflags & 0x20;
   if (fixed && ((addr & (PG - 1)) || addr >= VA_SIZE || len > VA_SIZE - addr)) return -EINVAL;
-  if ((lflags & 3) == MAP_SHARED && !fixed) len = (len + CH - 1) & ~(CH - 1);  // whole chunks: copy-on-write never splits them, objects line up
+  // a shared file's: the phase of its object, if it has one (any offset's mapping at an address its chunks line up
+  // with: its pages in 16 KB chunks the other mappings of the object share), else the offset's own
+  uint64_t lead = 0;
+  if ((lflags & 3) == MAP_SHARED && !fixed && !anon) {
+    int64_t ph = sobj_phase(fd);
+    if (ph >= 0 && off >= (uint64_t)ph + ((off - (uint64_t)ph) & (CH - 1))) lead = (off - (uint64_t)ph) & (CH - 1);
+  }
+  if ((lflags & 3) == MAP_SHARED && !fixed && !lead) len = (len + CH - 1) & ~(CH - 1);  // whole chunks: copy-on-write never splits them, objects line up
   if (!fixed) {
     addr = PG_TRUNC(addr);
     int clash = !addr || addr >= VA_SIZE || len > VA_SIZE - addr;
     for (vma_t *v = m->vmas; v && !clash; v = v->next) if (v->start < addr + len && v->end > addr) clash = 1;
     if (clash && !(addr = vma_gap(m, len))) return -ENOMEM;
-    if ((lflags & 3) == MAP_SHARED && (addr & (CH - 1))) {
+    if (lead) {  // (lead bytes into a chunk of its own: the rest of it the object's, no one else's)
+      if (!(addr = vma_gap(m, len + 2 * CH))) return -ENOMEM;
+      addr = ((addr + CH - 1) & ~(CH - 1)) + lead;
+    } else if ((lflags & 3) == MAP_SHARED && (addr & (CH - 1))) {
       if (!(addr = vma_gap(m, len + CH))) return -ENOMEM;
       addr = (addr + CH - 1) & ~(CH - 1);
     } else if (clash && !anon && (lflags & 3) == MAP_PRIVATE && ((addr - off) & (CH - 1))) {
@@ -228,16 +238,18 @@ int64_t vm_mmap(mm_t *m, uint64_t addr, uint64_t len, int prot, int lflags, int 
     v->obj = sobj_anon(); v->obj_off = 0;
     return addr;
   }
-  if (!anon && (lflags & 3) == MAP_SHARED && !(off & (CH - 1)) && !(addr & (CH - 1))) {
-    sobj_t *o = sobj_file(fd);
+  if (!anon && (lflags & 3) == MAP_SHARED && (!(addr & (CH - 1)) || (lead && (addr & (CH - 1)) == lead))) {
+    // (the object of the phase its 16 KB chunks line up with this area's in: at any offset of 4 KB pages)
+    uint64_t phase = (off - addr) & (CH - 1);
+    sobj_t *o = sobj_file(fd, phase);
     if (o) {
       vma_add(m, addr, addr + len, prot & 7, MAP_SHARED, -1, 0, 0);
       vma_t *v = vma_find(m, addr);
-      v->obj = o; v->obj_off = off;
+      v->obj = o; v->obj_off = off - phase;  // (the object's offset of start; its chunk of va16, obj_off + va16 - start)
       return addr;
     }
   }
-  // shared, but not on 16 KB boundaries (or no object for the file): its process's alone (README)
+  // shared, but at an address not on a 16 KB boundary (or no object for the file): its process's alone (README)
   if ((lflags & 3) == MAP_SHARED) unsupported_note(U_MMAP_SHARED, anon != 0, 0);
   vma_add(m, addr, addr + len, prot & 7, lflags & 3, anon ? -1 : fd, off, filesz);
   return addr;

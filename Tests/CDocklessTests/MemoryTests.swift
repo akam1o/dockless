@@ -297,6 +297,32 @@ extension Engine {
             #expect(c == 0xDD)
         }
 
+        // CoreCLR's double mapping: a memfd mapped RX at a fixed address from an offset of a 4 KB page, and each page
+        // written through a RW view of its own offset: all of them one object's pages
+        @Test func sharedViewsAtPageOffsets() throws {
+            let b = Box()
+            let path = b.host("/memfd")
+            FileManager.default.createFile(atPath: path, contents: Data(count: 1 << 20))
+            let fd = open(path, O_RDWR)
+            defer { close(fd) }
+            let m = mm_new()!
+            defer { mm_put(m) }
+            let rx = UInt64(0x5000_0000)
+            #expect(vm_mmap(m, rx, 0x80000, 5, 1 | 0x10, fd, 0x131000) == Int64(rx))  // MAP_SHARED | MAP_FIXED
+            let rwView = UInt64(bitPattern: vm_mmap(m, 0, 4096, rw, 1, fd, 0x132000))  // the second page, another phase
+            #expect(rwView % 16384 == 0x1000)  // where the object's chunks line up
+            poke(m, rwView + 0x18, 0xC3)
+            #expect(peek(m, rx + 0x1018) == 0xC3)
+            let first = UInt64(bitPattern: vm_mmap(m, 0, 4096, rw, 1, fd, 0x131000))
+            poke(m, first + 0x18, 0x90)
+            #expect(peek(m, rx + 0x18) == 0x90)
+            // the rest of a view's chunk is the object's: nothing else is put there
+            let other = UInt64(bitPattern: vm_mmap(m, 0, 4096, rw, anonPrivate, -1, 0))
+            #expect(other / 16384 != rwView / 16384 && other / 16384 != first / 16384)
+            poke(m, other, 0x55)
+            #expect(peek(m, rx + 0x100) == 0)
+        }
+
         @Test func programsAreLoadedWithTheirStack() throws {
             let b = Box()
             b.dir("/bin")

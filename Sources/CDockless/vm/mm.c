@@ -109,7 +109,7 @@ void writeback(mm_t *m, uint64_t start, uint64_t end) {
       if (sys_fd_fstat(v->obj->fd, &st)) continue;
       uint64_t s0 = v->start > start ? v->start : start, e0 = v->end < end ? v->end : end;
       for (uint64_t va = PG_TRUNC(s0); va < e0; va += PG) {
-        uint64_t off = v->obj_off + (va - v->start);
+        uint64_t off = v->obj->phase + v->obj_off + (va - v->start);  // (the file's offset)
         if (off >= (uint64_t)st.st_size) break;
         uint64_t *e = pte_walk(m, m->root, va, 0);
         if (!e || !has_frame(*e)) continue;
@@ -262,11 +262,14 @@ uint64_t vma_gap(mm_t *m, uint64_t len) {
   const uint64_t top = m->mmap_top, low = 0x10000;
   if (top < len + low) return 0;
   uint64_t best = 0, prev_end = low;
+  // (a shared object's area has the chunks it is in whole: the rest of one is not a gap, its pages being the
+  // object's too, in the window)
   for (vma_t *v = m->vmas; v; v = v->next) {
-    uint64_t hi = v->start < top ? v->start : top;
+    uint64_t hi = v->start < top ? (v->obj ? CH_TRUNC(v->start) : v->start) : top;
     if (hi >= prev_end + len) best = PG_TRUNC(hi - len);  // (a later gap is a higher one)
     if (v->start >= top) return best;
-    if (v->end > prev_end) prev_end = v->end;
+    uint64_t end = v->obj ? CH_TRUNC(v->end + CH - 1) : v->end;
+    if (end > prev_end) prev_end = end;
   }
   if (top >= prev_end + len) best = PG_TRUNC(top - len);
   return best;
