@@ -43,7 +43,10 @@ static int prefault(mm_t *m, uint64_t va, uint64_t len, int write) {
   for (uint64_t p = PG_TRUNC(va); p < va + len; p += PG) {
     uint64_t *e = pte_walk(m, m->root, p, 0);
     if (!write && e && (*e & PTE_VALID)) continue;
-    fault_in(m, p, write);  // a write also leaves the window writable, which a valid entry does not promise
+    // a page the guest may write already, its chunk writable in the window: nothing to do (an X server's
+    // receive buffer of some megabytes was otherwise a fault_in per page, every frame)
+    if (write && e && (*e & PTE_VALID) && !(*e & (PTE_AP_RO | PTE_COW)) && win_writable(m, CH_TRUNC(p))) continue;
+    fault_in(m, p, write);  // a write also leaves the window writable
   }
   return 0;
 }

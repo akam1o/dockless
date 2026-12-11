@@ -362,8 +362,38 @@ uint64_t pte_bits(int prot, int cow) {
   return b;
 }
 
+// Which window chunks are read-only, a bit each (per slot, made as one is first marked): a chunk is mapped
+// writable (win_map) unless marked, so making one writable costs a call only when it is not already.
+// A write's prefault asks it of every page of a buffer (vm/syscall.c), and a mach_vm_protect for each
+// 4 KB of an X11 client's 6 MB image, received again every frame, was most of what drawing cost.
+// (m->lock held, or m not yet anyone else's: a fork's child)
+static uint64_t *ro_word(mm_t *m, uint64_t va16, int alloc, uint64_t *bit) {
+  uint64_t h = win_va(m, va16, 0);
+  if (!h) return NULL;
+  uint64_t off = h - m->window, c = (off & ((1ull << REGION_BITS) - 1)) / CH;
+  unsigned slot = (unsigned)(off >> REGION_BITS);
+  if (!m->win_ro[slot]) {
+    if (!alloc) return NULL;
+    m->win_ro[slot] = calloc((1ull << REGION_BITS) / CH / 64, 8);
+  }
+  *bit = 1ull << (c & 63);
+  return &m->win_ro[slot][c >> 6];
+}
+void win_ro_mark(mm_t *m, uint64_t start, uint64_t end, int ro) {
+  for (uint64_t va16 = start; va16 < end; va16 += CH) {
+    uint64_t bit, *w = ro_word(m, va16, ro, &bit);
+    if (w) *w = ro ? *w | bit : *w & ~bit;
+  }
+}
+int win_writable(mm_t *m, uint64_t va16) {
+  uint64_t bit = 0, *w = ro_word(m, va16, 0, &bit);
+  return !(w && (__atomic_load_n(w, __ATOMIC_RELAXED) & bit));
+}
 void win_protect(mm_t *m, uint64_t va16, int ro) {
+  uint64_t bit = 0, *w = ro_word(m, va16, ro, &bit);
+  if (!ro && !(w && (*w & bit))) return;  // writable already
   mach_vm_protect(mach_task_self(), WA(m, va16), CH, FALSE, ro ? VM_PROT_READ : VM_PROT_READ | VM_PROT_WRITE);
+  if (w) *w = ro ? *w | bit : *w & ~bit;
 }
 void win_map(mm_t *m, uint64_t va16, uint64_t pa16, int ro) {
   mach_vm_address_t t = WA(m, va16);
@@ -371,12 +401,14 @@ void win_map(mm_t *m, uint64_t va16, uint64_t pa16, int ro) {
   kern_return_t kr = mach_vm_remap(mach_task_self(), &t, CH, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(),
                                    (mach_vm_address_t)pa_host(pa16), FALSE, &cp, &mp, VM_INHERIT_NONE);
   if (kr) DIE("window remap: %d", kr);
+  win_ro_mark(m, va16, va16 + CH, 0);
   if (ro) win_protect(m, va16, 1);
 }
 void win_unmap(mm_t *m, uint64_t va16) {
   if (m->dying) return;
   uint64_t h = win_va(m, va16, 0);
   if (h) mmap((void *)h, CH, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+  win_ro_mark(m, va16, va16 + CH, 0);
 }
 
 int next_asid = 1;

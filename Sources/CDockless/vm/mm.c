@@ -507,10 +507,13 @@ mm_t *mm_fork(mm_t *p) {
   int nbusy = busy_ranges(p, busy, 64), busy_all = nbusy < 0;  // (more than 64: ask busy_in as before)
 #define FLUSH_RUN() do { if (run_end > run_start) { \
       mach_vm_protect(mach_task_self(), WA(p, run_start), run_end - run_start, FALSE, VM_PROT_READ); \
+      win_ro_mark(p, run_start, run_end, 1); \
       mach_vm_address_t t = WA(c, run_start); vm_prot_t cp_, mp_; \
       kern_return_t kr_ = mach_vm_remap(mach_task_self(), &t, run_end - run_start, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), \
                                         (mach_vm_address_t)WA(p, run_start), FALSE, &cp_, &mp_, VM_INHERIT_NONE); \
-      if (kr_) DIE("window remap (fork): %d", kr_); } run_start = run_end = 0; } while (0)
+      if (kr_) DIE("window remap (fork): %d", kr_); \
+      win_ro_mark(c, run_start, run_end, 1); /* (read-only as the parent's it was remapped from; its slot made by WA) */ \
+    } run_start = run_end = 0; } while (0)
   for (vma_t *v = p->vmas; v; v = v->next) {
     for (uint64_t va16 = CH_TRUNC(v->start); va16 < v->end; va16 += CH) {
       uint64_t *e;
@@ -582,6 +585,7 @@ void mm_put(mm_t *m) {
   os_unfair_lock_unlock(&win_pool_lock);
   if (!pooled) munmap((void *)m->window, WIN_SIZE + (1ull << REGION_BITS));
   for (unsigned k = 0; k < NREGIONS >> 10; k++) free(m->slot_tab[k]);
+  for (int k = 0; k < WIN_SLOTS; k++) free(m->win_ro[k]);
   pthread_mutex_destroy(&m->lock);
   free(m);
 }

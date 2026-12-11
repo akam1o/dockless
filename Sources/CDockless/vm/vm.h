@@ -106,6 +106,7 @@ struct mm {
   uint64_t window;       // host address of a 512 GB reservation; each 1 GB slot holds one guest region
   uint16_t *slot_tab[NREGIONS >> 10];  // region -> slot + 1, in blocks of 1024 regions
   uint32_t slot_region[WIN_SLOTS];     // slot -> region + 1
+  uint64_t *win_ro[WIN_SLOTS];         // per slot, a bit per chunk: read-only in the window (NULL: none yet; win_protect)
   int slot_hint;
   os_unfair_lock slot_lock;
   vma_t *vmas;
@@ -364,6 +365,9 @@ uint64_t pte_bits(int prot, int cow);
 void win_protect(mm_t *m, uint64_t va16, int ro);
 void win_map(mm_t *m, uint64_t va16, uint64_t pa16, int ro);
 void win_unmap(mm_t *m, uint64_t va16);
+void win_ro_mark(mm_t *m, uint64_t start, uint64_t end, int ro);
+int win_writable(mm_t *m, uint64_t va16);  // a mapped chunk not marked read-only in the window
+  // whole chunks made read-only (or writable) in the window by hand
 mm_t *mm_new(void);
 vma_t *vma_find(mm_t *m, uint64_t va);
 uint64_t chunk_of(mm_t *m, uint64_t va16, uint64_t **ptes);
