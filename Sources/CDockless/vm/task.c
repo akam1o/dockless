@@ -355,9 +355,12 @@ void proc_exit_locked(proc_t *p, int status) {
 }
 
 static void task_done(vtask_t *t) {
-  if (t->clear_tid && t->mm) {
-    if (!fault_in(t->mm, t->clear_tid, 1)) {
-      *(uint32_t *)WA(t->mm, t->clear_tid) = 0;
+  if (t->mm) {
+    int cleared = t->clear_tid && !fault_in(t->mm, t->clear_tid, 1);
+    if (cleared) *(uint32_t *)WA(t->mm, t->clear_tid) = 0;
+    // Clearing the tid can break COW. Publish the flush before waking a waiter: this task won't reenter.
+    if (t->tlb_flush) __atomic_store_n(&t->mm->tlb_dirty, 1, __ATOMIC_RELEASE);
+    if (cleared) {
       futex_wake(t->mm, t->clear_tid, 1, 0, ~0u);
       futex_wake(t->mm, t->clear_tid, 1, 1, ~0u);
     }
@@ -494,7 +497,12 @@ static void task_run(vtask_t *t) {
     int dv = deliver(t, t->restartable == 1);  // (2: one a handler ends, SA_RESTART or not)
     if (dv == 1) return;
     if (dv == 2) goto resume;  // stopped: wait, then the interrupted call runs again
-    if (t->mm->tlb_dirty) { t->mm->tlb_dirty = 0; to_el1(t); hv_vcpu_set_reg(t->vcpu, HV_REG_PC, KERNEL_VA + FLUSH_STUB); }
+    // (its own changes, after the last of them; the mm's from a thread not a task's)
+    if (t->tlb_flush | __atomic_exchange_n(&t->mm->tlb_dirty, 0, __ATOMIC_ACQ_REL)) {
+      t->tlb_flush = 0;
+      to_el1(t);
+      hv_vcpu_set_reg(t->vcpu, HV_REG_PC, KERNEL_VA + FLUSH_STUB);
+    }
   }
 }
 

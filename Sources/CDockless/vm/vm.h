@@ -103,7 +103,7 @@ struct mm {
   size_t ntables, cap_tables;
   uint64_t table_next;   // next free 4 KB in the last table chunk (0: none)
   int users;
-  int tlb_dirty;
+  int tlb_dirty;         // changes by a non-task thread or an exiting task: the next to go in flushes
   int dying;             // being torn down: its window is reset whole afterwards, not chunk by chunk
   int lock_future;       // mlockall's MCL_FUTURE: its new areas locked (none after a fork or an exec)
 };
@@ -153,6 +153,7 @@ typedef struct vtask {
   uint64_t orig_x0;              // for restarting an interrupted call
   int restartable;               // the last call returned EINTR: 1, SA_RESTART runs it again; 2, not (vm/syscall.c)
   int reruns;                    // the same call run again in a row for an EINTR no signal came with (vm/task.c)
+  int tlb_flush;                 // entries this thread changed: flushed before it goes back in (tlb_changed)
   int last_nr, in_call;          // for the SIGINFO dump
   int rekicking;                 // a retry chain for this task is running (atomic)
   uint64_t serial;               // unique for the dockless process's life: a tid may come back
@@ -302,6 +303,14 @@ extern int next_asid;
 extern __thread vtask_t *self;
 extern int vm_log;
 extern int vm_stats;
+// a valid entry of m changed or taken away: the TLBs flushed before the thread that did it goes back in. Its
+// own flag, not the mm's: a flag another thread took down while entries were still being changed, or before its
+// flush had run, let this one back in with the old ones (FEX's watch on its code relies on a write to a page made
+// read-only faulting). The flush (tlbi vmalle1is) is every vCPU's.
+static inline void tlb_changed(mm_t *m) {
+  if (self) self->tlb_flush = 1;
+  else __atomic_store_n(&m->tlb_dirty, 1, __ATOMIC_RELEASE);
+}
 extern uint64_t kernel_root, vectors_pa;
 extern int vcpu_demand;
 extern int hrefs[HREF_MAX];

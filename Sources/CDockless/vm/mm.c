@@ -94,7 +94,7 @@ void unmap_range(mm_t *m, uint64_t start, uint64_t end) {
     if (!pa) continue;
     for (int k = 0; k < 4; k++) {
       uint64_t va = va16 + k * PG;
-      if (va >= start && va < end && has_frame(e[k])) { if (e[k] & PTE_VALID) m->tlb_dirty = 1; e[k] = 0; }
+      if (va >= start && va < end && has_frame(e[k])) { if (e[k] & PTE_VALID) tlb_changed(m); e[k] = 0; }
     }
     if (!chunk_of(m, va16, NULL)) { win_unmap(m, va16); chunk_put(pa); }
   }
@@ -289,7 +289,7 @@ static void cow_break(mm_t *m, uint64_t va16) {
       e[k] = (pa + k * PG) | pte_bits(v ? v->prot : PROT_READ, 0);
     } else e[k] = (pa + k * PG) | PTE_SWF;
   }
-  m->tlb_dirty = 1;
+  tlb_changed(m);
 }
 
 // make va present (and writable, for a write); 0 or -EFAULT
@@ -470,7 +470,7 @@ mm_t *mm_fork(mm_t *p) {
   FLUSH_RUN();
 #undef FLUSH_RUN
   c->brk_base = p->brk_base; c->brk_cur = p->brk_cur; c->mmap_top = p->mmap_top;
-  p->tlb_dirty = 1;
+  tlb_changed(p);
   pthread_mutex_unlock(&p->lock);
   return c;
 }
@@ -548,7 +548,7 @@ int64_t vm_mprotect(mm_t *m, uint64_t addr, uint64_t len, int prot) {
     uint64_t *e = pte_walk(m, m->root, va, 0);
     if (!e) { va = pte_skip(m, va) - PG; continue; }  // no table here: as far as one is missing
     if (!(*e & PTE_VALID)) continue;
-    m->tlb_dirty = 1;
+    tlb_changed(m);
     if (!prot) { *e = (*e & (PTE_ADDR | PTE_COW)) | PTE_SWF; continue; }
     *e = (*e & PTE_ADDR) | pte_bits(prot, (*e & PTE_COW) != 0);
   }
