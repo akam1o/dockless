@@ -206,6 +206,24 @@ extension Engine {
             #expect(Int(sys(61, reg(fd), addr(buf), 4096)) == n)  // rewound
         }
 
+        // Extended attributes: none, as a filesystem without user ones (ls -l's questions: ENODATA, not ENOSYS)
+        @Test func extendedAttributesNone() {
+            let b = Box()
+            b.file("/f")
+            let buf = b.buf(256)
+            #expect(sys(8, b.c("/f"), b.c("security.selinux"), addr(buf), 256) == -61)  // getxattr: ENODATA
+            #expect(sys(9, b.c("/f"), b.c("system.posix_acl_access"), addr(buf), 256) == -61)
+            #expect(sys(11, b.c("/f"), addr(buf), 256) == 0)  // listxattr: none
+            #expect(sys(5, b.c("/f"), b.c("user.a"), addr(buf), 1, 0) == -95)  // setxattr: EOPNOTSUPP
+            #expect(sys(14, b.c("/f"), b.c("user.a")) == -61)  // removexattr
+            #expect(sys(8, b.c("/none"), b.c("user.a"), addr(buf), 256) == -2)  // the file first
+            let fd = b.open("/f", 0)
+            defer { sys_close(fd) }
+            #expect(sys(10, reg(fd), b.c("user.a"), addr(buf), 256) == -61)
+            #expect(sys(13, reg(fd), addr(buf), 256) == 0)
+            #expect(sys(10, reg(-1), b.c("user.a"), addr(buf), 256) == -9)
+        }
+
         @Test func makeAndRemove() {
             let b = Box()
             #expect(sys(34, atFdcwd, b.c("/d"), 0o755) == 0)

@@ -759,6 +759,19 @@ void sys_dispatch(ctx_t *c) {
       if (oo) *oo += put;
       r = put; break;
     }
+    // extended attributes: none on any file, as a filesystem without user ones answers (ls -l asks for
+    // security.selinux and the ACLs: ENODATA, not ENOSYS, which it prints). The file first, as Linux finds it.
+    // (The host's own, dockless's ownership and modes among them, are not the guest's.)
+    case 5: case 6: case 8: case 9: case 11: case 12: case 14: case 15: {  // by path; the l ones not following
+      struct lstat ls;
+      int follow = nr == 5 || nr == 8 || nr == 11 || nr == 14;
+      r = sys_stat_at(-100, PTR(A0), follow ? 0 : 0x100, &ls, NULL);
+      if (r == 0) r = nr <= 6 ? -95 : nr <= 9 ? -61 : nr <= 12 ? 0 : -61;  // set: EOPNOTSUPP; get: ENODATA; list: none
+      break;
+    }
+    case 7: case 10: case 13: case 16:  // by fd
+      r = fcntl((int)A0, F_GETFD) < 0 ? -9 : nr == 7 ? -95 : nr == 13 ? 0 : -61;
+      break;
     case 99: case 293: r = -38; break;
     case 101: r = R(nanosleep(PTR(A0), PTR(A1))); break;
     case 113: { clockid_t id = A0 == 1 || A0 == 4 || A0 == 6 || A0 == 7 ? CLOCK_MONOTONIC : A0 == 2 ? CLOCK_PROCESS_CPUTIME_ID : A0 == 3 ? CLOCK_THREAD_CPUTIME_ID : CLOCK_REALTIME;
