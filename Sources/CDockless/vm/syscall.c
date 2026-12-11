@@ -513,6 +513,19 @@ int vm_syscall(vtask_t *t) {
       if ((int)a[0] == 21 || (int)a[0] == 22) { r = seccomp_prctl(t, (int)a[0], a[1], a[2]); break; }
       if (a[0] == 0x6d4d444c) { r = t->tso; break; }  // PR_GET_MEM_MODEL: 0 default, 1 TSO
       if (a[0] == 0x444b4c58) { p->x86_upcall = a[1]; r = 0; break; }  // 'DKLX': the x86-64 runner's signal entry
+      // 'DKLT': the runner's clock, {the virtual counter (every vCPU's, mach_absolute_time: no offset), CLOCK_MONOTONIC's
+      // ns, CLOCK_REALTIME's ns} at one moment into a1: from them it tells the time itself, out of the counter
+      // EL0 reads, without a call each time (x86-64 programs have no vDSO here)
+      if (a[0] == 0x444b4c54 && p->x86_upcall) {
+        struct timespec mo, re;
+        uint64_t c0 = mach_absolute_time();
+        clock_gettime(CLOCK_MONOTONIC, &mo);
+        clock_gettime(CLOCK_REALTIME, &re);
+        uint64_t c1 = mach_absolute_time();
+        uint64_t out[3] = {c0 + (c1 - c0) / 2, (uint64_t)mo.tv_sec * 1000000000ull + (uint64_t)mo.tv_nsec, (uint64_t)re.tv_sec * 1000000000ull + (uint64_t)re.tv_nsec};
+        r = user_write(m, a[1], out, sizeof out) ? -EFAULT : 0;
+        break;
+      }
       if (a[0] == 0x444b4c59 && p->x86_upcall) {  // 'DKLY': the runner's /proc/cpuinfo lines (FEX's CPU), the engine's for every x86-64 process
         char buf[sizeof dkl_x86_cpuinfo];
         size_t n = a[2] < sizeof buf - 1 ? a[2] : sizeof buf - 1;

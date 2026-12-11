@@ -715,6 +715,9 @@ import Testing
         #expect(
             l.stdout
                 == "poll 0 1 1\nselect 0 0\nalarm 5 pause -1 1\ntime 1\nepoll -1 1 1 1\ngetdents 0 22 20\nutime 1 1\nmknod 0 1\n")
+        // the time the runner tells itself: never backwards across threads, in step with the engine's
+        let ck = try F.dockless(["/tmp/dockless-tests/x86", "clock"], options: fex)
+        #expect(ck.stdout == "clock 0 1 1 1 1 3\n")
         // a setuid x86-64 program runs as the caller (as binfmt_misc without its C flag has it)
         let s = try F.dockless(
             ["/bin/sh", "-c", "cp /tmp/dockless-tests/x86 /tmp/dockless-tests/x86-root && chmod 4755 /tmp/dockless-tests/x86-root"], options: fex)

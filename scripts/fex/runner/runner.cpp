@@ -368,7 +368,7 @@ void resume_loop_top(FEXCore::Core::InternalThreadState* T, ucontext_t* uc) {
 // What else changes the program's memory drops code there too (mmap, munmap, mprotect, mremap, madvise,
 // shmdt, as they return); and the program's memory the engine writes for a call (read's, as the kernel
 // writes it past any protection there) is given back first. FEX's own Linux layer does as much
-constexpr uint64_t DKLM = 0x444b4c4d, DKLA = 0x444b4c41, DKLR = 0x444b4c52;  // (the engine's: a page's protection, a shared one's views, code's areas)
+constexpr uint64_t DKLM = 0x444b4c4d, DKLA = 0x444b4c41, DKLR = 0x444b4c52, DKLT = 0x444b4c54;  // (the engine's: a page's protection, a shared one's views, code's areas)
 struct Views {  // a page watched: its views (one but for a shared page), their protections as the program set them
   int n = 0;
   uint64_t at[16];
@@ -497,6 +497,8 @@ bool code_fault(FEXCore::Core::InternalThreadState* T, siginfo_t* info, ucontext
   _exit(128 + sig);
 }
 
+extern "C" char clk_store_s0[], clk_store_s1[], clk_store_fail[];  // (the time's stores, below)
+
 // x0..x4: the signal, its siginfo, the runner's ucontext, whether the call it interrupted runs again
 // (SA_RESTART's), whether the program has a handler for it (a fault comes whatever its disposition)
 void upcall(int sig, siginfo_t* info, void* ucv, uint64_t restart, uint64_t handled) {
@@ -536,6 +538,11 @@ void upcall(int sig, siginfo_t* info, void* ucv, uint64_t restart, uint64_t hand
     return;
   }
   if (sig == SIGSEGV && code_fault(T, info, uc)) return;  // (a write to code: let go, the write made again)
+  if ((sig == SIGSEGV || sig == SIGBUS) &&
+      (uc->uc_mcontext.pc == (uint64_t)clk_store_s0 || uc->uc_mcontext.pc == (uint64_t)clk_store_s1)) {
+    uc->uc_mcontext.pc = (uint64_t)clk_store_fail;  // (the time told to memory it can't be: the engine's call)
+    return;
+  }
   if (sig == SIGSEGV && T) {
     // the JIT's call-ret stack run off either end (more returns than calls, or the other way): its pointer
     // (x25, REG_CALLRET_SP) where it starts again, as FEX's own Linux layer has it
@@ -639,6 +646,116 @@ int64_t epoll_wait_x86(uint64_t epfd, uint64_t evs, int64_t max, uint64_t wait, 
   free(tmp);
   return r;
 }
+// ---- x86-64 programs have no vDSO here. To save a system call for each clock_gettime, gettimeofday
+// or time, the runner reads the virtual counter at EL0, the same on every vCPU. DKLT samples that
+// counter, CLOCK_MONOTONIC and CLOCK_REALTIME together. The first read after 50 ms of running time
+// refreshes the sample. The counter stops while the Mac sleeps and CLOCK_MONOTONIC keeps advancing,
+// so the clock can lag for up to 50 ms of running time after wake. clk_resync keeps monotonic time
+// from going backwards.
+struct ClockAnchor {
+  uint64_t cnt, mono, real;
+};
+std::atomic<uint32_t> clk_seq {0};  // (a seqlock: odd while the anchor changes; 0, none yet)
+ClockAnchor clk;
+std::mutex clk_mu;
+uint64_t clk_freq;
+inline uint64_t cntvct() {
+  uint64_t v;
+  asm volatile("isb; mrs %0, cntvct_el0" : "=r"(v)::"memory");
+  return v;
+}
+inline uint64_t clk_ns(uint64_t ticks) { return (uint64_t)((unsigned __int128)ticks * 1000000000u / clk_freq); }
+bool clk_anchor(ClockAnchor& a) {
+  for (int k = 0; k < 64; k++) {
+    uint32_t s = clk_seq.load(std::memory_order_acquire);
+    if (!s) return false;
+    if (s & 1) continue;
+    a.cnt = __atomic_load_n(&clk.cnt, __ATOMIC_RELAXED);
+    a.mono = __atomic_load_n(&clk.mono, __ATOMIC_RELAXED);
+    a.real = __atomic_load_n(&clk.real, __ATOMIC_RELAXED);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (clk_seq.load(std::memory_order_relaxed) == s) return true;
+  }
+  return false;
+}
+bool clk_resync() {
+  std::lock_guard g(clk_mu);
+  if (!clk_freq) asm volatile("mrs %0, cntfrq_el0" : "=r"(clk_freq));
+  ClockAnchor n, o;
+  if (!clk_freq || prctl(DKLT, (uint64_t)&n, 0, 0, 0) != 0) return false;
+  if (clk_anchor(o) && n.cnt >= o.cnt) {  // (never behind the anchor before, as far as its own counter goes)
+    uint64_t was = o.mono + clk_ns(n.cnt - o.cnt);
+    if (n.mono < was) n.mono = was;
+  }
+  uint32_t s = clk_seq.load(std::memory_order_relaxed);
+  clk_seq.store(s + 1, std::memory_order_relaxed);
+  std::atomic_thread_fence(std::memory_order_release);
+  __atomic_store_n(&clk.cnt, n.cnt, __ATOMIC_RELAXED);
+  __atomic_store_n(&clk.mono, n.mono, __ATOMIC_RELAXED);
+  __atomic_store_n(&clk.real, n.real, __ATOMIC_RELAXED);
+  clk_seq.store(s + 2 == 0 ? 2 : s + 2, std::memory_order_release);
+  return true;
+}
+// CLOCK_REALTIME's (real) or CLOCK_MONOTONIC's ns now; false where the engine is to answer
+bool clk_now(bool real, uint64_t& ns) {
+  ClockAnchor a;
+  uint64_t c = cntvct();
+  if (!clk_anchor(a) || c < a.cnt || c - a.cnt > clk_freq / 20) {
+    if (!clk_resync() || !clk_anchor(a)) return false;
+    c = cntvct();
+    if (c < a.cnt) c = a.cnt;
+  }
+  ns = (real ? a.real : a.mono) + clk_ns(c - a.cnt);
+  return true;
+}
+// the answer stored in the program's memory (two words, or one: two 0): 1 if it can't be (a fault at either
+// store, the upcall's to take: to clk_store_fail), the engine's call then, EFAULT or whatever Linux's answer is
+extern "C" int clk_store(uint64_t p, int64_t a, int64_t b, uint64_t two);
+extern "C" char clk_store_s0[], clk_store_s1[], clk_store_fail[];
+asm(R"(
+  .text
+  .p2align 2
+  .globl clk_store, clk_store_s0, clk_store_s1, clk_store_fail
+clk_store:
+clk_store_s0:
+  str x1, [x0]
+  cbz x3, 1f
+clk_store_s1:
+  str x2, [x0, #8]
+1:
+  mov w0, #0
+  ret
+clk_store_fail:
+  mov w0, #1
+  ret
+)");
+// clock_gettime, gettimeofday, time: told here, if they can be (a clock it keeps, a pointer the program's)
+bool clk_call(uint64_t nr, const uint64_t* a, int64_t& r) {
+  uint64_t ns, p = nr == 228 ? a[1] : a[0];
+  if (p >= 0x800000000000ull) return false;  // (clk_store takes unaligned pointers too)
+  if (nr == 228) {
+    int id = (int)a[0];  // REALTIME, _COARSE; MONOTONIC, _RAW, _COARSE, BOOTTIME (the engine's are all CLOCK_MONOTONIC)
+    bool real = id == 0 || id == 5;
+    if (!(real || id == 1 || id == 4 || id == 6 || id == 7) || !p || !clk_now(real, ns)) return false;
+    if (clk_store(p, (int64_t)(ns / 1000000000u), (int64_t)(ns % 1000000000u), 1)) return false;
+    r = 0;
+    return true;
+  }
+  if (nr == 96) {  // gettimeofday (tv, tz): a timezone asked, the engine's
+    if (a[1] || !p || !clk_now(true, ns)) return false;
+    if (clk_store(p, (int64_t)(ns / 1000000000u), (int64_t)(ns % 1000000000u / 1000u), 1)) return false;
+    r = 0;
+    return true;
+  }
+  if (nr == 201) {  // time (t)
+    if (!clk_now(true, ns)) return false;
+    r = (int64_t)(ns / 1000000000u);
+    if (p && clk_store(p, r, 0, 0)) return false;
+    return true;
+  }
+  return false;
+}
+
 int64_t legacy(uint64_t nr, const uint64_t* a, bool& handled) {
   handled = true;
   switch (nr) {
@@ -668,7 +785,7 @@ int64_t legacy(uint64_t nr, const uint64_t* a, bool& handled) {
     Ts t {};
     int64_t r = engine_call(228, 0, (uint64_t)&t, 0, 0, 0, 0);
     if (r) return r;
-    if (a[0]) *(int64_t*)a[0] = t.sec;
+    if (a[0] && clk_store(a[0], t.sec, 0, 0)) return -EFAULT;  // (memory it can't be told to)
     return t.sec;
   }
   case 213:  // epoll_create (size): epoll_create1, a size above 0 asked
@@ -846,8 +963,10 @@ public:
       CTX->LockBeforeFork(self_thread);
       code_mu.lock();
       threads_mu.lock();
+      clk_mu.lock();  // (the clock's anchor not half changed either: its seqlock odd in the child for good)
       r = engine_call(56, flags, 0, S.gregs[REG_RDX], S.gregs[REG_R10], 0, 0);
       if (r == 0) {
+        new (&clk_mu) std::mutex();
         new (&threads_mu) std::mutex();
         new (&code_mu) std::mutex();
         CTX->UnlockAfterFork(self_thread, true);
@@ -858,6 +977,7 @@ public:
         if (a0 & 0x01000000) *(int*)S.gregs[REG_R10] = (int)engine_call(186, 0, 0, 0, 0, 0, 0);  // CLONE_CHILD_SETTID
         clear_tid = (a0 & 0x00200000) ? S.gregs[REG_R10] : 0;  // CLONE_CHILD_CLEARTID
       } else {
+        clk_mu.unlock();
         threads_mu.unlock();
         code_mu.unlock();
         CTX->UnlockAfterFork(self_thread, false);
@@ -879,9 +999,9 @@ public:
       }
     } else {
       uint64_t a[6] = {a0, a1, S.gregs[REG_RDX], S.gregs[REG_R10], S.gregs[REG_R8], S.gregs[REG_R9]};
-      bool handled;
+      bool handled = (nr == 228 || nr == 96 || nr == 201) && clk_call(nr, a, r);  // (the time: told here)
       before_call(nr, a);
-      r = legacy(nr, a, handled);
+      if (!handled) r = legacy(nr, a, handled);
       if (!handled) r = engine_call(nr, a[0], a[1], a[2], a[3], a[4], a[5]);
       after_call(nr, a, r);
       // (seccomp(2), prctl's PR_SET_SECCOMP: a filter or strict mode there now, its calls asked from now on)

@@ -11,6 +11,8 @@
 // "x86 smc": code the program writes, run again as it is now: changed by a store (in another block, and just
 // ahead in the block running), by read(2) into it, through another view of a shared page (memfd's, as JITs
 // that never map a page writable and executable at once have it), by another thread.
+// "x86 clock": the time the runner tells itself (clock_gettime, gettimeofday, time from the counter): never
+// backwards across threads, in step with a sleep the engine makes and with the engine's own clocks.
 // "x86 legacy": x86-64's calls arm64 has not (poll, select, alarm and pause, time, epoll's packed
 // events, the old getdents, utime and utimes, mknod), each as Linux answers it.
 #define _GNU_SOURCE
@@ -28,6 +30,7 @@
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <sys/prctl.h>
 #include <pthread.h>
 #include <setjmp.h>
@@ -301,9 +304,54 @@ static int smc(void) {
   return 0;
 }
 
+static uint64_t clk_ns(clockid_t id) {
+  struct timespec t;
+  clock_gettime(id, &t);
+  return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+static uint64_t clk_last;
+static int clk_back;
+static void *clk_run(void *x) {
+  (void)x;
+  for (int i = 0; i < 100000; i++) {
+    uint64_t prev = __atomic_load_n(&clk_last, __ATOMIC_SEQ_CST), now = clk_ns(CLOCK_MONOTONIC);
+    if (now < prev) __atomic_add_fetch(&clk_back, 1, __ATOMIC_SEQ_CST);
+    while (now > prev && !__atomic_compare_exchange_n(&clk_last, &prev, now, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {}
+  }
+  return NULL;
+}
+static int clock_check(void) {
+  pthread_t th[3];
+  for (int i = 0; i < 3; i++) pthread_create(&th[i], NULL, clk_run, NULL);
+  for (int i = 0; i < 3; i++) pthread_join(th[i], NULL);
+  uint64_t a = clk_ns(CLOCK_MONOTONIC);
+  struct timespec s = {0, 300000000};
+  nanosleep(&s, NULL);
+  uint64_t d = clk_ns(CLOCK_MONOTONIC) - a;
+  struct timeval tv;
+  gettimeofday(&tv, NULL);
+  uint64_t re = clk_ns(CLOCK_REALTIME);
+  time_t tt = time(NULL);
+  long long gap = (long long)(re / 1000) - ((long long)tv.tv_sec * 1000000 + tv.tv_usec);
+  struct timespec cpu;  // (a clock the engine keeps: asked of it)
+  int c = clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu);
+  // memory it can't be told to (read-only, unmapped): EFAULT, the runner's store giving way to the engine's call
+  void *ro = mmap(NULL, 8192, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  munmap((char *)ro + 4096, 4096);
+  int ef = 0;
+  ef += syscall(SYS_clock_gettime, CLOCK_MONOTONIC, ro) == -1 && errno == EFAULT;
+  ef += syscall(SYS_gettimeofday, (char *)ro + 4096, NULL) == -1 && errno == EFAULT;
+  ef += syscall(SYS_time, ro) == -1 && errno == EFAULT;
+  printf("clock %d %d %d %d %d %d\n", clk_back, d >= 290000000 && d < 600000000, gap >= 0 && gap < 100000,
+         (long long)tt - (long long)(re / 1000000000ull) <= 1 && tt >= (time_t)(re / 1000000000ull), c == 0 && (cpu.tv_sec || cpu.tv_nsec),
+         ef);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   if (argc > 1 && !strcmp(argv[1], "child")) { printf("child %s\n", argv[0]); return 0; }
   if (argc > 1 && !strcmp(argv[1], "legacy")) return legacy();
+  if (argc > 1 && !strcmp(argv[1], "clock")) return clock_check();
   if (argc > 1 && !strcmp(argv[1], "smc")) return smc();
   if (argc > 1 && !strcmp(argv[1], "async")) return async(argc > 2);
   if (argc > 1 && !strcmp(argv[1], "seccomp")) return seccomp_x86();
