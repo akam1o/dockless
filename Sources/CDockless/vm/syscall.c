@@ -428,6 +428,7 @@ void fd_tables_init(void) {
 int vm_syscall(vtask_t *t) {
   ctx_t *c = &t->ctx;
   for (int k = 0; k < 9; k++) hv_vcpu_get_reg(t->vcpu, HV_REG_X0 + k, &c->x[k]);
+  hv_vcpu_get_reg(t->vcpu, HV_REG_X29, &c->x[29]);  // (the frame record: SIGINFO's dump of a thread waiting here)
   hv_vcpu_get_reg(t->vcpu, HV_REG_X30, &c->x[30]);
   hv_vcpu_get_sys_reg(t->vcpu, HV_SYS_REG_SP_EL0, &c->sp);
   hv_vcpu_get_sys_reg(t->vcpu, HV_SYS_REG_ELR_EL1, &c->pc);
@@ -520,7 +521,6 @@ int vm_syscall(vtask_t *t) {
         r = 0;
         break;
       }
-      // 'DKLM', 'DKLA': the runner's view of a page, for its code pages (written only through a fault it takes):
       // 'DKLR': the code the runner may decode at a1, as FEX's own Linux layer finds it (QueryGuestExecutableRange):
       // its area and those after it that are executable too, end to end ({start, end} into a2: the decoder goes
       // forward), 1, and 2 too if one of them is writable; 0 for an address in none (FEX's decoder stops there, and the program's jump to it faults).
@@ -547,6 +547,7 @@ int vm_syscall(vtask_t *t) {
         if (r && user_write(m, a[2], out, 16)) r = -EFAULT;
         break;
       }
+      // 'DKLM', 'DKLA': the runner's view of a page, for its code pages (written only through a fault it takes):
       // the protection of the area at a1 (PROT_*, 0x100 if MAP_SHARED), ENOMEM if none; and a shared one's
       // views in this address space, each page's address with its protection in its low bits, into a2 (a3 at most)
       if ((a[0] == 0x444b4c4d || a[0] == 0x444b4c41) && p->x86_upcall) {
@@ -642,6 +643,7 @@ int vm_syscall(vtask_t *t) {
       else {
         r = vm_mmap(m, a[0], a[1], (int)a[2], (int)a[3], fd, a[5]);
         if (lockit && r >= 0) vm_mlock(m, (uint64_t)r, (uint64_t)r + PG_ROUND(a[1]), 1);
+        DBG("  mmap fd %d (host %d) off %llx -> %llx\n", (int)a[4], fd, (unsigned long long)a[5], (unsigned long long)r);
       }
       pthread_mutex_unlock(&m->lock);
       break;

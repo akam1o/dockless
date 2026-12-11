@@ -107,7 +107,10 @@ make clean                     # bin, .build and .test-data
 - `DOCKLESS_DEBUG=1` traces every system call; `DOCKLESS_VMLOG=1` the VM's exits.
 - `DOCKLESS_STATS=1` says where a container's time went: guest time, system calls by number, faults,
   parks, forks.
-- `kill -INFO` on dockless lists the container's processes and threads and what each is waiting in.
+- `kill -INFO` on dockless lists the container's processes and threads and what each is waiting in,
+  with a waiting thread's pc, lr and the return addresses its frame records (x29) lead to: for the
+  x86-64 runner, `llvm-symbolizer --obj` on a `dkl-amd64` linked without `--strip-all`
+  (`scripts/fex/runner/build.py`), its addresses less 0xb00000000000.
 - `DOCKLESS_API_LOG=1` (or a file's path) logs every API request; a launchd-started server writes to
   `~/.dockless/serve.log`. A container's monitor keeps its state in `~/.dockless/c/ID/state.json`.
 - `DOCKLESS_NO_SANDBOX=1` runs without the Seatbelt profile; `DOCKLESS_SANDBOX_SELFTEST=1` shows what host

@@ -530,6 +530,16 @@ static void *task_thread(void *arg) {
   return NULL;
 }
 
+// 16 bytes of guest memory at va (16-aligned: in one page) through the page tables, no fault taken: 1, or 0
+// where nothing is (the SIGINFO dump's: a handler's, which may not take the mm's lock or fault)
+static int peek16(mm_t *m, uint64_t va, uint64_t out[2]) {
+  if (va >= VA_SIZE) return 0;
+  uint64_t *e = pte_walk(m, m->root, va, 0);
+  if (!e || !has_frame(*e)) return 0;
+  memcpy(out, (char *)pa_host(*e & PTE_ADDR) + (va & (PG - 1)), 16);
+  return 1;
+}
+
 // SIGINFO (^T): what every process and thread is doing
 static void vm_dump(int sig) {
   (void)sig;
@@ -538,8 +548,17 @@ static void vm_dump(int sig) {
     proc_t *p = procs[i];
     if (!p) continue;
     fprintf(stderr, "[dockless] pid %d ppid %d zombie %d exiting %d tasks %d\n", p->pid, p->parent ? p->parent->pid : 0, p->zombie, p->exiting, p->ntasks);
-    for (vtask_t *t = p->tasks; t; t = t->next)
+    for (vtask_t *t = p->tasks; t; t = t->next) {
       fprintf(stderr, "[dockless]   tid %d dead %d vcpu %d %s %d\n", t->tid, t->dead, t->has_vcpu, t->in_call ? "in call" : "last call", t->last_nr);
+      if ((t->has_vcpu && !t->in_call) || !t->mm) continue;
+      // one in a call or parked: where it is, and its callers by the frame records x29 links
+      uint64_t pc = t->has_vcpu ? t->ctx.pc : t->parked.pc, lr = t->has_vcpu ? t->ctx.x[30] : t->parked.x[30];
+      fprintf(stderr, "[dockless]     pc %llx lr %llx", (unsigned long long)pc, (unsigned long long)lr);
+      uint64_t fp = t->has_vcpu ? t->ctx.x[29] : t->parked.x[29], rec[2];
+      for (int k = 0; k < 32 && fp && !(fp & 15) && peek16(t->mm, fp, rec); k++, fp = rec[0])
+        fprintf(stderr, " %llx", (unsigned long long)rec[1]);
+      fprintf(stderr, "\n");
+    }
   }
 }
 
