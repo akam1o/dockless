@@ -38,10 +38,10 @@ int dump_filter_parse(const char *buf, size_t n, uint32_t *out) {
 
 // host fds open on a process's coredump_filter: that process's pid, so their writes set its filter as Linux
 // does on each write (the file, written out fresh on each lookup, only shows it); proc_lock held
-int proc_dump_fd[HREF_MAX];
+int proc_dump_fd[HREF_MAX] = {0};
 static int8_t dump_fd_mode[HREF_MAX];  // what the guest opened it for (O_ACCMODE + 1; 0: the host fd's own)
 static uint64_t dump_fd_start[HREF_MAX];  // and that process's start: one with its pid again later is another
-int proc_dump_fds;  // how many there are (atomic): none, and a write need not look
+int proc_dump_fds = 0;  // how many there are (atomic): none, and a write need not look
 static __thread int dump_looked;  // this thread's lookups went through a coredump_filter since it was cleared
 int proc_dump_looked(int clear) { int was = dump_looked; if (clear) dump_looked = 0; return was; }
 // /dev/fd/N of a coredump_filter: its file opened anew for the call (the open of /dev/fd/<that> then a

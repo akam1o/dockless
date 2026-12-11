@@ -293,4 +293,4 @@ int setup_process(mm_t *m, const char *path, char **argv, char **envp, uint64_t 
   return setup_exec(m, path, argv, envp, entry, sp_out, &n, NULL, 0);
 }
 
-uint64_t kernel_root, vectors_pa;
+uint64_t kernel_root = 0, vectors_pa = 0;

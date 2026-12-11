@@ -11,11 +11,11 @@ static int dc_has(uint64_t h);
 static void dc_put(uint64_t h, uint32_t gen);
 static int in_any_mount(const char *host);
 
-char root[1024];
+char root[1024] = {0};
 const char *sys_root_path(void) { return root; }
-size_t rootlen;
-char self_exe[1024];
-uint64_t dkl_brk_start;
+size_t rootlen = 0;
+char self_exe[1024] = {0};
+uint64_t dkl_brk_start = 0;
 static struct { char guest[1024], host[1024], inroot[2048]; int ro; } mnts[MAXMNT];
 static int nmnt;
 static int mount_alias_any;  // (below)
@@ -57,7 +57,7 @@ static uint32_t dc_gen_local = 1, *dcg = &dc_gen_local;
 static int dc_on;  // only for a root dockless owns (a container's, a build stage's): nothing else changes it
 // The generation is shared by every engine on the same root (dockless exec runs another one): it lives in
 // POSIX shared memory named after the root, so a removal in one is seen by all.
-int dc_wanted;
+int dc_wanted = 0;
 void sys_path_cache(int on) { dc_wanted = on; }  // (set up once the root is known: sys_init)
 void dc_setup(void) {
   uint64_t h = 1469598103934665603ull;

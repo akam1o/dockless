@@ -86,7 +86,7 @@ static int pfd = -1, me = -1, reserved;  // reserved: pid 1, for the namespace's
 static uint32_t my_epoch;  // the namespace this engine is in
 static char fifo_base[1100];
 static pthread_mutex_t peer_mu = PTHREAD_MUTEX_INITIALIZER;
-int peers_on, dkl_shared_pids;
+int peers_on = 0, dkl_shared_pids = 0;
 
 static int range_lock(int cmd, short type, off_t at) {
   struct flock fl = {.l_type = type, .l_whence = SEEK_SET, .l_start = at, .l_len = 1};

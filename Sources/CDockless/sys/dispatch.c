@@ -13,17 +13,17 @@ static int largefile(int fd) {
 
 __thread char dkl_call_name[256];  // (internal.h)
 __thread int dkl_call_name_set;
-int (*dkl_proc_hook)(const char *guest, char *out, int follow, const char *dir);  // vm/procfs.c: a VM's processes
-int (*dkl_fd_hook)(int fd);  // vm/: the host fd behind a guest fd number
+int (*dkl_proc_hook)(const char *guest, char *out, int follow, const char *dir) = 0;  // vm/procfs.c: a VM's processes
+int (*dkl_fd_hook)(int fd) = 0;  // vm/: the host fd behind a guest fd number
 __thread char dkl_open_host[4096];  // vm/: the host path the open in this call opens, resolved already (else none)
-int (*dkl_adopt_hook)(const int *h, int n, int *g);  // vm/: host fds made inside a call become the process's, all or none
-void (*dkl_rights_hook)(int via, const char *to, const int *h, int n, int sent);  // vm/: host fds sent in SCM_RIGHTS on via (sent), or received (not)
+int (*dkl_adopt_hook)(const int *h, int n, int *g) = 0;  // vm/: host fds made inside a call become the process's, all or none
+void (*dkl_rights_hook)(int via, const char *to, const int *h, int n, int sent) = 0;  // vm/: host fds sent in SCM_RIGHTS on via (sent), or received (not)
 __thread struct pollfd *sys_pollfds;  // set by vm/ around a ppoll
 __thread struct iovec *sys_io_iov;     // set by vm/ around a read or write (internal.h)
 __thread int sys_io_n;
 __thread int sys_poll_now;
 __thread int sys_x86;
-char dkl_x86_cpuinfo[4096];
+char dkl_x86_cpuinfo[4096] = {0};
 __thread int sys_poll_timed;
 __thread int64_t sys_poll_ts[2];
 

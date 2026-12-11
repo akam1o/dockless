@@ -6,8 +6,8 @@ static FILE *open_private(const char *path);
 static void proc_cleanup(void);
 
 // The files programs commonly read, written fresh on each lookup into a per-process directory.
-char dkl_exe_guest[4096];  // the guest path being run, for /proc/self/exe
-char proc_dir[256];
+char dkl_exe_guest[4096] = {0};  // the guest path being run, for /proc/self/exe
+char proc_dir[256] = {0};
 
 // when the Mac booted, as Linux's btime: what ps adds a process's start (since boot, in ticks) to
 static time_t boot_time(void) {

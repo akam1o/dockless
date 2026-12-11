@@ -14,7 +14,8 @@ let package = Package(
             cSettings: [.define("ZSTD_DISABLE_ASM", to: "1"), .define("ZSTD_LEGACY_SUPPORT", to: "0"), .define("DEBUGLEVEL", to: "0")]),
         .target(
             name: "CDockless", dependencies: ["CZstd"], publicHeadersPath: "include",
-            cSettings: [.unsafeFlags(["-Wno-unused-function", "-fno-common"])],
+            // (no unsafe flags, which a package depended on by version may not have: internal.h quiets unused
+            // static functions, and every global has an initializer, so none is a common symbol, as -fno-common had it)
             linkerSettings: [.linkedFramework("Hypervisor"), .linkedFramework("CoreServices"), .linkedLibrary("z")]),
         // the server (API/), the image store, pulls and builds
         .target(name: "DklCore", dependencies: ["CDockless"]),

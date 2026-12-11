@@ -4,8 +4,8 @@
 static uint64_t clock_ns(int clock);
 static void its_put(int64_t *o, uint64_t interval, uint64_t remaining);
 
-struct efds_entry efds[MAXEFD];
-struct efd_share *dkl_efd_share;
+struct efds_entry efds[MAXEFD] = {0};
+struct efd_share *dkl_efd_share = 0;
 // eventfds of another engine's (their read ends here, their counters in the shared table): by host fd
 #define MAXREMOTE 1024
 static struct { int h, slot; } remote[MAXREMOTE];
@@ -14,7 +14,7 @@ static int remote_of(int h) {
   for (int k = 0; k < nremote; k++) if (remote[k].h == h) return k;
   return -1;
 }
-int nefd;
+int nefd = 0;
 pthread_mutex_t efd_lock = PTHREAD_MUTEX_INITIALIZER;
 // A host fd for an entry is its pipe's read end: rfd, or another of the same pipe (the same open file, as
 // SCM_RIGHTS brings it back: another fd number, Linux's one eventfd still). alias[h]: that entry's, +1.

@@ -414,7 +414,7 @@ void do_sigreturn(vtask_t *t) {
   pthread_mutex_unlock(&proc_lock);
 }
 
-vtimer_t vtimers[MAXVTIMERS];
+vtimer_t vtimers[MAXVTIMERS] = {0};
 uint64_t mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ull + t.tv_nsec; }
 
 static void vtimer_fire(void *arg) {

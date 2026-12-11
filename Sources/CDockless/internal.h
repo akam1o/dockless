@@ -1,5 +1,8 @@
 // dockless internals: Linux arm64 containers on macOS, in a Hypervisor.framework VM with dockless as their kernel.
 #pragma once
+// static helpers a file includes but does not call are not a warning (no -Wno-unused-function flag in
+// Package.swift: a package an app depends on by version may carry no unsafe flags)
+#pragma clang diagnostic ignored "-Wunused-function"
 #include <stdint.h>
 #include <pthread.h>
 #include <stddef.h>

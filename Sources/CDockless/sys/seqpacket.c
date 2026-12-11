@@ -24,7 +24,7 @@ static struct spsock *spf[SP_FDS];
 static uint32_t spgen[SP_FDS];  // each host fd's registrations, counted: which one sp_forget_if means
 static struct spsock *socks;  // one each, however many host fds here stand for it
 static pthread_mutex_t sp_lock = PTHREAD_MUTEX_INITIALIZER;
-int sp_count;  // host fds in spf: none, and no call looks
+int sp_count = 0;  // host fds in spf: none, and no call looks
 
 static struct spsock *sp_get(int h) { return h >= 0 && h < SP_FDS && __atomic_load_n(&sp_count, __ATOMIC_RELAXED) ? __atomic_load_n(&spf[h], __ATOMIC_ACQUIRE) : NULL; }
 int sp_is(int h) { return sp_get(h) != NULL; }

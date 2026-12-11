@@ -4,7 +4,7 @@
 static void crash(int sig, siginfo_t *si, void *uc);
 static int mkdirs(const char *path);
 
-int dkl_debug;
+int dkl_debug = 0;
 static const char *exe_name = "?";
 
 // a fault in dockless itself (guest faults never reach here: the VM takes them): where it was

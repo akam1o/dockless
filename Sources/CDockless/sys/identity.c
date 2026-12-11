@@ -12,7 +12,7 @@ static mode_t host_mode(mode_t m, int dir);
 static uint32_t guest_mode_m(const struct stat *st, const char *path, int fd, int have);
 
 // guest identities (see below); in a VM each process has its own set (dkl_ids_cur)
-struct dkl_ids ids_global;
+struct dkl_ids ids_global = {0};
 __thread struct dkl_ids *dkl_ids_cur;
 static struct dkl_caps caps_global;  // (sys/ without a VM: the one thread's; CAPS in sys.h)
 __thread struct dkl_caps *dkl_caps_cur;

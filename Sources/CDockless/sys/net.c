@@ -21,7 +21,7 @@ static size_t rta(unsigned char *b, size_t off, uint16_t type, const void *data,
 // A container gets a virtual IP in 10.89.0.0/16. Its listening sockets really bind 127.0.0.1 on a
 // free port (or the published one), and a registry shared by every container of a network records
 // which (virtual IP, port) is which real port. connect() to a virtual address is looked up there.
-char net_dir[1024];
+char net_dir[1024] = {0};
 char net_hosts[256] = "hosts";  // the file of net_dir that is the guest's /etc/hosts (--hosts: one per container)
 static uint32_t my_ip;  // host byte order
 uint32_t net_my_ip(void) { return my_ip; }
@@ -464,8 +464,8 @@ static int peer_asked(int fd, int tport, uint8_t out[16]) {
   }
   return 0;
 }
-struct nls_entry nls[MAXNL];
-int nnl;
+struct nls_entry nls[MAXNL] = {0};
+int nnl = 0;
 int nl_index(int fd) { for (int i = 0; i < nnl; i++) if (nls[i].fd == fd) return i; return -1; }
 
 static void nl_put(char *buf, size_t *off, uint16_t type, uint16_t flags, uint32_t seq, const void *body, size_t blen) {

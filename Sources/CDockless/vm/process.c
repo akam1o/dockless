@@ -5,19 +5,19 @@ static void fd_grow(files_t *f, int n);
 static files_t *files_dup(files_t *o);
 static int64_t do_wait(vtask_t *t, int kind, int id, int *status, int options, int exits);
 
-int hrefs[HREF_MAX];
-uint8_t hkind[HREF_MAX];  // 0: not looked at, 1: never makes a call wait (files, /dev/null...), 2: may
+int hrefs[HREF_MAX] = {0};
+uint8_t hkind[HREF_MAX] = {0};  // 0: not looked at, 1: never makes a call wait (files, /dev/null...), 2: may
 
 // signalfd: a host pipe that holds a byte while one of its signals is pending; a read takes the
 // signals themselves from the process
-struct vsfds_entry vsfds[MAXSFD];
+struct vsfds_entry vsfds[MAXSFD] = {0};
 int vsfd_of(int h) { for (int i = 0; i < MAXSFD; i++) if (vsfds[i].used && vsfds[i].rfd == h) return i; return -1; }
 
 // inotify on FSEvents: a host pipe that holds a byte while events are queued. The stream watches the
 // paths of the instance's watches (FSEvents is recursive; what is not a watched directory's own entry
 // or the watched path itself is dropped) and turns its per-file events into Linux records.
-vino_t vinos[MAXINO];
-dispatch_queue_t ino_queue;
+vino_t vinos[MAXINO] = {0};
+dispatch_queue_t ino_queue = 0;
 int vino_of(int h) { for (int i = 0; i < MAXINO; i++) if (vinos[i].used && vinos[i].rfd == h) return i; return -1; }
 
 // the program's path as /proc shows it: absolute, a relative one from the working directory (. and
@@ -74,7 +74,7 @@ void proc_set_args_cwd(proc_t *p, const char *cwd, const char *gcwd, const char 
   for (int k = 0; ev && ev[k]; k++) { size_t l = strlen(ev[k]) + 1; memcpy(p->environ + p->envlen, ev[k], l); p->envlen += l; }
 }
 
-proc_t *procs[MAXPROC];
+proc_t *procs[MAXPROC] = {0};
 pthread_mutex_t proc_lock = PTHREAD_MUTEX_INITIALIZER;  // procs, families, fd tables, task lists
 pthread_cond_t proc_cond = PTHREAD_COND_INITIALIZER;   // a process changed state
 int next_tid_ = 1;  // (vm/testing.c sets it)

@@ -36,10 +36,10 @@ int call_dup_locked(int h) {
   return d;
 }
 void call_fds_close(void) { while (ncall_fds) sys_fd_close(call_fds[--ncall_fds]); }
-int vm_log;  // DOCKLESS_VMLOG: the few lines worth having without the full trace
+int vm_log = 0;  // DOCKLESS_VMLOG: the few lines worth having without the full trace
 
 // DOCKLESS_STATS=1: where a container's time went, printed when it ends (host nanoseconds, summed over threads)
-int vm_stats;
+int vm_stats = 0;
 static uint64_t st_guest, st_sys, st_fault, st_park, st_unpark, st_fork, st_exec;
 static uint64_t st_nsys, st_nfault, st_ncancel, st_npark, st_nfork, st_nexec;
 static uint64_t st_sys_ns[460], st_sys_n[460];
@@ -140,7 +140,7 @@ static int vcpu_free = VCPU_SLOTS;
 static pthread_mutex_t vcpu_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t vcpu_cond = PTHREAD_COND_INITIALIZER;
 
-int vcpu_demand;  // a task waits for a vCPU: tasks waiting with one (park_keep) are to give theirs up
+int vcpu_demand = 0;  // a task waits for a vCPU: tasks waiting with one (park_keep) are to give theirs up
 static void vcpu_take(vtask_t *t, const regs_t *r) {
   pthread_mutex_lock(&vcpu_lock);
   while (!vcpu_free) {
@@ -304,7 +304,7 @@ int task_start(vtask_t *t) {
   return 0;
 }
 
-proc_t *init_proc;
+proc_t *init_proc = 0;
 static int container_status = -1;
 
 // u's PR_SET_PDEATHSIG as it stands: none once its process's ids have changed since it was set (setuid's or

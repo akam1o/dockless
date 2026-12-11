@@ -6,7 +6,7 @@ static void futex_key(mm_t *m, uint64_t va, int shared, uint64_t *k1, uint64_t *
 static int64_t futex_wait(mm_t *m, uint64_t va, uint32_t val, const int64_t *ts, int abs_rt, int shared, uint32_t bits);
 static int64_t futex_requeue(mm_t *m, uint64_t va, int nwake, int nmove, uint64_t va2, int shared, int cmp, uint32_t val);
 
-struct fq_entry fq[FBUCKETS];
+struct fq_entry fq[FBUCKETS] = {0};
 void futex_init(void) { for (int k = 0; k < FBUCKETS; k++) pthread_mutex_init(&fq[k].lock, NULL); }
 static unsigned fhash(uint64_t a, uint64_t b) { return (unsigned)((a ^ (b >> 2) ^ (b >> 14)) % FBUCKETS); }
 

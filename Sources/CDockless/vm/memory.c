@@ -8,11 +8,11 @@ __thread struct mm *dkl_mm;  // the address space this thread's system calls wor
 // Every errno a guest sees here is Linux's number: the few that differ from Darwin's are spelled out
 // (EAGAIN 11, ELOOP 40, ENOSYS 38); the rest (EINVAL, EFAULT, ENOMEM, ...) coincide.
 
-uint8_t *ram;
+uint8_t *ram = 0;
 static uint64_t ram_next = CH;  // chunk 0 stays unused
 static uint64_t *free_chunks;
 static size_t nfree, cap_free;
-uint32_t *chunk_refs;    // address spaces mapping each chunk
+uint32_t *chunk_refs = 0;  // address spaces mapping each chunk
 static pthread_mutex_t ram_lock = PTHREAD_MUTEX_INITIALIZER;
 
 uint64_t chunk_alloc(void) {
@@ -43,9 +43,9 @@ void chunk_put(uint64_t pa) {
 // of the region, and given to the VM there. A private mapping, not a shared one: Hypervisor.framework
 // refuses a read-only shared mapping of a file, and with no write allowed the pages stay the page
 // cache's all the same.
-uint8_t *lay;
+uint8_t *lay = 0;
 uint32_t lay_refs = 1u << 30;
-uint64_t st_lay, st_fread;
+uint64_t st_lay = 0, st_fread = 0;
 static struct { uint64_t dev, ino, ipa, len; } lays[256];
 static int nlays;
 static uint64_t lay_next;
@@ -85,7 +85,7 @@ out:
 // split in four, handed out from a per-table-allocator pool
 static sobj_t *sobjs;
 static pthread_mutex_t sobj_lock = PTHREAD_MUTEX_INITIALIZER;
-int nfile_sobjs;  // objects of files: while there are none, reads and writes skip the coherence step
+int nfile_sobjs = 0;  // objects of files: while there are none, reads and writes skip the coherence step
 
 sobj_t *sobj_file(int fd, uint64_t phase) {
   struct stat st;
