@@ -612,13 +612,14 @@ int64_t vm_brk_prot(mm_t *m, uint64_t want, int prot) {
 int64_t vm_madvise(mm_t *m, uint64_t addr, uint64_t len, int advice) {
   if (advice != 4 || (addr & (PG - 1))) return 0;
   uint64_t end = PG_ROUND(addr + len);
+  vma_t *v = NULL;
   for (uint64_t va = addr; va < end; va += PG) {
     uint64_t nx = pte_skip(m, va);  // (a reservation of terabytes is nearly all without tables)
     if (nx != va) { va = nx - PG; continue; }
-    vma_t *v = vma_find(m, va);
-    if (!v || v->fd >= 0 || (v->flags & MAP_SHARED)) continue;
     uint64_t *e = pte_walk(m, m->root, va, 0);
-    if (!e || !has_frame(*e)) continue;
+    if (!e || !has_frame(*e)) continue;  // (a page without a frame first: most of a GC's range, and no area to look up)
+    if (!v || va < v->start || va >= v->end) v = vma_find(m, va);  // (the same area while the range is in it)
+    if (!v || v->fd >= 0 || (v->flags & MAP_SHARED)) continue;
     if (*refs(chunk_of(m, CH_TRUNC(va), NULL)) > 1) cow_break(m, CH_TRUNC(va));
     memset(pa_host(*e & PTE_ADDR), 0, PG);
   }
