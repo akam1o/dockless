@@ -2,6 +2,7 @@
 // unpacking layers: whiteouts, opaque directories, modes the Mac user could not work with.
 import CryptoKit
 import Darwin
+import DocklessKit
 import Foundation
 import Testing
 

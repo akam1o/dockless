@@ -36,6 +36,11 @@ __attribute__((visibility("default"))) int dkl_exec(const dkl_options *o, const 
 // for ROOT, its process pid 1, that engines run --join-pids on ROOT join (a container's execs).
 __attribute__((visibility("default"))) int dkl_main(int argc, char **argv);
 
+// 1 when the calling process is in a sandbox already (an app's App Sandbox): an engine it starts inherits
+// it and cannot put on the container's own profile (sandbox.c), so the container would have the app's
+// reach, not its root's and mounts'
+__attribute__((visibility("default"))) int dkl_sandboxed(void);
+
 // Images as layers (sys/index.c): a layer's files' contents once, at layers/<diffID>, and the tree up
 // to each layer as a table, at chains/<chainID>; a container's root (UPPER, its directory) over its
 // image's top chain (LOWER). For the server; safe to call from several threads at once.

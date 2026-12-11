@@ -1,6 +1,7 @@
 // What unit tests run on: a store of their own (a temporary directory, never ~/.dockless) and a
 // stand-in for the engine, so the commands and the API server work end to end without a VM.
 import Darwin
+import DocklessKit
 import Foundation
 
 @testable import DklCore

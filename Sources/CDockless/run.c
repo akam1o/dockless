@@ -139,6 +139,8 @@ int dkl_exec(const dkl_options *o, const char *path, char *const argv[]) {
   exit(vm_start(path, gargv, genv));
 }
 
+int dkl_sandboxed(void) { return sandbox_check(getpid(), NULL, 0) == 1; }
+
 int dkl_main(int argc, char **argv) {
   int i = 2;
   dkl_options o = {0};

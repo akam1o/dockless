@@ -207,6 +207,31 @@ dockless. Still, do not run untrusted images: dockless is young, unaudited and a
   fails on any error reading a layer. A layer's device nodes are kept for the guest to see; the Mac
   never has them.
 
+## In an app
+
+An app can run containers itself, without the server, through the Swift package's `DocklessKit`
+library. The engine never runs in the app's own process: the process it runs in becomes the
+container's kernel (sandboxed to the container's files, its signals taken, its one VM), so each
+container is an engine process the app spawns. The app's own executable can be that engine: it calls
+`Engine.runIfInvoked()` first thing in `main` and is signed with the `com.apple.security.hypervisor`
+entitlement (`signing/dockless.entitlements`).
+
+```swift
+import DocklessKit
+
+Engine.runIfInvoked()  // `MyApp run ...`: this process is a container's kernel, and exits with it
+
+// a root filesystem's tar (ubuntu-base, say) made an image; no registry
+for d in ["chains", "upper"] { try FileManager.default.createDirectory(atPath: "\(store)/\(d)", withIntermediateDirectories: true) }
+try Layers.importLayer(parent: nil, blob: "rootfs.tar.gz", diffID: "sha256:<its uncompressed digest>", out: "\(store)/chains/<digest>")
+var c = Configuration(root: "\(store)/upper", image: "\(store)/chains/<digest>", command: ["/bin/bash", "-l"])
+c.mounts = [.init(host: projectDir, guest: "/project")]
+let ctr = try Container.start(c)  // ctr.input, ctr.output, ctr.error; ctr.signal(15); ctr.waitUntilExit()
+```
+
+What the container writes goes to `root`, over the image. With no virtual network, what it listens
+on is the Mac's loopback. Pulls and builds stay the server's (`DklCore`).
+
 ## How it works
 
 Each container gets one Hypervisor.framework VM with no kernel in it: its programs run natively at

@@ -8,6 +8,7 @@
 // the root, device nodes are left out, and any extraction error fails the pull.
 import CryptoKit
 import Darwin
+import DocklessKit
 import Foundation
 
 public enum Registry {

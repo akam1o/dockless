@@ -14,6 +14,7 @@
 // parts (heredocs, flags, mounts, patterns) are in BuildSyntax.swift.
 import CryptoKit
 import Darwin
+import DocklessKit
 import Foundation
 
 public enum Build {

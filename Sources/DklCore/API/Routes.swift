@@ -1,6 +1,7 @@
 // The API's networks, volumes, images, builds (the classic /build: a tar of the context, built by
 // `dockless build`) and archives (docker cp, Testcontainers' copies into a container).
 import Darwin
+import DocklessKit
 import Foundation
 
 extension API {

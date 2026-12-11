@@ -1,12 +1,17 @@
 // swift-tools-version:6.0
-// dockless: the engine (libdockless, CDockless) in C; the Docker Engine API server, its containers'
-// monitors, pulls and builds (DklCore) in Swift, behind a thin dockless.
+// dockless: the engine (libdockless, CDockless) in C; for apps, the engine as a process of its own and
+// images as layers (DocklessKit); the Docker Engine API server, its containers' monitors, pulls and
+// builds (DklCore) in Swift, behind a thin dockless.
 import PackageDescription
 
 let package = Package(
     name: "dockless",
     platforms: [.macOS("26.0")],
-    products: [.executable(name: "dockless", targets: ["dockless"])],
+    products: [
+        .executable(name: "dockless", targets: ["dockless"]),
+        // an app's containers (Sources/DocklessKit): its executable the engine too, or dockless beside it
+        .library(name: "DocklessKit", targets: ["DocklessKit"]),
+    ],
     targets: [
         // Zstandard's decompressor, vendored as released (Sources/CZstd/README.md): zstd image layers
         .target(
@@ -17,10 +22,13 @@ let package = Package(
             // (no unsafe flags, which a package depended on by version may not have: internal.h quiets unused
             // static functions, and every global has an initializer, so none is a common symbol, as -fno-common had it)
             linkerSettings: [.linkedFramework("Hypervisor"), .linkedFramework("CoreServices"), .linkedLibrary("z")]),
+        // the engine spawned, a container started, signalled and waited for; images as layers
+        .target(name: "DocklessKit", dependencies: ["CDockless"]),
         // the server (API/), the image store, pulls and builds
-        .target(name: "DklCore", dependencies: ["CDockless"]),
+        .target(name: "DklCore", dependencies: ["CDockless", "DocklessKit"]),
         .executableTarget(name: "dockless", dependencies: ["CDockless", "DklCore"]),
-        .testTarget(name: "DklCoreTests", dependencies: ["DklCore", "CDockless"]),
+        .testTarget(name: "DklCoreTests", dependencies: ["DklCore", "CDockless", "DocklessKit"]),
+        .testTarget(name: "DocklessKitTests", dependencies: ["DocklessKit"]),
         // the engine without a VM (include/dockless_testing.h): system calls, paths, conversions, memory
         .testTarget(name: "CDocklessTests", dependencies: ["CDockless"]),
         // dockless itself, on Linux programs: needs bin/dockless (make) and zig; make integration

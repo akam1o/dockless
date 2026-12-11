@@ -3,6 +3,7 @@
 // waited for here (and the restart policy applied). An exec is the same engine on the container's
 // files, network and mounts.
 import Darwin
+import DocklessKit
 import Foundation
 
 extension API {
@@ -190,107 +191,16 @@ extension API {
     }
 
     // the engine with l, in a session of its own; its stdio a terminal (tty) or pipes, stdin a pipe
-    // only when it is to be given input
+    // only when it is to be given input (DocklessKit's Engine.spawn)
     static func spawn(_ l: Launch, tty: Bool, stdin: Bool, size: (Int, Int)? = nil, control: Bool = false) throws -> Child {
-        var fa: posix_spawn_file_actions_t? = nil
-        posix_spawn_file_actions_init(&fa)
-        defer { posix_spawn_file_actions_destroy(&fa) }
-        var attr: posix_spawnattr_t? = nil
-        posix_spawnattr_init(&attr)
-        defer { posix_spawnattr_destroy(&attr) }
-        // the engine starts with every signal at its default and none blocked: whatever this thread
-        // blocks or the server ignores (SIGPIPE) is not the container's
-        var none = sigset_t()
-        var all = sigset_t()
-        sigemptyset(&none)
-        sigfillset(&all)
-        posix_spawnattr_setsigmask(&attr, &none)
-        posix_spawnattr_setsigdefault(&attr, &all)
-        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF))
-        var close_after: [Int32] = []
-        var ch = Child()
-        if tty {
-            var m: Int32 = 0
-            var s: Int32 = 0
-            var ws = winsize(ws_row: dim(size?.0 ?? 24), ws_col: dim(size?.1 ?? 80), ws_xpixel: 0, ws_ypixel: 0)
-            guard openpty(&m, &s, nil, nil, &ws) == 0 else { throw APIError(500, "openpty: \(String(cString: strerror(errno)))") }
-            _ = fcntl(m, F_SETFD, FD_CLOEXEC)
-            posix_spawn_file_actions_addopen(&fa, 0, ttyname(s), O_RDWR, 0)  // the new session's controlling terminal
-            posix_spawn_file_actions_adddup2(&fa, 0, 1)
-            posix_spawn_file_actions_adddup2(&fa, 0, 2)
-            close_after.append(s)
-            ch.stdin = m
-            ch.out = [(m, 1)]
-        } else {
-            if stdin {
-                var p: [Int32] = [0, 0]
-                pipe(&p)
-                _ = fcntl(p[1], F_SETFD, FD_CLOEXEC)
-                posix_spawn_file_actions_adddup2(&fa, p[0], 0)
-                close_after.append(p[0])
-                ch.stdin = p[1]
-            } else {  // /dev/null: read and write for a container's first process, read for an exec's (as Docker's)
-                posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", control ? O_RDWR : O_RDONLY, 0)
-            }
-            for (fd, stream) in [(Int32(1), UInt8(1)), (2, 2)] {
-                var p: [Int32] = [0, 0]
-                pipe(&p)
-                _ = fcntl(p[0], F_SETFD, FD_CLOEXEC)
-                posix_spawn_file_actions_adddup2(&fa, p[1], fd)
-                close_after.append(p[1])
-                ch.out.append((p[0], stream))
-            }
+        do {
+            let p = try Engine.spawn(
+                l.args, environment: l.env, directory: l.cwd, tty: tty, stdin: stdin, size: size.map { (rows: $0.0, columns: $0.1) },
+                control: control, executable: Run.selfPath)
+            return Child(pid: p.pid, control: p.control, stdin: p.stdin, out: p.output.map { ($0.fd, $0.stream) })
+        } catch let e as DocklessError {
+            throw APIError(500, e.message)
         }
-        // the environment through fd 3, never on a command line
-        var ep: [Int32] = [0, 0]
-        pipe(&ep)
-        _ = fcntl(ep[1], F_SETFD, FD_CLOEXEC)
-        posix_spawn_file_actions_adddup2(&fa, ep[0], 3)
-        close_after.append(ep[0])
-        var extra = ["--env-fd", "3"]
-        if control {
-            var cp: [Int32] = [0, 0]
-            guard pipe(&cp) == 0 else {
-                for fd in close_after { close(fd) }
-                close(ep[1])
-                if ch.stdin >= 0 { close(ch.stdin) }
-                for o in ch.out where o.fd != ch.stdin { close(o.fd) }
-                throw APIError(500, "pipe: \(String(cString: strerror(errno)))")
-            }
-            _ = fcntl(cp[1], F_SETFD, FD_CLOEXEC)
-            _ = fcntl(cp[1], F_SETFL, O_NONBLOCK)  // a signal is a few bytes; a full pipe drops it rather than block
-            posix_spawn_file_actions_adddup2(&fa, cp[0], 4)
-            close_after.append(cp[0])
-            ch.control = cp[1]
-            extra += ["--control-fd", "4"]
-        }
-        posix_spawn_file_actions_addchdir(&fa, l.cwd)
-        let path = Run.selfPath
-        let argv = ([path, "run"] + extra + l.args).map { strdup($0) } + [nil]
-        defer { argv.forEach { free($0) } }
-        let r = posix_spawn(&ch.pid, path, &fa, &attr, argv, environ)
-        for fd in close_after { close(fd) }
-        if r != 0 {
-            close(ep[1])
-            if ch.control >= 0 { close(ch.control) }
-            if ch.stdin >= 0 && !tty { close(ch.stdin) }
-            for o in ch.out { close(o.fd) }
-            throw APIError(500, "cannot start dockless: \(String(cString: strerror(r)))")
-        }
-        let env = Data(l.env.joined(separator: "\0").utf8)
-        let w = ep[1]
-        Thread.detachNewThread {
-            env.withUnsafeBytes { b in
-                var off = 0
-                while off < b.count {
-                    let n = write(w, b.baseAddress! + off, b.count - off)
-                    if n <= 0 { break }
-                    off += n
-                }
-            }
-            close(w)
-        }
-        return ch
     }
 
     // ---- the log: records of [stream][8-byte time in ns][4-byte length][bytes], big-endian

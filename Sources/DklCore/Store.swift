@@ -12,6 +12,7 @@
 //   volumes/<name>       named volumes
 import CryptoKit
 import Darwin
+import DocklessKit
 import Foundation
 
 struct Failure: Error, CustomStringConvertible {

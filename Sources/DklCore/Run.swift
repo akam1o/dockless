@@ -3,6 +3,7 @@
 // not inherit their locks); and what a container's start needs from its root (its user, its working
 // directory, its volumes).
 import Darwin
+import DocklessKit
 import Foundation
 
 public enum Run {
@@ -244,25 +245,7 @@ public enum Run {
     // the working directory, inside the container: made component by component, refusing ".." and any
     // symlink on the way, so an image cannot have it created outside the root; its host path
     static func workdir(_ rootfs: String, _ wd: String, lower: String? = nil) throws -> String {
-        if let lower {  // over an image of layers: its directories on the way copied up (sys/index.c)
-            if wd.split(separator: "/").contains("..") { throw Failure("working directory \(wd) leaves the container") }
-            guard let h = Layers.up(lower: lower, upper: rootfs, wd.hasPrefix("/") ? wd : "/" + wd, mkdirs: true) else {
-                throw Failure("working directory \(wd) is not a plain directory")
-            }
-            return h
-        }
-        var hostwd = rootfs
-        for comp in wd.split(separator: "/") where comp != "." {
-            if comp == ".." { throw Failure("working directory \(wd) leaves the container") }
-            hostwd += "/" + comp
-            var st = stat()
-            if lstat(hostwd, &st) != 0 {
-                mkdir(hostwd, 0o755)
-            } else if (st.st_mode & S_IFMT) != S_IFDIR {
-                throw Failure("working directory \(wd) is not a plain directory")
-            }
-        }
-        return hostwd
+        do { return try Engine.workingDirectory(wd, root: rootfs, image: lower) } catch let e as DocklessError { throw Failure(e.message) }
     }
 
     // a -v source: a path (relative to startwd, or ~), or a named volume under ~/.dockless/volumes that
