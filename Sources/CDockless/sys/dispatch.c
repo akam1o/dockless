@@ -564,7 +564,7 @@ void sys_dispatch(ctx_t *c) {
       break;
     }
     case 61: r = do_getdents64((int)A0, PTR(A1), A2); break;
-    case 62: r = R(lseek((int)A0, (off_t)A1, (int)A2)); if (r == 0 && A1 == 0 && A2 == 0 && A0 < 4096 && dirs[A0]) rewinddir(dirs[A0]); break;
+    case 62: r = R(lseek((int)A0, (off_t)A1, (int)A2)); if (r == 0 && A1 == 0 && A2 == 0) dir_rewound((int)A0); break;
     // reads and writes: the guest's buffers, or vm/'s plan of them (sys_io_iov: what is ready of them, one host
     // call whatever their size)
     case 63: { int ei = nefd ? efd_index((int)A0) : -1;

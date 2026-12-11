@@ -149,6 +149,63 @@ extension Engine {
             #expect(do_getdents64(5000, buf.assumingMemoryBound(to: CChar.self), 64) == -9)
         }
 
+        // A number given to another directory without a close here (dup2, as a dup or a socket gives one): its own listing
+        @Test func directoryNumberGivenAgain() {
+            let b = Box()
+            b.dir("/d")
+            b.dir("/e")
+            b.file("/d/a")
+            for n in ["x", "y"] { b.file("/e/" + n) }
+            let fd = b.open("/d", directory)
+            let other = b.open("/e", directory)
+            defer { sys_close(fd) }
+            let buf = b.buf(4096)
+            func count() -> Int {
+                let n = Int(sys(61, reg(fd), addr(buf), 4096))
+                var c = 0
+                var off = 0
+                while off < n {
+                    c += 1
+                    off += Int(buf.load(fromByteOffset: off + 16, as: UInt16.self))
+                }
+                return c
+            }
+            #expect(count() == 3)  // ".", "..", a
+            #expect(dup2(other, fd) == fd)
+            sys_close(other)
+            #expect(count() == 4)  // ".", "..", x, y: /e's from its start, not /d's at its end
+        }
+
+        // Reading and rewinding a directory must also work with host fds of 4096 or higher.
+        @Test func directoryAtAHighHostFd() {
+            let b = Box()
+            b.dir("/d")
+            for n in ["a", "bb"] { b.file("/d/" + n) }
+            let low = b.open("/d", directory)
+            var lim = rlimit()
+            getrlimit(RLIMIT_NOFILE, &lim)
+            if lim.rlim_cur < 6000 {
+                var raised = lim
+                raised.rlim_cur = min(6000, lim.rlim_max)
+                setrlimit(RLIMIT_NOFILE, &raised)
+            }
+            let fd = fcntl(low, F_DUPFD, 4096)  // (the lowest free one from there: none the runner has)
+            sys_close(low)
+            guard fd >= 4096 else { return }  // (a limit below it: nothing to see)
+            defer { sys_close(fd) }
+            let buf = b.buf(4096)
+            let n = Int(sys(61, reg(fd), addr(buf), 4096))
+            var count = 0
+            var off = 0
+            while off < n {
+                count += 1
+                off += Int(buf.load(fromByteOffset: off + 16, as: UInt16.self))
+            }
+            #expect(count == 4)  // ".", "..", a, bb
+            #expect(sys(62, reg(fd), 0, 0) == 0)
+            #expect(Int(sys(61, reg(fd), addr(buf), 4096)) == n)  // rewound
+        }
+
         @Test func makeAndRemove() {
             let b = Box()
             #expect(sys(34, atFdcwd, b.c("/d"), 0o755) == 0)

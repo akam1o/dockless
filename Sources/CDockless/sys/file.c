@@ -2,25 +2,96 @@
 // layer kept for it.
 #include "sys.h"
 
-DIR *dirs[4096];
-int64_t do_getdents64(int fd, char *buf, size_t n) {
-  if (fd < 0 || fd >= 4096) return -9;
-  if (!dirs[fd]) {
+// A directory's stream by its host fd. Host fds are the engine's, every guest process's in one: thousands of them
+// in a big program, so the table grows with the highest one listed. The table's lock only finds, adds and takes
+// out a stream, and pins it (refs: the table's and each call's); each stream has its own lock for reading it, so
+// a slow listing holds up only calls on its own fd. A close takes it out of the table and closes it after a
+// listing that has it (dp NULL then: that fd's stream gone). A stream is its directory's (dev, ino): the fd
+// number another file's now (a close that raced a listing, or a number given again by dup, a socket, a pipe,
+// which do not come here), the stream is closed and the file's own made
+typedef struct {
+  DIR *dp;
+  dev_t dev;
+  ino_t ino;
+  int refs;
+  pthread_mutex_t lock;
+} dirstream_t;
+static dirstream_t **dirs;
+static int ndirs;
+static pthread_mutex_t dirs_lock = PTHREAD_MUTEX_INITIALIZER;
+static void dir_put(dirstream_t *ds) {
+  pthread_mutex_lock(&dirs_lock);
+  int last = --ds->refs == 0;
+  pthread_mutex_unlock(&dirs_lock);
+  if (last) { pthread_mutex_destroy(&ds->lock); free(ds); }
+}
+// a stream out of the table: closed once a listing that has it is done, and the table's pin let go
+static void dir_drop(dirstream_t *ds) {
+  pthread_mutex_lock(&ds->lock);
+  if (ds->dp) closedir(ds->dp);
+  ds->dp = NULL;
+  pthread_mutex_unlock(&ds->lock);
+  dir_put(ds);
+}
+// fd's stream, pinned and locked; opened if `open` (else NULL without one), an error then as the call's
+static dirstream_t *dir_take(int fd, int open, int64_t *err) {
+  struct stat st;
+  if (fstat(fd, &st)) { *err = R(-1); return NULL; }  // (first: an fd that is not open grows nothing)
+  if (!S_ISDIR(st.st_mode)) { *err = -20; return NULL; }  // ENOTDIR, as Linux's getdents64 on a file
+  dirstream_t *stale = NULL;
+  pthread_mutex_lock(&dirs_lock);
+  dirstream_t *ds = fd < ndirs ? dirs[fd] : NULL;
+  if (ds && (ds->dev != st.st_dev || ds->ino != st.st_ino)) { stale = ds; dirs[fd] = ds = NULL; }
+  if (!ds && open) {
     int d = dup(fd);
-    if (d < 0) return R(-1);
-    dirs[fd] = fdopendir(d);
-    if (!dirs[fd]) { close(d); return R(-1); }
+    DIR *dp = d < 0 ? NULL : fdopendir(d);
+    if (!dp) { *err = R(-1); if (d >= 0) close(d); goto out; }
+    if (fd >= ndirs) {
+      int nn = ndirs ? ndirs : 256;
+      while (nn <= fd) nn *= 2;
+      dirstream_t **g = realloc(dirs, nn * sizeof *g);
+      if (!g) { closedir(dp); *err = -12; goto out; }
+      memset(g + ndirs, 0, (nn - ndirs) * sizeof *g);
+      dirs = g, ndirs = nn;
+    }
+    ds = calloc(1, sizeof *ds);
+    if (!ds) { closedir(dp); *err = -12; goto out; }
+    ds->dp = dp, ds->dev = st.st_dev, ds->ino = st.st_ino;
+    pthread_mutex_init(&ds->lock, NULL);
+    ds->refs = 1;  // (the table's)
+    dirs[fd] = ds;
   }
-  DIR *dp = dirs[fd];
+  if (ds) ds->refs++;
+out:
+  pthread_mutex_unlock(&dirs_lock);
+  if (stale) dir_drop(stale);
+  if (!ds) return NULL;
+  pthread_mutex_lock(&ds->lock);
+  if (ds->dp) return ds;
+  pthread_mutex_unlock(&ds->lock);  // (closed meanwhile)
+  dir_put(ds);
+  *err = -9;
+  return NULL;
+}
+static void dir_release(dirstream_t *ds) {
+  pthread_mutex_unlock(&ds->lock);
+  dir_put(ds);
+}
+int64_t do_getdents64(int fd, char *buf, size_t n) {
+  if (fd < 0) return -9;
+  int64_t err = 0;
+  dirstream_t *ds = dir_take(fd, 1, &err);
+  if (!ds) return err;
+  DIR *dp = ds->dp;
   size_t off = 0;
   for (;;) {
     long pos = telldir(dp);
     errno = 0;
     struct dirent *e = readdir(dp);
-    if (!e) break;
+    if (!e) { if (errno) err = R(-1); break; }  // (an error, not the end: what was read first, else the error)
     size_t nl = strlen(e->d_name);
     size_t rec = (19 + nl + 1 + 7) & ~7ul;
-    if (off + rec > n) { seekdir(dp, pos); if (!off) return -22; break; }
+    if (off + rec > n) { seekdir(dp, pos); if (!off) err = -22; break; }
     char *r = buf + off;
     *(uint64_t *)r = e->d_ino;
     *(int64_t *)(r + 8) = telldir(dp);
@@ -29,11 +100,26 @@ int64_t do_getdents64(int fd, char *buf, size_t n) {
     memcpy(r + 19, e->d_name, nl + 1);
     off += rec;
   }
-  return off;
+  dir_release(ds);
+  return off ? (int64_t)off : err;
+}
+void dir_rewound(int fd) {
+  if (fd < 0) return;
+  int64_t err;
+  dirstream_t *ds = dir_take(fd, 0, &err);
+  if (!ds) return;
+  rewinddir(ds->dp);
+  dir_release(ds);
 }
 void fd_closed(int fd) {
   memfd_closing(fd);
-  if (fd >= 0 && fd < 4096 && dirs[fd]) { closedir(dirs[fd]); dirs[fd] = NULL; }
+  if (fd >= 0) {
+    pthread_mutex_lock(&dirs_lock);
+    dirstream_t *ds = fd < ndirs ? dirs[fd] : NULL;
+    if (ds) dirs[fd] = NULL;
+    pthread_mutex_unlock(&dirs_lock);
+    if (ds) dir_drop(ds);
+  }
   sys_fd_place_clear(fd);
   so_forget(fd);
 }

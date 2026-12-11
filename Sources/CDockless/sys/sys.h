@@ -107,7 +107,7 @@ int efd_remote_slot(int h);
 int64_t efd_remote_read(int slot, int fd, void *buf, size_t n);
 int64_t efd_remote_write(int slot, const void *buf, size_t n);
 extern int dc_wanted;
-extern DIR *dirs[4096];
+void dir_rewound(int fd);  // sys/file.c: lseek(fd, 0, SEEK_SET) on a directory, its listing from the start
 struct efds_entry {
   int rfd, wfd, sem, nonblock;
   int refs;      // host fds here standing for it: rfd, and those SCM_RIGHTS brought back (efd_adopt)
