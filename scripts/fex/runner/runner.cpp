@@ -368,7 +368,7 @@ void resume_loop_top(FEXCore::Core::InternalThreadState* T, ucontext_t* uc) {
 // What else changes the program's memory drops code there too (mmap, munmap, mprotect, mremap, madvise,
 // shmdt, as they return); and the program's memory the engine writes for a call (read's, as the kernel
 // writes it past any protection there) is given back first. FEX's own Linux layer does as much
-constexpr uint64_t DKLM = 0x444b4c4d, DKLA = 0x444b4c41;  // (the engine's: a page's protection, a shared one's views)
+constexpr uint64_t DKLM = 0x444b4c4d, DKLA = 0x444b4c41, DKLR = 0x444b4c52;  // (the engine's: a page's protection, a shared one's views, code's areas)
 struct Views {  // a page watched: its views (one but for a shared page), their protections as the program set them
   int n = 0;
   uint64_t at[16];
@@ -461,6 +461,9 @@ void code_written(uint64_t start, uint64_t len) {
 // of meanwhile (true, the page writable again); false for any other
 bool code_fault(FEXCore::Core::InternalThreadState* T, siginfo_t* info, ucontext_t* uc) {
   if (info->si_code != SEGV_ACCERR) return false;
+  // (in a section of FEX's that defers signals, the code invalidation lock may be this thread's, shared: taking
+  // it here would wait on itself. None of FEX's own writes the program's memory there: not this)
+  if (T && T->CurrentFrame->State.DeferredSignalRefCount.Load() != 0) return false;
   uint64_t pg = (uint64_t)info->si_addr & ~(PG - 1);
   {
     std::unique_lock inv(CTX->GetCodeInvalidationMutex());
@@ -904,8 +907,22 @@ public:
   std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(FEXCore::Core::InternalThreadState*, uint64_t) override {
     return std::nullopt;
   }
-  FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t) override {
-    return {0, UINT64_MAX, true};
+  // the code FEX may decode at an address: its area and those after it that are executable (the engine's
+  // DKLR), as FEX's own Linux layer has it. Not all memory: a block decoded on into a page that is not (the
+  // end of a JIT's code, the reservation after it PROT_NONE) faulted in FEX's decoder, its code invalidation
+  // lock held, and the fault, taken for a write to watched code, waited on that lock for ever (dotnet --info).
+  // Writable: the program's view, which a watched page (made read-only here) is
+  FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState*, uint64_t Address) override {
+    uint64_t r[2];
+    int64_t x = prctl(DKLR, Address, (uint64_t)r, 0, 0);
+    if (x <= 0) return {0, 0, false};
+    bool writable = x & 2;
+    if (!writable) {
+      std::lock_guard l(code_mu);
+      auto it = watched.lower_bound(r[0]);
+      writable = it != watched.end() && it->first < r[1];
+    }
+    return {r[0], r[1] - r[0], writable};
   }
 };
 

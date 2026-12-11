@@ -521,6 +521,32 @@ int vm_syscall(vtask_t *t) {
         break;
       }
       // 'DKLM', 'DKLA': the runner's view of a page, for its code pages (written only through a fault it takes):
+      // 'DKLR': the code the runner may decode at a1, as FEX's own Linux layer finds it (QueryGuestExecutableRange):
+      // its area and those after it that are executable too, end to end ({start, end} into a2: the decoder goes
+      // forward), 1, and 2 too if one of them is writable; 0 for an address in none (FEX's decoder stops there, and the program's jump to it faults).
+      // Executable: PROT_EXEC, or readable under READ_IMPLIES_EXEC
+      if (a[0] == 0x444b4c52 && p->x86_upcall) {
+        uint64_t va = a[1], out[2];
+        int rie = (t->persona & 0x0400000) != 0;
+#define DKLR_X(v) (((v)->prot & PROT_EXEC) || (rie && ((v)->prot & PROT_READ)))
+        pthread_mutex_lock(&m->lock);
+        vma_t *v = vma_find(m, va);
+        r = 0;
+        if (v && DKLR_X(v)) {
+          int run_writable = (v->prot & PROT_WRITE) != 0;
+          uint64_t end = v->end;
+          for (vma_t *w = v; w->next && w->next->start == w->end && DKLR_X(w->next); w = w->next) {
+            end = w->next->end;
+            run_writable |= (w->next->prot & PROT_WRITE) != 0;
+          }
+          r = 1 | (run_writable ? 2 : 0);
+          out[0] = v->start, out[1] = end;
+        }
+#undef DKLR_X
+        pthread_mutex_unlock(&m->lock);
+        if (r && user_write(m, a[2], out, 16)) r = -EFAULT;
+        break;
+      }
       // the protection of the area at a1 (PROT_*, 0x100 if MAP_SHARED), ENOMEM if none; and a shared one's
       // views in this address space, each page's address with its protection in its low bits, into a2 (a3 at most)
       if ((a[0] == 0x444b4c4d || a[0] == 0x444b4c41) && p->x86_upcall) {
