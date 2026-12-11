@@ -1,5 +1,6 @@
 // The hooks vm/ gives this layer, its setup, and sys_dispatch: every call vm/ passes on.
 #include "sys.h"
+#include <mach/thread_switch.h>
 
 // O_LARGEFILE (arm64's 0400000), which a 64-bit Linux's open gives every file it opens, in F_GETFL: a file, a
 // directory, a device by its path (/dev/null a container's stdin) have it; a pipe, a socket and the terminal a
@@ -799,7 +800,9 @@ void sys_dispatch(ctx_t *c) {
       else r = nanosleep(t, PTR(A3)) < 0 ? -lerr(errno) : 0;
       break;
     }
-    case 124: sched_yield(); r = 0; break;
+    // sched_yield: the Mac's (swtch_pri) lowers the thread's priority for a while, which made one take some 2 ms;
+    // a guest spinning on it (gfxstream's driver, waiting on its ring) then waited that long each time
+    case 124: thread_switch(MACH_PORT_NULL, SWITCH_OPTION_NONE, 0); r = 0; break;
     case 122: r = 0; break;  // sched_setaffinity
     case 123: { int n = 0; size_t l = sizeof n; sysctlbyname("hw.ncpu", &n, &l, NULL, 0);
       if (A1 < 8) { r = -22; break; } uint64_t m = n >= 64 ? ~0ull : ((1ull << n) - 1); memcpy(PTR(A2), &m, 8); r = 8; break; }
