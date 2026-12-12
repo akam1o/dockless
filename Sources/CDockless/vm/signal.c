@@ -358,12 +358,9 @@ again:
   uint64_t sp = (base - sizeof(struct sigframe)) & ~15ull;
   // (a stack pointer below the frame's size wraps round: no frame, as for one that cannot be written)
   int wrapped = base < sizeof(struct sigframe) + 16 || sp >= VA_SIZE;
-  for (uint64_t va = PG_TRUNC(sp); wrapped || va < sp + sizeof(struct sigframe); va += PG)
-    if (wrapped || fault_in(t->mm, va, 1)) {
-      pthread_mutex_lock(&proc_lock); p->exiting = 1; proc_exit_locked(p, 11); pthread_mutex_unlock(&proc_lock);
-      return 1;
-    }
-  struct sigframe *f = (struct sigframe *)WA(t->mm, sp);
+  // (made here, then written as other results are, page by page through the page tables: an alternate stack in a
+  // skew area has no window)
+  struct sigframe fr, *f = &fr;
   memset(f, 0, sizeof *f);
   sig_siginfo(f->siginfo, sig, &si);  // (who sent it, a timer's, a child's status)
   if (t->fault_sig == sig) {  // si_code, si_addr
@@ -382,6 +379,10 @@ again:
   memcpy(f->fp.v, r.q, sizeof f->fp.v);
   f->uc_sigmask[0] = old;
   f->ss_sp = t->alt_sp; f->ss_size = t->alt_size;
+  if (wrapped || user_write(t->mm, sp, f, sizeof *f)) {  // (a stack it cannot be written to: SIGSEGV's end)
+    pthread_mutex_lock(&proc_lock); p->exiting = 1; proc_exit_locked(p, 11); pthread_mutex_unlock(&proc_lock);
+    return 1;
+  }
   hv_vcpu_set_reg(t->vcpu, HV_REG_X0, sig);
   hv_vcpu_set_reg(t->vcpu, HV_REG_X1, sp);
   hv_vcpu_set_reg(t->vcpu, HV_REG_X2, sp + 128);
@@ -397,8 +398,8 @@ again:
 void do_sigreturn(vtask_t *t) {
   uint64_t sp;
   hv_vcpu_get_sys_reg(t->vcpu, HV_SYS_REG_SP_EL0, &sp);
-  struct sigframe *f = (struct sigframe *)WA(t->mm, sp);
-  if (fault_in(t->mm, sp, 0) || fault_in(t->mm, sp + sizeof *f - 1, 0)) return;
+  struct sigframe fr, *f = &fr;
+  if (user_read(t->mm, sp, f, sizeof *f)) return;  // (through the page tables, as deliver wrote it)
   for (int k = 0; k < 31; k++) hv_vcpu_set_reg(t->vcpu, HV_REG_X0 + k, f->regs[k]);
   hv_vcpu_set_sys_reg(t->vcpu, HV_SYS_REG_SP_EL0, f->sp);
   hv_vcpu_set_sys_reg(t->vcpu, HV_SYS_REG_ELR_EL1, f->pc);

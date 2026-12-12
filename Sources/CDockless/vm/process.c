@@ -266,8 +266,8 @@ int64_t do_clone(vtask_t *t, uint64_t flags, uint64_t newsp, uint64_t ptid, uint
   int vfork = (flags & 0x4000) && np != p;
   if (vfork) np->vfork_waiting = 1;
   pthread_mutex_unlock(&proc_lock);
-  if ((flags & 0x100000) && ptid && !fault_in(t->mm, ptid, 1)) *(int32_t *)WA(t->mm, ptid) = tid;  // PARENT_SETTID
-  if ((flags & 0x1000000) && ctid && !fault_in(m, ctid, 1)) *(int32_t *)WA(m, ctid) = tid;         // CHILD_SETTID
+  if ((flags & 0x100000) && ptid) user_write(t->mm, ptid, &tid, 4);  // PARENT_SETTID
+  if ((flags & 0x1000000) && ctid) user_write(m, ctid, &tid, 4);     // CHILD_SETTID
   if (task_start(nt)) { DBG("clone: pthread_create failed: %s\n", strerror(errno)); return -11; }
   if (vfork) {
     park(t);

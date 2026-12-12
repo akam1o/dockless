@@ -10,7 +10,7 @@ struct fq_entry fq[FBUCKETS];
 void futex_init(void) { for (int k = 0; k < FBUCKETS; k++) pthread_mutex_init(&fq[k].lock, NULL); }
 static unsigned fhash(uint64_t a, uint64_t b) { return (unsigned)((a ^ (b >> 2) ^ (b >> 14)) % FBUCKETS); }
 
-// A shared futex is its page's in a MAP_SHARED mapping, which every process mapping it has; in a
+// A shared futex is its page's in a MAP_SHARED mapping, faulted in even for a wake; in a
 // private one, as on Linux, the address space's at that address: its page changes when a write
 // copies it (a layer's page, a chunk shared after fork), and a waiter keyed by the old one would
 // never be woken. Tagged (the low bit of the address space's, as Linux's FUT_OFF_MMSHARED), it stays
@@ -19,7 +19,8 @@ static void futex_key(mm_t *m, uint64_t va, int shared, uint64_t *k1, uint64_t *
   if (shared) {
     pthread_mutex_lock(&m->lock);
     vma_t *v = vma_find(m, va);
-    uint64_t *e = v && (v->flags & MAP_SHARED) ? pte_walk(m, m->root, va, 0) : NULL;
+    uint64_t *e = NULL;
+    if (v && (v->flags & MAP_SHARED) && !fault_in_locked(m, PG_TRUNC(va), 0)) e = pte_walk(m, m->root, va, 0);
     uint64_t pa = e && has_frame(*e) ? (*e & PTE_ADDR) : 0;
     pthread_mutex_unlock(&m->lock);
     if (pa) { *k1 = 0; *k2 = pa + (va & (PG - 1)); return; }
@@ -34,7 +35,7 @@ static int64_t futex_wait(mm_t *m, uint64_t va, uint32_t val, const int64_t *ts,
   futex_key(m, va, shared, &k1, &k2);
   unsigned b = fhash(k1, k2);
   pthread_mutex_lock(&fq[b].lock);
-  if (__atomic_load_n((uint32_t *)WA(m, va), __ATOMIC_SEQ_CST) != val) { pthread_mutex_unlock(&fq[b].lock); return -11; }
+  if (__atomic_load_n((uint32_t *)vm_gh(m, va), __ATOMIC_SEQ_CST) != val) { pthread_mutex_unlock(&fq[b].lock); return -11; }
   fwaiter_t w = {k1, k2, bits, 0, PTHREAD_COND_INITIALIZER, fq[b].head};
   fq[b].head = &w;
   int64_t r = 0;
@@ -87,7 +88,7 @@ static int64_t futex_requeue(mm_t *m, uint64_t va, int nwake, int nmove, uint64_
   futex_key(m, va2, shared, &j1, &j2);
   unsigned b = fhash(k1, k2), b2 = fhash(j1, j2);
   pthread_mutex_lock(&fq[b].lock);
-  if (cmp && __atomic_load_n((uint32_t *)WA(m, va), __ATOMIC_SEQ_CST) != val) { pthread_mutex_unlock(&fq[b].lock); return -11; }
+  if (cmp && __atomic_load_n((uint32_t *)vm_gh(m, va), __ATOMIC_SEQ_CST) != val) { pthread_mutex_unlock(&fq[b].lock); return -11; }
   int woke = 0, moved = 0;
   for (fwaiter_t *w = fq[b].head; w; w = w->next) {
     if (w->woken || w->key1 != k1 || w->key2 != k2) continue;
@@ -104,13 +105,15 @@ int64_t do_futex(vtask_t *t, uint64_t *a) {
   int64_t ts[2], *pts = NULL;
   switch (op) {
     case 0: case 9:  // WAIT, WAIT_BITSET
-      if (a[3]) { memcpy(ts, (void *)gx(a[3]), 16); pts = ts; }
+      if (a[3]) { if (user_read(t->mm, a[3], ts, 16)) return -EFAULT; pts = ts; }  // (a skew area's too: page tables)
       return futex_wait(t->mm, a[0], (uint32_t)a[2], pts, op == 9 ? (rt ? 1 : 2) : 0, shared, op == 9 ? (uint32_t)a[5] : ~0u);
     case 1: case 10: return futex_wake(t->mm, a[0], (int)a[2], shared, op == 10 ? (uint32_t)a[5] : ~0u);
     case 3: case 4: return futex_requeue(t->mm, a[0], (int)a[2], (int)a[3], a[4], shared, op == 4, (uint32_t)a[5]);
     case 5: {  // WAKE_OP
-      uint32_t enc = (uint32_t)a[5], *p2 = (uint32_t *)gx(a[4]);
+      uint32_t enc = (uint32_t)a[5];
+      if (a[4] & 3) return -EINVAL;  // (an unaligned word, as Linux's get_futex_key: none across two pages either)
       if (fault_in(t->mm, a[4], 1)) return -EFAULT;
+      uint32_t *p2 = (uint32_t *)vm_gh(t->mm, a[4]);  // (a skew area's word: its frame)
       int opn = (enc >> 28) & 15, cmp = (enc >> 24) & 15;  // (8 in op: FUTEX_OP_OPARG_SHIFT)
       int32_t oparg = (int32_t)(enc << 8) >> 20, cmparg = (int32_t)(enc << 20) >> 20;  // 12 bits each, signed as Linux takes them
       if (opn & 8) oparg = (int32_t)(1u << (oparg & 31));

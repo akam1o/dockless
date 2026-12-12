@@ -48,12 +48,12 @@ vma_t *vma_find(mm_t *m, uint64_t va) {
   return NULL;
 }
 
-// the chunk behind va16 in this mm, if any of its four pages is in
+// the chunk behind va16 in this mm, if any of its four pages is in (a skew area's pages are each their own: not)
 uint64_t chunk_of(mm_t *m, uint64_t va16, uint64_t **ptes) {
   uint64_t *e = pte_walk(m, m->root, va16, 0);
   if (ptes) *ptes = e;
   if (!e) return 0;
-  for (int k = 0; k < 4; k++) if (has_frame(e[k])) return (e[k] & PTE_ADDR) - k * PG;
+  for (int k = 0; k < 4; k++) if (has_frame(e[k]) && !(e[k] & PTE_SKEW)) return (e[k] & PTE_ADDR) - k * PG;
   return 0;
 }
 
@@ -71,14 +71,14 @@ static void page_init(vma_t *v, uint64_t va, uint64_t pa) {
   sys_icache_invalidate(pa_host(pa), PG);
 }
 
-// give every covered page of a chunk this mm owns alone its frame and contents
+// give every covered non-object page of a chunk this mm owns alone its frame and contents
 static void chunk_populate(mm_t *m, uint64_t va16, uint64_t pa16) {
   uint64_t *e = pte_walk(m, m->root, va16, 1);
   int read = 0;
   for (int k = 0; k < 4; k++) {
     if (has_frame(e[k])) continue;
     vma_t *v = vma_find(m, va16 + k * PG);
-    if (!v) continue;
+    if (!v || v->obj) continue;  // (an object's pages come from it when touched)
     page_init(v, va16 + k * PG, pa16 + k * PG);
     e[k] = (pa16 + k * PG) | PTE_SWF;
     if (v->fd >= 0 && va16 + k * PG - v->start < v->filesz) read = 1;
@@ -91,6 +91,14 @@ void unmap_range(mm_t *m, uint64_t start, uint64_t end) {
     uint64_t *e;
     uint64_t pa = chunk_of(m, va16, &e);
     if (!e) { va16 = pte_skip(m, va16) - CH; continue; }  // no table here: nothing in it, as far as one is missing
+    for (int k = 0; k < 4; k++) {  // a skew area's pages: each its object chunk's reference
+      uint64_t va = va16 + k * PG;
+      if (va < start || va >= end || !(e[k] & PTE_SKEW) || !has_frame(e[k])) continue;
+      if (e[k] & PTE_VALID) tlb_changed(m);
+      uint64_t c = CH_TRUNC(e[k] & PTE_ADDR);
+      e[k] = 0;
+      chunk_put(c);
+    }
     if (!pa) continue;
     for (int k = 0; k < 4; k++) {
       uint64_t va = va16 + k * PG;
@@ -109,7 +117,7 @@ void writeback(mm_t *m, uint64_t start, uint64_t end) {
       if (sys_fd_fstat(v->obj->fd, &st)) continue;
       uint64_t s0 = v->start > start ? v->start : start, e0 = v->end < end ? v->end : end;
       for (uint64_t va = PG_TRUNC(s0); va < e0; va += PG) {
-        uint64_t off = v->obj->phase + v->obj_off + (va - v->start);  // (the file's offset)
+        uint64_t off = (uint64_t)sobj_base(v->obj) + v->obj_off + (va - v->start);  // (the file's offset)
         if (off >= (uint64_t)st.st_size) break;
         uint64_t *e = pte_walk(m, m->root, va, 0);
         if (!e || !has_frame(*e)) continue;
@@ -179,24 +187,80 @@ static void vma_insert(mm_t *m, vma_t *v) {
   *pp = v;
 }
 
-void vma_add(mm_t *m, uint64_t start, uint64_t end, int prot, int flags, int fd, uint64_t off, uint64_t filesz) {
+// v cut in two at at (v's start < at < its end): the part from at an area of its own, after v, returned
+static vma_t *vma_split(vma_t *v, uint64_t at) {
+  vma_t *t = malloc(sizeof *t);
+  *t = *v;
+  vma_hold(t);
+  uint64_t cut = at - v->start;
+  t->start = at;
+  t->off = v->off + cut;
+  t->obj_off = v->obj_off + cut;
+  t->filesz = v->filesz > cut ? v->filesz - cut : 0;
+  v->end = at;
+  if (v->filesz > cut) v->filesz = cut;
+  t->next = v->next;
+  v->next = t;
+  return t;
+}
+
+// the chunk at va16 an object's (a lined-up area's pages in it, sharing it whole) made a skew area's pages instead:
+// each the object's 4 KB page with a reference of its own, the window's view of the chunk let go. A private page
+// about to go in beside them then gets a chunk of its own; copy-on-write would have copied the object's whole,
+// its pages here no longer the other views' (a MAP_FIXED private page in what an area placed at its lead left)
+static void chunk_unline(mm_t *m, uint64_t va16) {
+  int any = 0;
+  for (vma_t *v = m->vmas; v && v->start < va16 + CH; v = v->next) {
+    if (v->end <= va16 || !v->obj || v->skew) continue;
+    if (v->start < va16) v = vma_split(v, va16);
+    if (v->end > va16 + CH) vma_split(v, va16 + CH);
+    v->skew = 1;
+    any = 1;
+  }
+  if (!any) return;
+  __atomic_store_n(&m->skews, 1, __ATOMIC_RELEASE);
+  uint64_t *e;
+  uint64_t pa16 = chunk_of(m, va16, &e);
+  if (!pa16) return;  // (an untouched area's pages will fault in skew)
+  for (int k = 0; k < 4; k++) {
+    if (!has_frame(e[k]) || (e[k] & PTE_SKEW)) continue;
+    __atomic_add_fetch(refs(pa16), 1, __ATOMIC_SEQ_CST);  // (a reference a page, as a skew page's fault takes)
+    e[k] |= PTE_SKEW;
+  }
+  win_unmap(m, va16);
+  chunk_put(pa16);  // (the chunk's own, which the window's view held)
+}
+
+static void vma_add_x(mm_t *m, uint64_t start, uint64_t end, int prot, int flags, int fd, uint64_t off, uint64_t filesz,
+                      sobj_t *o, uint64_t obj_off, int skew) {
   writeback(m, start, end);
   vma_cut(m, start, end);
   unmap_range(m, start, end);
   vma_t *v = calloc(1, sizeof *v);
   v->start = start; v->end = end; v->prot = prot; v->flags = flags;
   v->fd = fd >= 0 ? sys_fd_dup(fd) : -1; v->off = off; v->filesz = filesz;
+  v->obj = o; v->obj_off = obj_off; v->skew = skew;  // (the caller's reference to o becomes the area's)
+  if (o) __atomic_store_n(&m->objs, 1, __ATOMIC_RELEASE);
+  if (skew) __atomic_store_n(&m->skews, 1, __ATOMIC_RELEASE);
   v->locked = m->lock_future;  // (mlockall's MCL_FUTURE)
   vma_insert(m, v);
+  if (o) return;  // (an object's pages are its own, given as they are touched: none of a neighbour's chunk)
   // a chunk at either edge may be mapped already: the new pages in it get their contents now
   uint64_t edges[2] = {CH_TRUNC(start), CH_TRUNC(end - 1)};
   for (int k = 0; k < 2; k++) {
     if (k && edges[1] == edges[0]) break;
+    chunk_unline(m, edges[k]);  // (an object's chunk: its pages left the object's, this one's its own)
     uint64_t pa16 = chunk_of(m, edges[k], NULL);
     if (!pa16) continue;
     if (*refs(pa16) > 1) { cow_break(m, edges[k]); pa16 = chunk_of(m, edges[k], NULL); }
     chunk_populate(m, edges[k], pa16);
   }
+}
+void vma_add(mm_t *m, uint64_t start, uint64_t end, int prot, int flags, int fd, uint64_t off, uint64_t filesz) {
+  vma_add_x(m, start, end, prot, flags, fd, off, filesz, NULL, 0, 0);
+}
+void vma_add_obj(mm_t *m, uint64_t start, uint64_t end, int prot, sobj_t *o, uint64_t obj_off, int skew) {
+  vma_add_x(m, start, end, prot, MAP_SHARED, -1, 0, 0, o, obj_off, skew);
 }
 
 // the highest free range of len below mmap_top: one pass over the areas, kept in address order (it
@@ -286,7 +350,7 @@ static void cow_break(mm_t *m, uint64_t va16) {
     chunk_put(old);
   } else win_protect(m, va16, 0);
   for (int k = 0; k < 4; k++) {
-    if (!has_frame(e[k])) continue;
+    if (!has_frame(e[k]) || (e[k] & PTE_SKEW)) continue;  // (a skew area's page: another chunk's, never copied)
     if (e[k] & PTE_VALID) {
       vma_t *v = vma_find(m, va16 + k * PG);
       e[k] = (pa + k * PG) | pte_bits(v ? v->prot : PROT_READ, 0);
@@ -308,7 +372,7 @@ static void chunk_validate(mm_t *m, uint64_t va16) {
     vma_t *v = last && pva >= last->start && pva < last->end ? last : vma_find(m, pva);
     last = v;
     if (!v || !(v->prot & 7)) continue;
-    ce[k] = (ce[k] & PTE_ADDR) | pte_bits(v->prot, (ce[k] & PTE_COW) != 0);
+    ce[k] = (ce[k] & (PTE_ADDR | PTE_SKEW)) | pte_bits(v->prot, (ce[k] & PTE_COW) != 0);
   }
 }
 
@@ -367,6 +431,16 @@ int fault_in_locked(mm_t *m, uint64_t va, int write) {
   if (!v || !(v->prot & (PROT_READ | PROT_WRITE | PROT_EXEC)) || (write && !(v->prot & PROT_WRITE))) goto out;
   uint64_t va16 = CH_TRUNC(va);
   uint64_t *e = pte_walk(m, m->root, va, 1);
+  if (v->obj && v->skew) {  // a skew area's page: the object's 4 KB page itself, on its own (no window)
+    if (!has_frame(*e)) {
+      uint64_t o = v->obj_off + (PG_TRUNC(va) - v->start), pa16 = sobj_chunk(v->obj, o / CH);
+      __atomic_add_fetch(refs(pa16), 1, __ATOMIC_SEQ_CST);  // (a reference a page: unmap_range puts it)
+      *e = (pa16 + (o & (CH - 1))) | PTE_SKEW | PTE_SWF;
+    }
+    if (!(*e & PTE_VALID)) *e = (*e & (PTE_ADDR | PTE_SKEW)) | pte_bits(v->prot, 0);
+    r = 0;
+    goto out;
+  }
   if (v->obj) {  // a shared object's page: the object's chunk, never copied
     if (!has_frame(*e)) {
       uint64_t pa16 = sobj_chunk(v->obj, (v->obj_off + (va16 - v->start)) / CH);
@@ -413,6 +487,8 @@ mm_t *mm_fork(mm_t *p) {
   mm_t *c = mm_new();
   c->membarrier = p->membarrier;  // (membarrier's registrations: a fork's too, as Linux's)
   pthread_mutex_lock(&p->lock);
+  c->objs = p->objs;
+  c->skews = p->skews;  // (its skew areas are the child's too: read under the lock its areas are copied under)
   for (vma_t *v = p->vmas; v; v = v->next) {
     vma_t *n = malloc(sizeof *n);
     *n = *v;
@@ -440,22 +516,31 @@ mm_t *mm_fork(mm_t *p) {
       uint64_t *e;
       uint64_t pa16 = chunk_of(p, va16, &e);
       if (!e) { va16 = pte_skip(p, va16) - CH; continue; }  // no table here: as far as one is missing
+      for (int k = 0; k < 4; k++) {  // this area's skew pages: the object's, shared (a reference each)
+        uint64_t va = va16 + k * PG;
+        if (va < v->start || va >= v->end || !(e[k] & PTE_SKEW) || !has_frame(e[k])) continue;
+        __atomic_add_fetch(refs(CH_TRUNC(e[k] & PTE_ADDR)), 1, __ATOMIC_SEQ_CST);
+        pte_walk(c, c->root, va, 1)[0] = e[k];
+      }
       if (!pa16 || chunk_of(c, va16, NULL)) continue;  // nothing there, or done for a neighbouring area
+      int sharedmap = 0;  // (MAP_SHARED chunks stay shared even during a host read)
+      for (int k = 0; k < 4; k++) if (has_frame(e[k]) && !(e[k] & PTE_SKEW)) {
+        vma_t *pv = vma_find(p, va16 + k * PG);
+        if (pv && (pv->flags & MAP_SHARED)) sharedmap = 1;
+      }
       int busy_here = 0;
       if (busy_all) busy_here = busy_in(p, va16);
       else for (int b = 0; b < nbusy && !busy_here; b++) busy_here = busy[2 * b + 1] > va16 && busy[2 * b] < va16 + CH;
-      if (busy_here) {  // the host kernel may write this chunk any moment: the child gets its copy now
+      if (busy_here && !sharedmap) {  // the host kernel may write this chunk any moment: the child gets its copy now
         FLUSH_RUN();
         uint64_t cp = chunk_alloc();
         memcpy(pa_host(cp), pa_host(pa16), CH);
         win_map(c, va16, cp, 0);
         uint64_t *ce = pte_walk(c, c->root, va16, 1);
-        for (int k = 0; k < 4; k++) if (has_frame(e[k])) ce[k] = (cp + k * PG) | (e[k] & ~(PTE_ADDR | PTE_COW));
+        for (int k = 0; k < 4; k++) if (has_frame(e[k]) && !(e[k] & PTE_SKEW)) ce[k] = (cp + k * PG) | (e[k] & ~(PTE_ADDR | PTE_COW));
         continue;
       }
       if (!is_lay(pa16)) __atomic_add_fetch(refs(pa16), 1, __ATOMIC_SEQ_CST);  // (a layer's counts no references)
-      int sharedmap = 0;  // MAP_SHARED areas own whole chunks (vm_mmap): shared, not copied
-      for (int k = 0; k < 4; k++) if (has_frame(e[k])) { vma_t *pv = vma_find(p, va16 + k * PG); if (pv && (pv->flags & MAP_SHARED)) sharedmap = 1; }
       if (sharedmap) {
         FLUSH_RUN();
         win_map(c, va16, pa16, 0);
@@ -465,7 +550,7 @@ mm_t *mm_fork(mm_t *p) {
       }
       uint64_t *ce = pte_walk(c, c->root, va16, 1);
       for (int k = 0; k < 4; k++) {
-        if (!has_frame(e[k])) continue;
+        if (!has_frame(e[k]) || (e[k] & PTE_SKEW)) continue;  // (skew pages: above)
         if (!sharedmap) e[k] |= PTE_COW | ((e[k] & PTE_VALID) ? PTE_AP_RO : 0);
         ce[k] = e[k];
       }
@@ -553,8 +638,8 @@ int64_t vm_mprotect(mm_t *m, uint64_t addr, uint64_t len, int prot) {
     if (!e) { va = pte_skip(m, va) - PG; continue; }  // no table here: as far as one is missing
     if (!(*e & PTE_VALID)) continue;
     tlb_changed(m);
-    if (!prot) { *e = (*e & (PTE_ADDR | PTE_COW)) | PTE_SWF; continue; }
-    *e = (*e & PTE_ADDR) | pte_bits(prot, (*e & PTE_COW) != 0);
+    if (!prot) { *e = (*e & (PTE_ADDR | PTE_COW | PTE_SKEW)) | PTE_SWF; continue; }
+    *e = (*e & (PTE_ADDR | PTE_SKEW)) | pte_bits(prot, (*e & PTE_COW) != 0);
   }
   return 0;
 }

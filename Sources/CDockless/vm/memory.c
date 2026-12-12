@@ -92,7 +92,7 @@ sobj_t *sobj_file(int fd, uint64_t phase) {
   if (sys_fd_fstat(fd, &st)) return NULL;
   pthread_mutex_lock(&sobj_lock);
   sobj_t *o;
-  for (o = sobjs; o; o = o->next) if (o->ino && o->dev == (uint64_t)st.st_dev && o->ino == st.st_ino && o->phase == phase) break;
+  for (o = sobjs; o; o = o->next) if (o->ino && o->dev == (uint64_t)st.st_dev && o->ino == st.st_ino) break;  // (any phase: one a file)
   if (o) {
     o->refs++;
     // writeback needs a writable fd: a read-only one that made the object gives way to one that can
@@ -142,7 +142,8 @@ uint64_t sobj_chunk(sobj_t *o, size_t i) {
   }
   if (!o->chunks[i]) {
     uint64_t pa = chunk_alloc();
-    if (o->fd >= 0 && sys_fd_pread(o->fd, pa_host(pa), CH, (off_t)(o->phase + i * CH)) < 0) {}
+    int64_t at = sobj_base(o) + (int64_t)(i * CH), skip = at < 0 ? -at : 0;  // (chunk 0 of a phase: from the file's start)
+    if (o->fd >= 0 && sys_fd_pread(o->fd, (uint8_t *)pa_host(pa) + skip, CH - skip, (off_t)(at + skip)) < 0) {}
     o->chunks[i] = pa;
   }
   uint64_t pa = o->chunks[i];
@@ -152,35 +153,37 @@ uint64_t sobj_chunk(sobj_t *o, size_t i) {
 // A file mapped MAP_SHARED lives in its object's chunks, which reach the file on msync and munmap.
 // For read and write to agree with the mappings meanwhile, as one page cache makes them on Linux, the
 // object's present chunks are what a read of those bytes returns, and a write lands in them as well
-// as in the file. fileoff..+len of the file against guest memory at va; to_guest for a read.
-void sobj_io(int hfd, uint64_t fileoff, uint64_t va, uint64_t len, int to_guest) {
+// as in the file. fileoff..+len from src for a write, into guest memory at va for a read.
+// n bytes between guest memory at va and buf, a page at a time (a skew area's page: its frame's, vm_gh)
+static void guest_copy(uint64_t va, uint8_t *buf, uint64_t n) {
+  mm_t *m = dkl_mm;
+  for (uint64_t k = 0; k < n;) {
+    uint64_t p = va + k, c = PG - (p & (PG - 1));
+    if (c > n - k) c = n - k;
+    uint8_t *h = (uint8_t *)(m ? vm_gh(m, p) : p);
+    memcpy(h, buf + k, c);
+    k += c;
+  }
+}
+void sobj_io(int hfd, uint64_t fileoff, uint64_t va, uint64_t len, const uint8_t *src) {
   struct stat st;
   if (!len || sys_fd_fstat(hfd, &st)) return;
-  // a write's bytes, copied out before any chunk changes: the source may be this very mapping
-  uint8_t *src = NULL;
   pthread_mutex_lock(&sobj_lock);
-  sobj_t *f;
-  for (f = sobjs; f; f = f->next) if (f->ino && f->dev == (uint64_t)st.st_dev && f->ino == st.st_ino) break;
-  if (!f) { pthread_mutex_unlock(&sobj_lock); return; }
-  if (!to_guest && !(src = malloc(len))) { pthread_mutex_unlock(&sobj_lock); return; }
-  if (src) memcpy(src, (void *)vm_gx(va), len);
-  // each of the file's objects (one a phase): a write lands in all of them, a read takes the first that has the bytes
-  for (sobj_t *o = f; o; o = o->next) {
+  // the file's object (one a file): a write lands in its chunks, a read takes them where they are
+  for (sobj_t *o = sobjs; o; o = o->next) {
     if (!o->ino || o->dev != (uint64_t)st.st_dev || o->ino != st.st_ino) continue;
     for (uint64_t done = 0; done < len;) {
-      uint64_t off = fileoff + done;
-      if (off < o->phase) { done += o->phase - off < len - done ? o->phase - off : len - done; continue; }
-      uint64_t i = (off - o->phase) / CH, in = (off - o->phase) % CH, n = CH - in < len - done ? CH - in : len - done;
+      uint64_t rel = fileoff + done - (uint64_t)sobj_base(o);  // (the object's offset: every file offset has one)
+      uint64_t i = rel / CH, in = rel % CH, n = CH - in < len - done ? CH - in : len - done;
       if (i < o->nchunks && o->chunks[i]) {
         uint8_t *c = (uint8_t *)pa_host(o->chunks[i]) + in;
-        if (to_guest) memcpy((uint8_t *)vm_gx(va + done), c, n); else memcpy(c, src + done, n);
+        if (src) memcpy(c, src + done, n); else guest_copy(va + done, c, n);
       }
       done += n;
     }
-    if (to_guest) break;
+    if (!src) break;
   }
   pthread_mutex_unlock(&sobj_lock);
-  free(src);
 }
 // for calls that move file bytes in the host kernel (copy_file_range, sendfile): the bytes about to
 // be read, written from the object's chunks to the file first; the bytes written, read back into
@@ -190,11 +193,12 @@ void sobj_sync(int hfd, uint64_t off, uint64_t len, int reload) {
   if (hfd < 0 || !len || sys_fd_fstat(hfd, &st) || !S_ISREG(st.st_mode)) return;
   pthread_mutex_lock(&sobj_lock);
   for (sobj_t *o = sobjs; o; o = o->next) {
-    if (!o->ino || o->dev != (uint64_t)st.st_dev || o->ino != st.st_ino) continue;
-    uint64_t end = off + len, lim = o->phase + (uint64_t)o->nchunks * CH;  // nothing past the object's chunks to do
+    if (!o->ino || o->dev != (uint64_t)st.st_dev || o->ino != st.st_ino || !o->nchunks) continue;  // (none yet: nothing)
+    uint64_t base = (uint64_t)sobj_base(o);  // (0, or the phase's 16 KB before it: offsets from it, unsigned, wrap back)
+    uint64_t end = off + len, lim = base + (uint64_t)o->nchunks * CH;  // nothing past the object's chunks to do
     if (end > lim) end = lim;
-    for (uint64_t at = off > o->phase ? off : o->phase; at < end;) {
-      uint64_t i = (at - o->phase) / CH, in = (at - o->phase) % CH, n = CH - in < end - at ? CH - in : end - at;
+    for (uint64_t at = off; at < end;) {
+      uint64_t i = (at - base) / CH, in = (at - base) % CH, n = CH - in < end - at ? CH - in : end - at;
       if (o->chunks[i]) {
         uint8_t *c = (uint8_t *)pa_host(o->chunks[i]) + in;
         if (reload) { ssize_t got = sys_fd_pread(o->fd, c, n, (off_t)at); if (got >= 0 && (uint64_t)got < n) memset(c + got, 0, n - got); }
@@ -212,7 +216,7 @@ void sobj_truncate_st(const struct stat *stp, uint64_t size) {
   pthread_mutex_lock(&sobj_lock);
   for (sobj_t *o = sobjs; o; o = o->next) {
     if (!o->ino || o->dev != (uint64_t)st.st_dev || o->ino != st.st_ino) continue;
-    uint64_t rel = size > o->phase ? size - o->phase : 0;  // (the object's own offsets)
+    uint64_t rel = size - (uint64_t)sobj_base(o);  // (the object's own offsets)
     for (size_t i = rel / CH; i < o->nchunks; i++) {
       if (!o->chunks[i]) continue;
       uint64_t from = i == rel / CH ? rel % CH : 0;
@@ -270,6 +274,37 @@ uint64_t win_guest(mm_t *m, uint64_t h) {
 // sys/'s view of a guest pointer. A region that has no slot yet gets one only if something is mapped
 // at the address: a pointer to nowhere gets the empty region past the window instead (the host kernel
 // answers EFAULT), so bad pointers cannot use up the slots.
+// a skew area page's host address (its frame's), or 0: looked up only once the mm has had a skew area
+static uint64_t skew_host(mm_t *m, uint64_t va) {
+  if (!__atomic_load_n(&m->skews, __ATOMIC_ACQUIRE) || va >= VA_SIZE) return 0;
+  uint64_t *e = pte_walk(m, m->root, va, 0);
+  return e && (*e & PTE_SKEW) && has_frame(*e) ? (uint64_t)pa_host(*e & PTE_ADDR) + (va & (PG - 1)) : 0;
+}
+// an object page's frame held through the host call (chunk_put *pin after), or 0 with *pin 0.
+// Even a lined area can lose its window meanwhile (chunk_unline).
+uint64_t obj_pin(mm_t *m, uint64_t va, uint64_t *pin) {
+  *pin = 0;
+  if (va >= VA_SIZE || (!__atomic_load_n(&m->objs, __ATOMIC_ACQUIRE) && !__atomic_load_n(&m->skews, __ATOMIC_ACQUIRE))) return 0;
+  pthread_mutex_lock(&m->lock);
+  uint64_t *e = pte_walk(m, m->root, va, 0), h = 0;
+  if (e && has_frame(*e)) {
+    uint64_t frame = *e & PTE_ADDR;
+    vma_t *v = (*e & PTE_SKEW) ? NULL : vma_find(m, va);
+    if (!is_lay(frame) && ((*e & PTE_SKEW) || (v && v->obj))) {
+      *pin = CH_TRUNC(frame);
+      __atomic_add_fetch(refs(*pin), 1, __ATOMIC_SEQ_CST);
+      h = (uint64_t)pa_host(frame) + (va & (PG - 1));
+    }
+  }
+  pthread_mutex_unlock(&m->lock);
+  return h;
+}
+uint64_t vm_gh(mm_t *m, uint64_t va) {
+  uint64_t s = skew_host(m, va);
+  return s ? s : WA(m, va);
+}
+// (a skew area's page through the window, which has none: the host kernel answers EFAULT. Not its frame: a buffer
+// past that page's end would run on into memory not the program's)
 uint64_t vm_gx(uint64_t a) {
   mm_t *m = dkl_mm;
   if (!m) return a;

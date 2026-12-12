@@ -28,6 +28,9 @@ extern char dkl_x86_cpuinfo[4096];         // the x86-64 CPU's /proc/cpuinfo lin
 extern __thread const char *dkl_cwd;  // the current process's working directory (host path)
 extern __thread const char *dkl_gcwd;  // the same, its guest path
 uint64_t vm_gx(uint64_t a);
+extern __thread struct mm *dkl_mm;
+int user_write(struct mm *m, uint64_t va, const void *in, size_t n);  // n bytes into guest memory, -EFAULT where not writable
+int user_read(struct mm *m, uint64_t va, void *out, size_t n);  // guest memory copied out, -EFAULT where not readable
 extern __thread struct pollfd *sys_pollfds;  // vm/: a ppoll's host copy
 // eventfds between engines on a root (vm/peers.c sets these; NULL: none shared): an eventfd's counter moved into
 // the root's shared table as one of them is sent (its slot, or -1), found by its pipe's inode where it arrives,

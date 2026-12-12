@@ -950,6 +950,14 @@ import Testing
         #expect(
             try F.dockless(["/tmp/dockless-tests/calls", "membarrier"]).stdout
                 == "membarrier 1 -1 Operation not permitted 0 0\n")
+        // one memfd mapped twice at 4 KB phases in a 16 KB chunk that differ (.NET's W^X views of its code): one
+        // memory, either way, run from too, a host call's buffer in it, a pwrite to the memfd out of it, one page fixed
+        // in a chunk of private ones, a child's write
+        #expect(try F.dockless(["/tmp/dockless-tests/calls", "views"]).stdout == "views 1 1 42 1 1 1 1 1\n")
+        // the same memfd's pages at another phase as a signal's alternate stack, FUTEX_WAKE_OP's second word and a
+        // futex wait's timeout; a private page fixed beside a mapping dockless lined up with it (private pages touched first too)
+        // a wake through an untouched alias, clocks written there
+        #expect(try F.dockless(["/tmp/dockless-tests/calls", "views2"]).stdout == "views2 1 1 1 1 1 1 1 1\n")
         // the priorities a policy has, as .NET asks before it sets a thread's (MSBuild's workers set theirs)
         #expect(try F.dockless(["/tmp/dockless-tests/calls", "prio-range"]).stdout == "prio 0 0 1 99 -1 Invalid argument\n")
     }

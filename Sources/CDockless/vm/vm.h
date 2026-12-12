@@ -60,6 +60,8 @@
 #define PTE_UXN (1ull << 54)
 #define PTE_COW (1ull << 55)  // software: write-protected until the chunk is copied
 #define PTE_SWF (1ull << 56)  // software, in an invalid entry: the page has its frame and contents, no access yet
+#define PTE_SKEW (1ull << 57) // software: a page of a shared object's area not lined up with its chunks (vma_t skew), on
+                              // its own: its frame one 4 KB page of an object's chunk, counted per page, no window
 #define PTE_ADDR 0x0000FFFFFFFFF000ull
 
 typedef struct mm mm_t;
@@ -74,6 +76,10 @@ typedef struct vma {
   int locked;       // mlock's, mlockall's (VM_LOCKED): only counted (VmLck, RLIMIT_MEMLOCK), nothing here is swapped out
   struct sobj *obj; // MAP_SHARED file or SysV segment: its pages are the object's, shared by every mapping
   uint64_t obj_off; // object offset of start
+  int skew;         // the object's area at an address its 16 KB chunks do not line up with (another 4 KB phase in a
+                    // chunk: CoreCLR's W^X views of its memfd): its pages are each the object's 4 KB page (PTE_SKEW),
+                    // one memory with the other views, but the host window cannot show them (one 16 KB host page a
+                    // chunk): host code reads and writes them through the page tables (user_read, io_plan)
   struct vma *next;
 } vma_t;
 
@@ -84,11 +90,14 @@ typedef struct sobj {
   uint64_t dev, ino;        // a file's identity (ino 0: a segment)
   int fd;                   // the file, or -1
   int fd_old;               // a read-only fd fd replaced, kept open until the object goes (writeback may be using it)
-  uint64_t phase;           // the file offset its chunk 0 starts at (below 16 KB): mappings at offsets of one phase
-                            // share chunks (CoreCLR maps its memfd at offsets of 4 KB pages: views of each other)
+  uint64_t phase;           // the file offsets its chunks start at, modulo 16 KB: the first mapping's. One object a
+                            // file: a mapping at another phase is a skew area of it (vma_t), its pages the same memory
   uint64_t *chunks; size_t nchunks;
   struct sobj *next;
 } sobj_t;
+// the file offset chunk 0 starts at: the phase's 16 KB before it (0 for phase 0), so every offset of the file, those
+// below the phase too, is in a chunk of the object
+static inline int64_t sobj_base(const sobj_t *o) { return o->phase ? (int64_t)o->phase - (int64_t)CH : 0; }
 
 struct mm {
   pthread_mutex_t lock;  // recursive: a host fault may come while this thread works on the mm
@@ -109,6 +118,8 @@ struct mm {
   int dying;             // being torn down: its window is reset whole afterwards, not chunk by chunk
   int lock_future;       // mlockall's MCL_FUTURE: its new areas locked (none after a fork or an exec)
   int membarrier;        // membarrier's registrations: PRIVATE_EXPEDITED 1, its SYNC_CORE 2 (none after an exec)
+  int objs;              // an object area was made here (io_plan then pins object pages)
+  int skews;             // a skew area was made here (vma_t skew): host addresses of a page then looked up (vm_gh)
 };
 #define WA(m, va) win_va((m), (va), 1)
 #define WIN_POOL 8
@@ -300,7 +311,6 @@ extern int (*dkl_adopt_hook)(const int *h, int n, int *g);
 extern void (*dkl_rights_hook)(int via, const char *to, const int *h, int n, int sent);
 
 // shared between this module's files
-extern __thread struct mm *dkl_mm;
 extern uint8_t *ram;
 extern uint32_t *chunk_refs;
 extern int nfile_sobjs;
@@ -333,13 +343,13 @@ extern vtimer_t vtimers[MAXVTIMERS];
 extern proc_t *init_proc;
 uint64_t chunk_alloc(void);
 void chunk_put(uint64_t pa);
-sobj_t *sobj_file(int fd, uint64_t phase);
-int64_t sobj_phase(int fd);  // the phase of the file's first object, or -1 for none
+sobj_t *sobj_file(int fd, uint64_t phase);  // the file's object (made with this phase if it has none yet)
+int64_t sobj_phase(int fd);  // the phase of the file's object, or -1 for none
 sobj_t *sobj_anon(void);
 void sobj_get(sobj_t *o);
 void sobj_put(sobj_t *o);
 uint64_t sobj_chunk(sobj_t *o, size_t i);
-void sobj_io(int hfd, uint64_t fileoff, uint64_t va, uint64_t len, int to_guest);
+void sobj_io(int hfd, uint64_t fileoff, uint64_t va, uint64_t len, const uint8_t *src);
 void sobj_sync(int hfd, uint64_t off, uint64_t len, int reload);
 void sobj_truncate_st(const struct stat *stp, uint64_t size);
 void sobj_truncate(int hfd, uint64_t size);
@@ -361,6 +371,11 @@ void unmap_range(mm_t *m, uint64_t start, uint64_t end);
 void writeback(mm_t *m, uint64_t start, uint64_t end);
 void vma_cut(mm_t *m, uint64_t start, uint64_t end);
 void vma_add(mm_t *m, uint64_t start, uint64_t end, int prot, int flags, int fd, uint64_t off, uint64_t filesz);
+// host code's address of guest va (present): the window's, or a skew area page's frame's (good to its page's end)
+uint64_t vm_gh(mm_t *m, uint64_t va);
+uint64_t obj_pin(mm_t *m, uint64_t va, uint64_t *pin);  // an object page's frame, its chunk held (chunk_put *pin after)
+// the same for a shared object's area (o at obj_off, skew as vma_t's): the object set before any page of it is given one
+void vma_add_obj(mm_t *m, uint64_t start, uint64_t end, int prot, sobj_t *o, uint64_t obj_off, int skew);
 uint64_t vma_gap(mm_t *m, uint64_t len);
 int fault_in(mm_t *m, uint64_t va, int write);
 int fault_in_locked(mm_t *m, uint64_t va, int write);
@@ -484,7 +499,6 @@ int64_t do_kill(vtask_t *t, int pid, int sig);
 int64_t do_tkill(vtask_t *by, int tgid, int tid, int sig);
 int64_t do_sigqueue(vtask_t *by, int tgid, int tid, int sig, const uint8_t info[128]);
 int user_ok(mm_t *m, uint64_t va, uint64_t len);
-int user_write(mm_t *m, uint64_t va, const void *in, size_t n);  // n bytes into guest memory, -EFAULT where not writable
 // seccomp (vm/seccomp.c): a call's judgement at its entry (0: made; 1: not, *ret its result; 2: the thread is
 // done; 3: the whole process), by its architecture's AUDIT_ARCH_* and its number there
 #define AUDIT_ARCH_AARCH64 0xC00000B7u
@@ -496,7 +510,6 @@ void seccomp_fork(vtask_t *from, vtask_t *to);
 void seccomp_start(vtask_t *t);  // the --seccomp filter (seccomp_load's) on the first process
 void seccomp_drop(vtask_t *t);
 int seccomp_status(vtask_t *t, int *filters);
-int user_read(mm_t *m, uint64_t va, void *out, size_t n);  // guest memory copied out, -EFAULT where not readable
 int user_str(mm_t *m, uint64_t va, char *buf, size_t n);  // a guest string copied out: -EFAULT, or -ENAMETOOLONG past n
 void fd_tables_init(void);
 int vm_syscall(vtask_t *t);

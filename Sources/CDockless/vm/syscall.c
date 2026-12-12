@@ -54,6 +54,9 @@ static int user_rw(mm_t *m, uint64_t va, uint64_t len, int write) {
   return 0;
 }
 int user_ok(mm_t *m, uint64_t va, uint64_t len) { return user_rw(m, va, len, 1); }
+// the host's address of guest byte p, its page present: the window's, or for a skew area's page (no window: vma_t)
+// its frame's own, good to the end of that page only
+static void *page_host(mm_t *m, uint64_t p) { return (void *)vm_gh(m, p); }
 // n bytes of guest memory into out, page by page as each is found readable (a range across regions
 // whose window slots are not next to each other too): -EFAULT if not. Each page is read with the address
 // space locked from its fault to its copy: another thread's munmap waits, never leaves the host a hole
@@ -65,7 +68,7 @@ int user_read(mm_t *m, uint64_t va, void *out, size_t n) {
     if (c > n - k) c = n - k;
     pthread_mutex_lock(&m->lock);
     int r = fault_in_locked(m, PG_TRUNC(p), 0);
-    if (!r) memcpy((char *)out + k, (const void *)gx(p), c);
+    if (!r) memcpy((char *)out + k, page_host(m, p), c);
     pthread_mutex_unlock(&m->lock);
     if (r) return -EFAULT;
     k += c;
@@ -82,7 +85,7 @@ int user_write(mm_t *m, uint64_t va, const void *in, size_t n) {
     if (c > n - k) c = n - k;
     pthread_mutex_lock(&m->lock);
     int r = fault_in_locked(m, PG_TRUNC(p), 1);
-    if (!r) memcpy((void *)gx(p), (const char *)in + k, c);
+    if (!r) memcpy(page_host(m, p), (const char *)in + k, c);
     pthread_mutex_unlock(&m->lock);
     if (r) return -EFAULT;
     k += c;
@@ -113,7 +116,7 @@ int user_str(mm_t *m, uint64_t va, char *buf, size_t n) {
     if (!va || !span_ok(m, p, 1)) return -EFAULT;
     pthread_mutex_lock(&m->lock);  // (as user_read: the page stays while it is read)
     if (fault_in_locked(m, PG_TRUNC(p), 0)) { pthread_mutex_unlock(&m->lock); return -EFAULT; }
-    const char *s = (const char *)gx(p);
+    const char *s = (const char *)page_host(m, p);
     int end = 0;
     for (size_t i = 0, left = PG - (p & (PG - 1)); i < left && k < n && !end; i++, k++) end = !(buf[k] = s[i]);
     pthread_mutex_unlock(&m->lock);
@@ -304,7 +307,17 @@ static int prefault_args(mm_t *m, int nr, const uint64_t *a) {
 // region, so a buffer across regions whose slots are apart is one call still (a has host fds by now).
 #define IO_MAX 0x7ffff000ull
 static __thread struct iovec io_iov[1024];
-static int io_plan(mm_t *m, int nr, const uint64_t *a) {
+// the chunks of object pages in io_iov, held through the mapping update (io_unpin): another thread's munmap
+// meanwhile frees none under the host's reads and writes (the array itself freed after each call)
+static __thread uint64_t *io_pins;
+static __thread int io_npins, io_cap_pins;
+static void io_unpin(void) {
+  while (io_npins) chunk_put(io_pins[--io_npins]);
+  free(io_pins);
+  io_pins = NULL;
+  io_cap_pins = 0;
+}
+static int io_plan(mm_t *m, int nr, const uint64_t *a, uint8_t **src) {
   int rd, vec;
   switch (nr) {
     case 63: case 67: case 207: rd = 1; vec = 0; break;
@@ -353,7 +366,18 @@ static int io_plan(mm_t *m, int nr, const uint64_t *a) {
       if (ready && rd) ready = !fault_in(m, pg, 1);
       else if (ready) { uint64_t *e = pte_walk(m, m->root, pg, 0); ready = (e && (*e & PTE_VALID)) || !fault_in(m, pg, 0); }
       if (!ready) { hole = 1; break; }
-      char *hp = (char *)WA(m, p);
+      uint64_t pin;
+      char *hp = (char *)obj_pin(m, p, &pin);  // (an object page: its frame even if lined)
+      if (pin) {
+        if (io_npins == io_cap_pins) {
+          int nc = io_cap_pins ? 2 * io_cap_pins : 64;
+          uint64_t *np = realloc(io_pins, (size_t)nc * sizeof *np);
+          if (!np) { chunk_put(pin); hole = 1; break; }  // (short there, as at a hole)
+          io_pins = np;
+          io_cap_pins = nc;
+        }
+        io_pins[io_npins++] = pin;
+      } else hp = (char *)WA(m, p);
       if (n && (char *)io_iov[n - 1].iov_base + io_iov[n - 1].iov_len == hp) io_iov[n - 1].iov_len += stop - p;
       else if (n == 1024) { hole = 1; break; }  // (the host's most iovecs: short there)
       else { io_iov[n].iov_base = hp; io_iov[n].iov_len = stop - p; n++; }
@@ -361,7 +385,24 @@ static int io_plan(mm_t *m, int nr, const uint64_t *a) {
       p = stop;
     }
   }
-  if (!done) return hole ? -EFAULT : 0;
+  if (!done) return hole ? -EFAULT : 0;  // (the caller unpins on either path)
+  // a mapped file: one snapshot for the host and the object's chunks (before either can change the source)
+  if (!rd && nr != 206 && __atomic_load_n(&nfile_sobjs, __ATOMIC_RELAXED) && sobj_phase((int)a[0]) >= 0 && (*src = malloc(done))) {
+    uint64_t copied = 0;
+    for (int i = 0; i < ng && copied < done; i++) {
+      uint64_t va = gb[i][0], left = gb[i][1] < done - copied ? gb[i][1] : done - copied;
+      while (left) {
+        uint64_t c = PG - (va & (PG - 1));
+        if (c > left) c = left;
+        if (user_read(m, va, *src + copied, c)) { done = copied; break; }
+        va += c; copied += c; left -= c;
+      }
+    }
+    if (!copied) return -EFAULT;
+    io_iov[0].iov_base = *src;
+    io_iov[0].iov_len = copied;
+    n = 1;
+  }
   sys_io_iov = io_iov;
   sys_io_n = n;
   return 0;
@@ -1390,11 +1431,14 @@ int vm_syscall(vtask_t *t) {
         pthread_mutex_lock(&proc_lock); t->busy_start = a[1]; t->busy_end = a[1] + a[2]; pthread_mutex_unlock(&proc_lock);
       }
       int pe = prefault_args(m, nr, a);
-      if (!pe) pe = io_plan(m, nr, a);
+      uint8_t *write_buf = NULL;
+      if (!pe) pe = io_plan(m, nr, a, &write_buf);
       if (pe || strict_args(m, nr, a)) {
         t->busy_start = t->busy_end = 0;
         r = pe == -EINVAL ? -EINVAL : -EFAULT;  // (EINVAL: memfd_create's name too long, a read's length past SSIZE_MAX)
         sys_io_iov = NULL;
+        free(write_buf);
+        io_unpin();
         if (npin) { pthread_mutex_lock(&proc_lock); while (npin) href_put(pinned[--npin]); pthread_mutex_unlock(&proc_lock); }
         if (nr == 73) { sys_pollfds = NULL; pthread_mutex_lock(&proc_lock); for (int k = 0; k < npfd; k++) href_put(hpf[k].fd); pthread_mutex_unlock(&proc_lock); if (hpf != hpf_s) free(hpf); }
         break;
@@ -1420,13 +1464,13 @@ int vm_syscall(vtask_t *t) {
         dst_off = nr == 285 && a[3] ? *(int64_t *)gx(a[3]) : lseek(dst, 0, SEEK_CUR);
         if (src_off >= 0) sobj_sync(src, (uint64_t)src_off, mlen, 0);
       }
-      // a vectored call's iovec as it was when the call ran (the read may land on the array itself)
+      // a vectored read's length (the read may land on the array itself)
       static __thread uint64_t iovs[2 * 1024];
       int niov = 0;
       uint64_t vlen = 0;
-      if (coherent && (nr == 65 || nr == 66 || nr == 69 || nr == 70 || nr == 286 || nr == 287) && saved[2] <= 1024) {
+      if (coherent && (nr == 65 || nr == 69 || nr == 286) && saved[2] <= 1024) {
         niov = (int)saved[2];
-        memcpy(iovs, (void *)gx(saved[1]), (size_t)niov * 16);
+        if (niov && user_read(m, saved[1], iovs, (size_t)niov * 16)) niov = 0;
         for (int k = 0; k < niov; k++) vlen += iovs[2 * k + 1];
       }
       // a read sees what the mappings hold: those bytes go to the file first (as one page cache would
@@ -1479,19 +1523,11 @@ int vm_syscall(vtask_t *t) {
       if (moving && (int64_t)c->x[0] > 0 && dst_off >= 0) sobj_sync(dst, (uint64_t)dst_off, (uint64_t)c->x[0], 1);
       if (coherent && (r > 0 || ((nr == 46 || nr == 45) && r == 0) || (nr == 56 && r >= 0))) {  // shared file mappings: keep reads and writes in step
         switch (nr) {
-          case 64: case 68: {  // write, pwrite64: the bytes go into the mappings too
-            uint64_t off = nr == 68 ? saved[3] : (uint64_t)(lseek(hfd0, 0, SEEK_CUR) - r);
-            sobj_io(hfd0, off, saved[1], (uint64_t)r, 0);
-            break;
-          }
-          case 66: case 70: case 287: {  // writev, pwritev (2)
-            int64_t pos = (nr == 66 || (nr == 287 && (int64_t)saved[3] == -1)) ? lseek(hfd0, 0, SEEK_CUR) - r : (int64_t)saved[3];  // (-1 means here only for pwritev2)
-            uint64_t left = (uint64_t)r, *iov = iovs;
-            for (int k = 0; k < niov && left; k++) {
-              uint64_t n = iov[2 * k + 1] < left ? iov[2 * k + 1] : left;
-              sobj_io(hfd0, (uint64_t)pos, iov[2 * k], n, 0);
-              pos += n; left -= n;
-            }
+          case 64: case 68: case 66: case 70: case 287: {  // write, pwrite64, writev, pwritev (2)
+            int here = nr == 64 || nr == 66 || (nr == 287 && (int64_t)saved[3] == -1);
+            uint64_t off = here ? (uint64_t)(lseek(hfd0, 0, SEEK_CUR) - r) : saved[3];
+            if (write_buf) sobj_io(hfd0, off, 0, (uint64_t)r, write_buf);
+            else sobj_sync(hfd0, off, (uint64_t)r, 1);  // (no snapshot: reload from the file)
             break;
           }
           case 46: sobj_truncate(hfd0, saved[1]); break;  // ftruncate
@@ -1504,6 +1540,8 @@ int vm_syscall(vtask_t *t) {
           case 56: if (saved[2] & 01000) sobj_truncate((int)r, 0); break;  // openat with O_TRUNC (r: the new host fd)
         }
       }
+      free(write_buf);
+      io_unpin();
       if (nr == 73) {
         sys_pollfds = NULL;
         int16_t *gp = npfd ? (int16_t *)gx(saved[0]) : NULL;

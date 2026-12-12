@@ -65,7 +65,13 @@ static void host_fault(int sig, siginfo_t *si, void *ucv) {
     uint64_t va = win_guest(m, a);
     if (va != ~0ull) {
       int write = (uc->uc_mcontext->__es.__esr >> 6) & 1;
-      if (!fault_in(m, va, write)) return;
+      // (a skew area's page has no window to retry in: host code goes through the page tables for those, and
+      // anything else that does not is a bug to be told, not a fault taken for ever)
+      if (!fault_in(m, va, write)) {
+        uint64_t *e = pte_walk(m, m->root, va, 0);
+        if (!e || !(*e & PTE_SKEW)) return;
+        fprintf(stderr, "dockless: a host access to %#llx, a page of a shared mapping at another 4 KB phase (no window)\n", va);
+      }
     }
   }
   struct sigaction *p = sig == SIGBUS ? &prev_bus : &prev_segv;
@@ -204,7 +210,7 @@ int64_t vm_mmap(mm_t *m, uint64_t addr, uint64_t len, int prot, int lflags, int 
   uint64_t lead = 0;
   if ((lflags & 3) == MAP_SHARED && !fixed && !anon) {
     int64_t ph = sobj_phase(fd);
-    if (ph >= 0 && off >= (uint64_t)ph + ((off - (uint64_t)ph) & (CH - 1))) lead = (off - (uint64_t)ph) & (CH - 1);
+    if (ph >= 0) lead = (off - (uint64_t)ph) & (CH - 1);  // (any offset, below the phase too: sobj_base)
   }
   if ((lflags & 3) == MAP_SHARED && !fixed && !lead) len = (len + CH - 1) & ~(CH - 1);  // whole chunks: copy-on-write never splits them, objects line up
   if (!fixed) {
@@ -212,8 +218,9 @@ int64_t vm_mmap(mm_t *m, uint64_t addr, uint64_t len, int prot, int lflags, int 
     int clash = !addr || addr >= VA_SIZE || len > VA_SIZE - addr;
     for (vma_t *v = m->vmas; v && !clash; v = v->next) if (v->start < addr + len && v->end > addr) clash = 1;
     if (clash && !(addr = vma_gap(m, len))) return -ENOMEM;
-    if (lead) {  // (lead bytes into a chunk of its own: the rest of it the object's, no one else's)
-      if (!(addr = vma_gap(m, len + 2 * CH))) return -ENOMEM;
+    if (lead) {  // (whole chunks for the object, including both ends, plus room to align the base)
+      uint64_t span = (lead + len + CH - 1) & ~(CH - 1);
+      if (!(addr = vma_gap(m, span + CH))) return -ENOMEM;
       addr = ((addr + CH - 1) & ~(CH - 1)) + lead;
     } else if ((lflags & 3) == MAP_SHARED && (addr & (CH - 1))) {
       if (!(addr = vma_gap(m, len + CH))) return -ENOMEM;
@@ -239,18 +246,21 @@ int64_t vm_mmap(mm_t *m, uint64_t addr, uint64_t len, int prot, int lflags, int 
     v->obj = sobj_anon(); v->obj_off = 0;
     return addr;
   }
-  if (!anon && (lflags & 3) == MAP_SHARED && (!(addr & (CH - 1)) || (lead && (addr & (CH - 1)) == lead))) {
-    // (the object of the phase its 16 KB chunks line up with this area's in: at any offset of 4 KB pages)
+  if (!anon && (lflags & 3) == MAP_SHARED) {
+    // the file's object (one a file, its phase the first mapping's): an area whose 16 KB chunks line up with its
+    // chunks (its phase, from a chunk's start or placed so here) shares them whole, window and all; any other is
+    // a skew area, each page the object's own 4 KB page (vma_t), the same memory still
     uint64_t phase = (off - addr) & (CH - 1);
     sobj_t *o = sobj_file(fd, phase);
     if (o) {
-      vma_add(m, addr, addr + len, prot & 7, MAP_SHARED, -1, 0, 0);
-      vma_t *v = vma_find(m, addr);
-      v->obj = o; v->obj_off = off - phase;  // (the object's offset of start; its chunk of va16, obj_off + va16 - start)
+      // (whole chunks of its own: one fixed over part of a chunk could share it with a private neighbour's pages)
+      int lined = phase == o->phase && ((!(addr & (CH - 1)) && !(len & (CH - 1))) || (lead && (addr & (CH - 1)) == lead));
+      // (the object's offset of start: its chunk of va16, obj_off + va16 - start, when lined up)
+      vma_add_obj(m, addr, addr + len, prot & 7, o, (uint64_t)((int64_t)off - sobj_base(o)), !lined);
       return addr;
     }
   }
-  // shared, but at an address not on a 16 KB boundary (or no object for the file): its process's alone (README)
+  // shared, but no object for the file: its process's alone (README)
   if ((lflags & 3) == MAP_SHARED) unsupported_note(U_MMAP_SHARED, anon != 0, 0);
   vma_add(m, addr, addr + len, prot & 7, lflags & 3, anon ? -1 : fd, off, filesz);
   return addr;
@@ -369,8 +379,8 @@ void proc_exit_locked(proc_t *p, int status) {
 
 static void task_done(vtask_t *t) {
   if (t->mm) {
-    int cleared = t->clear_tid && !fault_in(t->mm, t->clear_tid, 1);
-    if (cleared) *(uint32_t *)WA(t->mm, t->clear_tid) = 0;
+    uint32_t zero = 0;
+    int cleared = t->clear_tid && !user_write(t->mm, t->clear_tid, &zero, 4);
     // Clearing the tid can break COW. Publish the flush before waking a waiter: this task won't reenter.
     if (t->tlb_flush) __atomic_store_n(&t->mm->tlb_dirty, 1, __ATOMIC_RELEASE);
     if (cleared) {
@@ -476,7 +486,7 @@ static void task_run(vtask_t *t) {
     else if (ec == 0x22 || ec == 0x26) { kill_sig = 7; t->fault_sig = 7; t->fault_code = 1; t->fault_addr = ec == 0x22 ? elr : far; }  // misaligned pc or sp: SIGBUS
     else {
       uint32_t insn = 0;
-      if (!fault_in(t->mm, elr, 0)) insn = *(uint32_t *)WA(t->mm, elr);
+      if (user_read(t->mm, elr, &insn, 4)) insn = 0;
       kill_sig = 4;
       t->fault_sig = 4; t->fault_code = 1; t->fault_addr = elr;  // ILL_ILLOPC
       if (vm_log || (t->proc->act[4].handler <= 1 && !t->proc->x86_upcall)) fprintf(stderr, "dockless: pid %d: exception class %#x at %#llx (esr %#llx, instruction %08x)\n", t->proc->pid, ec, elr, esr, insn);

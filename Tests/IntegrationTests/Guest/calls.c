@@ -6,13 +6,16 @@
 #include <netinet/in.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
 #include <sys/timerfd.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
@@ -57,6 +60,29 @@ static const char *page0_exec(char *self) {
   return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? "readable" : WIFSIGNALED(st) ? "fault" : "failed";
 }
 
+// views2's signal handler: where it ran (a local's address: on the alternate stack)
+static volatile uintptr_t alt_at;
+static void alt_handler(int sig) {
+  volatile int here = sig;
+  alt_at = (uintptr_t)&here;
+}
+
+static int mapped(uintptr_t a) {
+  FILE *f = fopen("/proc/self/maps", "r");
+  if (!f) return 1;
+  char line[512];
+  unsigned long start, end;
+  int found = 0;
+  while (fgets(line, sizeof line, f)) {
+    if (sscanf(line, "%lx-%lx", &start, &end) == 2 && start <= a && a < end) {
+      found = 1;
+      break;
+    }
+  }
+  fclose(f);
+  return found;
+}
+
 int main(int argc, char **argv) {
   if (argc > 1 && !strcmp(argv[1], "page0")) {  // (read from page 0: 0 when it is mapped)
     volatile char *zero = (volatile char *)(uintptr_t)strtoul("0", NULL, 10);
@@ -69,6 +95,165 @@ int main(int argc, char **argv) {
     int e = errno;
     long reg = syscall(SYS_membarrier, 16, 0), after = syscall(SYS_membarrier, 8, 0);
     printf("membarrier %d %ld %s %ld %ld\n", (q & 8) != 0, before, strerror(e), reg, after);
+    return 0;
+  }
+  if (argc > 1 && !strcmp(argv[1], "views")) {  // a memfd mapped twice at 4 KB phases that differ (CoreCLR's W^X)
+    int fd = memfd_create("views", MFD_CLOEXEC);
+    if (fd < 0 || ftruncate(fd, 0x10000)) return 1;
+    // rw: the memfd from offset 0, where dockless puts it; x: fixed in a reservation of the program's own, the file
+    // from 4 KB at a 16 KB boundary (another phase), as CoreCLR's executable views are
+    uint8_t *rw = mmap(NULL, 0x10000, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    uint8_t *res = mmap(NULL, 0x20000, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    uint8_t *x = (uint8_t *)(((uintptr_t)res + 0x3fff) & ~(uintptr_t)0x3fff);
+    if (rw == MAP_FAILED || res == MAP_FAILED || mmap(x, 0x8000, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0x1000) != x) return 1;
+    for (int i = 0; i < 0x8000; i++) rw[0x1000 + i] = (uint8_t)(i * 7 + 1);
+    int seen = 1;
+    for (int i = 0; i < 0x8000; i++) seen &= x[i] == (uint8_t)(i * 7 + 1);
+    x[0x5004] = 0xa5;  // the other way: through x, seen through rw
+    int back = rw[0x6004] == 0xa5;
+    // code written through rw, run through x made executable (a 16 KB chunk's second page: another one's in rw)
+    static const uint32_t ret42[] = {0x52800540, 0xd65f03c0};  // mov w0, #42; ret
+    memcpy(rw + 0x3000, ret42, sizeof ret42);
+    mprotect(x, 0x8000, PROT_READ | PROT_EXEC);
+    __builtin___clear_cache((char *)x + 0x2000, (char *)x + 0x2008);
+    int ran = ((int (*)(void))(x + 0x2000))();
+    mprotect(x, 0x8000, PROT_READ | PROT_WRITE);
+    // a host call's buffer in x: read(2) into it, write(2) out of it
+    int p[2];
+    if (pipe(p)) return 1;
+    write(p[1], "views!", 6);
+    int rd = read(p[0], x + 0x6ffd, 6) == 6 && !memcmp(rw + 0x7ffd, "views!", 6);
+    int wr = write(p[1], x + 0x6ffd, 6) == 6;
+    char got[6];
+    wr &= read(p[0], got, 6) == 6 && !memcmp(got, "views!", 6);
+    // pwrite to the memfd itself out of x, across a page of it: the file's bytes and every view's
+    int pw = pwrite(fd, x + 0x2ffe, 4, 0xa000) == 4 && !memcmp(rw + 0xa000, rw + 0x3ffe, 4);
+    // one page fixed in a 16 KB chunk whose other pages are private ones touched before and after it
+    uint8_t *res2 = mmap(NULL, 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    uint8_t *q = (uint8_t *)(((uintptr_t)res2 + 0x3fff) & ~(uintptr_t)0x3fff);
+    q[0x1000] = 1;
+    if (mmap(q, 0x1000, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) != q) return 1;
+    q[0x2000] = 2;
+    q[0] = 0x77;
+    rw[1] = 0x66;
+    int part = rw[0] == 0x77 && q[1] == 0x66 && q[0x1000] == 1 && q[0x2000] == 2;
+    // a child's write through x, seen through the parent's rw
+    pid_t c = fork();
+    if (!c) { x[0x10] = 0x5a; _exit(0); }
+    waitpid(c, NULL, 0);
+    printf("views %d %d %d %d %d %d %d %d\n", seen, back, ran, rd, wr, pw, part, rw[0x1010] == 0x5a);
+    return 0;
+  }
+  if (argc > 1 && !strcmp(argv[1], "views2")) {  // what else meets a memfd's pages at another 4 KB phase
+    int fd = memfd_create("views2", MFD_CLOEXEC);
+    if (fd < 0 || ftruncate(fd, 0x20000)) return 1;
+    uint8_t *rw = mmap(NULL, 0x20000, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    uint8_t *res = mmap(NULL, 0x30000, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    uint8_t *x = (uint8_t *)(((uintptr_t)res + 0x3fff) & ~(uintptr_t)0x3fff);
+    if (rw == MAP_FAILED || res == MAP_FAILED || mmap(x, 0x10000, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0x1000) != x) return 1;
+    // a signal on an alternate stack there: its frame written there (seen through rw), the handler run on it, the
+    // interrupted code back as it was
+    stack_t ss = {.ss_sp = x, .ss_size = 0x8000, .ss_flags = 0};
+    struct sigaction sa = {0};
+    sa.sa_handler = alt_handler;
+    sa.sa_flags = SA_ONSTACK;
+    if (sigaltstack(&ss, NULL) || sigaction(SIGUSR1, &sa, NULL)) return 1;
+    volatile int keep = 12345;
+    raise(SIGUSR1);
+    int framed = 0;
+    for (int i = 0x8000; i < 0x9000; i++) framed |= rw[i];
+    int alt = alt_at >= (uintptr_t)x && alt_at < (uintptr_t)x + 0x8000 && keep == 12345 && framed;
+    // FUTEX_WAKE_OP's second word there (set to 7 if it was 1), and a FUTEX_WAIT's timeout read from there
+    uint32_t *w2 = (uint32_t *)(x + 0x9000);
+    *w2 = 1;
+    long n = syscall(SYS_futex, rw + 0x10000, 5, 1, 1, w2, (7 << 12) | 1);  // FUTEX_OP(SET, 7, CMP_EQ, 1)
+    int wop = n == 0 && *(uint32_t *)(rw + 0xa000) == 7;
+    struct timespec *ts = (struct timespec *)(x + 0xa000);
+    ts->tv_sec = 0;
+    ts->tv_nsec = 1000000;
+    uint32_t fw = 0;
+    long tw = syscall(SYS_futex, &fw, 0, 0, ts, NULL, 0);
+    int tmo = tw == -1 && errno == ETIMEDOUT;
+    // a mapping at another phase placed where it lines up with the object (dockless puts it 4 KB into a chunk, its
+    // last page free too), a private page fixed in either free page beside it: its pages still the file's
+    // (second time, fix and touch both private pages before the first touch of the shared mapping)
+    int fixed = -1;
+    uint8_t *l = mmap(NULL, 0x2000, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0x11000);
+    if (l == MAP_FAILED) return 1;
+    l[0] = 0x31;
+    uint8_t *before = l - 0x1000, *after = l + 0x2000;
+    if (((uintptr_t)l & 0x3fff) == 0x1000 && !mapped((uintptr_t)before) && !mapped((uintptr_t)after)) {  // (both free)
+      if (mmap(before, 0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != before) return 1;
+      if (mmap(after, 0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != after) return 1;
+      before[0] = 0x41;
+      after[0] = 0x42;
+      l[1] = 0x32;
+      rw[0x11002] = 0x33;
+      rw[0x12000] = 0x34;
+      fixed = rw[0x11000] == 0x31 && rw[0x11001] == 0x32 && l[2] == 0x33 && l[0x1000] == 0x34 && before[0] == 0x41 && after[0] == 0x42;
+    }
+    uint8_t *l2 = mmap(NULL, 0x2000, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0x15000);
+    if (l2 == MAP_FAILED) return 1;
+    int untouched = -1;
+    uint8_t *before2 = l2 - 0x1000, *after2 = l2 + 0x2000;
+    if (((uintptr_t)l2 & 0x3fff) == 0x1000 && !mapped((uintptr_t)before2) && !mapped((uintptr_t)after2)) {  // (both free)
+      if (mmap(before2, 0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != before2) return 1;
+      if (mmap(after2, 0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != after2) return 1;
+      before2[0] = 0x51;
+      after2[0] = 0x52;
+      l2[0] = 0x53;
+      rw[0x15001] = 0x54;
+      rw[0x16000] = 0x55;
+      untouched = rw[0x15000] == 0x53 && l2[1] == 0x54 && l2[0x1000] == 0x55 && before2[0] == 0x51 && after2[0] == 0x52;
+    }
+    // a wake through an untouched alias (the child waits through rw)
+    uint32_t *word = (uint32_t *)(rw + 0x1c000);
+    *word = 0;
+    pid_t child = fork();
+    if (child < 0) return 1;
+    if (!child) {
+      syscall(SYS_futex, word, 0 /* FUTEX_WAIT, shared */, 0, NULL, NULL, 0);
+      _exit(0);
+    }
+    uint8_t *alias = mmap(NULL, 0x4000, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0x1c000);
+    long w = 0;
+    for (int i = 0; alias != MAP_FAILED && i < 400; i++) {
+      w = syscall(SYS_futex, alias, 1 /* FUTEX_WAKE, shared */, 1, NULL, NULL, 0);
+      if (w == 1) break;
+      usleep(5000);
+    }
+    if (w != 1) kill(child, SIGKILL);
+    waitpid(child, NULL, 0);
+    int wake = w == 1;
+    // an eventfd counter across two pages of x, seen through rw
+    int e = eventfd(0, EFD_NONBLOCK);
+    uint64_t count = 0x123456789abcdef0ull;
+    memcpy(x + 0xdffc, &count, 8);
+    if (e < 0 || write(e, x + 0xdffc, 8) != 8) return 1;
+    memset(x + 0xdffc, 0, 8);
+    if (read(e, x + 0xdffc, 8) != 8 || memcmp(rw + 0xeffc, &count, 8)) return 1;
+    close(e);
+    // clocks written through x (seen through rw)
+    struct timespec *cts = (struct timespec *)(x + 0xb000);
+    struct timeval *ctv = (struct timeval *)(x + 0xb010);
+    long rc1 = syscall(SYS_clock_gettime, CLOCK_MONOTONIC, cts);
+    long rc2 = syscall(SYS_gettimeofday, ctv, NULL);
+    int clk = rc1 == 0 && rc2 == 0 && (cts->tv_sec || cts->tv_nsec) && ctv->tv_sec > 1000000000 &&
+              !memcmp(rw + 0xc000, cts, sizeof *cts) && !memcmp(rw + 0xc010, ctv, sizeof *ctv);
+    // an undefined instruction fetched through x (SIGILL in the child)
+    child = fork();
+    if (child < 0) return 1;
+    if (!child) {
+      *(uint32_t *)(rw + 0xd000) = 0;  // UDF #0
+      if (mprotect(x + 0xc000, 0x1000, PROT_READ | PROT_EXEC)) _exit(1);
+      __builtin___clear_cache((char *)x + 0xc000, (char *)x + 0xd000);
+      ((void (*)(void))(x + 0xc000))();
+      _exit(1);
+    }
+    int st;
+    if (waitpid(child, &st, 0) != child) return 1;
+    int ill = WIFSIGNALED(st) && WTERMSIG(st) == SIGILL;
+    printf("views2 %d %d %d %d %d %d %d %d\n", alt, wop, tmo, fixed, untouched, wake, clk, ill);
     return 0;
   }
   if (argc > 1 && !strcmp(argv[1], "prio-range")) {  // .NET's Thread.Priority: the range of SCHED_OTHER's, then FIFO's
