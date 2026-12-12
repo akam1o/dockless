@@ -348,8 +348,54 @@ static int clock_check(void) {
   return 0;
 }
 
+// the YMM registers across a signal: their upper halves the interrupted code's again after the handler
+// (which clobbers them, as glibc's AVX memcpy and its vzeroupper would), the frame's FPU state XSAVE's
+// (FP_XSTATE_MAGIC1), and a handler's change to the upper half there the register's after it returns
+static volatile int ymm_n, ymm_magic;
+static void ymm_handler(int sig, siginfo_t *si, void *ucv) {
+  (void)sig, (void)si;
+  ucontext_t *uc = ucv;
+  uint8_t *fx = (uint8_t *)uc->uc_mcontext.fpregs;
+  uint32_t m1 = 0;
+  if (fx) memcpy(&m1, fx + 464, 4);
+  if (m1 == 0x46505853) {
+    ymm_magic = 1;
+    memset(fx + 576 + 16 * 2, 0x5a, 16);  // ymm2's upper half
+  }
+  __asm__ volatile("vpcmpeqd %%ymm1, %%ymm1, %%ymm1\n\tvzeroupper" ::: "xmm1");
+  ymm_n++;
+}
+static int ymm_check(void) {
+  struct sigaction sa = {0};
+  sa.sa_sigaction = ymm_handler;
+  sa.sa_flags = SA_SIGINFO | SA_RESTART;
+  sigaction(SIGALRM, &sa, NULL);
+  struct itimerval it = {{0, 2000}, {0, 2000}};
+  setitimer(ITIMER_REAL, &it, NULL);
+  uint8_t in[32], out1[32], out2[32];
+  for (int i = 0; i < 32; i++) in[i] = (uint8_t)(i + 1);
+  __asm__ volatile(
+      "vmovdqu (%2), %%ymm1\n\t"
+      "vmovdqu (%2), %%ymm2\n\t"
+      "1: cmpl $20, (%3)\n\t"
+      "jl 1b\n\t"
+      "vmovdqu %%ymm1, (%0)\n\t"
+      "vmovdqu %%ymm2, (%1)\n\t"
+      "vzeroupper"
+      :
+      : "r"(out1), "r"(out2), "r"(in), "r"(&ymm_n)
+      : "xmm1", "xmm2", "memory", "cc");
+  struct itimerval off = {{0, 0}, {0, 0}};
+  setitimer(ITIMER_REAL, &off, NULL);
+  uint8_t z[16];
+  memset(z, 0x5a, 16);
+  printf("ymm %d %d %d\n", !memcmp(out1, in, 32), ymm_magic, !memcmp(out2, in, 16) && !memcmp(out2 + 16, z, 16));
+  return 0;
+}
+
 int main(int argc, char **argv) {
   if (argc > 1 && !strcmp(argv[1], "child")) { printf("child %s\n", argv[0]); return 0; }
+  if (argc > 1 && !strcmp(argv[1], "ymm")) return ymm_check();
   if (argc > 1 && !strcmp(argv[1], "legacy")) return legacy();
   if (argc > 1 && !strcmp(argv[1], "clock")) return clock_check();
   if (argc > 1 && !strcmp(argv[1], "smc")) return smc();

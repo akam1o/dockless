@@ -169,6 +169,42 @@ void fxrstor(FEXCore::Core::CPUState& S, const uint8_t* fx) {
   for (int i = 0; i < 16; i++) memcpy(S.xmm.sse.data[i], fx + 160 + 16 * i, 16);
 }
 
+// the YMM registers' upper halves too, as Linux's frame has them (XSAVE's layout: x87 and SSE, the header,
+// then YMM_Hi128; the magic numbers that say it is there): FEX's AVX, which a handler's own AVX code (glibc's
+// memcpy, its vzeroupper) would otherwise change under the code it interrupted, an AVX memmove's vectors
+// halfway through. FEX keeps them in avx_high (Arm without SVE256, all dockless runs on)
+namespace XState {
+  constexpr uint32_t MAGIC1 = 0x46505853, MAGIC2 = 0x46505845;  // FP_XSTATE_MAGIC1, 2
+  constexpr size_t SW = 464, HDR = 512, YMMH = 576, SIZE = YMMH + 256, TOTAL = SIZE + 4;
+  constexpr uint64_t FEATURES = 7;  // x87, SSE, YMM
+} // namespace XState
+void xsave(FEXCore::Core::CPUState& S, uint8_t* fx) {
+  using namespace XState;
+  fxsave(S, fx);
+  uint32_t sw[12] = {MAGIC1, (uint32_t)TOTAL, (uint32_t)FEATURES, 0, (uint32_t)SIZE};  // magic1, extended_size, xfeatures (64-bit), xstate_size
+  memcpy(fx + SW, sw, sizeof sw);
+  memset(fx + HDR, 0, 64);
+  memcpy(fx + HDR, &FEATURES, 8);  // xstate_bv
+  for (int i = 0; i < 16; i++) memcpy(fx + YMMH + 16 * i, S.avx_high[i], 16);
+  memcpy(fx + SIZE, &MAGIC2, 4);
+}
+void xrstor(FEXCore::Core::CPUState& S, const uint8_t* fx) {
+  using namespace XState;
+  fxrstor(S, fx);
+  uint32_t m1, size, m2;
+  memcpy(&m1, fx + SW, 4);
+  memcpy(&size, fx + SW + 4, 4);
+  if (m1 != MAGIC1 || size < TOTAL) return;  // (a frame of x87 and SSE alone: the upper halves left as they are)
+  memcpy(&m2, fx + SIZE, 4);
+  if (m2 != MAGIC2) return;
+  uint64_t bv;
+  memcpy(&bv, fx + HDR, 8);
+  for (int i = 0; i < 16; i++) {
+    if (bv & 4) memcpy(S.avx_high[i], fx + YMMH + 16 * i, 16);
+    else memset(S.avx_high[i], 0, 16);  // (YMM's state not in it: its initial one, zeros)
+  }
+}
+
 // the oldest held signal to the program: its frame on the stack (or its altstack), the handler next
 void deliver(FEXCore::Core::CpuStateFrame* Frame) {
   using namespace FEXCore::X86State;
@@ -181,14 +217,16 @@ void deliver(FEXCore::Core::CpuStateFrame* Frame) {
   uint64_t rsp = S.gregs[REG_RSP], sp = rsp - 128;  // (the red zone kept)
   bool on_alt = x86_alt.size && rsp > x86_alt.sp && rsp <= x86_alt.sp + x86_alt.size;
   if ((a.flags & 0x08000000) && x86_alt.size && !(x86_alt.flags & 2) && !on_alt) sp = x86_alt.sp + x86_alt.size;  // SA_ONSTACK
-  sp = (sp - 512) & ~63ULL;
+  sp = (sp - XState::TOTAL) & ~63ULL;
   uint8_t* fx = (uint8_t*)sp;
-  fxsave(S, fx);
+  xsave(S, fx);
   sp = ((sp - Frame64::FRAME_SIZE) & ~15ULL) - 8;  // (as if called: rsp + 8 a multiple of 16)
   uint8_t* f = (uint8_t*)sp;
   memset(f, 0, Frame64::FRAME_SIZE);
   memcpy(f, &a.restorer, 8);
   uint8_t* uc = f + 8;
+  uint64_t ucf = 1;  // UC_FP_XSTATE: the frame's FPU state XSAVE's
+  memcpy(uc, &ucf, 8);
   uint64_t ss[3] = {x86_alt.sp, x86_alt.size ? (on_alt ? 1ULL : 0ULL) : 2ULL, x86_alt.size};  // SS_ONSTACK 1, SS_DISABLE 2
   memcpy(uc + Frame64::UC_STACK, ss, 24);
   uint64_t* mc = (uint64_t*)(uc + Frame64::UC_MCONTEXT);
@@ -219,7 +257,7 @@ void sigreturn(FEXCore::Core::CpuStateFrame* Frame) {
   for (int i = 0; i < 16; i++) S.gregs[Frame64::ORDER[i]] = mc[i];
   S.rip = mc[16];
   CTX->SetFlagsFromCompactedEFLAGS(Frame->Thread, (uint32_t)mc[17]);
-  if (mc[23]) fxrstor(S, (const uint8_t*)mc[23]);
+  if (mc[23]) xrstor(S, (const uint8_t*)mc[23]);
   engine_call(14, 2, (uint64_t)(uc + Frame64::UC_SIGMASK), 0, 8, 0, 0);  // rt_sigprocmask SIG_SETMASK
 }
 
