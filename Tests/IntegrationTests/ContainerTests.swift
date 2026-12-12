@@ -641,6 +641,20 @@ import Testing
         #expect(try String(contentsOfFile: "\(m)/dir/out", encoding: .utf8) == "from-guest\n")
     }
 
+    // a -v source that is not there is made, its parents too, with a quote in its name taken as a name:
+    // no shell sees it (one did once: `'; touch FILE; '` ran)
+    @Test func missingMountSourceMade() throws {
+        let base = "\(F.data)/made"
+        try? FileManager.default.removeItem(atPath: base)
+        let pwned = "\(F.data)/pwned"
+        try? FileManager.default.removeItem(atPath: pwned)
+        let src = "\(base)/a'; touch \(pwned); '/b"
+        let r = try F.dockless(["/bin/sh", "-c", "echo hi > /data/f"], options: ["-v", "\(src):/data"])
+        #expect(!FileManager.default.fileExists(atPath: pwned))
+        #expect(r.status == 0)
+        #expect((try? String(contentsOfFile: "\(src)/f", encoding: .utf8)) == "hi\n")
+    }
+
     // unix sockets on the Mac: one shared with -v (a directory, or the socket itself) is connected
     // to, :ro too, as in Docker (docker.sock for Traefik, an ssh-agent's); one not shared is refused
     // even to host code acting for the guest (the sandbox's selftest connects to it)

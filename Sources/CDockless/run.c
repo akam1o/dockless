@@ -2,6 +2,7 @@
 #include "run.h"
 
 static void crash(int sig, siginfo_t *si, void *uc);
+static int mkdirs(const char *path);
 
 int dkl_debug;
 static const char *exe_name = "?";
@@ -14,6 +15,21 @@ static void crash(int sig, siginfo_t *si, void *uc) {
   fprintf(stderr, "[dockless] %s pid %d: host signal %d addr %p at host pc %#llx (%s+%#llx)\n", exe_name, getpid(), sig, si->si_addr, hpc,
           di.dli_sname ? di.dli_sname : "?", di.dli_saddr ? hpc - (uint64_t)di.dli_saddr : 0);
   _exit(128 + sig);
+}
+
+// a -v source that is not there made a directory, and its parents, as mkdir -p would: by the path's
+// components, never through a shell (a quote in the path was a command once)
+static int mkdirs(const char *path) {
+  char p[PATH_MAX];
+  if (strlcpy(p, path, sizeof p) >= sizeof p) { errno = ENAMETOOLONG; return -1; }
+  for (char *c = p + 1;; c++) {
+    if (*c && *c != '/') continue;
+    char was = *c;
+    *c = 0;
+    if (mkdir(p, 0777) && errno != EEXIST) return -1;  // (the umask's, as mkdir -p's)
+    if (!was) return 0;
+    *c = '/';
+  }
 }
 
 int dkl_exec(const dkl_options *o, const char *path, char *const argv[]) {
@@ -58,7 +74,7 @@ int dkl_exec(const dkl_options *o, const char *path, char *const argv[]) {
     if (sys_guest_canon(g, gc, sizeof gc) || strlen(gc) >= 1024) { fprintf(stderr, "dockless: -v %s: its place cannot be found\n", o->mounts[k]); return -22; }
     g = gc;
     struct stat hs;
-    if (stat(spec, &hs)) { char cmd[2200]; snprintf(cmd, sizeof cmd, "mkdir -p '%s'", spec); if (system(cmd) || stat(spec, &hs)) { fprintf(stderr, "dockless: -v %s: %s\n", o->mounts[k], strerror(errno)); return -2; } }
+    if (stat(spec, &hs)) { if (mkdirs(spec) || stat(spec, &hs)) { fprintf(stderr, "dockless: -v %s: %s\n", o->mounts[k], strerror(errno)); return -2; } }
     if (!realpath(spec, host)) return -2;
     if (sys_ov_on()) {  // with the image as a layer: made in root, the image's directories copied up
       if (ov_mount_point(g, S_ISDIR(hs.st_mode))) { fprintf(stderr, "dockless: -v %s: cannot make its place\n", o->mounts[k]); return -22; }
