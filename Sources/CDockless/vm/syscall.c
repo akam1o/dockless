@@ -1,6 +1,7 @@
 // The system call entry: guest buffers checked and prefaulted, fds translated, then the VM's own
 // calls handled here and the rest passed to sys/ (sys_dispatch).
 #include "vm.h"
+#include <sys/time.h>
 #include <sys/uio.h>
 
 static int span_ok(mm_t *m, uint64_t va, uint64_t len);
@@ -974,6 +975,26 @@ int vm_syscall(vtask_t *t) {
       hrefs[pp[0]] = 1;
       if (((t->pending | p->pending) & mask)) { char b = 1; if (write(pp[1], &b, 1)) {} }
       pthread_mutex_unlock(&proc_lock);
+      break;
+    }
+    case 113: {  // clock_gettime
+      clockid_t id = a[0] == 1 || a[0] == 4 || a[0] == 6 || a[0] == 7 ? CLOCK_MONOTONIC :
+                     a[0] == 2 ? CLOCK_PROCESS_CPUTIME_ID : a[0] == 3 ? CLOCK_THREAD_CPUTIME_ID : CLOCK_REALTIME;
+      struct timespec ts;
+      r = clock_gettime(id, &ts) < 0 ? -sys_lerr(errno) : user_write(m, a[1], &ts, sizeof ts);
+      break;
+    }
+    case 114: {  // clock_getres
+      struct timespec ts = {0, 1000};
+      r = a[1] ? user_write(m, a[1], &ts, sizeof ts) : 0;
+      break;
+    }
+    case 169: {  // gettimeofday
+      struct timeval tv;
+      if (gettimeofday(&tv, NULL) < 0) { r = -sys_lerr(errno); break; }
+      int64_t out[2] = {tv.tv_sec, tv.tv_usec}, tz = 0;  // (Darwin's tv_usec is 4 bytes)
+      r = a[0] ? user_write(m, a[0], out, sizeof out) : 0;
+      if (!r && a[1]) r = user_write(m, a[1], &tz, sizeof tz);
       break;
     }
     case 102: r = do_setitimer(p, (int)a[0], NULL, a[1] ? (int64_t *)gx(a[1]) : NULL); break;
