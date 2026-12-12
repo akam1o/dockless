@@ -46,7 +46,8 @@ static int64_t futex_wait(mm_t *m, uint64_t va, uint32_t val, const int64_t *ts,
   if (ts) {
     if (abs_rt == 2) {  // an absolute CLOCK_MONOTONIC time: as a realtime deadline
       struct timespec mn, rt; clock_gettime(CLOCK_MONOTONIC, &mn); clock_gettime(CLOCK_REALTIME, &rt);
-      int64_t left = (ts[0] - mn.tv_sec) * 1000000000ll + (ts[1] - mn.tv_nsec);
+      int64_t secs = ts[0] - mn.tv_sec;  // an infinite wait (Mesa's) mustn't wrap: 100 years at most
+      int64_t left = secs > 3153600000ll ? 3153600000000000000ll : secs * 1000000000ll + (ts[1] - mn.tv_nsec);
       if (left < 0) left = 0;
       int64_t d = rt.tv_nsec + left;
       dl.tv_sec = rt.tv_sec + d / 1000000000; dl.tv_nsec = d % 1000000000;
