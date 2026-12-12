@@ -256,6 +256,12 @@ int main(int argc, char **argv) {
     printf("views2 %d %d %d %d %d %d %d %d\n", alt, wop, tmo, fixed, untouched, wake, clk, ill);
     return 0;
   }
+  if (argc > 1 && !strcmp(argv[1], "xattr-null")) {
+    char buf[16];
+    long r = syscall(SYS_getxattr, NULL, "user.x", buf, sizeof buf);
+    printf("xattr-null %d\n", r == -1 && errno == EFAULT);
+    return 0;
+  }
   if (argc > 1 && !strcmp(argv[1], "prio-range")) {  // .NET's Thread.Priority: the range of SCHED_OTHER's, then FIFO's
     long omax = syscall(SYS_sched_get_priority_max, 0), omin = syscall(SYS_sched_get_priority_min, 0);
     long fmax = syscall(SYS_sched_get_priority_max, 1), fmin = syscall(SYS_sched_get_priority_min, 1);

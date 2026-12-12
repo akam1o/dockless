@@ -493,8 +493,10 @@ static int vf_call(ctx_t *c, uint8_t mask) {
       o[0] = 0xEF53; o[1] = sf.f_bsize; o[2] = sf.f_blocks; o[3] = sf.f_bfree; o[4] = sf.f_bavail; o[5] = sf.f_files; o[6] = sf.f_ffree;
       o[8] = 255; o[9] = sf.f_bsize; r = 0; break;
     }
+    case 7: r = -95; break;   // fsetxattr: EOPNOTSUPP
     case 10: r = -61; break;  // fgetxattr: ENODATA
     case 13: r = 0; break;   // flistxattr: none
+    case 16: r = -61; break;  // fremovexattr: ENODATA
     case 52: { char p[8192]; if ((r = vf_meta_path(v, p))) break; r = set_mode(p, -1, (mode_t)x[1]) ? -lerr(errno) : 0; break; }
     case 55: { char p[8192]; if ((r = vf_meta_path(v, p))) break; r = set_owner(p, -1, (int32_t)x[1], (int32_t)x[2]) ? -lerr(errno) : 0; break; }
     case 54: { char p[8192]; if ((r = vf_meta_path(v, p))) break; r = set_owner(p, -1, (int32_t)x[2], (int32_t)x[3]) ? -lerr(errno) : 0; break; }

@@ -778,7 +778,8 @@ void sys_dispatch(ctx_t *c) {
     case 5: case 6: case 8: case 9: case 11: case 12: case 14: case 15: {  // by path; the l ones not following
       struct lstat ls;
       int follow = nr == 5 || nr == 8 || nr == 11 || nr == 14;
-      r = sys_stat_at(-100, PTR(A0), follow ? 0 : 0x100, &ls, NULL);
+      const char *gp = PTR(A0);
+      r = gp ? sys_stat_at(-100, gp, follow ? 0 : 0x100, &ls, NULL) : -14;
       if (r == 0) r = nr <= 6 ? -95 : nr <= 9 ? -61 : nr <= 12 ? 0 : -61;  // set: EOPNOTSUPP; get: ENODATA; list: none
       break;
     }

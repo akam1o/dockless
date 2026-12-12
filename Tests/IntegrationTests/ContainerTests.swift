@@ -958,6 +958,7 @@ import Testing
         // futex wait's timeout; a private page fixed beside a mapping dockless lined up with it (private pages touched first too)
         // a wake through an untouched alias, clocks written there
         #expect(try F.dockless(["/tmp/dockless-tests/calls", "views2"]).stdout == "views2 1 1 1 1 1 1 1 1\n")
+        #expect(try F.dockless(["/tmp/dockless-tests/calls", "xattr-null"]).stdout == "xattr-null 1\n")
         // the priorities a policy has, as .NET asks before it sets a thread's (MSBuild's workers set theirs)
         #expect(try F.dockless(["/tmp/dockless-tests/calls", "prio-range"]).stdout == "prio 0 0 1 99 -1 Invalid argument\n")
     }
