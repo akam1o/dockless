@@ -206,6 +206,11 @@ int64_t do_sched(vtask_t *t, int nr, const uint64_t *a) {
   int pid = (int)a[0];
   switch (nr) {
     case 140: case 141: return priority(t, nr, (int)a[0], (int)a[1], (int)a[2]);
+    case 125: case 126: {  // sched_get_priority_max, _min: FIFO and RR 1 to 99, the others 0 (.NET's Thread.Priority asks)
+      int64_t policy = (int64_t)a[0];
+      if (policy == 1 || policy == 2) return nr == 125 ? 99 : 1;
+      return policy == 0 || policy == 3 || policy == 5 || policy == 6 ? 0 : -EINVAL;
+    }
     case 120: case 121: case 127: case 275: {  // sched_getscheduler, sched_getparam, sched_rr_get_interval, sched_getattr
       if (pid < 0 || ((nr == 121 || nr == 275) && !a[1])) return -EINVAL;  // (rr_get_interval: a timespec nowhere, EFAULT once found)
       if (nr == 275 && (a[3] || a[2] < 48 || a[2] > PG)) return -EINVAL;

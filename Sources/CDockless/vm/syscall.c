@@ -944,7 +944,7 @@ int vm_syscall(vtask_t *t) {
       r = 0; break;
     }
     case 139: do_sigreturn(t); return 0;  // the registers are the interrupted ones
-    case 118: case 119: case 120: case 121: case 122: case 123: case 127: case 274: case 275: r = do_sched(t, nr, a); break;  // (vm/sched.c)
+    case 118: case 119: case 120: case 121: case 122: case 123: case 125: case 126: case 127: case 274: case 275: r = do_sched(t, nr, a); break;  // (vm/sched.c)
     case 30: case 31: r = do_ioprio(t, nr, a); break;  // ioprio_set, ioprio_get (vm/sched.c)
     case 163: case 164: case 261: r = do_rlimit(t, nr, a); break;  // getrlimit, setrlimit, prlimit64 (vm/limits.c)
     case 228: case 229: case 230: case 231: case 284: r = do_mlock(t, nr, a); break;  // mlock, munlock, mlockall, munlockall, mlock2

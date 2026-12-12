@@ -71,6 +71,13 @@ int main(int argc, char **argv) {
     printf("membarrier %d %ld %s %ld %ld\n", (q & 8) != 0, before, strerror(e), reg, after);
     return 0;
   }
+  if (argc > 1 && !strcmp(argv[1], "prio-range")) {  // .NET's Thread.Priority: the range of SCHED_OTHER's, then FIFO's
+    long omax = syscall(SYS_sched_get_priority_max, 0), omin = syscall(SYS_sched_get_priority_min, 0);
+    long fmax = syscall(SYS_sched_get_priority_max, 1), fmin = syscall(SYS_sched_get_priority_min, 1);
+    long bad = syscall(SYS_sched_get_priority_max, 4);
+    printf("prio %ld %ld %ld %ld %ld %s\n", omin, omax, fmin, fmax, bad, strerror(errno));
+    return 0;
+  }
   if (argc > 1 && !strcmp(argv[1], "ktls")) {  // kernel TLS as OpenSSL asks for it: none (ENOENT, ENOPROTOOPT)
     int s = socket(AF_INET, SOCK_STREAM, 0);
     char ulp[16] = "x";

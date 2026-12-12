@@ -950,6 +950,8 @@ import Testing
         #expect(
             try F.dockless(["/tmp/dockless-tests/calls", "membarrier"]).stdout
                 == "membarrier 1 -1 Operation not permitted 0 0\n")
+        // the priorities a policy has, as .NET asks before it sets a thread's (MSBuild's workers set theirs)
+        #expect(try F.dockless(["/tmp/dockless-tests/calls", "prio-range"]).stdout == "prio 0 0 1 99 -1 Invalid argument\n")
     }
 
     // O_NONBLOCK set with fcntl on inotify and signalfd fds (Java's WatchService sets it so): an empty
