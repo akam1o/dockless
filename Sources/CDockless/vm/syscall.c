@@ -425,6 +425,71 @@ void fd_tables_init(void) {
   for (unsigned k = 0; k < sizeof nf / sizeof *nf; k++) newfd[nf[k]] = 1;
 }
 
+// membarrier: a full barrier on every other thread of this address space (all = every process's) that runs
+// in the guest now. Linux interrupts them (an IPI); here each is made to leave its vCPU (hv_vcpus_exit) and
+// waited for until it has (an exit: what an interrupt is, a barrier and a context synchronization). One in a
+// host call or waiting has been out already. CoreCLR's FlushProcessWriteBuffers is this (its GC's suspension
+// of threads rests on it); without it, it fell back to mprotect, whose IPIs dockless has none of: no barrier
+static int barrier_all(vtask_t *self_t, int all) {
+  struct want { int tid; uint64_t serial, runs; } *w = NULL;
+  int n = 0, cap = 0, short_of = 0;
+  pthread_mutex_lock(&proc_lock);
+  for (int i = 0; i < MAXPROC; i++) {
+    if (!procs[i]) continue;
+    for (vtask_t *o = procs[i]->tasks; o; o = o->next) {
+      if (o == self_t || (!all && o->mm != self_t->mm) || !o->has_vcpu || !__atomic_load_n(&o->in_guest, __ATOMIC_SEQ_CST)) continue;
+      if (n == cap) {  // (no memory for one more: ENOMEM, Linux's answer when it can't, not half a barrier)
+        int ncap = cap ? 2 * cap : 32;
+        struct want *nw = realloc(w, (size_t)ncap * sizeof *w);
+        if (!nw) { short_of = 1; break; }
+        w = nw;
+        cap = ncap;
+      }
+      w[n++] = (struct want){o->tid, o->serial, __atomic_load_n(&o->guest_runs, __ATOMIC_SEQ_CST)};
+      hv_vcpus_exit(&o->vcpu, 1);
+    }
+    if (short_of) break;
+  }
+  pthread_mutex_unlock(&proc_lock);
+  if (short_of) { free(w); return -ENOMEM; }
+  // each, until it has been out of the guest since (or is gone: looked up again by tid and serial)
+  for (int left = n, round = 0; left; round++) {
+    if (round) usleep(round < 100 ? 0 : 50);
+    pthread_mutex_lock(&proc_lock);
+    left = 0;
+    for (int k = 0; k < n; k++) {
+      if (!w[k].tid) continue;
+      vtask_t *o = NULL;
+      for (int i = 0; i < MAXPROC && !o; i++)
+        if (procs[i]) for (vtask_t *q = procs[i]->tasks; q; q = q->next) if (q->tid == w[k].tid && q->serial == w[k].serial) { o = q; break; }
+      if (!o || !__atomic_load_n(&o->in_guest, __ATOMIC_SEQ_CST) || __atomic_load_n(&o->guest_runs, __ATOMIC_SEQ_CST) != w[k].runs) w[k].tid = 0;
+      else {
+        left++;
+        if (round % 1000 == 999 && o->has_vcpu) hv_vcpus_exit(&o->vcpu, 1);  // (asked again, in case)
+      }
+    }
+    pthread_mutex_unlock(&proc_lock);
+  }
+  free(w);
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  return 0;
+}
+static int64_t do_membarrier(vtask_t *t, int cmd, unsigned flags) {
+  enum { QUERY = 0, GLOBAL = 1, GLOBAL_EXP = 2, REG_GLOBAL_EXP = 4, PRIV_EXP = 8, REG_PRIV_EXP = 16, PRIV_SYNC = 32, REG_PRIV_SYNC = 64 };
+  if (flags) return -EINVAL;
+  switch (cmd) {
+    case QUERY: return GLOBAL | GLOBAL_EXP | REG_GLOBAL_EXP | PRIV_EXP | REG_PRIV_EXP | PRIV_SYNC | REG_PRIV_SYNC;
+    case GLOBAL: case GLOBAL_EXP: return barrier_all(t, 1);
+    case REG_GLOBAL_EXP: return 0;
+    case REG_PRIV_EXP: __atomic_or_fetch(&t->mm->membarrier, 1, __ATOMIC_SEQ_CST); return 0;
+    case REG_PRIV_SYNC: __atomic_or_fetch(&t->mm->membarrier, 2, __ATOMIC_SEQ_CST); return 0;
+    case PRIV_EXP: case PRIV_SYNC:
+      if (!(__atomic_load_n(&t->mm->membarrier, __ATOMIC_SEQ_CST) & (cmd == PRIV_EXP ? 1 : 2))) return -EPERM;  // (not registered: Linux's)
+      return barrier_all(t, 0);
+  }
+  return -EINVAL;
+}
+
 // a guest system call; 1: this thread is done, 2: the whole process is
 int vm_syscall(vtask_t *t) {
   ctx_t *c = &t->ctx;
@@ -806,6 +871,7 @@ int vm_syscall(vtask_t *t) {
     case 260: r = do_wait4(t, (int)a[0], a[1], (int)a[2]); break;
     case 95: r = do_waitid(t, (int)a[0], (int)a[1], a[2], (int)a[3]); break;
     case 140: case 141: r = do_sched(t, nr, a); break;  // setpriority, getpriority (vm/sched.c)
+    case 283: r = do_membarrier(t, (int)a[0], (unsigned)a[1]); break;
     case 98: r = do_futex(t, a); if (vm_log && (vm_log > 2 || (r < 0 && (vm_log > 1 || (r != -11 && r != -110 && r != -4))))) fprintf(stderr, "[dockless] pid %d tid %d futex %llx op %llx val %llx ts %llx -> %lld\n", p->pid, t->tid, a[0], a[1], a[2], a[3], r); break;
     case 129: r = do_kill(t, (int)a[0], (int)a[1]); break;
     case 130: r = do_tkill(t, 0, (int)a[0], (int)a[1]); break;

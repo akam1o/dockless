@@ -63,6 +63,14 @@ int main(int argc, char **argv) {
     return zero[0];
   }
   if (argc > 1 && !strcmp(argv[1], "page0-run")) { printf("page0=%s\n", page0_exec(argv[0])); return 0; }
+  if (argc > 1 && !strcmp(argv[1], "membarrier")) {  // .NET's FlushProcessWriteBuffers: private expedited
+    long q = syscall(SYS_membarrier, 0, 0);
+    long before = syscall(SYS_membarrier, 8, 0);  // (not registered yet: EPERM)
+    int e = errno;
+    long reg = syscall(SYS_membarrier, 16, 0), after = syscall(SYS_membarrier, 8, 0);
+    printf("membarrier %d %ld %s %ld %ld\n", (q & 8) != 0, before, strerror(e), reg, after);
+    return 0;
+  }
   if (argc > 1 && !strcmp(argv[1], "ktls")) {  // kernel TLS as OpenSSL asks for it: none (ENOENT, ENOPROTOOPT)
     int s = socket(AF_INET, SOCK_STREAM, 0);
     char ulp[16] = "x";

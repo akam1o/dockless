@@ -108,6 +108,7 @@ struct mm {
   int tlb_dirty;         // changes by a non-task thread or an exiting task: the next to go in flushes
   int dying;             // being torn down: its window is reset whole afterwards, not chunk by chunk
   int lock_future;       // mlockall's MCL_FUTURE: its new areas locked (none after a fork or an exec)
+  int membarrier;        // membarrier's registrations: PRIVATE_EXPEDITED 1, its SYNC_CORE 2 (none after an exec)
 };
 #define WA(m, va) win_va((m), (va), 1)
 #define WIN_POOL 8
@@ -154,6 +155,8 @@ typedef struct vtask {
   uint64_t alt_sp, alt_size;     // sigaltstack
   uint64_t orig_x0;              // for restarting an interrupted call
   int tlb_flush;                 // entries this thread changed: flushed before it goes back in (tlb_changed)
+  int in_guest;                  // in hv_vcpu_run now (membarrier: a barrier asked of it there)
+  uint64_t guest_runs;           // times hv_vcpu_run returned (membarrier: it has been out since)
   int restartable;               // the last call returned EINTR: 1, SA_RESTART runs it again; 2, not (vm/syscall.c)
   int reruns;                    // the same call run again in a row for an EINTR no signal came with (vm/task.c)
   int last_nr, in_call;          // for the SIGINFO dump

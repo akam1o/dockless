@@ -946,6 +946,10 @@ import Testing
                 + "other level -1 Protocol not available -1 Not supported -1 Not supported\n")
         let user = try F.dockless(["/tmp/dockless-tests/calls", "page0-run"], options: ["--ids", "1000:1000:1000:1000:1000:1000"])
         #expect(user.stdout == "page0=fault\n")
+        // membarrier, as .NET's runtime flushes other threads' writes with it: private expedited once registered
+        #expect(
+            try F.dockless(["/tmp/dockless-tests/calls", "membarrier"]).stdout
+                == "membarrier 1 -1 Operation not permitted 0 0\n")
     }
 
     // O_NONBLOCK set with fcntl on inotify and signalfd fds (Java's WatchService sets it so): an empty

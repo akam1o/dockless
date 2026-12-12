@@ -411,6 +411,7 @@ int fault_in(mm_t *m, uint64_t va, int write) {
 // a copy of an address space for fork: private pages become copy-on-write in both
 mm_t *mm_fork(mm_t *p) {
   mm_t *c = mm_new();
+  c->membarrier = p->membarrier;  // (membarrier's registrations: a fork's too, as Linux's)
   pthread_mutex_lock(&p->lock);
   for (vma_t *v = p->vmas; v; v = v->next) {
     vma_t *n = malloc(sizeof *n);

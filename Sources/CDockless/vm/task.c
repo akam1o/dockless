@@ -414,7 +414,10 @@ static void task_run(vtask_t *t) {
     dkl_caps_cur = &t->caps;
     if (t->dead) return;
     uint64_t g0 = vm_stats ? now_ns() : 0;
+    __atomic_store_n(&t->in_guest, 1, __ATOMIC_SEQ_CST);
     HV(hv_vcpu_run(t->vcpu));
+    __atomic_store_n(&t->in_guest, 0, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&t->guest_runs, 1, __ATOMIC_SEQ_CST);
     uint64_t g1 = vm_stats ? now_ns() : 0;
     ST_ADD(st_guest, g1 - g0);
     hv_vcpu_exit_t *ex = t->exit;
