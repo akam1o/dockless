@@ -669,26 +669,32 @@ int vm_syscall(vtask_t *t) {
       }
       // 'DKLM', 'DKLA': the runner's view of a page, for its code pages (written only through a fault it takes):
       // the protection of the area at a1 (PROT_*, 0x100 if MAP_SHARED), ENOMEM if none; and a shared one's
-      // views in this address space, each page's address with its protection in its low bits, into a2 (a3 at most)
+      // views in this address space, each page's address with its protection in its low bits, into a2 (a3 at most),
+      // how many there are its result (more than a3: the runner asks again with room for them all)
       if ((a[0] == 0x444b4c4d || a[0] == 0x444b4c41) && p->x86_upcall) {
-        uint64_t va = a[1] & ~0xfffULL, views[16];
+        uint64_t va = a[1] & ~0xfffULL, *views = NULL;
         int n = 0;
         pthread_mutex_lock(&m->lock);
         vma_t *v = vma_find(m, va);
         if (!v) r = -ENOMEM;
         else if (a[0] == 0x444b4c4d) r = v->prot | (v->flags & MAP_SHARED ? 0x100 : 0);
-        else if (!v->obj) { views[n++] = va | (uint64_t)v->prot; r = 0; }
+        else if (!v->obj) { views = malloc(8); if (views) views[n++] = va | (uint64_t)v->prot; r = views ? 0 : -ENOMEM; }
         else {
           uint64_t off = v->obj_off + (va - v->start);
-          for (vma_t *w = m->vmas; w && n < 16; w = w->next)
-            if (w->obj == v->obj && off >= w->obj_off && off < w->obj_off + (w->end - w->start)) views[n++] = (w->start + (off - w->obj_off)) | (uint64_t)w->prot;
-          r = 0;
+          for (vma_t *w = m->vmas; w; w = w->next)
+            if (w->obj == v->obj && off >= w->obj_off && off < w->obj_off + (w->end - w->start)) n++;
+          int k = 0;
+          views = malloc((size_t)n * 8);
+          for (vma_t *w = m->vmas; w && views; w = w->next)
+            if (w->obj == v->obj && off >= w->obj_off && off < w->obj_off + (w->end - w->start)) views[k++] = (w->start + (off - w->obj_off)) | (uint64_t)w->prot;
+          r = views ? 0 : -ENOMEM;
         }
         pthread_mutex_unlock(&m->lock);
         if (a[0] == 0x444b4c41 && !r) {
-          if ((uint64_t)n > a[3]) n = (int)a[3];
-          r = user_write(m, a[2], views, (size_t)n * 8) ? -EFAULT : n;
+          uint64_t w = (uint64_t)n < a[3] ? (uint64_t)n : a[3];
+          r = user_write(m, a[2], views, (size_t)w * 8) ? -EFAULT : n;
         }
+        free(views);
         break;
       }
       if (a[0] == 0x4d4d444c) {                         // PR_SET_MEM_MODEL

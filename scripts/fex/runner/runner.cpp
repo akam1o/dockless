@@ -409,9 +409,29 @@ void resume_loop_top(FEXCore::Core::InternalThreadState* T, ucontext_t* uc) {
 constexpr uint64_t DKLM = 0x444b4c4d, DKLA = 0x444b4c41, DKLR = 0x444b4c52, DKLT = 0x444b4c54;  // (the engine's: a page's protection, a shared one's views, code's areas)
 struct Views {  // a page watched: its views (one but for a shared page), their protections as the program set them
   int n = 0;
-  uint64_t at[16];
-  int prot[16];
+  bool shared = false;
+  std::vector<uint64_t> at;
+  std::vector<int> prot;
+  void add(uint64_t a, int p) {
+    at.push_back(a);
+    prot.push_back(p);
+    n++;
+  }
 };
+// a shared page's views, each page's address with its protection in its low bits (DKLA: every one, however many;
+// the engine says how many there are, a buffer that big asked again): false if the engine has none for it
+bool views_of(uint64_t pg, std::vector<uint64_t>& out) {
+  out.assign(16, 0);
+  for (;;) {
+    int64_t n = prctl(DKLA, pg, (uint64_t)out.data(), out.size(), 0);
+    if (n < 0) return false;
+    if ((size_t)n <= out.size()) {
+      out.resize(n);
+      return true;
+    }
+    out.assign(n, 0);
+  }
+}
 std::mutex code_mu;                                  // (under FEX's code invalidation lock when both are held)
 std::set<uint64_t> code_pages;                       // the pages FEX compiled code from
 std::map<uint64_t, std::shared_ptr<Views>> watched;  // each view of a page watched
@@ -434,6 +454,12 @@ void let_go(const std::shared_ptr<Views>& v, uint64_t keep = 0, uint64_t keep_en
   }
 }
 
+void watch_view(const std::shared_ptr<Views>& v, uint64_t pg, int prot) {
+  v->add(pg, prot);
+  watched[pg] = v;
+  if (prot & PROT_WRITE) mprotect((void*)pg, PG, prot & ~PROT_WRITE);
+}
+
 // FEX compiled code from [start, start + len): each page the program could write, watched
 void watch_code(uint64_t start, uint64_t len) {
   std::lock_guard l(code_mu);
@@ -442,26 +468,67 @@ void watch_code(uint64_t start, uint64_t len) {
     if (watched.count(pg)) continue;
     int64_t pr = prctl(DKLM, pg, 0, 0, 0);
     if (pr < 0) continue;
-    auto v = std::make_shared<Views>();
+    std::shared_ptr<Views> v;
+    std::vector<uint64_t> at;
     if (pr & 0x100) {  // shared: every view of it (one written through another changes this one's code)
-      uint64_t at[16];
-      int n = (int)prctl(DKLA, pg, (uint64_t)at, 16, 0);
-      for (int i = 0; i < n; i++) {
-        v->at[v->n] = at[i] & ~(PG - 1);
-        v->prot[v->n++] = (int)(at[i] & 7);
+      if (!views_of(pg, at)) continue;
+      for (uint64_t x : at) {
+        auto it = watched.find(x & ~(PG - 1));
+        if (it != watched.end()) { v = it->second; break; }  // (only it knows the protections before we took write away)
       }
+      if (!v) v = std::make_shared<Views>();
+      v->shared = true;
     } else {
-      v->at[0] = pg;
-      v->prot[0] = (int)(pr & 7);
-      v->n = 1;
+      if (!(pr & PROT_WRITE)) continue;
+      v = std::make_shared<Views>();
+      at.push_back(pg | (pr & 7));
     }
-    bool writable = false;
-    for (int i = 0; i < v->n; i++) writable |= (v->prot[i] & PROT_WRITE) != 0;
-    if (!writable) continue;  // (nothing can write it: nothing to watch)
-    for (int i = 0; i < v->n; i++) {
-      watched[v->at[i]] = v;
-      if (v->prot[i] & PROT_WRITE) mprotect((void*)v->at[i], PG, v->prot[i] & ~PROT_WRITE);
+    for (uint64_t x : at) {
+      uint64_t a = x & ~(PG - 1);
+      int prot = (int)(x & 7);
+      if (watched.count(a)) continue;
+      watch_view(v, a, prot);
     }
+  }
+}
+
+// a shared mapping made writable at [start, start + len) (mmap): a page of it another view of which is watched is
+// watched with it, unwritable too (CoreCLR's W^X writes each method through a view it maps for the write: a write
+// through one not watched changed code compiled from the executable view with nothing dropped)
+void watch_alias(uint64_t start, uint64_t len) {
+  std::lock_guard l(code_mu);
+  if (watched.empty()) return;
+  uint64_t pages = (len + PG - 1) / PG;
+  std::set<Views*> groups;
+  for (const auto& [pg, v] : watched) {
+    if (v->shared) groups.insert(v.get());
+    if (groups.size() >= pages) break;
+  }
+  std::vector<uint64_t> at;
+  if (groups.size() < pages) {  // (fewer calls asking each watched shared page for its views)
+    for (Views* group : groups) {
+      uint64_t page = group->at.front();
+      if (!views_of(page, at)) continue;
+      const auto& v = watched.at(page);
+      for (uint64_t x : at) {
+        uint64_t pg = x & ~(PG - 1);
+        if (pg >= start && pg < start + len && !watched.count(pg)) watch_view(v, pg, (int)(x & 7));
+      }
+    }
+    return;
+  }
+  for (uint64_t pg = start & ~(PG - 1); pg < start + len; pg += PG) {
+    if (watched.count(pg)) continue;
+    if (!views_of(pg, at)) continue;
+    int prot = -1;
+    std::shared_ptr<Views> v;
+    for (uint64_t x : at) {
+      uint64_t a = x & ~(PG - 1);
+      if (a == pg) prot = (int)(x & 7);
+      else if (!v) { auto it = watched.find(a); if (it != watched.end()) v = it->second; }
+    }
+    if (!v || prot < 0) continue;
+    watch_view(v, pg, prot);
   }
 }
 
@@ -931,8 +998,15 @@ void before_call(uint64_t nr, const uint64_t* a) {
 void after_call(uint64_t nr, const uint64_t* a, int64_t r) {
   if (r < 0 && r > -4096) return;
   switch (nr) {
-  case 9: if (a[3] & MAP_FIXED) code_changed((uint64_t)r, a[1], false); break;  // mmap over what was there
-  case 10: case 11: code_changed(a[0], a[1], false); break;                    // mprotect, munmap
+  case 9:  // mmap over what was there; a writable shared one, a view of pages watched elsewhere perhaps
+    if (a[3] & MAP_FIXED) code_changed((uint64_t)r, a[1], false);
+    if ((a[3] & MAP_SHARED) && (a[2] & PROT_WRITE)) watch_alias((uint64_t)r, a[1]);
+    break;
+  case 10:  // mprotect; a shared view made writable, as a writable one mapped (above)
+    code_changed(a[0], a[1], false);
+    if (a[2] & PROT_WRITE) watch_alias(a[0], a[1]);
+    break;
+  case 11: code_changed(a[0], a[1], false); break;                             // munmap
   case 25:                                                                     // mremap: the old place, the new one
     code_changed(a[0], a[1], false);
     if ((uint64_t)r != a[0]) code_changed((uint64_t)r, a[2], false);
