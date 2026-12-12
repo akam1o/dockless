@@ -291,6 +291,12 @@ again:
   proc_t *p = t->proc;
   uint64_t d = pending_now(t);
   if (!d) { pthread_mutex_unlock(&proc_lock); return 0; }
+  // the fault's own first, then the other synchronous ones, as Linux's next_signal takes them (a fault's signal at
+  // the instruction that faulted: not after another's handler, at a place of that handler's, which the runner took
+  // for the fault's)
+  const uint64_t sync = SIGBIT(11) | SIGBIT(7) | SIGBIT(4) | SIGBIT(5) | SIGBIT(8) | SIGBIT(31);
+  if (t->fault_sig && (d & SIGBIT(t->fault_sig))) d = SIGBIT(t->fault_sig);
+  else if (d & sync) d &= sync;
   int sig = __builtin_ctzll(d) + 1;
   // pid 1's, from its own processes, as marked where it was pending: dropped if still unhandled (vm/process.c)
   uint64_t *mark = (t->pending & SIGBIT(sig)) ? &t->guest_sent : &p->guest_sent;
@@ -350,8 +356,10 @@ again:
   uint64_t base = r.sp;
   if ((flags & 0x08000000) && t->alt_size && !(r.sp > t->alt_sp && r.sp <= t->alt_sp + t->alt_size)) base = t->alt_sp + t->alt_size;
   uint64_t sp = (base - sizeof(struct sigframe)) & ~15ull;
-  for (uint64_t va = PG_TRUNC(sp); va < sp + sizeof(struct sigframe); va += PG)
-    if (fault_in(t->mm, va, 1)) {
+  // (a stack pointer below the frame's size wraps round: no frame, as for one that cannot be written)
+  int wrapped = base < sizeof(struct sigframe) + 16 || sp >= VA_SIZE;
+  for (uint64_t va = PG_TRUNC(sp); wrapped || va < sp + sizeof(struct sigframe); va += PG)
+    if (wrapped || fault_in(t->mm, va, 1)) {
       pthread_mutex_lock(&proc_lock); p->exiting = 1; proc_exit_locked(p, 11); pthread_mutex_unlock(&proc_lock);
       return 1;
     }

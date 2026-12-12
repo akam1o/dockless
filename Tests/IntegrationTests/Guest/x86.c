@@ -393,8 +393,60 @@ static int ymm_check(void) {
   return 0;
 }
 
+// signals landing on a thread while the runner takes its safe points and another thread maps and unmaps
+// memory: a fault's SIGSEGV (a safe point's page) and a SIGUSR1 pending together; the fault's goes first,
+// or the runner takes it later, in the other's handler, for a fault there (the process died: SIGSEGV)
+static volatile int storm_stop;
+static volatile pid_t storm_tid;
+static long storm_bad;
+static void storm_handler(int sig) { (void)sig; char t[1024]; memset(t, 0x5a, sizeof t); __asm__ volatile("" ::"r"(t) : "memory"); }
+static void *storm_worker(void *x) {
+  (void)x;
+  storm_tid = (pid_t)syscall(SYS_gettid);
+  static uint8_t a[8192], b[8192];
+  for (uint32_t s = 1; !storm_stop; s = s * 1103515245u + 12345u) {
+    size_t len = 256 + s % 7000, sh = 1 + (s >> 9) % 100;
+    for (size_t i = 0; i < len + sh; i++) a[i] = b[i] = (uint8_t)(s + i);
+    memmove(a + sh, a, len);
+    for (size_t i = len; i-- > 0;) b[i + sh] = b[i];
+    if (memcmp(a, b, len + sh)) storm_bad++;
+  }
+  return NULL;
+}
+static void *storm_mapper(void *x) {
+  (void)x;
+  while (!storm_stop) {
+    void *p = mmap(NULL, 1 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    memset(p, 1, 1 << 20);
+    mprotect(p, 1 << 16, PROT_NONE);
+    munmap(p, 1 << 20);
+  }
+  return NULL;
+}
+static int storm(void) {
+  struct sigaction sa = {0};
+  sa.sa_handler = storm_handler;
+  sa.sa_flags = SA_RESTART;
+  sigaction(SIGUSR1, &sa, NULL);
+  pthread_t w, m;
+  pthread_create(&w, NULL, storm_worker, NULL);
+  pthread_create(&m, NULL, storm_mapper, NULL);
+  while (!storm_tid) {}
+  struct timespec s = {0, 200000};
+  for (time_t end = time(NULL) + 3; time(NULL) < end;) {
+    syscall(SYS_tgkill, getpid(), storm_tid, SIGUSR1);
+    nanosleep(&s, NULL);
+  }
+  storm_stop = 1;
+  pthread_join(w, NULL);
+  pthread_join(m, NULL);
+  printf("storm %ld\n", storm_bad);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   if (argc > 1 && !strcmp(argv[1], "child")) { printf("child %s\n", argv[0]); return 0; }
+  if (argc > 1 && !strcmp(argv[1], "storm")) return storm();
   if (argc > 1 && !strcmp(argv[1], "ymm")) return ymm_check();
   if (argc > 1 && !strcmp(argv[1], "legacy")) return legacy();
   if (argc > 1 && !strcmp(argv[1], "clock")) return clock_check();

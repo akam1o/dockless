@@ -721,6 +721,9 @@ import Testing
         // the YMM registers' upper halves across a signal handler that clobbers them, in an XSAVE frame
         let ymm = try F.dockless(["/tmp/dockless-tests/x86", "ymm"], options: fex)
         #expect(ymm.stdout == "ymm 1 1 1\n")
+        // a fault's SIGSEGV and another signal pending together: the fault's first, at the instruction that faulted
+        let storm = try F.dockless(["/tmp/dockless-tests/x86", "storm"], options: fex)
+        #expect(storm.stdout == "storm 0\n" && storm.status == 0)
         // a setuid x86-64 program runs as the caller (as binfmt_misc without its C flag has it)
         let s = try F.dockless(
             ["/bin/sh", "-c", "cp /tmp/dockless-tests/x86 /tmp/dockless-tests/x86-root && chmod 4755 /tmp/dockless-tests/x86-root"], options: fex)
