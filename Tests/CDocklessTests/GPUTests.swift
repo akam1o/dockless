@@ -56,6 +56,28 @@ private extension GuestProcess {
         #expect(load(arg + 8, as: UInt64.self) == handle | ((resource ?? handle) << 32))
     }
 
+    // PIPE_TEXTURE_2D, BGRA8, RENDER_TARGET, 4x2 with four bytes of row padding.
+    func imageArgs(bytes: UInt64 = 16383) -> UInt64 {
+        u64(0x1_0000_0002, 0x4_0000_0002, 0x1_0000_0002, 1, 0, 0, (20 << 32) | bytes)
+    }
+
+    func mapImage(bytes: UInt64 = 16383) throws {
+        let arg = imageArgs(bytes: bytes)
+        try #require(drm(0x44, 56, arg) == 0)
+        try #require(load(arg + 40, as: UInt64.self) == 0x1_0000_0001)
+        try #require(drm(0x48, 8, u64(1)) == 0)
+        let map = u64(0, 1)
+        try #require(drm(0x41, 16, map) == 0)
+        let offset = load(map, as: UInt64.self)
+        try #require(call(222, blobVA, bytes, 3, 0x11, 0, offset) == Int64(blobVA))
+        try #require(fault_in(m, blobVA, 1) == 0)
+    }
+
+    func imageBox(offset: UInt64 = 8) -> UInt64 {
+        // handle 1, (1,0,0), size (2,2,1), level 0
+        u64(0x1_0000_0001, 0, 0x2_0000_0002, 1, offset, 0)
+    }
+
     func mapBlob() -> Int64 { call(222, blobVA, blobBytes, 3, 0x11, 0, 1 << 32) }
 
     func checkAnonymousRAM() throws {
@@ -145,6 +167,90 @@ private extension GuestProcess {
 
 extension Engine {
     @Suite(.serialized) struct GPUTests {
+        @Test(arguments: [false, true]) func imageTransfers(remote: Bool) throws {
+            let box = Box()
+            defer {
+                dkl_test_gpu_reset()
+                withExtendedLifetime(box) {}
+            }
+            try #require((remote ? dkl_test_gpu_remote() : dkl_test_gpu_install(1)) == 0)
+            let g = GuestProcess(box)
+            try g.startGPU()
+            try g.mapImage(bytes: 44)
+            let pixels = try #require(dkl_test_gpu_image(1))
+            var bytes = [UInt8](repeating: 77, count: 44)
+            bytes[28] = 99
+            try #require(user_write(g.m, blobVA, bytes, 44) == 0)
+            let rect = g.imageBox()
+            try #require(g.drm(0x47, 44, rect) == 0)
+            #expect(pixels[4] == 77)
+            #expect(pixels[20] == 99)
+            #expect(pixels[12] == 0)
+            pixels[4] = 42
+            pixels[27] = 55
+            pixels[16] = 33
+            try #require(g.drm(0x46, 44, rect) == 0)
+            try #require(user_read(g.m, blobVA, &bytes, 44) == 0)
+            #expect(bytes[8] == 42)
+            #expect(bytes[35] == 55)
+            #expect(bytes[24] == 77)
+            #expect(g.drm(0x48, 8, g.u64(0x1_0000_0001)) == 0)
+            try #require(g.gemClose(1) == 0)
+            dkl_test_gpu_drain()
+            #expect(dkl_test_gpu_resources() == 1)
+            try #require(g.call(215, blobVA, 4096) == 0)
+            dkl_test_gpu_drain()
+            #expect(dkl_test_gpu_resources() == 0)
+        }
+
+        @Test func imagePrime() throws {
+            try withGPU { g in
+                try g.startGPU()
+                try g.mapImage()
+                try #require(g.drm(0x2d, 12, g.u64(1, 0)) == 0)
+                try #require(g.openNode() == 2)
+                try #require(g.call(29, 2, 0xc010_644b, g.u64(1, g.u64(1, 3))) == 0)
+                try #require(g.call(29, 2, 0xc00c_642e, g.u64(0, 1)) == 0)
+                #expect(dkl_test_gpu_calls(DKL_GPU_ATTACH) == 2)
+                let info = g.u64(1, .max)
+                try #require(g.call(29, 2, 0xc010_6445, info) == 0)
+                #expect(g.load(info, as: UInt64.self) == 0x1_0000_0001)
+                #expect(g.load(info + 8, as: UInt64.self) == 16383)  // size and blob_mem
+                try g.exec(2, fd: 3)
+                let wait = g.u64(0x1_0000_0001)
+                #expect(g.call(29, 2, 0xc008_6448, wait) == -16)
+                try #require(g.gemClose(1) == 0)
+                try #require(g.call(57, 1) == 0)
+                try #require(dkl_test_gpu_signal(1) == 1)
+                try #require(g.call(29, 2, 0xc008_6448, wait) == 0)
+                let pixels = try #require(dkl_test_gpu_image(1))
+                pixels[4] = 88
+                try #require(g.call(29, 2, 0xc02c_6446, g.imageBox(offset: 0)) == 0)
+                #expect(g.load(blobVA + 4, as: UInt8.self) == 88)
+            }
+        }
+
+        @Test func imageValidation() throws {
+            try withGPU { g in
+                try g.startGPU()
+                #expect(g.drm(0x44, 56, g.imageArgs(bytes: 39)) == -22)
+                #expect(g.drm(0x44, 56, g.imageArgs(bytes: 1 << 31)) == -12)
+                dkl_test_gpu_fail(DKL_GPU_RESOURCE_CREATE, 1)
+                #expect(g.drm(0x44, 56, g.imageArgs()) == -12)
+                try #require(g.drm(0x44, 56, g.imageArgs()) == 0)
+                #expect(g.drm(0x44, 56, g.imageArgs(bytes: 1 << 30)) == -12)
+                #expect(g.drm(0x46, 44, g.imageBox(offset: 16356)) == -22)
+                #expect(g.drm(0x47, 44, g.u64(1, 0, 0x1_ffff_ffff, 1, 0, 0)) == -22)
+                #expect(g.drm(0x47, 44, g.u64(1, 0, 0x1_0000_0001, 1, 1 << 32, 0)) == -22)
+                #expect(dkl_test_gpu_calls(DKL_GPU_TRANSFER) == 0)
+                #expect(g.gemClose(1) == 0)
+                #expect(g.drm(0x46, 44, g.imageBox()) == -2)
+                dkl_test_gpu_drain()
+                try g.blob()
+                #expect(g.drm(0x46, 44, g.imageBox()) == -22)
+            }
+        }
+
         @Test func remoteProtocol() throws {
             let box = Box()
             defer {
@@ -193,6 +299,10 @@ extension Engine {
             try g.blob(bytes: blobBytes)
             try #require(g.mapBlob() == Int64(blobVA))
             try #require(fault_in(g.m, blobVA, 1) == 0)
+            let image = blobVA + blobBytes
+            try #require(g.drm(0x44, 56, g.imageArgs()) == 0)
+            try #require(g.call(222, image, 16383, 3, 0x11, 0, 2 << 32) == Int64(image))
+            try #require(fault_in(g.m, image, 1) == 0)
             try g.exec(fd: 1)
             try g.exec(3, fd: 2)
             try g.exec(4, fd: 3)
@@ -218,7 +328,9 @@ extension Engine {
             #expect(g.call(73, poll, 2, g.u64(0, 0), 0, 8) == 2)
             g.host(blobVA).storeBytes(of: UInt8(71), as: UInt8.self)
             #expect(g.load(blobVA, as: UInt8.self) == 71)
-            #expect(g.call(215, blobVA, blobBytes) == 0)
+            g.host(image).storeBytes(of: UInt8(72), as: UInt8.self)
+            #expect(g.load(image, as: UInt8.self) == 72)
+            #expect(g.call(215, blobVA, blobBytes + 16384) == 0)
         }
 
         @Test func off() throws {
@@ -709,6 +821,51 @@ extension Engine {
                 #expect(g.call(64, 1, g.alloc(1), 1) == -22)
                 #expect(g.call(29, 1, 0xc038_3e04, g.alloc(56)) == -25)
                 #expect(g.call(29, 2, 0x4008_6200, g.u64(1)) == -25)
+            }
+        }
+
+        @Test(arguments: [false, true]) func renderNodeRights(closeBeforeReceive: Bool) throws {
+            try withGPU { g in
+                try #require(g.openNode() == 0)
+                let slot = dkl_test_gpu_slot(g.p, 0)
+                try #require(slot >= 0)
+                try #require(g.call(199, 1, 1, 0, g.alloc(8)) == 0)
+                // DRI3Open sends a fresh render fd and closes the server's copy.
+                let rights = g.u64(20, 0x1_0000_0001, 0)
+                try #require(g.call(211, 1, g.rightsMessage(rights)) == 1)
+                if closeBeforeReceive {
+                    try #require(g.call(57, 0) == 0)
+                    dkl_test_gpu_drain()
+                }
+                let control = g.alloc(24)
+                try #require(g.call(212, 2, g.rightsMessage(control)) == 1)
+                let fd = UInt64(g.load(control + 16, as: UInt32.self))
+                if !closeBeforeReceive { try #require(g.call(57, 0) == 0) }
+                let st = g.alloc(128)
+                try #require(g.call(80, fd, st) == 0)
+                g.checkNode(st)
+                #expect(g.call(25, fd, 3) == 2)
+                #expect(dkl_test_gpu_slot(g.p, Int32(fd)) == slot)
+                #expect(g.call(29, fd, 0xc010_644b, g.u64(1, g.u64(1, 3))) == 0)
+            }
+        }
+
+        @Test func discardedRenderNodeRights() throws {
+            try withGPU { g in
+                try g.startGPU()
+                try g.blob()
+                try #require(g.call(199, 1, 1, 0, g.alloc(8)) == 0)
+                let rights = g.u64(20, 0x1_0000_0001, 0)
+                try #require(g.call(211, 1, g.rightsMessage(rights)) == 1)
+                try #require(g.call(57, 0) == 0)
+                dkl_test_gpu_drain()
+                #expect(dkl_test_gpu_contexts() == 1)
+                #expect(dkl_test_gpu_resources() == 1)
+                try #require(g.call(57, 2) == 0)
+                dkl_test_gpu_drain()
+                #expect(dkl_test_gpu_contexts() == 0)
+                #expect(dkl_test_gpu_calls(DKL_GPU_DETACH) == 1)
+                #expect(dkl_test_gpu_calls(DKL_GPU_UNREF) == 1)
             }
         }
 
@@ -1283,6 +1440,7 @@ extension Engine {
                     try #require(g.call(57, 0) == 0)
                 }
                 try #require(dkl_test_gpu_blocked() == 1)
+                #expect(dkl_test_gpu_calls(DKL_GPU_DETACH) == 1)
                 #expect(dkl_test_gpu_syncobjs() == 0)
                 g.checkSync(1, ready: false)
 
@@ -1307,6 +1465,7 @@ extension Engine {
                 dkl_test_gpu_drain()
                 g.checkSync(1, ready: true)
                 g.checkSync(2, ready: true)
+                #expect(dkl_test_gpu_calls(DKL_GPU_DETACH) == 3)
                 #expect(dkl_test_gpu_calls(DKL_GPU_UNREF) == 3)
                 #expect(dkl_test_gpu_resources() == 0)
                 #expect(dkl_test_gpu_contexts() == 0)

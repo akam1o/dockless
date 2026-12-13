@@ -44,7 +44,8 @@ int64_t dkl_test_syscall_fds(int nr, uint8_t mask, uint64_t a0, uint64_t a1, uin
 enum dkl_test_gpu_op {
   DKL_GPU_CONTEXT_CREATE, DKL_GPU_CONTEXT_DESTROY, DKL_GPU_ATTACH, DKL_GPU_DETACH, DKL_GPU_SUBMIT,
   DKL_GPU_CREATE_BLOB, DKL_GPU_MAP, DKL_GPU_UNMAP, DKL_GPU_UNREF, DKL_GPU_CREATE_FENCE,
-  DKL_GPU_GET_CAP_SET, DKL_GPU_FILL_CAPS, DKL_GPU_VM_UNMAP, DKL_GPU_VM_MAP, DKL_GPU_REMAP, DKL_GPU_CHUNK, DKL_GPU_NOPS
+  DKL_GPU_GET_CAP_SET, DKL_GPU_FILL_CAPS, DKL_GPU_VM_UNMAP, DKL_GPU_VM_MAP, DKL_GPU_REMAP, DKL_GPU_CHUNK,
+  DKL_GPU_RESOURCE_CREATE, DKL_GPU_TRANSFER, DKL_GPU_NOPS
 };
 int dkl_test_gpu_install(int on);  // 0: force off regardless of DOCKLESS_GPU
 int dkl_test_gpu_remote(void);
@@ -63,6 +64,7 @@ int dkl_test_gpu_fences(void);
 int dkl_test_gpu_syncobjs(void);
 int dkl_test_gpu_empty_sync_file(struct proc *p);
 uint64_t dkl_test_chunks_in_use(void);
+uint8_t *dkl_test_gpu_image(uint32_t r);
 uint8_t *dkl_test_gpu_buffer(uint32_t res);  // borrowed until unref
 int dkl_test_gpu_signal(uint64_t id);  // 1 if recorded
 
@@ -178,6 +180,8 @@ void unmap_range(struct mm *m, uint64_t start, uint64_t end);
 uint64_t win_va(struct mm *m, uint64_t va, int alloc);
 uint64_t win_guest(struct mm *m, uint64_t h);
 int setup_process(struct mm *m, const char *path, char **argv, char **envp, uint64_t *entry, uint64_t *sp_out);
+int user_write(struct mm *m, uint64_t va, const void *in, size_t n);
+int user_read(struct mm *m, uint64_t va, void *out, size_t n);
 int user_ok(struct mm *m, uint64_t va, uint64_t len);
 // the area holding va: 1 and its range, protection (PROT_*), flags (MAP_*) and file offset; 0 if none
 int dkl_test_vma(struct mm *m, uint64_t va, uint64_t *start, uint64_t *end, int *prot, int *flags, uint64_t *off);

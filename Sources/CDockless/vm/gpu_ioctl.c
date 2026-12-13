@@ -20,6 +20,9 @@
 #define VGPU_GET_CAPS VGPU(0x09, 24)
 #define VGPU_CONTEXT_INIT VGPU(0x0b, 16)
 #define VGPU_RESOURCE_CREATE_BLOB VGPU(0x0a, 56)
+#define VGPU_RESOURCE_CREATE VGPU(0x04, 56)
+#define VGPU_FROM_HOST VGPU(0x06, 44)
+#define VGPU_TO_HOST VGPU(0x07, 44)
 #define VGPU_RESOURCE_INFO VGPU(0x05, 16)
 #define VGPU_MAP VGPU(0x01, 16)
 #define VGPU_EXECBUFFER VGPU(0x02, 64)
@@ -105,7 +108,10 @@ static int io_prime(struct gpu_request *q) {
     pthread_mutex_unlock(&proc_lock);  // gpu_lock keeps the dma-buf alive through attach
     int hd = r ? gem_install(q->slot, r, 1) : h < 0 ? -EBADF : -EINVAL;
     if (hd < 0) e = hd;
-    else a->handle = hd;
+    else {
+      a->handle = hd;
+      if (gpu.trace) fprintf(stderr, "[dockless gpu] PRIME import ctx=%d res=%d handle=%d\n", q->ctx, r, hd);
+    }
     return e;
   }
   pthread_mutex_unlock(&gpu_lock);
@@ -201,6 +207,11 @@ static int io_context_init(struct gpu_request *q) {
   return gpu_context_create(q->slot, name, capset);
 }
 
+static int resource_slot(void) {
+  for (int r = 1; r < MAXRES; r++) if (!gpu.res[r].used) return r;
+  return 0;
+}
+
 static int io_create_blob(struct gpu_request *q) {
   struct { uint32_t mem, flags, bo, res; uint64_t size; uint32_t pad, cmd_size; uint64_t cmd, blob_id; uint32_t hints, pad2; } *b = (void *)q->a;
   if (b->mem != 2 || (b->flags & ~7u)) return -EINVAL;  // HOST3D only (no guest handles offered)
@@ -214,9 +225,8 @@ static int io_create_blob(struct gpu_request *q) {
     free(c);
     if (e) return e;
   }
-  int r;
-  for (r = 1; r < MAXRES && gpu.res[r].used; r++) {}
-  if (r == MAXRES) return -ENOMEM;
+  int r = resource_slot();
+  if (!r) return -ENOMEM;
   if (gpu.renderer.create_blob((uint32_t)q->ctx, (uint32_t)r, b->mem, b->flags, b->blob_id, b->size)) return -EINVAL;
   gpu.res[r] = (struct res){.used = 1, .size = b->size, .serial = gpu.res_next++};
   int hd = gem_install(q->slot, r, 0);
@@ -226,11 +236,51 @@ static int io_create_blob(struct gpu_request *q) {
   return 0;
 }
 
+// Packed virgl formats used by gfxstream's Vulkan guest.
+static unsigned pixel_bytes(uint32_t format) {
+  switch (format) {
+    case 64: return 1;  // R8
+    case 7: case 48: case 65: return 2;  // 565, R16, RG8
+    case 66: return 3;
+    case 1: case 2: case 8: case 67: case 134: return 4;
+    case 94: return 8;  // RGBA16F
+    default: return 0;
+  }
+}
+
+static int io_resource_create(struct gpu_request *q) {
+  struct { struct gpu_image image; uint32_t bo, res, size, stride; } *a = (void *)q->a;
+  struct gpu_image *i = &a->image;
+  unsigned bpp = pixel_bytes(i->format);
+  if (!bpp || !i->width || !i->height || i->depth != 1 || i->array_size != 1 ||
+      i->last_level || i->nr_samples > 1 || i->flags) return -EINVAL;
+  if (i->target == 0) {
+    if (i->format != 64 || i->height != 1 || i->bind != (1u << 22)) return -EINVAL;  // linear R8 buffer
+  } else if (i->target != 2) return -EINVAL;
+  uint64_t row = (uint64_t)i->width * bpp;
+  uint64_t stride = a->stride ? a->stride : row;
+  if (row > a->size || stride < row || stride * i->height > a->size) return -EINVAL;
+  uint64_t bytes = CH_TRUNC(a->size + CH - 1);
+  int r = resource_slot();
+  if (!r || gpu.backing_bytes + bytes > (1ull << 30)) return -ENOMEM;
+  struct gpu_layout l = {*i, a->size, (uint32_t)stride, bpp};
+  if (gpu.renderer.resource_create(r, &l)) return -ENOMEM;
+  if (gpu.trace) fprintf(stderr, "[dockless gpu] RESOURCE_CREATE ctx=%d res=%d target=%u format=%u bind=%#x %ux%u stride=%u size=%u\n",
+                         q->ctx, r, i->target, i->format, i->bind, i->width, i->height, l.stride, a->size);
+  gpu.backing_bytes += bytes;
+  gpu.res[r] = (struct res){.used = 1, .size = a->size, .layout = l, .serial = gpu.res_next++};
+  int hd = gem_install(q->slot, r, 0);
+  if (hd < 0) { res_drop(r); return hd; }
+  a->bo = hd;
+  a->res = r;
+  return 0;
+}
+
 static int io_resource_info(struct gpu_request *q) {
   uint32_t *ri = (void *)q->a;
   int r = gem_resource(q->slot, ri[0]);
   if (!r) return -ENOENT;
-  ri[1] = r; ri[2] = (uint32_t)gpu.res[r].size; ri[3] = 2;
+  ri[1] = r; ri[2] = (uint32_t)gpu.res[r].size; ri[3] = gpu.res[r].layout.size ? 0 : 2;
   return 0;
 }
 
@@ -241,10 +291,7 @@ static int io_map(struct gpu_request *q) {
   return 0;
 }
 
-static int io_wait(struct gpu_request *q) {
-  uint32_t hd = ((uint32_t *)q->a)[0], fl = ((uint32_t *)q->a)[1];
-  int r = gem_resource(q->slot, hd);
-  if (!r) return -ENOENT;
+static int wait_idle(struct gpu_request *q, int r, int nowait) {
   struct res *bo = &gpu.res[r];
   uint64_t serial = bo->serial;
   while (bo->serial == serial) {  // recheck all rings after sleeping, including later submissions
@@ -252,7 +299,7 @@ static int io_wait(struct gpu_request *q) {
     res_prune(bo);
     pthread_mutex_unlock(&fence_lock);
     if (!bo->writers.n && !bo->readers.n) break;
-    if (fl & 1) return -EBUSY;
+    if (nowait) return -EBUSY;
     struct point f = bo->writers.n ? bo->writers.points[0] : bo->readers.points[0];
     pthread_mutex_unlock(&gpu_lock);
     int e = fence_wait(q->t, f);
@@ -260,6 +307,36 @@ static int io_wait(struct gpu_request *q) {
     if (e) return e;
   }
   return 0;
+}
+
+static int io_wait(struct gpu_request *q) {
+  uint32_t *a = (void *)q->a;
+  int r = gem_resource(q->slot, a[0]);
+  return r ? wait_idle(q, r, a[1] & 1) : -ENOENT;
+}
+
+static int io_transfer(struct gpu_request *q) {
+  struct gpu_transfer *t = (void *)q->a;
+  int r = gem_resource(q->slot, t->handle);
+  if (!r) return -ENOENT;
+  struct res *bo = &gpu.res[r];
+  struct gpu_layout *l = &bo->layout;
+  struct gpu_box *b = &t->box;
+  // Linux only permits explicit transfer pitches on HOST3D blobs.
+  if (!l->size || t->level || t->stride || t->layer_stride || b->z || b->d != 1 ||
+      !b->w || !b->h || b->x >= l->image.width || b->w > l->image.width - b->x ||
+      b->y >= l->image.height || b->h > l->image.height - b->y) return -EINVAL;
+  uint64_t span = (uint64_t)(b->h - 1) * l->stride + b->w * l->bpp;
+  if (gpu_box_offset(l, t) + span > l->size) return -EINVAL;
+
+  // gfxstream finishes the copy before returning. Serialize it with new
+  // submissions, revalidating the handle after waiting for older work.
+  uint64_t serial = bo->serial;
+  int e = wait_idle(q, r, 0);
+  if (e) return e;
+  if (bo->serial != serial || gem_resource(q->slot, t->handle) != r) return -ENOENT;
+  int write = q->nr == (VGPU_TO_HOST & 0xff);
+  return gpu.renderer.transfer(q->ctx, r, write, t) ? -EINVAL : 0;
 }
 
 struct exec_args {
@@ -450,6 +527,9 @@ static const struct gpu_cmd drm_cmd[256] = {
   ENTRY(VGPU_GET_CAPS, io_get_caps, 0),
   ENTRY(VGPU_CONTEXT_INIT, io_context_init, 0),
   ENTRY(VGPU_RESOURCE_CREATE_BLOB, io_create_blob, NEED_CTX),
+  ENTRY(VGPU_RESOURCE_CREATE, io_resource_create, NEED_CTX),
+  ENTRY(VGPU_FROM_HOST, io_transfer, NEED_CTX),
+  ENTRY(VGPU_TO_HOST, io_transfer, NEED_CTX),
   ENTRY(VGPU_RESOURCE_INFO, io_resource_info, 0),
   ENTRY(VGPU_MAP, io_map, 0),
   ENTRY(VGPU_EXECBUFFER, io_execbuffer, NEED_CTX),

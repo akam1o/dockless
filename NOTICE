@@ -89,3 +89,10 @@ tini (https://github.com/krallin/tini)
 musl libc (as zig 0.17.1 carries it)
   Copyright © 2005-2020 Rich Felker, et al.
   MIT: LICENSES/musl.txt
+
+--------------------------------------------------------------------------------
+contrib/gpu (example container image)
+
+Mesa (https://gitlab.freedesktop.org/mesa/mesa)
+  Patches against Mesa 25.2.8 and df1275b06a309052cc7425a37292b3c1df4c2fbc
+  MIT: LICENSES/mesa.txt

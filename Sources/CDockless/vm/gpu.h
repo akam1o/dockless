@@ -4,6 +4,28 @@
 #include <stdint.h>
 #include <sys/types.h>
 
+// Fixed-width renderer arguments, also sent over the private socket.
+struct gpu_image {
+  uint32_t target, format, bind, width, height, depth, array_size, last_level, nr_samples, flags;
+};
+struct gpu_layout {
+  struct gpu_image image;
+  uint32_t size, stride, bpp;
+};
+struct gpu_box { uint32_t x, y, z, w, h, d; };
+struct gpu_transfer {
+  uint32_t handle;
+  struct gpu_box box;
+  uint32_t level, offset, stride, layer_stride;
+};
+// Virgl supplies the first byte of the box. DrmVirtGpuBlob leaves
+// offset zero and addresses the backing with the same x,y as the image.
+static inline uint32_t gpu_box_offset(const struct gpu_layout *l, const struct gpu_transfer *t) {
+  return t->offset ? t->offset : t->box.y * l->stride + t->box.x * l->bpp;
+}
+void gpu_copy_box(const struct gpu_layout *l, const struct gpu_transfer *t, int write,
+                  uint8_t *backing, uint8_t *image);
+
 // Commands and names are host copies. A mapped blob stays valid until resource_unmap.
 struct gpu_renderer {
   void (*get_cap_set)(uint32_t id, uint32_t *max_version, uint32_t *size);
@@ -17,6 +39,8 @@ struct gpu_renderer {
   int (*resource_map)(uint32_t res, void **hva, uint64_t *size);
   int (*resource_unmap)(uint32_t res);
   void (*resource_unref)(uint32_t res);
+  int (*resource_create)(uint32_t res, const struct gpu_layout *layout);
+  int (*transfer)(uint32_t ctx, uint32_t res, int write, const struct gpu_transfer *t);
   int (*create_fence)(uint32_t ctx, uint32_t ring, int ringed, uint64_t id);
 };
 // Completion can be synchronous. Unringed fences share one global timeline.
@@ -32,6 +56,8 @@ void gpu_fence_done(uint32_t ctx, uint32_t ring, int ringed, uint64_t id);
 int gpu_make_tree(const char *priv, int cleanup);
 int gpu_on(void);
 int gpu_state_load(void);
+int gpu_readers_gone(int wfd);
+void gpu_nodes_after_close(void);
 int gpu_is_pipe(dev_t dev, ino_t ino);
 
 #define MAXGPUFD 1024
@@ -46,6 +72,7 @@ struct res {
   struct { int files, access; } dma;  // shared export state, access mode + 1
   void *mapped;  // renderer mapping held until res_drop, across guest munmaps
   uint64_t size, serial;
+  struct gpu_layout layout;  // zero for blobs
   struct sobj *obj;
   struct point_set writers, readers;  // latest fence per timeline
   int next;
@@ -61,7 +88,7 @@ extern struct gpu_device {
   struct gpu_renderer renderer;
   int trace;
   struct res res[MAXRES];
-  uint64_t res_next;
+  uint64_t res_next, backing_bytes;
 } gpu;
 
 int gfd_of(int h);

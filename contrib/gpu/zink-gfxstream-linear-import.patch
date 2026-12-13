@@ -1,0 +1,18 @@
+# Mesa 25.2.8 (Zink). Allow an opt-in LINEAR assumption for implicit image
+# imports because stock Xvnc passes no modifier. Enable only for known layouts.
+# Upstream: local workaround, submission status unknown.
+# SPDX-License-Identifier: MIT
+
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -2047,7 +2047,9 @@
+       if (whandle->modifier != DRM_FORMAT_MOD_INVALID)
+          modifier = whandle->modifier;
+       else {
+-         if (!zink_screen(pscreen)->driver_workarounds.can_do_invalid_linear_modifier) {
++         /* Opt in only for a legacy importer with a known linear producer. */
++         if (!zink_screen(pscreen)->driver_workarounds.can_do_invalid_linear_modifier &&
++             !debug_get_bool_option("ZINK_GFXSTREAM_LINEAR_IMPORT", false)) {
+             mesa_loge("zink: display server doesn't support DRI3 modifiers and driver can't handle INVALID<->LINEAR!");
+             return NULL;
+          }

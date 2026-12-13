@@ -114,7 +114,7 @@ const char *gpu_anon_inode(struct stat *st);
 int64_t gpu_dma_size(int h);
 int gpu_sync_fd(int h);  // a sync file or syncobj fd: no read or write
 int gpu_dma_poll_fd(int h);  // pinned h or its dma-buf readiness socket, -1 on error
-void gpu_dma_after_close(void);
+void gpu_after_close(void);
 int gpu_open(int flags);
 const char *sys_root_path(void);  // the container's root (host path), once sys_init has it
 void sys_set_private_dir(const char *d);  // per-user scratch directory, made before sandboxing

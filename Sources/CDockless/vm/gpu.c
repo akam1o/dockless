@@ -11,12 +11,14 @@ int gpu_state_load(void) { return __atomic_load_n(&gpu_state, __ATOMIC_ACQUIRE);
 // an open node: its host fd (a pipe's read end: never readable, no events are asked for) and its context
 #define MAXGEM 4095
 static struct gpufd {
-  int h, wfd, ctx;  // h == 0 free, -1 reserved by teardown
+  int wfd, ctx, acc, readers;  // wfd == 0 free, -1 reserved by teardown
   dev_t dev;
   ino_t ino;
 } gfds[MAXGPUFD];
 // Keep the frequently scanned fd table compact. Handle and resource zero are invalid.
 static uint16_t gems[MAXGPUFD][MAXGEM + 1];
+static uint16_t node_slot[MAXHOSTFD];  // slot + 1 for each adopted reader
+static _Atomic int unowned;  // nodes with no installed readers, possibly in SCM_RIGHTS
 static uint8_t gpu_acc[MAXHOSTFD];  // access mode + 1: gpu_getfl runs under sobj_lock, cannot take gpu_lock
 static int ctx_next = 1;
 
@@ -50,13 +52,39 @@ int gpu_on(void) {
   return ok;
 }
 
+static int pipe_slot(dev_t dev, ino_t ino) {
+  for (int k = 0; k < MAXGPUFD; k++)
+    if (gfds[k].wfd > 0 && gfds[k].dev == dev && gfds[k].ino == ino) return k;
+  return -1;
+}
 int gpu_is_pipe(dev_t dev, ino_t ino) {
   pthread_mutex_lock(&gpu_lock);
-  int k;
-  for (k = 0; k < MAXGPUFD; k++) if (gfds[k].h > 0 && gfds[k].dev == dev && gfds[k].ino == ino) break;
+  int k = pipe_slot(dev, ino);
   pthread_mutex_unlock(&gpu_lock);
-  return k < MAXGPUFD;
+  return k >= 0;
 }
+
+static void install_reader(int k, int h) {
+  node_slot[h] = k + 1;
+  gfds[k].readers++;
+  __atomic_store_n(&gpu_acc[h], gfds[k].acc, __ATOMIC_RELAXED);
+}
+
+// SCM_RIGHTS creates a new host fd for the same open file description.
+void gpu_node_adopt(int h) {
+  if (gpu_state_load() <= 0 || (unsigned)h >= MAXHOSTFD) return;
+  struct stat st;
+  if (fstat(h, &st) || !S_ISFIFO(st.st_mode)) return;
+  pthread_mutex_lock(&gpu_lock);
+  int k = pipe_slot(st.st_dev, st.st_ino);
+  if (k >= 0) {
+    if (!gfds[k].readers) unowned--;
+    install_reader(k, h);
+    if (gpu.trace) fprintf(stderr, "[dockless gpu] received render node slot=%d ctx=%d\n", k, gfds[k].ctx);
+  }
+  pthread_mutex_unlock(&gpu_lock);
+}
+
 int gpu_open(int flags) {
   if ((flags & 0300) == 0300) return -17;  // O_CREAT | O_EXCL
   if (flags & 040000) return -20;  // O_DIRECTORY
@@ -66,18 +94,15 @@ int gpu_open(int flags) {
   if (e) return e;
   pthread_mutex_lock(&gpu_lock);
   int k;
-  for (k = 0; k < MAXGPUFD && gfds[k].h != 0; k++) {}
-  if (k == MAXGPUFD) { pthread_mutex_unlock(&gpu_lock); close(pp[0]); close(pp[1]); return -24; }
-  gfds[k].h = pp[0]; gfds[k].wfd = pp[1]; gfds[k].ctx = 0;
-  if (pp[0] < MAXHOSTFD) __atomic_store_n(&gpu_acc[pp[0]], (flags & O_ACCMODE) + 1, __ATOMIC_RELAXED);
-  gfds[k].dev = st.st_dev; gfds[k].ino = st.st_ino;
+  for (k = 0; k < MAXGPUFD && gfds[k].wfd != 0; k++) {}
+  if (k == MAXGPUFD || pp[0] >= MAXHOSTFD) { pthread_mutex_unlock(&gpu_lock); close(pp[0]); close(pp[1]); return -24; }
+  gfds[k] = (struct gpufd){.wfd = pp[1], .acc = (flags & O_ACCMODE) + 1, .dev = st.st_dev, .ino = st.st_ino};
+  install_reader(k, pp[0]);
   pthread_mutex_unlock(&gpu_lock);
   return pp[0];
 }
 int gfd_of(int h) {
-  if (h <= 0) return -1;
-  for (int k = 0; k < MAXGPUFD; k++) if (gfds[k].h == h) return k;
-  return -1;
+  return (unsigned)h < MAXHOSTFD ? node_slot[h] - 1 : -1;
 }
 int gpu_context(int slot) { return gfds[slot].ctx; }
 int gpu_context_create(int slot, const char *name, uint32_t capset) {
@@ -98,7 +123,7 @@ int gpu_getfl(int h, int fl) {
 }
 
 int gem_resource(int slot, uint32_t handle) {
-  return gfds[slot].h > 0 && handle <= MAXGEM ? gems[slot][handle] : 0;
+  return gfds[slot].wfd > 0 && handle <= MAXGEM ? gems[slot][handle] : 0;
 }
 
 // One handle per resource per open. create_blob already attached the creator.
@@ -115,7 +140,7 @@ int gem_install(int slot, int r, int imported) {
   if (!hd) return -ENOMEM;
   gems[slot][hd] = r;
   gpu.res[r].handles++;
-  if (imported && g->ctx) gpu.renderer.ctx_attach_resource(g->ctx, r);
+  if ((imported || gpu.res[r].layout.size) && g->ctx) gpu.renderer.ctx_attach_resource(g->ctx, r);
   return hd;
 }
 
@@ -284,9 +309,24 @@ void gpu_closed(int h) {
   pthread_mutex_lock(&gpu_lock);
   int k = gfd_of(h);
   if (k >= 0) {
-    if ((unsigned)h < MAXHOSTFD) __atomic_store_n(&gpu_acc[h], 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&gpu_acc[h], 0, __ATOMIC_RELAXED);
+    node_slot[h] = 0;
+    if (!--gfds[k].readers) unowned++;
+  }
+  pthread_mutex_unlock(&gpu_lock);
+  sync_file_close(h);
+}
+
+// Called after the kernel drops the reader (or a socket carrying it).
+// A queued DRI3Open reply keeps the pipe alive even if Xvnc has closed its fd.
+void gpu_nodes_after_close(void) {
+  if (!unowned) return;
+  pthread_mutex_lock(&gpu_lock);
+  for (int k = 0; k < MAXGPUFD && unowned; k++) {
+    if (gfds[k].wfd <= 0 || gfds[k].readers || !gpu_readers_gone(gfds[k].wfd)) continue;
+    unowned--;
     close(gfds[k].wfd);
-    gfds[k].h = -1;
+    gfds[k].wfd = -1;
     syncobj_close(k);
     int n = 0;
     for (int i = 1; i <= MAXGEM; i++) {
@@ -301,7 +341,6 @@ void gpu_closed(int h) {
     pthread_cond_broadcast(&work);
   }
   pthread_mutex_unlock(&gpu_lock);
-  sync_file_close(h);
 }
 
 static void *teardown(void *arg) {
@@ -317,7 +356,10 @@ static void *teardown(void *arg) {
       int ctx = gfds[k].ctx;
       if (ctx) {
         pthread_mutex_unlock(&gpu_lock);
-        gpu.renderer.context_destroy(ctx);  // joins the RenderThread, drops attachments
+        // The reserved row is private to this worker. gfxstream keeps the
+        // reverse links on each resource even after destroying the context.
+        for (int i = 0; gems[k][i]; i++) gpu.renderer.ctx_detach_resource(ctx, gems[k][i]);
+        gpu.renderer.context_destroy(ctx);
         pthread_mutex_lock(&gpu_lock);
         fence_retire(k, ctx);
       }
@@ -339,6 +381,7 @@ static void *teardown(void *arg) {
       if (bo->mapped) gpu.renderer.resource_unmap(r);
       gpu.renderer.resource_unref(r);
       pthread_mutex_lock(&gpu_lock);
+      gpu.backing_bytes -= CH_TRUNC(bo->layout.size + CH - 1);
       res_free_points(bo);
       memset(bo, 0, sizeof *bo);
       r = next;
@@ -352,6 +395,7 @@ static void *teardown(void *arg) {
 }
 
 void gpu_drain(void) {
+  gpu_nodes_after_close();
   pthread_mutex_lock(&gpu_lock);
   while (count || ready || busy) pthread_cond_wait(&work, &gpu_lock);
   pthread_mutex_unlock(&gpu_lock);
@@ -380,9 +424,11 @@ void gpu_reset(void) {
   gpu_remap = blob_remap;
   gpu_chunk = chunk_try_alloc;
   gpu.renderer = (struct gpu_renderer){0};
-  for (int i = 0; i < MAXGPUFD; i++) if (gfds[i].h) close(gfds[i].wfd);
+  for (int i = 0; i < MAXGPUFD; i++) if (gfds[i].wfd > 0) close(gfds[i].wfd);
   memset(gfds, 0, sizeof gfds);
   memset(gems, 0, sizeof gems);
+  unowned = 0;
+  memset(node_slot, 0, sizeof node_slot);
   memset(gpu_acc, 0, sizeof gpu_acc);
   gpu_fence_reset();
   for (int i = 0; i < MAXGPUFD; i++) syncobj_close(i);
@@ -390,5 +436,5 @@ void gpu_reset(void) {
   gpu.trace = 0;
   for (int i = 1; i < MAXRES; i++) res_free_points(&gpu.res[i]);
   memset(gpu.res, 0, sizeof gpu.res);
-  pending = 0; ctx_next = 1; gpu.res_next = 1;
+  gpu.backing_bytes = 0; pending = 0; ctx_next = 1; gpu.res_next = 1;
 }

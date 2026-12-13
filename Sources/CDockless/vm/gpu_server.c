@@ -125,6 +125,18 @@ void gpu_server(int fd, mach_port_t dest, const struct gpu_renderer *r) {
       case GPU_ATTACH: r->ctx_attach_resource(c.ctx, c.res); break;
       case GPU_DETACH: r->ctx_detach_resource(c.ctx, c.res); break;
       case GPU_BLOB: a.result = r->create_blob(c.ctx, c.res, c.arg, c.flags, c.id, c.size); break;
+      case GPU_RESOURCE: {
+        struct gpu_layout l;
+        if (c.size != sizeof l || !gpu_read_all(fd, &l, sizeof l)) return;
+        a.result = r->resource_create(c.res, &l);
+        break;
+      }
+      case GPU_TRANSFER: {
+        struct gpu_transfer t;
+        if (c.size != sizeof t || !gpu_read_all(fd, &t, sizeof t)) return;
+        a.result = r->transfer(c.ctx, c.res, c.flags, &t);
+        break;
+      }
       case GPU_MAP:
         a.result = r->resource_map(c.res, &blob, &a.size);
         if (!a.result && !share(dest, c.seq, blob, a.size)) {

@@ -586,7 +586,10 @@ int vm_adopt(const int *h, int n, int *g) {
     for (int j = 0; j < k; j++) fd_drop(self->proc, g[j]);
     for (int j = k + 1; j < n; j++) sys_close(hs[j]);  // (what sys/ noted of each going with it: an eventfd's hold)
   }
-  for (int j = 0; !r && j < n; j++) proc_noted_open(hs[j]);  // one received on a coredump_filter is one still (SCM_RIGHTS)
+  for (int j = 0; !r && j < n; j++) {
+    gpu_node_adopt(hs[j]);
+    proc_noted_open(hs[j]);  // one received on a coredump_filter is one still (SCM_RIGHTS)
+  }
   // a socketpair's ends: this process's, each the other's peer (SO_PEERCRED), noted before the guest sees them
   for (int j = 0; !r && j < n && self->last_nr == 199; j++) peercred_made(hs[j], self->proc, 1);
   pthread_mutex_unlock(&proc_lock);

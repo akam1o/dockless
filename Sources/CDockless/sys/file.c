@@ -197,6 +197,6 @@ int64_t sys_close(int fd) {
   int ni = nnl ? nl_index(fd) : -1; if (ni >= 0) { close(nls[ni].peer); nls[ni].fd = -1; }
   int64_t r = R(close(fd));
   efd_after_close(ei);
-  gpu_dma_after_close();
+  gpu_after_close();
   return r;
 }

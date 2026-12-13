@@ -46,9 +46,17 @@ Zink exposes OpenGL 4.6 in the container.
   - fstat, newfstatat and statx on the fd and stat on `/proc/self/fd/N` report the same node as
     stat on the path. The pipe's dev and ino identify it. libdrm functions that take an fd use
     fstat. As on Linux, `/proc/<pid>/fd/N` points to `/dev/dri/renderD128`.
-- When the last fd closes, `gpu_closed` removes the node and handles from the table. A dedicated
-  thread destroys the context, retires fences and drops resource references in order. The node's
-  slot stays reserved until then.
+  - With SCM_RIGHTS the receiver gets a different host fd from the sender's. `gpu_node_adopt`
+    finds the same open by the pipe's dev and ino and shares its access mode, context and GEM
+    handles.
+- On close, `gpu_closed` removes the host fd from the table. A message awaiting receipt also
+  holds the read end, so dockless polls the write end after close and cleans up the node only
+  once the read end is gone. This also covers closing the socket without reading the message.
+  - A dedicated thread detaches the remaining resources from the context, destroys the context,
+    retires fences and drops resource references. The node's slot stays reserved until then.
+    gfxstream (cf47bd2) leaves the context ID on the resource even after destroying the context.
+    Without detaching first, a later unref tries to detach from the missing context and gets
+    `context not found`.
 - Changes to existing files are hooks of 1–2 lines each (ioctl in vm/syscall.c, mmap in
   vm/task.c, sobj_put in vm/memory.c, fd link targets in vm/procfs.c and the paths, stat and
   fstat above).
@@ -71,11 +79,12 @@ determines which calls the guest driver uses.
 | VIRTGPU_GET_CAPS | Contents of capset 3 from the renderer | Implemented |
 | VIRTGPU_CONTEXT_INIT | Take capset and ring count parameters and create a renderer context | Implemented |
 | VIRTGPU_RESOURCE_CREATE_BLOB | Blob in host memory (`VIRTGPU_BLOB_MEM_HOST3D`). Submit any accompanying command. The guest driver's ring also uses this kind of blob | Implemented (HOST3D only) |
+| VIRTGPU_RESOURCE_CREATE | Create a gfxstream ColorBuffer (2D image) or linear R8 buffer and return the GEM handle and resource ID | Implemented |
+| VIRTGPU_TRANSFER_TO_HOST, VIRTGPU_TRANSFER_FROM_HOST | Transfer the range specified by box between guest memory and the host image | Implemented |
 | VIRTGPU_RESOURCE_INFO | Return the renderer's resource ID (res_handle), size and blob_mem for a GEM handle | Implemented |
 | VIRTGPU_MAP | Return the mmap offset (GEM handle<<32) | Implemented |
 | VIRTGPU_EXECBUFFER | Send commands to the renderer. Supports ring index, FENCE_FD_IN (wait for a sync file issued here), FENCE_FD_OUT (return a sync file) and input and output syncobj arrays | Implemented |
 | VIRTGPU_WAIT | Wait for all read and write fences on the BO (supports NOWAIT too) | Implemented |
-| VIRTGPU_RESOURCE_CREATE, TRANSFER_TO/FROM_HOST | Resources using guest memory (guest handle) | Planned |
 | DRM_IOCTL_PRIME_HANDLE_TO_FD | Turn a GEM handle into a dma-buf fd (CLOEXEC, RDWR) | Implemented |
 | DRM_IOCTL_PRIME_FD_TO_HANDLE | Import a dma-buf from the same renderer and return a GEM handle | Implemented |
 | DMA_BUF_IOCTL_SYNC | Check READ, WRITE, START and END. Shared memory is coherent so no cache operations are needed | Implemented |
@@ -93,9 +102,9 @@ determines which calls the guest driver uses.
 - Resource IDs are global. A resource lives until all handles across all nodes, dma-buf fds,
   mmaps and pending fences are gone. Pipes track fds as for sync files and keep them alive while
   an SCM_RIGHTS message awaits receipt.
-- A dma-buf mmap uses byte offsets from the start of the blob and shares the node mmap's sobj.
-  Offset and address are 16 KB aligned. The link points to `/dmabuf:`. SET_NAME is unsupported
-  (ENOTTY).
+- A dma-buf mmap uses byte offsets from the start of the resource and shares the node mmap's
+  sobj. Offset and address are 16 KB aligned. The link points to `/dmabuf:`. SET_NAME is
+  unsupported (ENOTTY).
 - All handles and fds for a resource share reader and writer fences. Each set keeps the latest
   point per timeline. EXECBUFFER registers as a writer on every BO supplied. IMPORT_SYNC_FILE
   registers a reader for READ and a writer for WRITE or RW, leaving the original fd open.
@@ -107,6 +116,54 @@ determines which calls the guest driver uses.
 - CREATE_BLOB passes MAPPABLE, SHAREABLE and CROSS_DEVICE to the renderer. Unlike Linux,
   dockless accepts the CROSS_DEVICE flag gfxstream sets for sharing within one renderer even
   though GETPARAM returns 0 for CROSS_DEVICE. It assigns no UUID for another device.
+
+### DRI3 display on Xvnc
+
+- In DRI3Open, Xvnc passes a freshly opened render node fd. The client later passes a separate
+  dma-buf in PixmapFromBuffer. When Xvnc closed its fd after sending it, the client's fstat used
+  to report a FIFO and libdrm's `drmGetDevice2` failed with EINVAL before checking the PCI
+  address.
+- Mesa's `wsi_device_matches_drm_fd` (df1275b) compares the PCI domain, bus, device and function
+  from libdrm with Vulkan's `VK_EXT_pci_bus_info`. If both give `0000:00:02.0`, gfxstream can
+  share the image directly. Check that the fd arrives too, since Mesa assumes the same GPU if
+  DRI3Open itself fails.
+- On a mismatch, WSI copies the image into a linear R8 buffer and passes that. Xvnc's GBM (Zink)
+  imports the same ID as an image. gfxstream has only a Buffer and cannot look up a ColorBuffer
+  allocation. The 4 in `Failed to get allocation info for ColorBuffer:4` is the ID the importer
+  supplied. It says nothing about whether image creation succeeded.
+- On macOS gfxstream's capset has `alwaysBlob=0`. The guest uses RESOURCE_CREATE for both images
+  and buffers. For an image the host sets up a Vulkan ColorBuffer at creation. Neither
+  RESOURCE_BLOB nor CREATE_GUEST_HANDLE in GETPARAM changes this distinction.
+- Start serve with `DOCKLESS_GPU_TRACE=1` and run the [contrib/gpu
+  demo](../contrib/gpu/gpu-x-demo). Look for `received render node`, then `RESOURCE_CREATE` with
+  `target=2` and `bind=0x2` and a `PRIME import` with the same `res`.
+  `target=0 format=64 bind=0x400000` means an R8 buffer. Check for `PRIME-buffer-blit=no` and
+  `Present complete` in both vkcube and glxgears and check colors and updates over VNC.
+
+- Tested on an Apple M4 with a separate renderer process and the engine sandboxed. With VNC
+  connected, direct display gives 61.7 fps for 300 frames of vkcube including startup and 62.6
+  fps for glxgears. Both report `PRIME-buffer-blit=no` and VNC captures show the right colors
+  and shapes. For comparison, software WSI (PutImage) gives 83.0 fps for vkcube and 211 fps for
+  glxgears. Direct display follows Xvnc's screen refresh (60 Hz).
+
+#### Present without a VNC client
+
+- Without a VNC client TigerVNC 1.15.0 advances the screen refresh count (MSC) just once a
+  second. Both `startFrameClock` and `handleTimeout` in `common/rfb/VNCServerST.cxx` specify
+  1000 ms. X11 clients alone leave `desktopStarted` unset. Raising `-FrameRate` has no effect.
+- In FIFO mode Mesa's `wsi_common_x11.c` (df1275b) waits for Present completion and sets the
+  next target to the last MSC plus 1. Once Xvnc reaches that MSC it copies the image, signals
+  the idle fence and sends IdleNotify and CompleteNotify. Reacquiring an image waits for the
+  xshmfence of the image IdleNotify put back in the queue. Without VNC, 300 frames of vkcube
+  take about 300 seconds, past the test's 45-second limit.
+- Presenting ordinary X pixmaps one at a time on the same Xvnc gives a gap between completion
+  USTs (microseconds) of about 1000 ms without VNC and about 16 ms with VNC connected over
+  loopback. There are 0 pixel requests. This reproduces without a GPU.
+- After Xvnc starts, `gpu-x-demo` connects over VNC in shared mode and keeps the connection open
+  without requesting pixels. For comparison, omit this connection with `GPU_X_VIEWER=0` and
+  close any external viewers. The [WSI patch](../contrib/gpu/wsi-x11-trace.patch) prints serial,
+  MSC and UST for the first 6 frames and every 60 frames. To see the display, connect a separate
+  viewer in shared mode.
 
 ## Blob mmap and the guest address space (implemented)
 
@@ -130,6 +187,38 @@ determines which calls the guest driver uses.
   to make a right for sharing and sends it by Mach with the request number. The engine maps the
   pages shared at a free address with mach_vm_map and releases the right. This mapping supplies
   the pages for the chunks above. resource_unmap removes both processes' mappings.
+
+## Non-blob resources (implemented)
+
+- To pass an X11 swapchain image to another process, Mesa's gfxstream creates a ColorBuffer with
+  RESOURCE_CREATE. Along with width and height it supplies the row length in bytes from Vulkan
+  (rowPitch) as stride and stride × height as size. After WAIT it gets a dma-buf fd through
+  PRIME. The receiver imports it with PRIME and gets the resource ID with RESOURCE_INFO
+  (blob_mem is 0).
+  - TigerVNC's Xvnc (1.15.0) imports the fd with gbm_bo_import and reads it with gbm_bo_map.
+    With Zink (25.2.8) for GBM this goes through Vulkan. For an image with a DRM modifier, Zink
+    copies to another buffer and maps that buffer. Xvnc issues no direct TRANSFER_FROM_HOST on
+    the image's GEM object.
+- The renderer child allocates size bytes of shared memory and attaches them as one iovec
+  (`stream_renderer_resource_attach_iov`) to the resource it creates with
+  `stream_renderer_resource_create`. Mach passes these pages for guest mmap as for blobs above.
+  gfxstream keeps the image itself separately.
+  - Handles, dma-bufs, mmaps and fences work as for blobs. At the end the renderer detaches the
+    iovec and frees the resource and shared memory. Each container has room for 4095 resources
+    including blobs. Shared memory excluding blobs totals at most 1 GiB after rounding each size
+    up to 16 KB, including memory awaiting release.
+- TRANSFER waits for the resource's read and write fences, then calls
+  `stream_renderer_transfer_write_iov` for TO_HOST or `stream_renderer_transfer_read_iov` for
+  FROM_HOST. gfxstream finishes the copy before returning, so the next WAIT need not wait for
+  the transfer itself.
+  - gfxstream (cf47bd2) copies one contiguous range including gaps between rows and ignores
+    offset. For padded rows, a nonzero offset or part of an image, the renderer copies a row at
+    a time through temporary storage. For partial updates it reads the host image first to
+    preserve pixels outside the box. offset gives the first byte to transfer. At 0 the copy
+    starts at the position corresponding to the top left of the box, as in the gfxstream guest.
+  - Transfers cover 1 layer at level 0 with no multisampling and flags 0. As for non-blob
+    resources on Linux, transfer stride and layer_stride must be 0. The row length comes from
+    stride at creation (0 means no padding).
 
 ## Fences and syncobjs
 
@@ -181,16 +270,45 @@ determines which calls the guest driver uses.
   dockless.zip. Put the licenses (gfxstream, protobuf, abseil, mesa) in `LICENSES/` as for FEX
   and the rest.
   Expect the zip to grow by a dozen or so MB. Include each license in the build output.
-- **What goes in the container.** Vulkan alone needs no additions. Ubuntu's Mesa
-  (`mesa-vulkan-drivers`, 25.2.8) includes the gfxstream Vulkan driver. It works unchanged on
-  arm64 and x86-64 under FEX (tested with vulkaninfo and vkcube, selected with
-  `VK_DRIVER_FILES`). Like Linux's `drm_ioctl`, the node accepts differences in struct size.
-  - OpenGL (Zink) needs a newer gfxstream guest driver. Ubuntu's
-    driver omits robustness2's `nullDescriptor`, so Zink fails to start. Stippled and wide lines
-    also need Zink patches.
-  - dockless only supplies the node (planned options to enable it are `--gpus` or
-    `--device /dev/dri`). The image or the app embedding dockless decides whether to replace the
-    driver or Mesa. dockless leaves the container's files alone.
+
+## What the container needs
+
+dockless supplies `/dev/dri/renderD128`. The guest driver (`libvulkan_gfxstream.so`) goes in
+the image. [contrib/gpu](../contrib/gpu/) has an arm64 Dockerfile, patches and instructions.
+
+- **Vulkan.** On Ubuntu 24.04 select gfxstream from `mesa-vulkan-drivers` (vulkaninfo and vkcube
+  tested with 25.2.8 on arm64 and x86-64 under FEX).
+- **OpenGL.** Zink needs a recent gfxstream that passes through robustness2's `nullDescriptor`
+  to start. The example uses the Mesa df1275b guest driver. `mesa-gfxstream-guest.patch` exposes
+  DRM and PCI information for device matching and handles opaque fds the same way as dma-bufs.
+  When the row pitch is unavailable it supplies a linear layout, rounding the pitch up to a
+  multiple of 256 bytes if needed.
+- **Zink, GLX, EGL and GBM in Mesa 25.2.8.** Apply the patches in this order.
+  - `zink-line-emulation-location.patch` matches Location across shaders. A mismatch breaks line
+    stipple patterns.
+  - `zink-wide-lines.patch` expands lines into quads. KosmicKrisp lacks `wideLines`, so even
+    wide lines would otherwise be 1 pixel wide.
+  - `zink-gfxstream-linear-import.patch` lets Zink import as linear the images it rejects
+    because Xvnc supplies no modifier. Set `ZINK_GFXSTREAM_LINEAR_IMPORT=1` only for Xvnc and
+    only when the layout is known.
+- **Direct display on X11.** Start TigerVNC 1.14 or later with DRI3 and GBM enabled (the 1.15.0
+  deb in the example) using `-rendernode /dev/dri/renderD128` and pass image fds over a unix
+  socket. On 1.15.0 Present runs at 1 Hz without a VNC connection, so the demo keeps one open
+  without requesting pixels. MIT-SHM is optional for the software WSI used for comparison and
+  untested on dockless. Direct display does not need it.
+
+The example image and demo select drivers with these environment variables.
+
+| Environment variable | Purpose |
+|---|---|
+| `VK_DRIVER_FILES=/opt/guest/icd.json` | Use the new gfxstream for Vulkan. |
+| `LD_LIBRARY_PATH=/opt/mesa/lib` | Prefer the shared libraries from the Mesa build. |
+| `LIBGL_DRIVERS_PATH=/opt/mesa/lib/dri` | Set the DRI driver search path (Xvnc alone also looks for the distribution's swrast first). |
+| `GBM_BACKENDS_PATH=/opt/mesa/lib/gbm` | Use Mesa's dri_gbm for GBM. |
+| `__GLX_VENDOR_LIBRARY_NAME=mesa` | Have GLVND select Mesa's GLX. |
+| `__EGL_VENDOR_LIBRARY_FILENAMES=/opt/mesa/share/glvnd/egl_vendor.d/50_mesa.json` | Have GLVND select Mesa's EGL. |
+| `MESA_LOADER_DRIVER_OVERRIDE=zink` | Use Zink for GLX and GBM. |
+| `LIBGL_KOPPER_DRI2=true` | Allow Kopper's Vulkan WSI even on Xvnc with DRI3 1.0. |
 
 ## The renderer process (implemented)
 
@@ -291,8 +409,9 @@ docker run --rm ubuntu:24.04 sh -ec '
 
 - **Display over VNC (no Mac window).** A window would take focus, so Xvnc in the container owns
   the screen and the user connects a VNC viewer to the port published with `-p`.
-  - The GPU renders through Zink and gfxstream. Zink's software WSI copies to Xvnc's screen.
-    This needs no KMS, PRIME, input devices or API to pass IOSurfaces.
+  - The GPU renders through Zink and gfxstream. In the DRI3 test above, PRIME passes the image
+    and Xvnc copies it to the screen. With the software WSI used for comparison the client sends
+    pixels over X11. Neither path needs KMS or an API to pass IOSurfaces.
   - Copy speed remains an issue. With `MESA_VK_WSI_DEBUG=sw,noshm` each frame goes over the X11
     socket, giving about 3 fps at 1600x1000. Work remains to get MIT-SHM (SysV shared memory)
     running (the hang with shm is still uninvestigated) and reduce copying and prefault costs.
@@ -345,8 +464,8 @@ docker run --rm ubuntu:24.04 sh -ec '
       too. The fragment shader's stipple test works unchanged.
   - All 4 test lines match llvmpipe pixel for pixel (stippled, 5 pixels wide, stippled and 3
     pixels wide, steep and 3 pixels wide). glxgears and GL 4.6 still work.
-  - Neither `zink-line-emulation-location.patch` nor `zink-wide-lines.patch` has gone
-    upstream yet.
+  - Both patches are in [contrib/gpu](../contrib/gpu/) (`zink-line-emulation-location.patch` and
+    `zink-wide-lines.patch`). Neither has gone upstream yet.
 - Both patches apply to the container's Mesa (Zink). Production use needs a patched Mesa in the
   container or an upstream fix.
 - **Host-side gfxstream bugs found by CTS.** The measurements above predate the move to a

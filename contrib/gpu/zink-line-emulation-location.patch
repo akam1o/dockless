@@ -1,0 +1,66 @@
+# Mesa 25.2.8 (Zink). Allocate matching geometry outputs and fragment inputs
+# for emulated stippled and smooth lines so the shaders agree on their locations.
+# Upstream: not submitted. Apply before zink-wide-lines.patch.
+# SPDX-License-Identifier: MIT
+
+diff --git a/src/gallium/drivers/zink/zink_compiler.c b/src/gallium/drivers/zink/zink_compiler.c
+index ffa36a1..1569bff 100644
+--- a/src/gallium/drivers/zink/zink_compiler.c
++++ b/src/gallium/drivers/zink/zink_compiler.c
+@@ -950,20 +950,13 @@ lower_line_smooth_gs(nir_shader *shader)
+    if (!state.pos_out)
+       return false;
+ 
+-   unsigned location = 0;
+-   nir_foreach_shader_in_variable(var, shader) {
+-     if (var->data.driver_location >= location)
+-         location = var->data.driver_location + 1;
+-   }
+-
+    state.line_coord_out =
+       nir_variable_create(shader, nir_var_shader_out, glsl_vec4_type(),
+                           "__line_coord");
+    state.line_coord_out->data.interpolation = INTERP_MODE_NOPERSPECTIVE;
+-   state.line_coord_out->data.driver_location = location;
++   state.line_coord_out->data.driver_location = shader->num_outputs++;
+    state.line_coord_out->data.location = MAX2(util_last_bit64(shader->info.outputs_written), VARYING_SLOT_VAR0);
+    shader->info.outputs_written |= BITFIELD64_BIT(state.line_coord_out->data.location);
+-   shader->num_outputs++;
+ 
+    // create temp variables
+    state.prev_pos = nir_variable_create(shader, nir_var_shader_temp,
+@@ -988,7 +981,7 @@ lower_line_smooth_gs(nir_shader *shader)
+ static bool
+ lower_line_smooth_fs(nir_shader *shader, bool lower_stipple)
+ {
+-   int dummy;
++   int varying;
+    nir_builder b;
+ 
+    nir_variable *stipple_counter = NULL, *stipple_pattern = NULL;
+@@ -1014,7 +1007,11 @@ lower_line_smooth_fs(nir_shader *shader, bool lower_stipple)
+       nir_store_var(&b, stipple_pattern, pattern, 1);
+    }
+ 
+-   nir_lower_aaline_fs(shader, &dummy, stipple_counter, stipple_pattern);
++   /* The helper only sees FS inputs and increments num_inputs itself. */
++   nir_lower_aaline_fs(shader, &varying, stipple_counter, stipple_pattern);
++   nir_variable *line_coord =
++      nir_find_variable_with_location(shader, nir_var_shader_in, VARYING_SLOT_VAR0 + varying);
++   line_coord->data.driver_location = shader->num_inputs - 1;
+    return true;
+ }
+ 
+@@ -2931,6 +2928,12 @@ zink_compiler_assign_io(struct zink_screen *screen, nir_shader *producer, nir_sh
+       }
+       if (consumer->info.stage == MESA_SHADER_FRAGMENT && screen->driver_compiler_workarounds.needs_sanitised_layer)
+          do_fixup |= clamp_layer_output(producer, consumer, &io.reserved);
++
++      /* Line emulation appends stipple and then line coordinates at variant
++       * compile time. Start both stages after all linked output slots.
++       */
++      if (producer->info.stage == MESA_SHADER_GEOMETRY && consumer->info.stage == MESA_SHADER_FRAGMENT)
++         producer->num_outputs = consumer->num_inputs = io.reserved;
+    }
+    nir_shader_gather_info(producer, nir_shader_get_entrypoint(producer));
+    if (producer->info.io_lowered && consumer->info.io_lowered) {

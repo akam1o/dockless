@@ -1,0 +1,35 @@
+# Mesa 25.2.8 and df1275b (X11 WSI). Log DRI3 imports, Present completions
+# and software presentation when GPU_X_TRACE is set so gpu-x-demo can check
+# which path each client used. Upstream: local diagnostics only.
+# SPDX-License-Identifier: MIT
+
+--- a/src/vulkan/wsi/wsi_common_x11.c
++++ b/src/vulkan/wsi/wsi_common_x11.c
+@@ -1351,4 +1351,10 @@
+       if (complete->kind == XCB_PRESENT_COMPLETE_KIND_PIXMAP) {
+          unsigned i, j;
++         if ((complete->serial <= 6 || complete->serial % 60 == 0) && getenv("GPU_X_TRACE"))
++            fprintf(stderr, "gpu-x: Present complete serial=%u mode=%u msc=%llu ust_us=%llu\n",
++                    (unsigned)complete->serial, (unsigned)complete->mode,
++                    (unsigned long long)complete->msc,
++                    (unsigned long long)complete->ust);
++
+          for (i = 0; i < chain->base.image_count; i++) {
+             struct x11_image *image = &chain->images[i];
+@@ -2207,4 +2213,10 @@
+       goto fail_image;
+    }
++   if (getenv("GPU_X_TRACE"))
++      fprintf(stderr, "gpu-x: DRI3 %s accepted stride=%u PRIME-buffer-blit=%s\n",
++              image->base.drm_modifier == DRM_FORMAT_MOD_INVALID ?
++                 "PixmapFromBuffer" : "PixmapFromBuffers",
++              (unsigned)image->base.row_pitches[0],
++              chain->base.blit.type == WSI_SWAPCHAIN_BUFFER_BLIT ? "yes" : "no");
+ 
+ #ifdef HAVE_DRI3_EXPLICIT_SYNC
+@@ -2750,2 +2762,5 @@
+    chain->has_mit_shm = wsi_conn->has_mit_shm;
++   if (getenv("GPU_X_TRACE") && wsi_device->sw)
++      fprintf(stderr, "gpu-x: SW WSI %s\n",
++              chain->has_mit_shm ? "MIT-SHM" : "PutImage");
+    chain->has_async_may_tear = present_caps & XCB_PRESENT_CAPABILITY_ASYNC_MAY_TEAR;

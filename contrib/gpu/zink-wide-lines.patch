@@ -1,0 +1,583 @@
+# Mesa 25.2.8 (Zink), after zink-line-emulation-location.patch.
+# Expand lines into quads in the geometry shader so widths above one pixel
+# work on devices without Vulkan wideLines, including KosmicKrisp.
+# Upstream: not submitted.
+# SPDX-License-Identifier: MIT
+
+diff --git a/src/gallium/drivers/zink/zink_compiler.c b/src/gallium/drivers/zink/zink_compiler.c
+index 1569bff..200bd37 100644
+--- a/src/gallium/drivers/zink/zink_compiler.c
++++ b/src/gallium/drivers/zink/zink_compiler.c
+@@ -33,6 +33,7 @@
+ #include "pipe/p_state.h"
+ 
+ #include "nir.h"
++#include "nir_deref.h"
+ #include "nir_xfb_info.h"
+ #include "nir/nir_draw_helpers.h"
+ #include "compiler/nir/nir_builder.h"
+@@ -731,7 +732,7 @@ lower_line_stipple_fs(nir_shader *shader)
+    return true;
+ }
+ 
+-struct lower_line_smooth_state {
++struct lower_line_state {
+    nir_variable *pos_out;
+    nir_variable *line_coord_out;
+    nir_variable *prev_pos;
+@@ -741,9 +742,9 @@ struct lower_line_smooth_state {
+ };
+ 
+ static bool
+-lower_line_smooth_gs_store(nir_builder *b,
+-                           nir_intrinsic_instr *intrin,
+-                           struct lower_line_smooth_state *state)
++lower_line_gs_store(nir_builder *b,
++                    nir_intrinsic_instr *intrin,
++                    struct lower_line_state *state)
+ {
+    b->cursor = nir_before_instr(&intrin->instr);
+    nir_deref_instr *deref = nir_src_as_deref(intrin->src[0]);
+@@ -754,11 +755,14 @@ lower_line_smooth_gs_store(nir_builder *b,
+       gl_varying_slot location = var->data.location;
+       unsigned location_frac = var->data.location_frac;
+       if (location != VARYING_SLOT_POS) {
+-         assert(state->varyings[location]);
+-         nir_store_var(b, state->varyings[location][location_frac],
+-                       intrin->src[1].ssa,
+-                       nir_intrinsic_write_mask(intrin));
+-         nir_instr_remove(&intrin->instr);
++         /* Preserve array and struct indices when redirecting output stores. */
++         nir_deref_instr *dst = nir_build_deref_var(b, state->varyings[location][location_frac]);
++         nir_deref_path path;
++         nir_deref_path_init(&path, deref, NULL);
++         for (unsigned i = 1; path.path[i]; ++i)
++            dst = nir_build_deref_follower(b, dst, path.path[i]);
++         nir_deref_path_finish(&path);
++         nir_src_rewrite(&intrin->src[0], &dst->def);
+          return true;
+       }
+    }
+@@ -766,27 +770,39 @@ lower_line_smooth_gs_store(nir_builder *b,
+    return false;
+ }
+ 
+-static bool
+-lower_line_smooth_gs_emit_vertex(nir_builder *b,
+-                                 nir_intrinsic_instr *intrin,
+-                                 struct lower_line_smooth_state *state)
++static void
++emit_line_strip(nir_builder *b, struct lower_line_state *state,
++                nir_def *prev, nir_def *curr, unsigned count,
++                nir_def **offsets, nir_def **line_coords)
+ {
+-   b->cursor = nir_before_instr(&intrin->instr);
+-
+-   nir_push_if(b, nir_ine_imm(b, nir_load_var(b, state->pos_counter), 0));
+-   nir_def *vp_scale = nir_load_push_constant_zink(b, 2, 32,
+-                                                       nir_imm_int(b, ZINK_GFX_PUSHCONST_VIEWPORT_SCALE));
+-   nir_def *prev = nir_load_var(b, state->prev_pos);
+-   nir_def *curr = nir_load_var(b, state->pos_out);
+-   nir_def *prev_vp = viewport_map(b, prev, vp_scale);
+-   nir_def *curr_vp = viewport_map(b, curr, vp_scale);
++   for (unsigned i = 0; i < count; ++i) {
++      bool first = i < count / 2;
++      nir_foreach_shader_out_variable(var, b->shader) {
++         gl_varying_slot location = var->data.location;
++         unsigned frac = var->data.location_frac;
++         nir_variable *value = first ? state->prev_varyings[location][frac] :
++                                       state->varyings[location][frac];
++         if (value)
++            copy_vars(b, nir_build_deref_var(b, var), nir_build_deref_var(b, value));
++      }
++      nir_def *pos = first ? prev : curr;
++      nir_store_var(b, state->pos_out,
++                    nir_fadd(b, pos, nir_fmul(b, offsets[i], nir_channel(b, pos, 3))), 0xf);
++      if (line_coords)
++         nir_store_var(b, state->line_coord_out, line_coords[i], 0xf);
++      nir_emit_vertex(b);
++   }
++   nir_end_primitive(b);
++}
+ 
+-   nir_def *width = nir_load_push_constant_zink(b, 1, 32,
+-                                                    nir_imm_int(b, ZINK_GFX_PUSHCONST_LINE_WIDTH));
++static void
++emit_smooth_line(nir_builder *b, struct lower_line_state *state,
++                 nir_def *prev, nir_def *curr, nir_def *vec,
++                 nir_def *vp_scale, nir_def *width)
++{
+    nir_def *half_width = nir_fadd_imm(b, nir_fmul_imm(b, width, 0.5), 0.5);
+ 
+    const unsigned yx[2] = { 1, 0 };
+-   nir_def *vec = nir_fsub(b, curr_vp, prev_vp);
+    nir_def *len = nir_fast_length(b, vec);
+    nir_def *dir = nir_normalize(b, vec);
+    nir_def *half_length = nir_fmul_imm(b, len, 0.5);
+@@ -803,7 +819,7 @@ lower_line_smooth_gs_emit_vertex(nir_builder *b,
+    tangent = nir_pad_vector_imm_int(b, tangent, 0, 4);
+    dir = nir_fmul_imm(b, nir_fmul(b, dir, vp_scale_rcp), 0.5);
+ 
+-   nir_def *line_offets[8] = {
++   nir_def *offsets[8] = {
+       nir_fadd(b, tangent, nir_fneg(b, dir)),
+       nir_fadd(b, nir_fneg(b, tangent), nir_fneg(b, dir)),
+       tangent,
+@@ -826,45 +842,54 @@ lower_line_smooth_gs_emit_vertex(nir_builder *b,
+       nir_fmul(b, line_coord, nir_imm_vec4(b,  1,  1,   1,  1)),
+    };
+ 
+-   /* emit first end-cap, and start line */
+-   for (int i = 0; i < 4; ++i) {
+-      nir_foreach_variable_with_modes(var, b->shader, nir_var_shader_out) {
+-         gl_varying_slot location = var->data.location;
+-         unsigned location_frac = var->data.location_frac;
+-         if (state->prev_varyings[location][location_frac])
+-            nir_copy_var(b, var, state->prev_varyings[location][location_frac]);
+-      }
+-      nir_store_var(b, state->pos_out,
+-                    nir_fadd(b, prev, nir_fmul(b, line_offets[i],
+-                             nir_channel(b, prev, 3))), 0xf);
+-      nir_store_var(b, state->line_coord_out, line_coords[i], 0xf);
+-      nir_emit_vertex(b);
+-   }
++   emit_line_strip(b, state, prev, curr, 8, offsets, line_coords);
++}
+ 
+-   /* finish line and emit last end-cap */
+-   for (int i = 4; i < 8; ++i) {
+-      nir_foreach_variable_with_modes(var, b->shader, nir_var_shader_out) {
+-         gl_varying_slot location = var->data.location;
+-         unsigned location_frac = var->data.location_frac;
+-         if (state->varyings[location][location_frac])
+-            nir_copy_var(b, var, state->varyings[location][location_frac]);
+-      }
+-      nir_store_var(b, state->pos_out,
+-                    nir_fadd(b, curr, nir_fmul(b, line_offets[i],
+-                             nir_channel(b, curr, 3))), 0xf);
+-      nir_store_var(b, state->line_coord_out, line_coords[i], 0xf);
+-      nir_emit_vertex(b);
++static bool
++lower_line_gs_emit_vertex(nir_builder *b,
++                          nir_intrinsic_instr *intrin,
++                          struct lower_line_state *state)
++{
++   b->cursor = nir_before_instr(&intrin->instr);
++
++   nir_def *curr = nir_load_var(b, state->pos_out);
++   nir_push_if(b, nir_ine_imm(b, nir_load_var(b, state->pos_counter), 0));
++   nir_def *vp_scale = nir_load_push_constant_zink(b, 2, 32,
++                                                       nir_imm_int(b, ZINK_GFX_PUSHCONST_VIEWPORT_SCALE));
++   nir_def *prev = nir_load_var(b, state->prev_pos);
++   nir_def *prev_vp = viewport_map(b, prev, vp_scale);
++   nir_def *curr_vp = viewport_map(b, curr, vp_scale);
++
++   nir_def *width = nir_load_push_constant_zink(b, 1, 32,
++                                                    nir_imm_int(b, ZINK_GFX_PUSHCONST_LINE_WIDTH));
++   nir_def *vec = nir_fsub(b, curr_vp, prev_vp);
++   if (state->line_coord_out) {
++      emit_smooth_line(b, state, prev, curr, vec, vp_scale, width);
++   } else {
++      /* Aliased lines cover an integer number of rows or columns along
++       * the minor axis. Both corners at each end share the stipple distance.
++       */
++      nir_def *delta = nir_fabs(b, vec);
++      nir_def *x_major = nir_fge(b, nir_channel(b, delta, 0), nir_channel(b, delta, 1));
++      nir_def *axis = nir_bcsel(b, x_major, nir_imm_vec2(b, 0, 1), nir_imm_vec2(b, 1, 0));
++      nir_def *pixels = nir_ffloor(b, nir_fadd_imm(b, width, 0.5f));
++      nir_def *offset = nir_fmul(b, nir_fdiv(b, axis, vp_scale), nir_fmul_imm(b, pixels, 0.5f));
++      offset = nir_pad_vector_imm_int(b, offset, 0, 4);
++      nir_def *neg = nir_fneg(b, offset);
++      nir_def *offsets[] = { offset, neg, offset, neg };
++      emit_line_strip(b, state, prev, curr, 4, offsets, NULL);
+    }
+-   nir_end_primitive(b);
+ 
+    nir_pop_if(b, NULL);
+ 
+-   nir_copy_var(b, state->prev_pos, state->pos_out);
++   /* Save the unexpanded endpoint for the next segment of a strip. */
++   nir_store_var(b, state->prev_pos, curr, 0xf);
+    nir_foreach_variable_with_modes(var, b->shader, nir_var_shader_out) {
+       gl_varying_slot location = var->data.location;
+       unsigned location_frac = var->data.location_frac;
+       if (state->varyings[location][location_frac])
+-         nir_copy_var(b, state->prev_varyings[location][location_frac], state->varyings[location][location_frac]);
++         copy_vars(b, nir_build_deref_var(b, state->prev_varyings[location][location_frac]),
++                   nir_build_deref_var(b, state->varyings[location][location_frac]));
+    }
+ 
+    // update prev_pos and pos_counter for next vertex
+@@ -878,9 +903,9 @@ lower_line_smooth_gs_emit_vertex(nir_builder *b,
+ }
+ 
+ static bool
+-lower_line_smooth_gs_end_primitive(nir_builder *b,
+-                                   nir_intrinsic_instr *intrin,
+-                                   struct lower_line_smooth_state *state)
++lower_line_gs_end_primitive(nir_builder *b,
++                            nir_intrinsic_instr *intrin,
++                            struct lower_line_state *state)
+ {
+    b->cursor = nir_before_instr(&intrin->instr);
+ 
+@@ -892,35 +917,38 @@ lower_line_smooth_gs_end_primitive(nir_builder *b,
+ }
+ 
+ static bool
+-lower_line_smooth_gs_instr(nir_builder *b, nir_instr *instr, void *data)
++lower_line_gs_instr(nir_builder *b, nir_instr *instr, void *data)
+ {
+    if (instr->type != nir_instr_type_intrinsic)
+       return false;
+ 
+-   struct lower_line_smooth_state *state = data;
++   struct lower_line_state *state = data;
+    nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+ 
+    switch (intrin->intrinsic) {
+    case nir_intrinsic_store_deref:
+-      return lower_line_smooth_gs_store(b, intrin, state);
++      return lower_line_gs_store(b, intrin, state);
+    case nir_intrinsic_copy_deref:
+       unreachable("should be lowered");
+    case nir_intrinsic_emit_vertex_with_counter:
+    case nir_intrinsic_emit_vertex:
+-      return lower_line_smooth_gs_emit_vertex(b, intrin, state);
++      return lower_line_gs_emit_vertex(b, intrin, state);
+    case nir_intrinsic_end_primitive:
+    case nir_intrinsic_end_primitive_with_counter:
+-      return lower_line_smooth_gs_end_primitive(b, intrin, state);
++      return lower_line_gs_end_primitive(b, intrin, state);
+    default:
+       return false;
+    }
+ }
+ 
+ static bool
+-lower_line_smooth_gs(nir_shader *shader)
++lower_line_gs(nir_shader *shader, bool smooth)
+ {
+    nir_builder b;
+-   struct lower_line_smooth_state state;
++   struct lower_line_state state;
++
++   if (shader->info.gs.vertices_out < 2)
++      return false;
+ 
+    memset(state.varyings, 0, sizeof(state.varyings));
+    memset(state.prev_varyings, 0, sizeof(state.prev_varyings));
+@@ -950,13 +978,16 @@ lower_line_smooth_gs(nir_shader *shader)
+    if (!state.pos_out)
+       return false;
+ 
+-   state.line_coord_out =
+-      nir_variable_create(shader, nir_var_shader_out, glsl_vec4_type(),
+-                          "__line_coord");
+-   state.line_coord_out->data.interpolation = INTERP_MODE_NOPERSPECTIVE;
+-   state.line_coord_out->data.driver_location = shader->num_outputs++;
+-   state.line_coord_out->data.location = MAX2(util_last_bit64(shader->info.outputs_written), VARYING_SLOT_VAR0);
+-   shader->info.outputs_written |= BITFIELD64_BIT(state.line_coord_out->data.location);
++   state.line_coord_out = NULL;
++   if (smooth) {
++      state.line_coord_out =
++         nir_variable_create(shader, nir_var_shader_out, glsl_vec4_type(),
++                             "__line_coord");
++      state.line_coord_out->data.interpolation = INTERP_MODE_NOPERSPECTIVE;
++      state.line_coord_out->data.driver_location = shader->num_outputs++;
++      state.line_coord_out->data.location = MAX2(util_last_bit64(shader->info.outputs_written), VARYING_SLOT_VAR0);
++      shader->info.outputs_written |= BITFIELD64_BIT(state.line_coord_out->data.location);
++   }
+ 
+    // create temp variables
+    state.prev_pos = nir_variable_create(shader, nir_var_shader_temp,
+@@ -971,11 +1002,14 @@ lower_line_smooth_gs(nir_shader *shader)
+    b = nir_builder_at(nir_before_impl(entry));
+    nir_store_var(&b, state.pos_counter, nir_imm_int(&b, 0), 1);
+ 
+-   shader->info.gs.vertices_out = 8 * shader->info.gs.vertices_out;
++   if (smooth)
++      shader->info.gs.vertices_out *= 8;
++   else
++      shader->info.gs.vertices_out = 4 * (shader->info.gs.vertices_out - 1);
+    shader->info.gs.output_primitive = MESA_PRIM_TRIANGLE_STRIP;
+ 
+-   return nir_shader_instructions_pass(shader, lower_line_smooth_gs_instr,
+-                                       nir_metadata_dominance, &state);
++   return nir_shader_instructions_pass(shader, lower_line_gs_instr,
++                                       nir_metadata_none, &state);
+ }
+ 
+ static bool
+@@ -3971,9 +4005,9 @@ zink_shader_compile(struct zink_screen *screen, bool can_shobj, struct zink_shad
+                need_optimize = true;
+             }
+ 
+-            if (zink_gs_key(key)->lower_line_smooth) {
+-               NIR_PASS(_, nir, lower_line_smooth_gs);
+-               NIR_PASS(_, nir, nir_lower_var_copies);
++            /* Expand after stippling so __stipple is copied with the other outputs. */
++            if (zink_gs_key(key)->lower_line_smooth || zink_gs_key(key)->lower_wide_lines) {
++               NIR_PASS(_, nir, lower_line_gs, zink_gs_key(key)->lower_line_smooth);
+                need_optimize = true;
+             }
+ 
+diff --git a/src/gallium/drivers/zink/zink_context.c b/src/gallium/drivers/zink/zink_context.c
+index 28f19c9..557997e 100644
+--- a/src/gallium/drivers/zink/zink_context.c
++++ b/src/gallium/drivers/zink/zink_context.c
+@@ -4421,6 +4421,10 @@ zink_set_stream_output_targets(struct pipe_context *pctx,
+ {
+    struct zink_context *ctx = zink_context(pctx);
+ 
++   /* Stream output disables primitive emulation. */
++   if (!!num_targets != !!ctx->num_so_targets)
++      ctx->rast_state_changed = true;
++
+    /* always set counter_buffer_valid=false on unbind:
+     * - on resume (indicated by offset==-1), set counter_buffer_valid=true
+     * - otherwise the counter buffer is invalidated
+diff --git a/src/gallium/drivers/zink/zink_draw.cpp b/src/gallium/drivers/zink/zink_draw.cpp
+index 8df345a..6479fa4 100644
+--- a/src/gallium/drivers/zink/zink_draw.cpp
++++ b/src/gallium/drivers/zink/zink_draw.cpp
+@@ -497,7 +497,19 @@ zink_draw(struct pipe_context *pctx,
+    ctx->gfx_pipeline_state.gfx_prim_mode = mode;
+ 
+    if ((mode_changed || prim_changed || rast_state_changed || ctx->gfx_pipeline_state.modules_changed)) {
++      bool was_wide = screen->driver_workarounds.no_widelines && zink_get_gs_key(ctx)->lower_wide_lines;
+       zink_set_primitive_emulation_keys(ctx);
++      bool wide = screen->driver_workarounds.no_widelines && zink_get_gs_key(ctx)->lower_wide_lines;
++      if (wide || was_wide) {
++         /* Rasterize the expanded strip as filled, uncullable triangles. */
++         ctx->gfx_pipeline_state.dyn_state1.cull_mode = wide ? VK_CULL_MODE_NONE : rast_state->cull_mode;
++         ctx->gfx_pipeline_state.dyn_state3.polygon_mode =
++            wide ? VK_POLYGON_MODE_FILL : rast_state->hw_state.polygon_mode;
++         if (wide != was_wide) {
++            rast_state_changed = true;
++            ctx->ds3_states |= BITFIELD_BIT(ZINK_DS3_RAST_POLYGON);
++         }
++      }
+    }
+ 
+    if (index_size) {
+@@ -636,7 +648,7 @@ zink_draw(struct pipe_context *pctx,
+          if (ctx->ds3_states & BITFIELD_BIT(ZINK_DS3_RAST_CLAMP))
+             VKCTX(CmdSetDepthClampEnableEXT)(bs->cmdbuf, rast_state->hw_state.depth_clamp);
+          if (ctx->ds3_states & BITFIELD_BIT(ZINK_DS3_RAST_POLYGON))
+-            VKCTX(CmdSetPolygonModeEXT)(bs->cmdbuf, (VkPolygonMode)rast_state->hw_state.polygon_mode);
++            VKCTX(CmdSetPolygonModeEXT)(bs->cmdbuf, (VkPolygonMode)ctx->gfx_pipeline_state.dyn_state3.polygon_mode);
+          if (ctx->ds3_states & BITFIELD_BIT(ZINK_DS3_RAST_HALFZ))
+             VKCTX(CmdSetDepthClipNegativeOneToOneEXT)(bs->cmdbuf, !rast_state->hw_state.clip_halfz);
+          if (ctx->ds3_states & BITFIELD_BIT(ZINK_DS3_RAST_PV))
+@@ -766,9 +778,8 @@ zink_draw(struct pipe_context *pctx,
+    }
+ 
+    if (!screen->optimal_keys) {
+-      if (zink_get_fs_key(ctx)->lower_line_stipple ||
+-          zink_get_gs_key(ctx)->lower_gl_point ||
+-          zink_get_fs_key(ctx)->lower_line_smooth) {
++      bool expand_lines = zink_get_gs_key(ctx)->lower_line_smooth || zink_get_gs_key(ctx)->lower_wide_lines;
++      if (zink_get_fs_key(ctx)->lower_line_stipple || zink_get_gs_key(ctx)->lower_gl_point || expand_lines) {
+ 
+          assert(zink_get_gs_key(ctx)->lower_line_stipple ==
+                 zink_get_fs_key(ctx)->lower_line_stipple);
+@@ -794,13 +805,13 @@ zink_draw(struct pipe_context *pctx,
+                                  offsetof(struct zink_gfx_push_constant, line_stipple_pattern),
+                                  sizeof(uint32_t), &stipple);
+ 
+-         if (ctx->gfx_pipeline_state.shader_keys.key[MESA_SHADER_FRAGMENT].key.fs.lower_line_smooth) {
++         if (expand_lines) {
+             float line_width = ctx->rast_state->base.line_width;
+             VKCTX(CmdPushConstants)(bs->cmdbuf,
+                                     ctx->curr_program->base.layout,
+                                     VK_SHADER_STAGE_ALL_GRAPHICS,
+                                     offsetof(struct zink_gfx_push_constant, line_width),
+-                                    sizeof(uint32_t), &line_width);
++                                    sizeof(line_width), &line_width);
+          }
+       }
+    }
+diff --git a/src/gallium/drivers/zink/zink_program.c b/src/gallium/drivers/zink/zink_program.c
+index 9a8e5ac..440a77b 100644
+--- a/src/gallium/drivers/zink/zink_program.c
++++ b/src/gallium/drivers/zink/zink_program.c
+@@ -1905,10 +1905,11 @@ bind_last_vertex_stage(struct zink_context *ctx, gl_shader_stage stage, struct z
+       ctx->last_vertex_stage = ctx->gfx_stages[MESA_SHADER_VERTEX];
+    gl_shader_stage current = ctx->last_vertex_stage ? ctx->last_vertex_stage->info.stage : MESA_SHADER_VERTEX;
+ 
+-   /* update rast_prim */
+-   ctx->gfx_pipeline_state.shader_rast_prim =
+-      ctx->last_vertex_stage ? update_rast_prim(ctx->last_vertex_stage) :
+-                               MESA_PRIM_COUNT;
++   /* Derive the next draw's primitive before any generated GS expansion. */
++   struct zink_shader *last = ctx->last_vertex_stage;
++   if (last && last->non_fs.parent)
++      last = last->non_fs.parent;
++   ctx->gfx_pipeline_state.shader_rast_prim = last ? update_rast_prim(last) : MESA_PRIM_COUNT;
+ 
+    if (old != current) {
+       if (!zink_screen(ctx->base.screen)->optimal_keys) {
+@@ -2520,13 +2521,20 @@ zink_set_primitive_emulation_keys(struct zink_context *ctx)
+    if (!screen->info.feats.features.geometryShader)
+       return;
+ 
+-   bool lower_line_stipple = false, lower_line_smooth = false;
++   bool lower_line_stipple = false, lower_line_smooth = false, lower_wide_lines = false;
+    unsigned lower_pv_mode = 0;
+    if (!screen->optimal_keys) {
+-      lower_line_stipple = ctx->gfx_pipeline_state.rast_prim == MESA_PRIM_LINES &&
+-                                screen->driver_workarounds.no_linestipple &&
+-                                ctx->rast_state->base.line_stipple_enable &&
+-                                !ctx->num_so_targets;
++      bool lines = ctx->gfx_pipeline_state.rast_prim == MESA_PRIM_LINES && !ctx->num_so_targets;
++      lower_wide_lines = lines && screen->driver_workarounds.no_widelines &&
++                         ctx->rast_state->base.line_width > 1.0f &&
++                         !ctx->rast_state->base.line_smooth;
++      if (zink_get_gs_key(ctx)->lower_wide_lines != lower_wide_lines)
++         zink_set_gs_key(ctx)->lower_wide_lines = lower_wide_lines;
++
++      /* Native line stipple doesn't apply to the expanded triangles. */
++      lower_line_stipple = lines && ctx->rast_state->base.line_stipple_enable &&
++                           (screen->driver_workarounds.no_linestipple ||
++                            (lower_wide_lines && screen->info.feats.features.sampleRateShading));
+ 
+       bool lower_point_smooth = ctx->gfx_pipeline_state.rast_prim == MESA_PRIM_POINTS &&
+                                 screen->driconf.emulate_point_smooth &&
+@@ -2538,10 +2546,8 @@ zink_set_primitive_emulation_keys(struct zink_context *ctx)
+          zink_set_gs_key(ctx)->lower_line_stipple = lower_line_stipple;
+       }
+ 
+-      lower_line_smooth = ctx->gfx_pipeline_state.rast_prim == MESA_PRIM_LINES &&
+-                          screen->driver_workarounds.no_linesmooth &&
+-                          ctx->rast_state->base.line_smooth &&
+-                          !ctx->num_so_targets;
++      lower_line_smooth = lines && screen->driver_workarounds.no_linesmooth &&
++                          ctx->rast_state->base.line_smooth;
+ 
+       if (zink_get_fs_key(ctx)->lower_line_smooth != lower_line_smooth) {
+          assert(zink_get_gs_key(ctx)->lower_line_smooth ==
+@@ -2570,7 +2576,7 @@ zink_set_primitive_emulation_keys(struct zink_context *ctx)
+    bool lower_filled_quad =  lower_quad_prim &&
+       ctx->gfx_pipeline_state.rast_prim == MESA_PRIM_TRIANGLES;
+ 
+-   if (lower_line_stipple || lower_line_smooth ||
++   if (lower_line_stipple || lower_line_smooth || lower_wide_lines ||
+        lower_edge_flags || lower_quad_prim ||
+        lower_pv_mode || zink_get_gs_key(ctx)->lower_gl_point) {
+       enum pipe_shader_type prev_vertex_stage =
+@@ -2582,10 +2588,11 @@ zink_set_primitive_emulation_keys(struct zink_context *ctx)
+       //when using transform feedback primitives must be tessellated
+       lower_filled_quad |= lower_quad_prim && ctx->gfx_stages[prev_vertex_stage]->info.has_transform_feedback_varyings;
+ 
+-      if (!ctx->gfx_stages[MESA_SHADER_GEOMETRY] || (ctx->gfx_stages[MESA_SHADER_GEOMETRY]->non_fs.is_generated &&
+-          ctx->gfx_stages[MESA_SHADER_GEOMETRY]->info.gs.input_primitive != ctx->gfx_pipeline_state.gfx_prim_mode)) {
+-
+-         if (!ctx->gfx_stages[prev_vertex_stage]->non_fs.generated_gs[ctx->gfx_pipeline_state.gfx_prim_mode][zink_prim_type]) {
++      struct zink_shader *gs = ctx->gfx_stages[MESA_SHADER_GEOMETRY];
++      struct zink_shader **generated =
++         &ctx->gfx_stages[prev_vertex_stage]->non_fs.generated_gs[ctx->gfx_pipeline_state.gfx_prim_mode][zink_prim_type];
++      if (!gs || (gs->non_fs.is_generated && gs != *generated)) {
++         if (!*generated) {
+             util_queue_fence_wait(&ctx->gfx_stages[prev_vertex_stage]->precompile.fence);
+             nir_shader *prev_stage = zink_shader_deserialize(screen, ctx->gfx_stages[prev_vertex_stage]);
+             nir_shader *nir;
+@@ -2603,7 +2610,7 @@ zink_set_primitive_emulation_keys(struct zink_context *ctx)
+                   prim,
+                   ctx->gfx_pipeline_state.rast_prim,
+                   lower_edge_flags,
+-                  lower_line_stipple || lower_quad_prim,
++                  lower_line_stipple || lower_wide_lines || lower_quad_prim,
+                   true);
+             }
+             zink_lower_system_values_to_inlined_uniforms(nir);
+@@ -2615,15 +2622,14 @@ zink_set_primitive_emulation_keys(struct zink_context *ctx)
+             struct zink_shader *shader = zink_shader_create(screen, nir);
+             zink_shader_init(screen, shader);
+             shader->needs_inlining = true;
+-            ctx->gfx_stages[prev_vertex_stage]->non_fs.generated_gs[ctx->gfx_pipeline_state.gfx_prim_mode][zink_prim_type] = shader;
++            *generated = shader;
+             shader->non_fs.is_generated = true;
+             shader->non_fs.parent = ctx->gfx_stages[prev_vertex_stage];
+             shader->can_inline = true;
+             memcpy(shader->sinfo.stride, ctx->gfx_stages[prev_vertex_stage]->sinfo.stride, sizeof(shader->sinfo.stride));
+          }
+ 
+-         ctx->base.bind_gs_state(&ctx->base,
+-                                 ctx->gfx_stages[prev_vertex_stage]->non_fs.generated_gs[ctx->gfx_pipeline_state.gfx_prim_mode][zink_prim_type]);
++         ctx->base.bind_gs_state(&ctx->base, *generated);
+          ctx->is_generated_gs_bound = true;
+       }
+ 
+diff --git a/src/gallium/drivers/zink/zink_screen.c b/src/gallium/drivers/zink/zink_screen.c
+index 911a463..bcef3a3 100644
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -1152,6 +1152,8 @@ zink_init_screen_caps(struct zink_screen *screen)
+    caps->max_line_width_aa =
+       screen->info.feats.features.wideLines ?
+       screen->info.props.limits.lineWidthRange[1] : 1.0f;
++   if (screen->driver_workarounds.no_widelines)
++      caps->max_line_width = 255.0f;
+ 
+    caps->max_point_size =
+    caps->max_point_size_aa =
+@@ -2869,6 +2871,9 @@ init_driver_workarounds(struct zink_screen *screen)
+    if (!screen->info.have_KHR_maintenance5)
+       screen->driver_workarounds.missing_a8_unorm = true;
+ 
++   screen->driver_workarounds.no_widelines =
++      !screen->info.feats.features.wideLines && screen->info.feats.features.geometryShader;
++
+    if ((!screen->info.have_EXT_line_rasterization ||
+         !screen->info.line_rast_feats.stippledBresenhamLines) &&
+        screen->info.feats.features.geometryShader &&
+@@ -3102,12 +3107,14 @@ init_optimal_keys(struct zink_screen *screen)
+                           screen->info.have_EXT_provoking_vertex &&
+                           !screen->driconf.inline_uniforms &&
+                           !screen->driver_workarounds.no_linestipple &&
++                          !screen->driver_workarounds.no_widelines &&
+                           !screen->driver_workarounds.no_linesmooth &&
+                           !screen->driver_workarounds.no_hw_gl_point &&
+                           !screen->driver_compiler_workarounds.lower_robustImageAccess2 &&
+                           !screen->driconf.emulate_point_smooth &&
+                           !screen->driver_compiler_workarounds.needs_zs_shader_swizzle;
+-   if (!screen->optimal_keys && zink_debug & ZINK_DEBUG_OPTIMAL_KEYS && !(zink_debug & ZINK_DEBUG_QUIET)) {
++   bool force_optimal = (zink_debug & ZINK_DEBUG_OPTIMAL_KEYS) && !screen->driver_workarounds.no_widelines;
++   if (!screen->optimal_keys && force_optimal && !(zink_debug & ZINK_DEBUG_QUIET)) {
+       fprintf(stderr, "The following criteria are preventing optimal_keys enablement:\n");
+       if (screen->need_decompose_attrs)
+          fprintf(stderr, "missing vertex attribute formats\n");
+@@ -3133,7 +3140,7 @@ init_optimal_keys(struct zink_screen *screen)
+       printf("\n");
+       mesa_logw("zink: force-enabling optimal_keys despite missing features. Good luck!");
+    }
+-   if (zink_debug & ZINK_DEBUG_OPTIMAL_KEYS)
++   if (force_optimal)
+       screen->optimal_keys = true;
+    if (!screen->optimal_keys)
+       screen->info.have_EXT_graphics_pipeline_library = false;
+diff --git a/src/gallium/drivers/zink/zink_shader_keys.h b/src/gallium/drivers/zink/zink_shader_keys.h
+index 1dab244..6b829c5 100644
+--- a/src/gallium/drivers/zink/zink_shader_keys.h
++++ b/src/gallium/drivers/zink/zink_shader_keys.h
+@@ -62,6 +62,7 @@ struct zink_gs_key {
+    uint8_t pad;
+    bool lower_line_stipple : 1;
+    bool lower_line_smooth : 1;
++   bool lower_wide_lines : 1;
+    bool lower_gl_point : 1;
+    bool line_rectangular : 1;
+    unsigned lower_pv_mode : 2;
+diff --git a/src/gallium/drivers/zink/zink_types.h b/src/gallium/drivers/zink/zink_types.h
+index 0d91ae8..adfe17a 100644
+--- a/src/gallium/drivers/zink/zink_types.h
++++ b/src/gallium/drivers/zink/zink_types.h
+@@ -1512,6 +1512,7 @@ struct zink_screen {
+       bool always_feedback_loop_zs;
+       bool track_renderpasses;
+       bool no_linestipple;
++      bool no_widelines;
+       bool no_linesmooth;
+       bool no_hw_gl_point;
+       bool can_do_invalid_linear_modifier;

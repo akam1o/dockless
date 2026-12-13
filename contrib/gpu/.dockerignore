@@ -1,0 +1,6 @@
+*
+!Dockerfile
+!zink-*.patch
+!mesa-gfxstream-guest.patch
+!wsi-x11-trace.patch
+!gpu-x-demo

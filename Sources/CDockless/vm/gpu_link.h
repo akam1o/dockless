@@ -1,5 +1,5 @@
 // Private protocol between two instances of the same executable. Native byte
-// order, one call outstanding. Only CREATE and SUBMIT carry request bytes.
+// order, one call outstanding. Variable-length payloads follow the header.
 // A zero reply sequence is a fence callback, possible even before FENCE returns.
 #pragma once
 #include "gpu.h"
@@ -8,7 +8,7 @@
 
 enum gpu_op {
   GPU_READY, GPU_CAP_SET, GPU_CAPS, GPU_CREATE, GPU_DESTROY, GPU_ATTACH, GPU_DETACH,
-  GPU_SUBMIT, GPU_BLOB, GPU_MAP, GPU_UNMAP, GPU_UNREF, GPU_FENCE
+  GPU_SUBMIT, GPU_BLOB, GPU_MAP, GPU_UNMAP, GPU_UNREF, GPU_FENCE, GPU_RESOURCE, GPU_TRANSFER
 };
 struct gpu_call {
   uint32_t op, seq, ctx, res, arg, flags;

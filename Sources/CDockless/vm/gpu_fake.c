@@ -9,6 +9,7 @@ static struct {
   _Atomic int contexts, resources;
   int calls[DKL_GPU_NOPS], fail[DKL_GPU_NOPS], block[DKL_GPU_NOPS], blocked;
   struct { void *base; uint64_t size; } blob[MAXRES];
+  struct { struct gpu_layout layout; uint8_t *pixels; } image[MAXRES];
   struct fake_fence *fences;
   size_t nfences, cap;
 } fake;
@@ -88,6 +89,7 @@ int dkl_test_gpu_empty_sync_file(proc_t *p) {
   return fd;
 }
 int dkl_test_gpu_resources(void) { return fake.resources; }
+uint8_t *dkl_test_gpu_image(uint32_t r) { return r < MAXRES ? fake.image[r].pixels : NULL; }
 uint8_t *dkl_test_gpu_buffer(uint32_t r) { return r < MAXRES ? fake.blob[r].base : NULL; }
 
 static void fake_cap_set(uint32_t id, uint32_t *version, uint32_t *size) {
@@ -112,6 +114,23 @@ static int fake_blob(uint32_t ctx, uint32_t r, uint32_t mem, uint32_t flags, uin
   fake.resources++;
   return 0;
 }
+static int fake_resource_create(uint32_t r, const struct gpu_layout *l) {
+  if (fake_call(DKL_GPU_RESOURCE_CREATE)) return -1;
+  void *p = mmap(NULL, l->size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+  if (p == MAP_FAILED) return -1;
+  fake.image[r].pixels = calloc(l->image.height, l->image.width * l->bpp);
+  if (!fake.image[r].pixels) { munmap(p, l->size); return -1; }
+  fake.image[r].layout = *l;
+  fake.blob[r].base = p;
+  fake.blob[r].size = l->size;
+  fake.resources++;
+  return 0;
+}
+static int fake_transfer(uint32_t ctx, uint32_t r, int write, const struct gpu_transfer *t) {
+  if (fake_call(DKL_GPU_TRANSFER)) return -1;
+  gpu_copy_box(&fake.image[r].layout, t, write, fake.blob[r].base, fake.image[r].pixels);
+  return 0;
+}
 static int fake_map(uint32_t r, void **addr, uint64_t *size) {
   if (fake_call(DKL_GPU_MAP)) return -1;
   *size = fake.blob[r].size;
@@ -128,6 +147,8 @@ static void fake_unref(uint32_t r) {
   if (fake_call(DKL_GPU_UNREF)) return;
   if (fake.blob[r].base) munmap(fake.blob[r].base, fake.blob[r].size);
   fake.blob[r].base = NULL;
+  free(fake.image[r].pixels);
+  fake.image[r].pixels = NULL;
   fake.resources--;
 }
 static int fake_fence(uint32_t ctx, uint32_t ring, int ringed, uint64_t id) {
@@ -163,6 +184,7 @@ int dkl_test_gpu_install(int on) {
       .get_cap_set = fake_cap_set, .fill_caps = fake_caps, .context_create = fake_create,
       .context_destroy = fake_destroy, .ctx_attach_resource = fake_attach, .ctx_detach_resource = fake_detach, .submit_cmd = fake_submit,
       .create_blob = fake_blob, .resource_map = fake_map, .resource_unmap = fake_unmap,
+      .resource_create = fake_resource_create, .transfer = fake_transfer,
       .resource_unref = fake_unref, .create_fence = fake_fence};
     gpu_vm_unmap = fake_vm_unmap;
     gpu_vm_map = fake_vm_map;
@@ -207,7 +229,10 @@ void dkl_test_gpu_reset(void) {
     server.fd = -1;
   }
   gpu_reset();
-  for (int i = 1; i < MAXRES; i++) if (fake.blob[i].base) munmap(fake.blob[i].base, fake.blob[i].size);
+  for (int i = 1; i < MAXRES; i++) {
+    if (fake.blob[i].base) munmap(fake.blob[i].base, fake.blob[i].size);
+    free(fake.image[i].pixels);
+  }
   free(fake.fences);
   memset(&fake, 0, sizeof fake);
   gpu_node_reset();

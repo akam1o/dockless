@@ -182,6 +182,13 @@ static int blob(uint32_t ctx, uint32_t res, uint32_t mem, uint32_t flags, uint64
   return call((struct gpu_call){.op = GPU_BLOB, .ctx = ctx, .res = res, .arg = mem,
                                 .flags = flags, .id = id, .size = size}, NULL, NULL).result;
 }
+static int resource_create(uint32_t res, const struct gpu_layout *l) {
+  return call((struct gpu_call){.op = GPU_RESOURCE, .res = res, .size = sizeof *l}, l, NULL).result;
+}
+static int transfer(uint32_t ctx, uint32_t res, int write, const struct gpu_transfer *t) {
+  return call((struct gpu_call){.op = GPU_TRANSFER, .ctx = ctx, .res = res,
+                                .flags = write, .size = sizeof *t}, t, NULL).result;
+}
 static int map(uint32_t res, void **hva, uint64_t *size) {
   struct gpu_reply a = call((struct gpu_call){.op = GPU_MAP, .res = res}, NULL, NULL);
   if (a.result) return a.result;
@@ -204,7 +211,8 @@ static int fence(uint32_t ctx, uint32_t ring, int ringed, uint64_t id) {
 }
 int gpu_remote_renderer(struct gpu_renderer *out) {
   if (!remote.prepared) return 0;
-  *out = (struct gpu_renderer){cap_set, caps, create, destroy, attach, detach, submit, blob, map, unmap, unref, fence};
+  *out = (struct gpu_renderer){cap_set, caps, create, destroy, attach, detach, submit, blob, map, unmap, unref,
+                               resource_create, transfer, fence};
   return 1;
 }
 

@@ -1,0 +1,100 @@
+#!/bin/bash
+set -euo pipefail
+export DISPLAY=:1 MESA_LOADER_DRIVER_OVERRIDE=zink
+export MESA_DEBUG="${MESA_DEBUG:-1}" LIBGL_DEBUG="${LIBGL_DEBUG:-verbose}"
+export VK_LOADER_DEBUG="${VK_LOADER_DEBUG:-error}" GPU_X_TRACE=1
+# Stock Xvnc advertises DRI3 1.0. Keep Kopper's Vulkan WSI enabled.
+export LIBGL_KOPPER_DRI2="${LIBGL_KOPPER_DRI2:-true}"
+linear=${ZINK_GFXSTREAM_LINEAR_IMPORT:-1}
+unset ZINK_GFXSTREAM_LINEAR_IMPORT MESA_VK_WSI_DEBUG VK_ICD_FILENAMES
+unset LIBGL_ALWAYS_INDIRECT LIBGL_ALWAYS_SOFTWARE LIBGL_KOPPER_DISABLE ZINK_USE_LAVAPIPE GALLIUM_DRIVER
+node=/dev/dri/renderD128
+ls -l "$node"
+if [[ ! -r $node || ! -w $node ]]; then echo "Need read/write access to $node" >&2; exit 1; fi
+work=$(mktemp -d)
+export XDG_RUNTIME_DIR="$work"
+server=
+cleanup() {
+    if [[ $server ]]; then
+        kill "$server" 2>/dev/null || :
+        wait "$server" 2>/dev/null || :
+    fi
+    rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+env | grep -E '^(DISPLAY|MESA_.*|VK_.*|LIBGL_.*|GBM_.*|LD_LIBRARY_PATH|ZINK_DEBUG|GPU_X_TRACE|__GLX_.*)=' | sort
+echo "Xvnc only: ZINK_GFXSTREAM_LINEAR_IMPORT=$linear"
+# Xorg probes swrast_dri for server GLX visuals. GBM still uses /opt/mesa.
+LIBGL_DRIVERS_PATH="/usr/lib/aarch64-linux-gnu/dri:$LIBGL_DRIVERS_PATH" \
+ZINK_GFXSTREAM_LINEAR_IMPORT="$linear" \
+    Xvnc :1 -rendernode "$node" -SecurityTypes None -localhost=1 \
+    -geometry 1280x800 -depth 24 -nolisten tcp -noreset &
+server=$!
+for i in {1..100}; do
+    kill -0 "$server" || exit 1
+    if timeout -k 1 2 xdpyinfo > "$work/display" 2>/dev/null; then break; fi
+    sleep .1
+done
+kill -0 "$server"
+grep -q 'name of display' "$work/display" || { echo 'Xvnc did not become ready'; exit 1; }
+grep -Ei 'DRI3|Present|GLX|MIT-SHM' "$work/display" || :
+result=0
+grep -qi DRI3 "$work/display" || { echo 'Missing DRI3'; result=1; }
+
+# TigerVNC 1.15 runs Present at 1 Hz without a viewer. Keep a shared
+# loopback RFB connection open without requesting any framebuffer updates.
+if [[ ${GPU_X_VIEWER:-1} == 1 ]]; then
+    rfb_word() {
+        timeout 3 dd bs=1 count=4 status=none <&9 | od -An -tx1 | tr -d ' \n'
+    }
+    exec 9<>/dev/tcp/127.0.0.1/5901
+    read -r -t 3 banner <&9
+    [[ $banner == 'RFB 003.008' ]] || { echo "Unexpected RFB banner: $banner" >&2; exit 1; }
+    printf 'RFB 003.003\n' >&9
+    [[ $(rfb_word) == 00000001 ]] || { echo 'Expected RFB None security' >&2; exit 1; }
+    printf '\001' >&9
+    [[ $(rfb_word) == 05000320 ]] || { echo 'Expected 1280x800 RFB ServerInit' >&2; exit 1; }
+    echo 'gpu-x: RFB viewer connected (no update requests)'
+fi
+timeout -k 2 30 vulkaninfo --summary || echo 'vulkaninfo failed'
+timeout -k 2 30 vulkaninfo > "$work/vk" || :
+grep -E 'VK_(EXT_(external_memory_dma_buf|queue_family_foreign|image_drm_format_modifier|physical_device_drm|pci_bus_info)|KHR_external_(memory|semaphore)_fd)|nullDescriptor|hasRender|render(Major|Minor)' "$work/vk" || :
+timeout -k 2 20 glxinfo -B || echo 'glxinfo failed'
+
+run_pair() {
+    local mode=$1 start end rc log
+    echo "=== $mode MESA_VK_WSI_DEBUG=${MESA_VK_WSI_DEBUG-unset} ==="
+    for app in vkcube glxgears; do
+        echo "--- $app ---"
+        log="$work/$app"
+        rc=0
+        if [[ $app == vkcube ]]; then
+            start=$(date +%s%N)
+            timeout -k 2 45 stdbuf -oL -eL vkcube --c 300 > "$log" 2>&1 || rc=$?
+            end=$(date +%s%N)
+            cat "$log"
+            if ((rc == 0)); then
+                awk -v ns="$((end-start))" 'BEGIN {if (ns>0) printf "vkcube 300 frames, %.1f FPS including startup\n", 3e11/ns}'
+            fi
+        else
+            timeout -k 2 9 stdbuf -oL -eL glxgears -info > "$log" 2>&1 || rc=$?
+            sed -E 's/^(GL_EXTENSIONS[[:space:]]*=).*/\1 [omitted]/' "$log"
+            if [[ $rc == 124 ]] && grep -qi 'GL_RENDERER.*zink' "$log" && grep -q 'FPS' "$log"; then rc=0; fi
+        fi
+        if ((rc != 0)); then echo "$app failed or stalled (status $rc)"; result=1; fi
+        if [[ $mode == direct ]]; then
+            if ! grep -q 'gpu-x: DRI3 .*accepted .*PRIME-buffer-blit=no' "$log" ||
+               ! grep -q 'gpu-x: Present complete' "$log" ||
+               grep -Eq 'gpu-x: SW WSI|PRIME-buffer-blit=yes' "$log"; then
+                echo "$app did not confirm native DRI3"; result=1
+            fi
+        elif ! grep -q 'gpu-x: SW WSI' "$log"; then
+            echo "$app did not confirm SW WSI"; result=1
+        fi
+    done
+}
+run_pair direct
+export MESA_VK_WSI_DEBUG="${GPU_X_SW_MODE:-sw}"
+run_pair comparison
+exit "$result"

@@ -46,9 +46,11 @@ int point_done(struct point p) {
 }
 // Keep the writer even after signalling. The kernel counts readers in queued SCM_RIGHTS
 // messages too, including when no guest has a descriptor to look up.
-static int readers_gone(int wfd) {
+int gpu_readers_gone(int wfd) {
   struct pollfd p = {wfd, POLLOUT, 0};
-  return poll(&p, 1, 0) == 1 && (p.revents & (POLLHUP | POLLERR));
+  int n;
+  do { n = poll(&p, 1, 0); } while (n < 0 && errno == EINTR);
+  return n == 1 && (p.revents & (POLLHUP | POLLERR));
 }
 
 static void fence_drop(int f) {
@@ -160,7 +162,7 @@ static void fence_signal(uint32_t ctx, uint32_t ring, int retiring) {
     if (!f->used || f->next == f->n) continue;
     struct point p = f->points[f->next];
     if (!retiring && (p.ctx != ctx || p.ring != ring)) continue;
-    if (f->h < 0 && readers_gone(f->wfd)) { fence_drop(i); continue; }
+    if (f->h < 0 && gpu_readers_gone(f->wfd)) { fence_drop(i); continue; }
     fence_check(f);
   }
   dma_poll_update(NULL);
@@ -262,7 +264,7 @@ int sync_file_reap(void) {
   pthread_mutex_lock(&fence_lock);
   for (int k = 0; k < MAXFENCE; k++) {
     if (!fences[k].used || fences[k].dma) continue;
-    if (fences[k].h < 0 && readers_gone(fences[k].wfd)) fence_drop(k);
+    if (fences[k].h < 0 && gpu_readers_gone(fences[k].wfd)) fence_drop(k);
     else live++;
   }
   pthread_mutex_unlock(&fence_lock);
@@ -369,7 +371,7 @@ void dma_reap(void) {
   pthread_mutex_lock(&fence_lock);
   for (int i = 0; i < MAXFENCE; i++) {
     struct fence *f = &fences[i];
-    if (!f->dma || f->h >= 0 || !readers_gone(f->wfd)) continue;
+    if (!f->dma || f->h >= 0 || !gpu_readers_gone(f->wfd)) continue;
     int r = f->dma;
     fence_drop(i);
     __atomic_sub_fetch(&dma_count, 1, __ATOMIC_RELAXED);
@@ -381,7 +383,8 @@ void dma_reap(void) {
   pthread_mutex_unlock(&fence_lock);
 }
 
-void gpu_dma_after_close(void) {
+void gpu_after_close(void) {
+  gpu_nodes_after_close();
   if (!__atomic_load_n(&dma_count, __ATOMIC_RELAXED)) return;
   pthread_mutex_lock(&gpu_lock);
   dma_reap();
