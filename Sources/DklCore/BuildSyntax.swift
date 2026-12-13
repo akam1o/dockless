@@ -229,7 +229,7 @@ extension Build.Builder {
                 guard let n = mode_t(try val(), radix: 8), n <= 0o7777 else { throw Failure("--mount mode=\(v ?? ""): an octal mode") }
                 m.mode = n
             case "uid", "gid":
-                guard let n = Int(try val()), n >= 0 else { throw Failure("--mount \(key)=\(v ?? ""): a number") }
+                guard let n = Int(try val()), UInt32(exactly: n) != nil else { throw Failure("--mount \(key)=\(v ?? ""): expected 0...4294967295") }
                 if key == "uid" { m.uid = n } else { m.gid = n }
             case "required": m.required = try bool(v, key)
             case "env": m.env = try val()

@@ -6,6 +6,7 @@ static files_t *files_dup(files_t *o);
 static int64_t do_wait(vtask_t *t, int kind, int id, int *status, int options, int exits);
 
 int hrefs[HREF_MAX] = {0};
+uint64_t hwino[HREF_MAX] = {0};  // a name store's file opened to write: its inode (tagged, sys/overlay.c)
 uint8_t hkind[HREF_MAX] = {0};  // 0: not looked at, 1: never makes a call wait (files, /dev/null...), 2: may
 
 // signalfd: a host pipe that holds a byte while one of its signals is pending; a read takes the
@@ -123,6 +124,7 @@ void href_get(int h) { if (h >= 0 && h < HREF_MAX) hrefs[h]++; }
 void href_put(int h) {
   if (h < 0 || h >= HREF_MAX || --hrefs[h] > 0) return;
   hrefs[h] = 0;
+  if (hwino[h]) { ov_ev_put(IN_CLOSE_WRITE, 0, NULL, 0, hwino[h], 0, 0, 0); hwino[h] = 0; }
   hkind[h] = 0;
   proc_closed_fd(h);
   int i = vsfd_of(h);
@@ -132,6 +134,8 @@ void href_put(int h) {
     vino_t *v = &vinos[n];
     pthread_mutex_lock(&v->lock);
     if (v->stream) { FSEventStreamStop(v->stream); FSEventStreamInvalidate(v->stream); FSEventStreamRelease(v->stream); v->stream = NULL; }
+    if (v->timer) { dispatch_source_cancel(v->timer); dispatch_release(v->timer); v->timer = NULL; }
+    memset(v->posset, 0, sizeof v->posset);
     for (ino_ev_t *e = v->head; e;) { ino_ev_t *x = e->next; free(e); e = x; }
     for (int k = 0; k < v->nw; k++) known_free(v, k);
     v->head = v->tail = NULL; v->queued = 0; v->used = 0; v->nw = 0;

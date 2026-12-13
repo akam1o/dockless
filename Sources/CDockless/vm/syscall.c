@@ -442,7 +442,7 @@ static int never_restarted(int nr, const uint64_t *a) {
 }
 static int may_wait(int nr, const uint64_t *a) {
   switch (nr) {
-    case 63: case 65: case 207: case 212: case 243: case 202: case 242: return fd_waits((int)a[0], POLLIN);   // reads, accept
+    case 63: case 65: case 207: case 212: case 202: case 242: return fd_waits((int)a[0], POLLIN);   // reads, accept
     case 64: case 66: case 206: case 211: case 269: return fd_waits((int)a[0], POLLOUT);                    // writes
     case 73: return sys_poll_timed != 2 || sys_poll_ts[0] || sys_poll_ts[1];                               // ppoll with a timeout (read)
     case 22: return (int)a[3] != 0;                                                                        // epoll_pwait
@@ -458,14 +458,13 @@ static uint8_t fdargs[460];
 static uint8_t newfd[460];
 void fd_tables_init(void) {
   static const int a0[] = {29, 32, 44, 46, 47, 52, 55, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 82, 83, 84, 86, 87, 22, 200, 201, 203, 204,
-                           205, 206, 207, 208, 209, 210, 211, 212, 243, 269, 27, 28, 223, 267, 286, 287, 33, 34, 35, 48, 439, 53, 54, 56,
-                           78, 79, 80, 74, 88, 291, 437, 25, 202, 242, 441, 280, 264, 81, 30, 31, 283, 284, 292,
-                           7, 10, 13, 16};  // (fsetxattr, fgetxattr, flistxattr, fremovexattr)
+                           205, 206, 207, 208, 209, 210, 211, 212, 269, 223, 286, 287, 33, 34, 35, 48, 439, 53, 54, 56,
+                           78, 79, 80, 88, 291, 25, 202, 242, 441, 7, 10, 13, 16};
   for (unsigned k = 0; k < sizeof a0 / sizeof *a0; k++) fdargs[a0[k]] |= 1;
-  fdargs[285] |= 1 | 4;  // copy_file_range: in and out
-  fdargs[37] |= 1 | 4; fdargs[38] |= 1 | 4; fdargs[276] |= 1 | 4; fdargs[36] |= 2; fdargs[21] |= 1 | 4;
-  fdargs[71] |= 1 | 2; fdargs[76] |= 1 | 4; fdargs[77] |= 1 | 2; fdargs[285] |= 1 | 4;
-  static const int nf[] = {56, 437, 198, 202, 242, 19, 20, 85, 279, 26};
+  fdargs[21] = fdargs[37] = fdargs[38] = fdargs[276] = fdargs[285] = 1 | 4;
+  fdargs[36] = 2;
+  fdargs[71] = 1 | 2;
+  static const int nf[] = {56, 198, 202, 242, 19, 20, 85, 279, 26};
   for (unsigned k = 0; k < sizeof nf / sizeof *nf; k++) newfd[nf[k]] = 1;
 }
 
@@ -1547,6 +1546,13 @@ int vm_syscall(vtask_t *t) {
       }
       free(write_buf);
       io_unpin();
+      // a name store's file written (inotify's IN_MODIFY; IN_CLOSE_WRITE when its last descriptor goes, href_put)
+      if (nr == 56 && r >= 0 && r < HREF_MAX && (saved[2] & 3) && sys_ns_on()) {
+        hwino[r] = ov_ns_object((int)r);
+        if (hwino[r] && (saved[2] & 01000)) ov_ev_put(IN_MODIFY, 0, NULL, 0, hwino[r], 0, 0, 0);
+      }
+      if (hfd0 >= 0 && hfd0 < HREF_MAX && hwino[hfd0] && ((r > 0 && (nr == 64 || nr == 66 || nr == 68 || nr == 70 || nr == 287 || nr == 71)) || (r == 0 && (nr == 46 || nr == 47))))
+        ov_ev_put(IN_MODIFY, 0, NULL, 0, hwino[hfd0], 0, 0, 0);
       if (nr == 73) {
         sys_pollfds = NULL;
         int16_t *gp = npfd ? (int16_t *)gx(saved[0]) : NULL;

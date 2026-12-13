@@ -86,6 +86,29 @@ private func whiteout(_ path: String) {
 }
 
 @Suite struct LayerTests {
+    @Test func directoriesRecreatedOverWhiteouts() throws {
+        let s = Store()
+        let image = s.tar("image", [("cp/old", "old"), ("build/old", "old"), ("merge/old", "old")])
+        try #require(s.importLayer(nil, image, as: "base") == nil)
+        let lower = s.chain("base")
+        let upper = s.dir("upper")
+        var store: OpaquePointer?
+        try #require(ns_open(upper, 1, &store) == 0)
+        defer { ns_close(store) }
+        try #require(ns_whiteout(store, 1, "cp", 2) == 0)
+        try #require(ns_whiteout(store, 1, "build", 5) == 0)
+        let tar = s.tar("copy", [("cp/new", "new"), ("merge/new", "new")])
+        var err = [CChar](repeating: 0, count: 512)
+        try #require(dkl_store_put(lower, upper, "/", tar, -1, -1, -1, 0, &err, err.count) == 0, "\(text(err))")
+        #expect(read(lower, "/cp/new", upper: upper) == "new")
+        #expect(read(lower, "/cp/old", upper: upper) == nil)
+        #expect(read(lower, "/merge/old", upper: upper) == "old")
+        let stage = try #require(dkl_stage_open(lower, upper))
+        defer { dkl_stage_close(stage) }
+        #expect(dkl_stage_mkdir(stage, "/build", 0o755, -1, -1) == 0)
+        #expect(read(lower, "/build/old", upper: upper) == nil)
+    }
+
     @Test func layersAreReadInAsTheyCome() throws {
         let s = Store()
         let long = String(repeating: "d", count: 60) + "/" + String(repeating: "e", count: 60)

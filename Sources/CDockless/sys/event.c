@@ -232,6 +232,7 @@ int64_t do_timerfd_gettime(int fd, int64_t *cur) {
 }
 
 int64_t do_epoll_ctl(int ep, int op, int fd, struct lepoll_event *ev) {
+  if (vfd_is(fd)) return -1;  // EPERM: a virtual file or directory cannot be watched
   struct kevent k[2];
   int n = 0;
   if (op == 2) {  // DEL
@@ -245,7 +246,6 @@ int64_t do_epoll_ctl(int ep, int op, int fd, struct lepoll_event *ev) {
   // without a poll of its own (/dev/null; the Mac's kqueue says EINVAL); a program falls back to poll
   // for it then, as Erlang does for a container's stdin
   struct stat st;
-  if (vfd_is(fd)) return -1;
   if (!fstat(fd, &st) && (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) return -1;
   int chr = !fstat(fd, &st) && S_ISCHR(st.st_mode);
   uint32_t e = ev->events;

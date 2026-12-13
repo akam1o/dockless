@@ -21,7 +21,10 @@ let package = Package(
             name: "CDockless", dependencies: ["CZstd"], publicHeadersPath: "include",
             // (no unsafe flags, which a package depended on by version may not have: internal.h quiets unused
             // static functions, and every global has an initializer, so none is a common symbol, as -fno-common had it)
-            linkerSettings: [.linkedFramework("Hypervisor"), .linkedFramework("CoreServices"), .linkedLibrary("z")]),
+            linkerSettings: [
+                .linkedFramework("Hypervisor"), .linkedFramework("CoreServices"), .linkedLibrary("z"), .linkedLibrary("sqlite3"),
+                .linkedLibrary("bz2"), .linkedLibrary("compression"),
+            ]),
         // the engine spawned, a container started, signalled and waited for; images as layers
         .target(name: "DocklessKit", dependencies: ["CDockless"]),
         // the server (API/), the image store, pulls and builds

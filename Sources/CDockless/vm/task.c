@@ -1,6 +1,7 @@
 // Tasks: one guest thread on one host thread and one vCPU; the VM and its EL1 side; the run loop
 // that takes the guest's exits; host faults on the window; starting a container (vm_start).
 #include "vm.h"
+const char *dkl_workdir = 0;
 
 static uint64_t now_ns(void);
 static void stats_print(void);
@@ -612,9 +613,21 @@ int proc_launch(proc_t *p, const char *path, char **argv, char **envp) {
   return 0;
 }
 
+// The first process's directory through the mounts, for PATH lookup and startup.
+void vm_initial_cwd(const char *workdir, char *host, char *guest) {
+  char hc[4096], gc[4096];
+  if (!getcwd(hc, sizeof hc)) strlcpy(hc, "/", sizeof hc);
+  if (workdir) strlcpy(gc, workdir, sizeof gc);
+  else sys_host_to_guest(hc, gc, sizeof gc);
+  if (sys_chdir_path(gc, host, guest)) {
+    strlcpy(host, hc, 4096);
+    strlcpy(guest, gc, 4096);
+  }
+}
+
 // Runs path as the container's first process in a fresh VM, sys/ already set up (root, ids,
 // network); returns its exit status the way a shell reports it.
-int vm_start(const char *path, char **argv, char **envp) {
+int vm_start(const char *path, char **argv, char **envp, const char *host, const char *guest) {
   if (getenv("DOCKLESS_DEBUG")) dkl_debug = 1;
   if (getenv("DOCKLESS_VMLOG")) vm_log = atoi(getenv("DOCKLESS_VMLOG")) > 0 ? atoi(getenv("DOCKLESS_VMLOG")) : 1;
   if (getenv("DOCKLESS_STATS")) vm_stats = 1;
@@ -636,11 +649,8 @@ int vm_start(const char *path, char **argv, char **envp) {
   p->pid = p->pgid = p->sid = alloc_pid();
   proc_add(p);
   pthread_mutex_unlock(&proc_lock);
-  // the working directory, through the mounts: a directory dockless made for a mount point is the mount
-  char hc[4096], gc[4096];
-  if (!getcwd(hc, sizeof hc)) strlcpy(hc, "/", sizeof hc);
-  sys_host_to_guest(hc, gc, sizeof gc);
-  if (sys_chdir_path(gc, p->cwd, p->gcwd)) { strlcpy(p->cwd, hc, sizeof p->cwd); strlcpy(p->gcwd, gc, sizeof p->gcwd); }
+  strlcpy(p->cwd, host, sizeof p->cwd);
+  strlcpy(p->gcwd, guest, sizeof p->gcwd);
   p->ids = *sys_ids();
   init_proc = p;
   host_signals(dkl_tty_path() != NULL);

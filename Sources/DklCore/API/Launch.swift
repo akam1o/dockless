@@ -82,7 +82,7 @@ extension API {
             guard let x = Store.amd64Runner else { throw APIError(500, Store.noRunner) }
             a += ["--amd64", x]
         }
-        if let lw = c.lower { a += ["--lower", lw] }  // an image of layers under the container's own root
+        if let lw = c.lower { a += ["--lower", lw] }
         // its seccomp profile (--security-opt seccomp=FILE), as one BPF program on its first process, and on an
         // exec's, as runc's on each (none by default: dockless puts on no profile of its own, unlike Docker)
         if let json = seccompJSON(c.hostConfig) {
@@ -182,9 +182,16 @@ extension API {
     // the engine with l, in a session of its own; its stdio a terminal (tty) or pipes, stdin a pipe
     // only when it is to be given input (DocklessKit's Engine.spawn)
     static func spawn(_ l: Launch, tty: Bool, stdin: Bool, size: (Int, Int)? = nil, control: Bool = false) throws -> Child {
+        // (in a name store, the working directory has no host directory: the engine runs in the root, told it)
+        var args = l.args
+        var dir = l.cwd
+        if let (root, guest) = Store.inNameStore(l.cwd) {
+            dir = root
+            args = ["--workdir", guest] + args
+        }
         do {
             let p = try Engine.spawn(
-                l.args, environment: l.env, directory: l.cwd, tty: tty, stdin: stdin, size: size.map { (rows: $0.0, columns: $0.1) },
+                args, environment: l.env, directory: dir, tty: tty, stdin: stdin, size: size.map { (rows: $0.0, columns: $0.1) },
                 control: control, executable: Run.selfPath)
             return Child(pid: p.pid, control: p.control, stdin: p.stdin, out: p.output.map { ($0.fd, $0.stream) })
         } catch let e as DocklessError {
@@ -337,6 +344,7 @@ extension API {
     }
     // lock held
     static func launchMonitor(_ c: Ctr) throws {
+        if c.storeWriters == 0, Layers.isStore(c.rootfs) { Layers.gc(c.rootfs) }  // (no engine on it yet, nor docker cp's writes)
         let l = try launch(c)
         rewriteHostsAround(c)
         var spec = MonitorSpec(args: l.args, env: l.env, cwd: l.cwd, log: c.log, state: c.statePath, socket: c.socket)
@@ -359,7 +367,7 @@ extension API {
                 startInterval: secs("StartInterval", 5), retries: max(1, (h["Retries"] as? Int) ?? 3))
         }
         if c.hostConfig["AutoRemove"] as? Bool == true {
-            spec.removeOnExit = [c.cdir, "\(dir)/containers/\(c.id).json", "\(netDir)/hosts.\(c.short)"]
+            spec.removeOnExit = [Store.storeRoot(c.short), c.cdir, "\(dir)/containers/\(c.id).json", "\(netDir)/hosts.\(c.short)"]  // (its store first: the record last)
             spec.unsupported = [Unsupported.file(c.cdir), c.image, c.name]
         }
         spec.waitAttach = c.pendingAttach

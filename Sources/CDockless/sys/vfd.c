@@ -197,7 +197,8 @@ static int vf_upfd(struct vfile *v) {
   if (vf_canon(v, vc)) return -1;  // (at no path: the image's as it was)
   if (up_get(vc, strlen(vc), &st) != 1 || !S_ISREG(st.st_mode)) return -1;
   char p[8192];
-  snprintf(p, sizeof p, "%s%s", root, vc);
+  if (sys_ns_on()) { if (ov_ns_host(vc, strlen(vc), p, NULL, NULL)) return -1; }  // (a name store's: its host file)
+  else snprintf(p, sizeof p, "%s%s", root, vc);
   int nfd = open(p, O_RDONLY | O_NOFOLLOW_ANY | O_CLOEXEC);
   if (nfd < 0) return -1;
   char o[24] = "", want[24];  // (a copy of this entry, not a file put in its place)
@@ -261,7 +262,13 @@ void vfd_lstat(int h, struct lstat *l) {
   if (u >= 0 && !fstat(u, &st)) {  // (copied up: root's file, as it is now)
     char p[8192];
     snprintf(p, sizeof p, "%s%s", root, vc);
-    stat_d2l(&st, l, p, -1);
+    stat_d2l(&st, l, sys_ns_on() ? NULL : p, sys_ns_on() ? u : -1);  // (a name store's: by its host file's descriptor)
+    return;
+  }
+  if (sys_ns_on() && !gone && up_get(vc, strlen(vc), &st) == 1) {  // a name store's entry (a directory, a link): the store's
+    struct ovr o;
+    strlcpy(o.canon, vc, sizeof o.canon); o.cl = strlen(vc); o.ust = st;
+    ov_upper_lstat(&o, l);
     return;
   }
   if (v->dir && !gone && up_get(vc, strlen(vc), &st) == 1) {  // a directory root has too: root's
@@ -291,31 +298,23 @@ static int vf_lockfd(struct vfile *v) {
   pthread_mutex_unlock(&v->mu);
   return fd;
 }
-// a host fd standing in for the vfd, for a call this file does not answer
+// a host fd standing in for a virtual copy_file_range input
 static int vf_host(struct vfile *v) {
   if (v->host >= 0) return v->host;
-  int fd = -1;
-  if (v->dir) {
-    char vc[4096];
-    if (vf_canon(v, vc)) return -1;  // (at no path: none to open)
-    size_t n = strlen(vc);
-    if (ov_copy_up(vc, n)) return -1;
-    char p[8192];
-    snprintf(p, sizeof p, "%s%s", root, strcmp(vc, "/") ? vc : "");
-    fd = open(p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC);
-  } else {
-    char p[1100];
-    snprintf(p, sizeof p, "%s/vfd.XXXXXX", sys_private_dir());
-    int w = mkstemp(p);
-    if (w < 0) return -1;
-    static __thread char buf[1 << 16];
-    uint64_t off = 0;
-    ssize_t k;
-    while ((k = vf_pread(v, buf, sizeof buf, off)) > 0) { if (write(w, buf, (size_t)k) != k) break; off += (uint64_t)k; }
-    fd = open(p, O_RDONLY | O_CLOEXEC);  // (read only, as the vfd is: a call that would write fails)
-    unlink(p);
-    close(w);
+  char p[1100];
+  snprintf(p, sizeof p, "%s/vfd.XXXXXX", sys_private_dir());
+  int w = mkstemp(p);
+  if (w < 0) return -1;
+  static __thread char buf[1 << 16];
+  uint64_t off = 0;
+  ssize_t n;
+  while ((n = vf_pread(v, buf, sizeof buf, off)) > 0) {
+    if (write(w, buf, (size_t)n) != n) break;
+    off += (uint64_t)n;
   }
+  int fd = n == 0 ? open(p, O_RDONLY | O_CLOEXEC) : -1;
+  unlink(p);
+  close(w);
   if (fd >= 0) v->host = fd;
   return fd;
 }
@@ -444,6 +443,38 @@ static int vf_meta_path(struct vfile *v, char *p) {  // fchmod and the like: the
   ov_bump();
   return 0;
 }
+// (vf_call, with a name store) fchmod, fchown, fchownat and utimensat on the entry v has open: copied up, its
+// inode's (a regular file's times: its host file's)
+static int64_t vf_ns_meta(struct vfile *v, int nr, const uint64_t *x) {
+  char vc[4096], hp[1200];
+  if (vf_canon(v, vc)) return -2;
+  size_t n = strlen(vc);
+  int r = ov_copy_up(vc, n);
+  if (r) return r;
+  uint64_t ino;
+  struct ns_attr a;
+  int hr = ov_ns_host(vc, n, hp, &ino, &a);
+  if (hr && hr != -95) return hr;
+  nstore *s = ov_ns();
+  if (nr == 52) r = !hr ? (set_mode(hp, -1, (mode_t)x[1]) ? -lerr(errno) : 0) : ns_chmod(s, ino, (uint32_t)x[1]);
+  else if (nr == 55 || nr == 54) {
+    int32_t u = (int32_t)x[nr == 55 ? 1 : 2], g = (int32_t)x[nr == 55 ? 2 : 3];
+    r = !hr ? (set_owner(hp, -1, u, g) ? -lerr(errno) : 0) : ns_chown(s, ino, u == -1 ? a.uid : (uint32_t)u, g == -1 ? a.gid : (uint32_t)g);
+  } else {
+    struct timespec tsv[2], now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    if (x[2]) memcpy(tsv, GP(x[2]), sizeof tsv); else tsv[0] = tsv[1] = now;
+    for (int k = 0; k < 2; k++) { if (tsv[k].tv_nsec == (1l << 30) - 1) tsv[k] = now; else if (tsv[k].tv_nsec == (1l << 30) - 2) tsv[k].tv_nsec = UTIME_OMIT; }
+    if (!hr) r = utimensat(AT_FDCWD, hp, tsv, NFA) ? -lerr(errno) : 0;
+    else {
+      int64_t t[2] = {a.atime, a.mtime};
+      for (int k = 0; k < 2; k++) if (tsv[k].tv_nsec != UTIME_OMIT) t[k] = (int64_t)tsv[k].tv_sec * 1000000000 + tsv[k].tv_nsec;
+      r = ns_utimes(s, ino, t[0], t[1]);
+    }
+  }
+  ov_bump();
+  return r;
+}
 static int vf_call(ctx_t *c, uint8_t mask) {
   uint64_t *x = c->x;
   int nr = (int)x[8];
@@ -473,6 +504,13 @@ static int vf_call(ctx_t *c, uint8_t mask) {
     case 80: vfd_lstat((int)x[0], GP(x[1])); r = 0; break;
     case 79: vfd_lstat((int)x[0], GP(x[2])); r = 0; break;
     case 291: { struct lstat l; vfd_lstat((int)x[0], &l); statx_lstat(GP(x[4]), &l); r = 0; break; }
+    case 21: if (!v) return 1; r = -22; break;  // epoll_ctl: epfd is not an epoll instance
+    case 22: case 441: r = -22; break;  // epoll waits: same
+    case 47: r = -9; break;  // fallocate: not open for writing
+    case 200: case 201: case 202: case 203: case 204: case 205: case 206: case 207:
+    case 208: case 209: case 210: case 211: case 212: case 242: case 269: r = -88; break;  // ENOTSOCK
+    case 285:  // copy_file_range: only a regular, readable input needs a stand-in
+      return v && !v->dir && !vfd_is((int)x[2]) && !x[5] ? 2 : 1;
     case 46: r = -22; break;  // ftruncate: not open for writing
     case 82: case 83: case 84: case 223: r = 0; break;  // fsync, fdatasync, sync_file_range, fadvise
     case 32: return 3;  // flock: on the entry's lock file
@@ -497,14 +535,16 @@ static int vf_call(ctx_t *c, uint8_t mask) {
     case 10: r = -61; break;  // fgetxattr: ENODATA
     case 13: r = 0; break;   // flistxattr: none
     case 16: r = -61; break;  // fremovexattr: ENODATA
-    case 52: { char p[8192]; if ((r = vf_meta_path(v, p))) break; r = set_mode(p, -1, (mode_t)x[1]) ? -lerr(errno) : 0; break; }
-    case 55: { char p[8192]; if ((r = vf_meta_path(v, p))) break; r = set_owner(p, -1, (int32_t)x[1], (int32_t)x[2]) ? -lerr(errno) : 0; break; }
-    case 54: { char p[8192]; if ((r = vf_meta_path(v, p))) break; r = set_owner(p, -1, (int32_t)x[2], (int32_t)x[3]) ? -lerr(errno) : 0; break; }
-    case 88: {
+    case 52: case 55: case 54: case 88: {
+      if (sys_ns_on()) { r = vf_ns_meta(v, nr, x); break; }
+      char p[8192];
+      if ((r = vf_meta_path(v, p))) break;
+      if (nr == 52) { r = set_mode(p, -1, (mode_t)x[1]) ? -lerr(errno) : 0; break; }
+      if (nr == 55) { r = set_owner(p, -1, (int32_t)x[1], (int32_t)x[2]) ? -lerr(errno) : 0; break; }
+      if (nr == 54) { r = set_owner(p, -1, (int32_t)x[2], (int32_t)x[3]) ? -lerr(errno) : 0; break; }
       struct timespec tsv[2], *tp = NULL;
       if (x[2]) { memcpy(tsv, GP(x[2]), sizeof tsv); tp = tsv;
         for (int k = 0; k < 2; k++) { if (tsv[k].tv_nsec == (1l << 30) - 1) tsv[k].tv_nsec = UTIME_NOW; else if (tsv[k].tv_nsec == (1l << 30) - 2) tsv[k].tv_nsec = UTIME_OMIT; } }
-      char p[8192]; if ((r = vf_meta_path(v, p))) break;
       r = utimensat(AT_FDCWD, p, tp, NFA) ? -lerr(errno) : 0; break;
     }
     case 71: {  // sendfile(out, in, &off, count): in is the vfd
@@ -527,7 +567,7 @@ static int vf_call(ctx_t *c, uint8_t mask) {
       if (po) *po = (int64_t)pos; else in->pos = pos;
       r = total ? total : err ? -lerr(err) : 0; break;
     }
-    default: return 2;
+    default: return 1;
   }
   x[0] = (uint64_t)r;
   return 0;
@@ -556,23 +596,18 @@ static void dispatch_fds(ctx_t *c, uint8_t mask) {
     sys_dispatch(c);
     return;
   }
-  // stand-ins: host fds at the vfds' positions, the positions read back after
-  struct vfile *vs[6] = {0};
-  int held[6] = {0};
-  for (int k = 0; k < 6; k++) {
-    if (!(mask & (1 << k)) || !(vs[k] = vf_get((int)c->x[k]))) continue;
-    int dup = 0;
-    for (int j = 0; j < k; j++) dup |= vs[j] == vs[k];
-    if (!dup) { pthread_mutex_lock(&vs[k]->mu); held[k] = 1; }
-    int h = vf_host(vs[k]);
-    if (h < 0) { for (int j = 0; j <= k; j++) if (held[j]) pthread_mutex_unlock(&vs[j]->mu); c->x[0] = (uint64_t)-5; return; }
-    if (!vs[k]->dir) lseek(h, (off_t)vs[k]->pos, SEEK_SET);
-    c->x[k] = (uint64_t)h;
+  // copy_file_range reads this input through a host fd at its current position
+  struct vfile *v = vf_get((int)c->x[0]);
+  pthread_mutex_lock(&v->mu);
+  int h = vf_host(v);
+  if (h < 0 || lseek(h, (off_t)v->pos, SEEK_SET) < 0) c->x[0] = (uint64_t)-5;
+  else {
+    c->x[0] = (uint64_t)h;
+    sys_dispatch(c);
+    off_t p = lseek(h, 0, SEEK_CUR);
+    if (p >= 0) v->pos = (uint64_t)p;
   }
-  DBG("vfd: call %d through a stand-in\n", (int)c->x[8]);
-  sys_dispatch(c);
-  for (int k = 0; k < 6; k++) if (vs[k] && !vs[k]->dir) { off_t p = lseek(vs[k]->host, 0, SEEK_CUR); if (p >= 0) vs[k]->pos = (uint64_t)p; }
-  for (int k = 0; k < 6; k++) if (held[k]) pthread_mutex_unlock(&vs[k]->mu);
+  pthread_mutex_unlock(&v->mu);
   ov_settle();
 }
 
@@ -598,7 +633,14 @@ int sys_exec_open(const char *guest, int *fd, uint32_t *mode, uint32_t *uid, uin
     return 0;
   }
   char place[4096] = "";  // (in a directory mounted twice: the place the program was found at, as openat notes it)
-  if (r == 0) snprintf(host, sizeof host, "%s%s", root, o.cl > 1 ? o.canon : "");
+  if (r == 0 && sys_ns_on()) {  // (a name store's: its host file, the mode and owner its inode's; what has none is no program)
+    if (!follow && S_ISLNK(o.ust.st_mode)) return -40;
+    if (!S_ISREG(o.ust.st_mode) || (need_x && !(o.ust.st_mode & 0111)) || ov_ns_host(o.canon, o.cl, host, NULL, NULL)) return -13;
+    int h = open(host, O_RDONLY | O_NONBLOCK | O_NOFOLLOW_ANY | O_CLOEXEC);
+    if (h < 0) return -lerr(errno);
+    *fd = h; *mode = o.ust.st_mode; *uid = o.ust.st_uid; *gid = o.ust.st_gid;
+    return 0;
+  } else if (r == 0) snprintf(host, sizeof host, "%s%s", root, o.cl > 1 ? o.canon : "");
   else if (sys_ov_on() && o.host[0]) { strlcpy(host, o.host, sizeof host); strlcpy(place, o.canon, sizeof place); }  // (in a mount, walked already)
   else if ((r = sys_resolve(guest, host, follow))) return r;
   if (!place[0] && !sys_ov_on() && sys_mount_aliased(host) && !sys_resolved_place(host, place, sizeof place)) place[0] = 0;
@@ -625,7 +667,8 @@ int sys_same_file(int h, const char *guest) {
   char vc[4096];
   if (vfd_is(h)) return ir == 0 && !vfd_canon(h, vc) && !strcmp(vc, o.cl > 1 ? o.canon : "/");
   if (ir == 0 && o.where == 2) return 0;  // (the image's entry, h a host file)
-  if (ir == 0) snprintf(host, sizeof host, "%s%s", root, o.cl > 1 ? o.canon : "");
+  if (ir == 0 && sys_ns_on()) { if (ov_ns_host(o.canon, o.cl, host, NULL, NULL)) return 0; }
+  else if (ir == 0) snprintf(host, sizeof host, "%s%s", root, o.cl > 1 ? o.canon : "");
   else if (sys_ov_on() && o.host[0]) strlcpy(host, o.host, sizeof host);  // (in a mount, walked already)
   else if (sys_resolve(guest, host, 1)) return 0;
   struct stat a, b;

@@ -1,4 +1,6 @@
-// inotify on FSEvents: watches by path, events matched against what each watch has seen.
+// inotify on FSEvents: watches by path, events matched against what each watch has seen. In a name store
+// (a container's root, a volume) watches by inode, its events from the store's ring, which every process
+// that changes the store writes (sys/overlay.c; a write's and a last close's from vm/syscall.c and href_put).
 #include "vm.h"
 
 static void ino_push(vino_t *v, int wd, uint32_t mask, uint32_t cookie, const char *name);
@@ -11,6 +13,8 @@ static void ino_restart(vino_t *v);
 
 static void ino_push(vino_t *v, int wd, uint32_t mask, uint32_t cookie, const char *name) {  // v->lock held
   if (v->queued > 16384) return;
+  ino_ev_t *l = v->tail;  // (the same as the last one not read yet: one, as Linux merges them)
+  if (l && l->wd == wd && l->mask == mask && l->cookie == cookie && !strcmp(l->name, name ? name : "")) return;
   ino_ev_t *e = calloc(1, sizeof *e);
   e->wd = wd; e->mask = mask; e->cookie = cookie;
   if (name) strlcpy(e->name, name, sizeof e->name);
@@ -39,6 +43,71 @@ static void known_scan(vino_t *v, int i) {
   if (d) closedir(d);
 }
 
+// ---- store watches (v->lock held)
+static void ino_forget(vino_t *v, int i) {  // the watch gone, as when its inode is (IN_IGNORED)
+  ino_push(v, v->w[i].wd, IN_IGNORED, 0, NULL);
+  known_free(v, i);
+  v->w[i] = v->w[--v->nw];
+}
+// what happened to inode ino itself (no name): to its watch, and to those on the directory it is named in
+static void ino_self(vino_t *v, uint64_t ino, uint32_t mask) {
+  int dirs = 0;
+  for (int i = 0; i < v->nw; i++) if (v->w[i].ino && v->w[i].ino >> 40 == ino >> 40 && v->w[i].ino != ino) dirs = 1;
+  uint64_t dir = 0;
+  uint32_t mode = 0;
+  char name[256];
+  if (dirs && ov_ns_name(ino, &dir, name, sizeof name, &mode)) dir = 0;
+  uint32_t isdir = S_ISDIR(mode) ? IN_ISDIR : 0;
+  for (uint32_t bit = 1; bit < IN_ISDIR; bit <<= 1) {
+    if (!(mask & bit)) continue;
+    for (int i = 0; dir && i < v->nw; i++)  // (the directory's first, as Linux's fsnotify_parent)
+      if (v->w[i].ino == dir && (v->w[i].mask & bit)) ino_push(v, v->w[i].wd, bit | isdir, 0, name);
+    for (int i = 0; i < v->nw; i++)
+      if (v->w[i].ino == ino && (v->w[i].mask & bit)) ino_push(v, v->w[i].wd, bit | isdir, 0, NULL);
+  }
+}
+static void ino_store_event(vino_t *v, const struct ov_event *e) {
+  uint32_t isdir = S_ISDIR(e->mode) ? IN_ISDIR : 0;
+  if (e->mask == IN_ATTRIB || e->mask == IN_MODIFY || e->mask == IN_CLOSE_WRITE) {
+    if (!e->dir) { ino_self(v, e->ino, e->mask); return; }
+    for (int i = 0; i < v->nw; i++)  // (the name it had when written: the directory's first, then its own)
+      if (v->w[i].ino == e->dir && (v->w[i].mask & e->mask)) ino_push(v, v->w[i].wd, e->mask | isdir, 0, e->name);
+    for (int i = 0; i < v->nw; i++)
+      if (v->w[i].ino == e->ino && (v->w[i].mask & e->mask)) ino_push(v, v->w[i].wd, e->mask | isdir, 0, NULL);
+    return;
+  }
+  if (e->mask == IN_DELETE && e->ino) {  // its own watch first: the link count, then gone with its last name
+    for (int i = 0; i < v->nw; i++) {
+      if (v->w[i].ino != e->ino) continue;
+      if (!isdir && (v->w[i].mask & IN_ATTRIB)) ino_push(v, v->w[i].wd, IN_ATTRIB, 0, NULL);
+      if (e->last) {
+        if (v->w[i].mask & IN_DELETE_SELF) ino_push(v, v->w[i].wd, IN_DELETE_SELF, 0, NULL);
+        ino_forget(v, i--);
+      }
+    }
+  }
+  if (e->dir && e->name[0])
+    for (int i = 0; i < v->nw; i++)
+      if (v->w[i].ino == e->dir && (v->w[i].mask & e->mask)) ino_push(v, v->w[i].wd, e->mask | isdir, e->cookie, e->name);
+  if (e->mask == IN_MOVED_TO && e->ino)
+    for (int i = 0; i < v->nw; i++)
+      if (v->w[i].ino == e->ino && (v->w[i].mask & IN_MOVE_SELF)) ino_push(v, v->w[i].wd, IN_MOVE_SELF, 0, NULL);
+}
+static void ino_tick(void *info) {
+  vino_t *v = info;
+  pthread_mutex_lock(&v->lock);
+  for (int t = 0; t < 64; t++) {
+    if (!v->posset[t]) continue;
+    struct ov_event e;
+    int r;
+    while ((r = ov_ev_get(t, &v->pos[t], &e))) {
+      if (r < 0) { ino_push(v, -1, IN_Q_OVERFLOW, 0, NULL); continue; }
+      ino_store_event(v, &e);
+    }
+  }
+  pthread_mutex_unlock(&v->lock);
+}
+
 static void ino_callback(ConstFSEventStreamRef ref, void *info, size_t n, void *paths, const FSEventStreamEventFlags flags[], const FSEventStreamEventId ids[]) {
   (void)ref; (void)ids;
   vino_t *v = info;
@@ -51,6 +120,7 @@ static void ino_callback(ConstFSEventStreamRef ref, void *info, size_t n, void *
     struct stat st;
     int exists = !lstat(path, &st);
     for (int i = 0; i < v->nw; i++) {
+      if (v->w[i].ino) continue;  // (a store's: by its events)
       const char *wp = v->w[i].path;
       size_t l = strlen(wp);
       uint32_t want = v->w[i].mask, m = 0;
@@ -84,9 +154,25 @@ static void ino_callback(ConstFSEventStreamRef ref, void *info, size_t n, void *
 // the stream follows the watch list: rebuilt when it changed (v->lock held)
 static void ino_restart(vino_t *v) {
   if (v->stream) { FSEventStreamStop(v->stream); FSEventStreamInvalidate(v->stream); FSEventStreamRelease(v->stream); v->stream = NULL; }
-  if (!v->nw) return;
+  if (!ino_queue) ino_queue = dispatch_queue_create("dockless.inotify", NULL);
+  int stores = 0, paths = 0;
+  for (int i = 0; i < v->nw; i++) { if (v->w[i].ino) stores = 1; else paths = 1; }
+  if (stores && !v->timer) {  // (the stores' events read every 20 ms, FSEvents' latency)
+    v->timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, ino_queue);
+    dispatch_set_context(v->timer, v);
+    dispatch_source_set_event_handler_f(v->timer, ino_tick);
+    dispatch_source_set_timer(v->timer, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC), 20 * NSEC_PER_MSEC, 5 * NSEC_PER_MSEC);
+    dispatch_resume(v->timer);
+  } else if (!stores && v->timer) {
+    dispatch_source_cancel(v->timer);
+    dispatch_release(v->timer);
+    v->timer = NULL;
+    memset(v->posset, 0, sizeof v->posset);
+  }
+  if (!paths) return;
   CFMutableArrayRef arr = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
   for (int i = 0; i < v->nw; i++) {
+    if (v->w[i].ino) continue;
     char dir[1024];
     struct stat st;
     strlcpy(dir, v->w[i].path, sizeof dir);
@@ -100,7 +186,6 @@ static void ino_restart(vino_t *v) {
                                   kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer | kFSEventStreamCreateFlagUseCFTypes * 0);
   CFRelease(arr);
   if (!v->stream) return;
-  if (!ino_queue) ino_queue = dispatch_queue_create("dockless.inotify", NULL);
   FSEventStreamSetDispatchQueue(v->stream, ino_queue);
   FSEventStreamStart(v->stream);
 }
@@ -132,7 +217,32 @@ int64_t ino_add(proc_t *p, int fd, const char *guest, uint32_t mask) {
   pthread_mutex_unlock(&proc_lock);
   if (n < 0) return -EINVAL;
   char host[4096], real[PATH_MAX];
-  int r = sys_resolve(guest, host, !(mask & IN_DONT_FOLLOW));
+  int r;
+  if (sys_ns_on()) {  // in a name store: by its inode (one of the image's copied up)
+    struct stat ns;
+    uint64_t ino;
+    if ((r = perm_watch(guest, mask))) return r;
+    if ((r = ov_ns_entry(-100, guest, !(mask & IN_DONT_FOLLOW), &ino, &ns)) < 0) return r;
+    if (r == 0) {
+      if ((mask & IN_ONLYDIR) && !S_ISDIR(ns.st_mode)) return -20;
+      vino_t *v = &vinos[n];
+      pthread_mutex_lock(&v->lock);
+      int wd = -1, t = (int)(ino >> 40);
+      for (int i = 0; i < v->nw; i++) if (v->w[i].ino == ino) { wd = v->w[i].wd; v->w[i].mask = (mask & IN_MASK_ADD) ? v->w[i].mask | mask : mask; }
+      if (wd < 0) {
+        if (v->nw == MAXWATCH) { pthread_mutex_unlock(&v->lock); return -28; }
+        wd = v->next_wd++;
+        memset(&v->w[v->nw], 0, sizeof v->w[v->nw]);
+        v->w[v->nw].wd = wd; v->w[v->nw].mask = mask; v->w[v->nw].ino = ino;
+        v->nw++;
+        if (t < 64 && !v->posset[t]) { v->pos[t] = ov_ev_head(t); v->posset[t] = 1; }
+        if (!v->timer) ino_restart(v);
+      }
+      pthread_mutex_unlock(&v->lock);
+      return wd;
+    }
+  }
+  r = sys_resolve(guest, host, !(mask & IN_DONT_FOLLOW));
   if (r) return r;
   if ((r = perm_watch(guest, mask))) return r;  // (the guest's read, as Linux's inode_permission asks)
   struct stat st;

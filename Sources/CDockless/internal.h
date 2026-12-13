@@ -53,6 +53,8 @@ const char *dkl_tty_path(void);                   // the calling process's contr
 const char *dkl_tty_by_index(int n);              // the container's terminal /dev/pts/n (host path), or NULL
 int dkl_tty_index(const char *path, dev_t rdev);  // a terminal's n in /dev/pts/n, by host path (rdev: path NULL); -1 none
 
+int sys_guest_executable(const char *guest);  // sys/dispatch.c: a regular file the guest's mode lets someone run (a name store's host objects are 0600 on the Mac)
+extern const char *dkl_workdir;  // vm/task.c: the first process's working directory as a guest path (--workdir: a name store's root has no host directory for it), or NULL
 extern int dkl_control_fd;  // vm/signal.c: a server's control fd (--control-fd), or -1
 extern int dkl_accept_execs;  // vm/exec.c: --accept-execs, docker exec's processes made in this engine
 int dkl_exec_socket_path(const char *root, char *out, size_t n);  // vm/exec.c: the socket of root's engine (0, or -1)
@@ -64,6 +66,8 @@ struct dkl_xhdr { uint32_t magic, proto, len, pad; };
 struct dkl_xrec { char op, pad[3]; int32_t v; };
 int vm_exec_listen(void);  // vm/exec.c: before the sandbox, with --accept-execs: the socket bound (-1: said, no execs)
 const char *vm_exec_socket(void);  // its path, NULL for none (the sandbox lets it be listened on)
+void vm_initial_cwd(const char *workdir, char *host, char *guest);
+int vm_start(const char *path, char **argv, char **envp, const char *host, const char *guest);
 int vm_find_program(const char *name, char **envp, const char *cwd, char *found, size_t n);  // vm/exec.c: a bare command in envp's PATH (0, or -2)
 // client.c (`dockless run --exec`): argv run in ROOT's engine, with these ids and groups (--ids's, --groups's forms),
 // environment, a terminal or not (its stdin), this process's stdio and working directory; its exit code a shell's
@@ -133,6 +137,9 @@ int sys_same_file(int h, const char *guest);  // a guest path names what host fd
 int sys_chdir_path(const char *g, char *out, char *gout);
 int sys_ov_on(void);
 int ov_mount_point(const char *guest, int dir);
+int ov_ns_mount(const char *host, const char *g, int ro);
+int ov_tree_count(void);
+const char *ov_tree_host(int t, int *ro);
 // (inherited and kept across exec; fs_*: the ids files are reached as, the effective ones' but by setfsuid and setfsgid)
 // (capabilities: those not permitted and not effective, so that all zero is root's every one; the inheritable held)
 // (cred_gen: moved by each change of the effective or fs ids, under dkl_ids_mu: PR_SET_PDEATHSIG's, vm/task.c)
@@ -167,7 +174,19 @@ struct dkl_caps *sys_caps(void);  // the container's first process's (its boundi
 // descriptor's) and chdir's (a path) or fchdir's (fd): 0, or -EACCES
 int perm_exec(const char *path, uint32_t mode, uint32_t uid, uint32_t gid);
 int perm_chdir(const char *path, int fd);
-int perm_watch(const char *path, uint32_t mask);  // inotify_add_watch's: read (0, or -EACCES)
+int perm_watch(const char *path, uint32_t mask);
+// inotify in a name store (sys/overlay.c): an entry's inode (copied up first; 1: not the store's), the stores'
+// changes, one name of an inode, a store's directory (0: root's, then each mounted one's)
+struct stat;
+int sys_ns_on(void);
+int ov_ns_entry(int dirfd, const char *guest, int follow, uint64_t *ino, struct stat *st);
+struct ov_event { uint32_t mask, cookie, mode; int last; uint64_t dir, ino; char name[256]; };
+uint64_t ov_ev_head(int t);
+void ov_ev_put(uint32_t mask, uint64_t dir, const char *name, size_t nl, uint64_t ino, uint32_t mode, int last, uint32_t cookie);
+uint64_t ov_ns_object(int h);
+int ov_ev_get(int t, uint64_t *pos, struct ov_event *out);
+int ov_ns_name(uint64_t ino, uint64_t *dir, char *name, size_t n, uint32_t *mode);
+const char *ov_store_dir(int t);  // inotify_add_watch's: read (0, or -EACCES)
 void ids_caps(const struct dkl_caps *c, uint64_t *eff, uint64_t *prm, uint64_t *inh);
 void ids_caps_bnd(const struct dkl_caps *c, uint64_t *nobnd, uint64_t *amb);  // (the bounding set's missing, the ambient)
 int64_t ids_capset(uint64_t eff, uint64_t prm, uint64_t inh);

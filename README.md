@@ -101,6 +101,16 @@ docker build -t app .
   committed are not read (nor listed), and neither are the containers made of them: pull or build them
   again (an image made by `docker commit` or `docker build` has to be made again); a pull writes the
   image's layers anew in place of 0.2's.
+- `~/.dockless` must be on an APFS volume (dockless stops otherwise). See [docs/storage.md](docs/storage.md)
+  for the home directory, images and the container file system.
+- Time Machine leaves out what can be pulled or built again, and the containers' changes: dockless
+  excludes `blobs/`, `refs/`, `i/`, `layers/`, `chains/`, `b/` (builds and their cache), `tmp/`, and the
+  containers' roots (`store.noindex/c/`), and builds' cache mounts (`store.noindex/m/`), as `tmutil addexclusion`
+  does (`tmutil isexcluded PATH` shows it). Named volumes (`store.noindex/v/`, and `volumes/` for those
+  made before 0.4.0) are backed up, as data only they may hold; `tmutil addexclusion` on that directory
+  (or on one volume's) leaves them out, and dockless never clears an
+  exclusion. Spotlight skips `~/.dockless` as a hidden directory, and the containers' roots
+  (`store.noindex/`) wherever `$DOCKLESS_HOME` is.
 - linux/amd64 images run with `--platform linux/amd64`, or when an image has no arm64 one: their x86-64
   programs run with FEX's JIT (FEXCore), dockless itself their kernel. The runner, `dkl-amd64`, comes
   with dockless, beside it (a build from source makes it with `make fex`; `scripts/fex/*.patch` are
@@ -116,8 +126,10 @@ docker build -t app .
   the orphans that end up under it. It comes with dockless, beside it (a build from source makes it
   with `make init`).
 - `-v HOST:GUEST` shows a Mac directory or a single file at GUEST (`:ro` makes writes fail with
-  EROFS); a named volume is a directory in `~/.dockless/volumes`, which starts as a copy of what the
-  container has where it is mounted. Both are the Mac's own files, not a copy.
+  EROFS); it is the Mac's own files, not a copy. A [named volume](docs/storage.md#volumes-and-cache-mounts)
+  starts as a copy of the directory where it is mounted. It keeps Linux names like a container's
+  root and lives in `~/.dockless/store.noindex/v`. A volume made before 0.4.0 stays in
+  `~/.dockless/volumes`.
 - `-p 15432:5432` publishes on the Mac's `127.0.0.1:15432`; an unpublished port stays on loopback
   under another number, so two containers can both listen on 5432.
 - A network is a set of names: every container shares one virtual network, 10.89.0.0/16, and a

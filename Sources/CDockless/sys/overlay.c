@@ -8,7 +8,14 @@
 // What root lacks, and which of its directories it has, is remembered (by path, with a generation
 // every change to root moves, shared by every dockless on the same root): most lookups then cost no
 // host call, below a directory the container wrote in too.
+// A root that is a name store (sys/store.c: names.db, data/) keeps the upper layer's names, inodes and
+// attributes there instead, a file's contents a host file of its own (its data path): names as Linux has
+// them (no case or Unicode folding, 255 bytes, 4096-byte paths). A whiteout is a name with no inode, an
+// opaque directory one flagged NS_OPAQUE. What has no host object (a directory, a symlink) is answered from
+// the store; the calls on a file's contents go to its host file as before.
 #include "sys.h"
+#include <dockless_store.h>
+#include <dockless_testing.h>
 
 #define WH_FLAG UF_OPAQUE
 
@@ -24,33 +31,342 @@ enum { OVC_NONE, OVC_ABSENT, OVC_DIR, OVC_OPAQUE };
 static uint64_t ovc_word(uint64_t h, uint32_t g) { return (h ^ ((uint64_t)g * 0x9E3779B97F4A7C15ull)) & ~3ull; }
 static int ovc_get(uint64_t h) {
   uint64_t w = __atomic_load_n(&ovcache[h & (OVC_SIZE - 1)], __ATOMIC_ACQUIRE);
-  return (w & ~3ull) == ovc_word(h, __atomic_load_n(ovg, __ATOMIC_ACQUIRE)) ? (int)(w & 3) : OVC_NONE;
+  return (w & ~3ull) == ovc_word(h, ov_gen()) ? (int)(w & 3) : OVC_NONE;
 }
 static void ovc_put(uint64_t h, uint32_t g, int what) { __atomic_store_n(&ovcache[h & (OVC_SIZE - 1)], ovc_word(h, g) | (uint64_t)what, __ATOMIC_RELEASE); }
 // after anything in root changed (never before: a lookup between would remember the old state)
-void ov_bump(void) { __atomic_add_fetch(ovg, 1, __ATOMIC_ACQ_REL); }
+// ---- stores mounted in a name store's tree (a container's volumes): tree t (from 1) at guest path guest, each
+// with a generation of its own, shared with every container that mounts it (a change in one, the others' lookups
+// walked again)
+static struct { char guest[1024], host[1024]; size_t gl; int ro; uint32_t *gen; struct ovring *ring; } ovt[NS_TREES];
+int ov_ntrees = 0;
+static uint32_t *ov_gen_shm(const char *dir);
+void ov_bump(void) {
+  __atomic_add_fetch(ovg, 1, __ATOMIC_ACQ_REL);
+  for (int t = 1; t <= ov_ntrees; t++) __atomic_add_fetch(ovt[t].gen, 1, __ATOMIC_ACQ_REL);
+}
 __thread int ov_pending;
 void ov_settle(void) { if (ov_pending) { ov_pending = 0; ov_bump(); } }
 
 static pthread_mutex_t cu_lock = PTHREAD_MUTEX_INITIALIZER;  // copies up one at a time
 
+// ---- the name store, when root is one: each process its own connection (one made before a fork is the
+// parent's: left as it is, never used or closed)
+static int ov_isns;
+static dev_t ov_rootdev;
+static nstore *ovs;
+static pid_t ovs_pid;
+static pthread_mutex_t ovs_mu = PTHREAD_MUTEX_INITIALIZER;
+int sys_ns_on(void) { return ov_isns; }
+static nstore *ov_ns_locked(void);
+static void ov_notify(const struct ns_event *e);
+nstore *ov_ns(void) {
+  pid_t me = getpid();
+  if (ovs && __atomic_load_n(&ovs_pid, __ATOMIC_ACQUIRE) == me) return ovs;
+  pthread_mutex_lock(&ovs_mu);
+  nstore *s = ov_ns_locked();
+  pthread_mutex_unlock(&ovs_mu);
+  return s;
+}
+static nstore *ov_ns_locked(void) {
+  pid_t me = getpid();
+  {
+  if (!ovs || ovs_pid != me) {
+    nstore *s;
+    if (ns_open(root, 0, &s)) { fprintf(stderr, "dockless: %s: its names cannot be read\n", root); exit(125); }
+    ns_set_notify(s, ov_notify);
+    for (int t = 1; t <= ov_ntrees; t++) {
+      nstore *m;
+      if (ns_open(ovt[t].host, 0, &m) || ns_attach(s, t, m, ovt[t].guest, ovt[t].ro)) { fprintf(stderr, "dockless: %s: its names cannot be read\n", ovt[t].host); exit(125); }
+    }
+    ovs = s;
+    __atomic_store_n(&ovs_pid, me, __ATOMIC_RELEASE);
+  }
+  }
+  return ovs;
+}
+// ---- what changed in a store, for inotify: a ring of its events in shared memory (/dkle.<hash of its
+// directory>), written by every process that changes it (its inodes its own, untagged), read by any that
+// watches; a reader too far behind is told it lost some (IN_Q_OVERFLOW)
+#define EVN 4096
+struct ovev { uint64_t seq; uint32_t mask, cookie, mode; uint8_t last, nl; uint64_t dir, ino; char name[256]; };
+struct ovring { uint64_t head, seen, pad[6]; struct ovev ev[EVN]; };  // (seen: the furthest any reader has read)
+static struct ovring *ov_ring_open(const char *dir) {
+  int fd = root_shm_open(dir, ROOT_EVENTS, O_RDWR | O_CREAT);
+  if (fd < 0) return NULL;
+  struct stat st;
+  void *p = MAP_FAILED;
+  if (!fstat(fd, &st) && (st.st_size >= (off_t)sizeof(struct ovring) || !ftruncate(fd, sizeof(struct ovring)))) p = mmap(NULL, sizeof(struct ovring), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  close(fd);
+  return p == MAP_FAILED ? NULL : p;
+}
+static struct ovring *ov_ring0;
+__thread int ov_quiet;  // (a copy up: nothing the guest sees changes)
+static struct ovring *ov_ring(int t) { return !t ? ov_ring0 : t <= ov_ntrees ? ovt[t].ring : NULL; }
+void ov_ev_put(uint32_t mask, uint64_t dir, const char *name, size_t nl, uint64_t ino, uint32_t mode, int last, uint32_t cookie) {
+  if (ov_quiet) return;
+  uint64_t any = dir ? dir : ino, m = (1ull << NS_TSHIFT) - 1;
+  struct ovring *r = ov_ring((int)(any >> NS_TSHIFT));
+  if (!r || nl > 255) return;
+  if (mask == 2 && !dir) {  // (IN_MODIFY of the inode the event before was too, and no one has read that yet: one, as Linux merges them)
+    uint64_t h = __atomic_load_n(&r->head, __ATOMIC_ACQUIRE);
+    struct ovev *p = h ? &r->ev[(h - 1) % EVN] : NULL;
+    if (p && h > __atomic_load_n(&r->seen, __ATOMIC_ACQUIRE) && __atomic_load_n(&p->seq, __ATOMIC_ACQUIRE) == h && p->mask == 2 && p->ino == (ino & m)) return;
+  }
+  char pn[256];
+  if ((mask == 2 || mask == 8) && !dir && __atomic_load_n(&r->seen, __ATOMIC_ACQUIRE)) {  // (watched: the name it has now, gone by when the watcher looks)
+    uint64_t d;
+    if (!ns_parent(ov_ns(), ino, &d, pn, sizeof pn)) { dir = d; name = pn; nl = strlen(pn); }
+  }
+  uint64_t i = __atomic_fetch_add(&r->head, 1, __ATOMIC_ACQ_REL);
+  struct ovev *e = &r->ev[i % EVN];
+  __atomic_store_n(&e->seq, 0, __ATOMIC_RELEASE);
+  e->mask = mask; e->cookie = cookie; e->mode = mode; e->last = (uint8_t)last; e->nl = (uint8_t)nl;
+  e->dir = dir & m; e->ino = ino & m;
+  if (nl) memcpy(e->name, name, nl);
+  e->name[nl] = 0;
+  __atomic_store_n(&e->seq, i + 1, __ATOMIC_RELEASE);
+}
+static void ov_notify(const struct ns_event *e) { ov_ev_put(e->mask, e->dir, e->name, e->nl, e->ino, e->mode, e->last, e->cookie); }
+uint64_t ov_ev_head(int t) { struct ovring *r = ov_ring(t); return r ? __atomic_load_n(&r->head, __ATOMIC_ACQUIRE) : 0; }
+// the event at *pos of tree t's store (its inodes tagged t): 1 and *pos moved on; 0 none yet; -1 lost (*pos at the oldest kept)
+int ov_ev_get(int t, uint64_t *pos, struct ov_event *out) {
+  struct ovring *r = ov_ring(t);
+  if (!r) return 0;
+  uint64_t h = __atomic_load_n(&r->head, __ATOMIC_ACQUIRE);
+  if (*pos >= h) return 0;
+  if (h - *pos > EVN) { *pos = h - EVN; return -1; }
+  struct ovev *e = &r->ev[*pos % EVN];
+  uint64_t s = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+  if (s != *pos + 1) { if (s > *pos + 1 || (s == 0 && h - *pos > EVN / 2)) { *pos = h > EVN ? h - EVN : 0; return -1; } return 0; }
+  uint64_t tg = (uint64_t)t << NS_TSHIFT;
+  out->mask = e->mask; out->cookie = e->cookie; out->mode = e->mode; out->last = e->last;
+  out->dir = e->dir ? e->dir | tg : 0; out->ino = e->ino ? e->ino | tg : 0;
+  memcpy(out->name, e->name, e->nl);
+  out->name[e->nl] = 0;
+  __atomic_thread_fence(__ATOMIC_ACQUIRE);
+  if (__atomic_load_n(&e->seq, __ATOMIC_ACQUIRE) != s) { *pos = h > EVN ? h - EVN : 0; return -1; }  // (written over meanwhile)
+  (*pos)++;
+  for (uint64_t sn = __atomic_load_n(&r->seen, __ATOMIC_ACQUIRE); sn < *pos && !__atomic_compare_exchange_n(&r->seen, &sn, *pos, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);) {}
+  return 1;
+}
+// a host object's inode: the store's number on the file, the tree's from its place in this engine
+uint64_t ov_ns_inode(const char *path, int fd) {
+  char v[24], p[PATH_MAX];
+  if (!path) {
+    if (fcntl(fd, F_GETPATH, p) < 0) return 0;
+    path = p;
+  }
+  int t = ov_ntrees ? ov_tree_of_host(path, NULL) : 0;
+  size_t n = t ? strlen(ovt[t].host) : rootlen;
+  if ((!t && strncmp(path, root, n)) || strncmp(path + n, "/data/", 6)) return 0;
+  ssize_t k = fd < 0 ? getxattr(path, INO_XATTR, v, sizeof v - 1, 0, XATTR_NOFOLLOW_ANY) : fgetxattr(fd, INO_XATTR, v, sizeof v - 1, 0, 0);
+  if (k <= 0) return 0;
+  v[k] = 0;
+  char *end;
+  uint64_t i = strtoull(v, &end, 16) & ((1ull << NS_TSHIFT) - 1);
+  return i && end == v + k ? (uint64_t)t << NS_TSHIFT | i : 0;
+}
+uint64_t ov_ns_object(int h) { return ov_ns_inode(NULL, h); }
+// one name of inode ino (its directory, the name) and its mode
+int ov_ns_name(uint64_t ino, uint64_t *dir, char *name, size_t n, uint32_t *mode) {
+  struct ns_attr a;
+  if (ns_getattr(ov_ns(), ino, &a)) return -2;
+  *mode = a.mode;
+  return ns_parent(ov_ns(), ino, dir, name, n);
+}
+// a store's directory: root's (0) or a mounted one's
+const char *ov_store_dir(int t) { return !t ? root : t <= ov_ntrees ? ovt[t].host : NULL; }
+
+// the mounted store whose tree canonical path c is in (the innermost): its number, 0 for root's own
+int ov_tree_of(const char *c, size_t n) {
+  int b = 0;
+  for (int t = 1; t <= ov_ntrees; t++)
+    if (ovt[t].gl <= n && !memcmp(c, ovt[t].guest, ovt[t].gl) && (c[ovt[t].gl] == '/' || ovt[t].gl == n) && (!b || ovt[t].gl > ovt[b].gl)) b = t;
+  return b;
+}
+// a mounted store's place, c itself: its number (0: none)
+int ov_tree_point(const char *c, size_t n) {
+  for (int t = 1; t <= ov_ntrees; t++) if (ovt[t].gl == n && !memcmp(c, ovt[t].guest, n)) return t;
+  return 0;
+}
+int ov_tree_ro(const char *c, size_t n) { int t = ov_ntrees ? ov_tree_of(c, n) : 0; return t && ovt[t].ro; }
+int ov_tree_count(void) { return ov_ntrees; }
+int ov_tree_of_host(const char *host, int *ro) {
+  for (int t = 1; t <= ov_ntrees; t++) {
+    size_t l = strlen(ovt[t].host);
+    if (!strncmp(host, ovt[t].host, l) && (host[l] == '/' || !host[l])) { if (ro) *ro = ovt[t].ro; return t; }
+  }
+  return 0;
+}
+const char *ov_tree_host(int t, int *ro) { if (ro) *ro = ovt[t].ro; return ovt[t].host; }
+// the store c's entries are in (root's, or a mounted one's)
+static nstore *ov_nsp(const char *c, size_t n) {
+  int t = ov_ntrees ? ov_tree_of(c, n) : 0;
+  return ns_tree(ov_ns(), (uint64_t)t << NS_TSHIFT);
+}
+// a store mounted at canonical guest path g (its place made already, ov_mount_point): -1 when root is no store
+int ov_ns_mount(const char *host, const char *g, int ro) {
+  if (!ov_isns || ov_ntrees + 1 >= NS_TREES || strlen(g) >= sizeof ovt[0].guest || strlen(host) >= sizeof ovt[0].host) return -1;
+  int t = ov_ntrees + 1;
+  strlcpy(ovt[t].guest, g, sizeof ovt[t].guest);
+  strlcpy(ovt[t].host, host, sizeof ovt[t].host);
+  ovt[t].gl = strlen(g);
+  ovt[t].ro = ro;
+  ovt[t].gen = ov_gen_shm(host);
+  ovt[t].ring = ov_ring_open(host);
+  nstore *m;
+  if (ns_open(host, 0, &m)) return -1;
+  pthread_mutex_lock(&ovs_mu);
+  int r = ns_attach(ov_ns_locked(), t, m, g, ro);
+  if (!r) __atomic_store_n(&ov_ntrees, t, __ATOMIC_RELEASE);
+  pthread_mutex_unlock(&ovs_mu);
+  if (r) { ns_close(m); return -1; }
+  ov_bump();
+  return 0;
+}
+// the store's attributes as a stat (st_ino the store's inode, st_flags UF_OPAQUE for an opaque directory)
+static void ns_st(const struct ns_attr *a, struct stat *st) {
+  memset(st, 0, sizeof *st);
+  st->st_dev = ov_rootdev; st->st_ino = a->ino; st->st_mode = (mode_t)a->mode; st->st_nlink = (nlink_t)a->nlink;
+  st->st_uid = a->uid; st->st_gid = a->gid; st->st_rdev = (dev_t)a->rdev; st->st_size = (off_t)a->size;
+  st->st_blocks = (blkcnt_t)a->blocks; st->st_blksize = 4096; st->st_flags = (a->flags & NS_OPAQUE) ? UF_OPAQUE : 0;
+  st->st_atimespec.tv_sec = a->atime / 1000000000; st->st_atimespec.tv_nsec = a->atime % 1000000000;
+  st->st_mtimespec.tv_sec = a->mtime / 1000000000; st->st_mtimespec.tv_nsec = a->mtime % 1000000000;
+  st->st_ctimespec.tv_sec = a->ctime / 1000000000; st->st_ctimespec.tv_nsec = a->ctime % 1000000000;
+}
+// such a stat as the guest sees it (the store's inode numbers apart from the image's)
+void ov_ns_lstat(const struct stat *st, struct lstat *l) {
+  memset(l, 0, sizeof *l);
+  l->dev = dev_d2l(st->st_dev); l->ino = NS_GINO(st->st_ino); l->mode = st->st_mode; l->nlink = st->st_nlink;
+  l->uid = st->st_uid; l->gid = st->st_gid; l->rdev = (uint64_t)st->st_rdev; l->size = st->st_size;
+  l->blksize = 4096; l->blocks = st->st_blocks;
+  l->atime = st->st_atimespec.tv_sec; l->atime_ns = st->st_atimespec.tv_nsec;
+  l->mtime = st->st_mtimespec.tv_sec; l->mtime_ns = st->st_mtimespec.tv_nsec;
+  l->ctime = st->st_ctimespec.tv_sec; l->ctime_ns = st->st_ctimespec.tv_nsec;
+}
+int ov_ns_getattr(uint64_t ino, struct stat *st) {
+  struct ns_attr a;
+  int r = ns_getattr(ov_ns(), ino, &a);
+  if (!r) ns_st(&a, st);
+  return r;
+}
+// the store's inode at canonical path c, remembered (by path, in the generation it was found in): 0 (*ino),
+// 1 a whiteout, -2 nothing (or no directory on the way)
+#define NSC_SIZE 16384
+static struct { uint64_t h, ino; uint32_t g, n; int k; } nsc[NSC_SIZE];
+static os_unfair_lock nsc_lock = OS_UNFAIR_LOCK_INIT;
+int ov_ns_walk(const char *c, size_t n, uint64_t *ino) {
+  *ino = 0;
+  if (n <= 1) { *ino = NS_ROOT; return 0; }
+  int t = ov_ntrees ? ov_tree_point(c, n) : 0;
+  if (t) { *ino = (uint64_t)t << NS_TSHIFT | NS_ROOT; return 0; }
+  uint64_t h = ovh(c, n);
+  uint32_t g = ov_gen();
+  os_unfair_lock_lock(&nsc_lock);
+  int hit = nsc[h & (NSC_SIZE - 1)].h == h && nsc[h & (NSC_SIZE - 1)].g == g && nsc[h & (NSC_SIZE - 1)].n == n;
+  int k = nsc[h & (NSC_SIZE - 1)].k;
+  if (hit) *ino = nsc[h & (NSC_SIZE - 1)].ino;
+  os_unfair_lock_unlock(&nsc_lock);
+  if (hit) return k;
+  size_t pl = n;
+  while (pl && c[pl - 1] != '/') pl--;
+  uint64_t parent;
+  k = ov_ns_walk(c, pl > 1 ? pl - 1 : 1, &parent);
+  if (!k) {
+    k = ns_lookup(ov_ns(), parent, c + pl, n - pl, ino);
+    if (k < 0) { k = -2; *ino = 0; }
+  } else { k = -2; *ino = 0; }
+  os_unfair_lock_lock(&nsc_lock);
+  nsc[h & (NSC_SIZE - 1)].h = h; nsc[h & (NSC_SIZE - 1)].g = g; nsc[h & (NSC_SIZE - 1)].n = (uint32_t)n;
+  nsc[h & (NSC_SIZE - 1)].k = k; nsc[h & (NSC_SIZE - 1)].ino = *ino;
+  os_unfair_lock_unlock(&nsc_lock);
+  return k;
+}
+// c's parent directory in the store (0, *pino) and its last name
+int ov_ns_parent(const char *c, size_t n, uint64_t *pino, const char **name, size_t *nl) {
+  size_t pl = n;
+  while (pl && c[pl - 1] != '/') pl--;
+  *name = c + pl; *nl = n - pl;
+  int k = ov_ns_walk(c, pl > 1 ? pl - 1 : 1, pino);
+  return k ? -2 : 0;
+}
+// a new entry at canonical path c (its parent in the store): a regular file or a FIFO (its host object made
+// first), a socket (data: the host object a bind made, ns_data_new's id), a directory, a symlink (target),
+// a device. hp (if given): the host object's path; *ino its inode
+int ov_ns_make(const char *c, size_t n, uint32_t mode, uint32_t uid, uint32_t gid, uint64_t rdev, uint64_t data, const char *target, size_t tl, uint64_t *ino, char *hp) {
+  nstore *s = ov_ns(), *ds = ov_nsp(c, n);
+  uint64_t parent, id = 0, i = 0;
+  const char *name;
+  size_t nl;
+  if (ov_ns_parent(c, n, &parent, &name, &nl)) return -2;
+  char h[1200];
+  if (S_ISSOCK(mode) && data) { id = data; ns_data_path(ds, id, h, sizeof h); }
+  else if (S_ISREG(mode) || S_ISFIFO(mode)) {
+    if (ov_tree_ro(c, n)) return -30;
+    int r = ns_data_new(ds, &id, h, sizeof h);
+    if (r) return r;
+    if (S_ISFIFO(mode)) r = mkfifo(h, 0600) ? -lerr(errno) : 0;
+    else { int fd = open(h, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600); r = fd < 0 ? -lerr(errno) : (close(fd), 0); }
+    if (r) return r;
+  }
+  int r = ns_make(s, parent, name, nl, mode, uid, gid, rdev, id, target, tl, &i);
+  if (r) { if (id && !data) unlink(h); ov_bump(); return r; }
+  if (id) ns_mark(h, i);
+  if (hp) { if (id) strlcpy(hp, h, 1200); else hp[0] = 0; }
+  if (ino) *ino = i;
+  ov_bump();
+  return 0;
+}
+// the host object of the store's entry at c (a regular file's, a FIFO's): its path, or -ENOENT; ino, a (if given)
+int ov_ns_host(const char *c, size_t n, char *hp, uint64_t *ino, struct ns_attr *a) {
+  uint64_t i;
+  struct ns_attr x;
+  if (!a) a = &x;
+  if (ov_ns_walk(c, n, &i) || ns_getattr(ov_ns(), i, a)) return -2;
+  if (ino) *ino = i;
+  if (!a->data) return -95;  // (no host object: a directory, a symlink, a device)
+  ns_data_path(ns_tree(ov_ns(), i), a->data, hp, 1200);
+  return 0;
+}
+
+// the generation of the tree at host directory dir, shared by every process that has it (/dklo.<hash of dir>);
+// one of this process's own when there is no shared memory to be had
+static uint32_t *ov_gen_shm(const char *dir) {
+  int fd = root_shm_open(dir, ROOT_OVERLAY, O_RDWR | O_CREAT);
+  if (fd >= 0) {
+    struct stat st;
+    void *p = MAP_FAILED;
+    if (!fstat(fd, &st) && (st.st_size >= 4096 || !ftruncate(fd, 4096))) p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (p != MAP_FAILED) return p;
+  }
+  void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  return p != MAP_FAILED ? p : &ov_gen_local;
+}
 void ov_setup(void) {
   if (!sys_lower_path()) return;
   if (idx_setup()) { fprintf(stderr, "dockless: %s: not an image this dockless reads\n", sys_lower_path()); exit(125); }
-  uint64_t h = ovh(root, rootlen);
-  char name[40];
-  snprintf(name, sizeof name, "/dklo.%016llx", (unsigned long long)h);
-  int fd = shm_open(name, O_RDWR | O_CREAT, 0600);
-  if (fd >= 0) {
-    struct stat st;
-    if (!fstat(fd, &st) && (st.st_size >= 4096 || !ftruncate(fd, 4096))) {
-      void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-      if (p != MAP_FAILED) ovg = p;
-    }
-    close(fd);
-  }
+  ovg = ov_gen_shm(root);
   ov_bump();
+  if (ns_is_store(root)) {
+    struct stat rs;
+    ov_rootdev = stat(root, &rs) ? 0 : rs.st_dev;
+    ov_ring0 = ov_ring_open(root);
+    ov_isns = 1;
+    ov_ns();
+  }
   ov_on = 1;
+}
+
+// The unit-test overlay has no mounted stores or live descriptors.
+void dkl_test_overlay_close(void) {
+  if (ovs) { ns_close(ovs); ovs = NULL; }
+  if (ov_ring0) { munmap(ov_ring0, sizeof *ov_ring0); ov_ring0 = NULL; }
+  if (ovg != &ov_gen_local) { munmap(ovg, 4096); ovg = &ov_gen_local; }
+  ov_isns = ov_on = 0;
+  memset(ovcache, 0, sizeof ovcache);
+  dkl_test_index_close();
 }
 
 static int ov_dev(const char *d) {  // the devices the engine gives itself (sys/path.c's resolve_at); the rest of /dev is the image's
@@ -86,10 +402,20 @@ static void up_host(const char *c, size_t n, char *h) { memcpy(h, root, rootlen)
 // what root holds at canonical path c: 0 nothing, 1 an entry (st), 2 a whiteout
 int up_get(const char *c, size_t n, struct stat *st) {
   char h[8192];
+  if (ov_isns) {
+    uint64_t ino;
+    uint32_t g = ov_gen();
+    int k = ov_ns_walk(c, n, &ino);
+    if (k == 1) return 2;
+    if (k == -2) { ovc_put(ovh(c, n), g, OVC_ABSENT); return 0; }
+    if (k || ov_ns_getattr(ino, st)) return 0;
+    if (S_ISDIR(st->st_mode)) ovc_put(ovh(c, n), g, st->st_flags & WH_FLAG ? OVC_OPAQUE : OVC_DIR);
+    return 1;
+  }
   if (n == 1) return fstatat(AT_FDCWD, root, st, 0) ? 0 : 1;
   uint64_t hh = ovh(c, n);
   if (ovc_get(hh) == OVC_ABSENT) return 0;
-  uint32_t g = __atomic_load_n(ovg, __ATOMIC_ACQUIRE);
+  uint32_t g = ov_gen();
   up_host(c, n, h);
   if (fstatat(AT_FDCWD, h, st, NFA)) { if (errno == ENOENT || errno == ENOTDIR) ovc_put(hh, g, OVC_ABSENT); return 0; }
   if (S_ISDIR(st->st_mode)) ovc_put(hh, g, st->st_flags & WH_FLAG ? OVC_OPAQUE : OVC_DIR);
@@ -132,7 +458,11 @@ static void put_whiteouts_back(const char *h, char **names, int n) {
     if (fd >= 0) { close(fd); lchflags(x, WH_FLAG); }
   }
 }
-uint32_t ov_gen(void) { return __atomic_load_n(ovg, __ATOMIC_ACQUIRE); }
+uint32_t ov_gen(void) {
+  uint32_t g = __atomic_load_n(ovg, __ATOMIC_ACQUIRE);
+  for (int t = 1; t <= ov_ntrees; t++) g += __atomic_load_n(ovt[t].gen, __ATOMIC_ACQUIRE) * (uint32_t)(2 * t + 1);
+  return g;
+}
 // every whiteout in root's tree at h gone (a directory just moved: nothing of the image's below it)
 static void whiteouts_below(const char *h) {
   DIR *d = opendir(h);
@@ -337,6 +667,7 @@ restart:;
         char h[8192];
         ssize_t k;
         if (inm) memcpy(t, ml, (size_t)(k = mk));  // (read already)
+        else if (ov_isns) { if ((k = ns_readlink(ov_ns(), st.st_ino, t, sizeof t - 1)) < 0) return (int)k; }
         else { up_host(cur, cl, h); k = readlink(h, t, sizeof t - 1); }
         if (k < 0) return -lerr(errno);
         tl = (size_t)k;
@@ -378,7 +709,8 @@ restart:;
   }
   // the root itself
   o->where = 1; o->e = idx_find("/", 1); o->lower_vis = o->e != NULL;
-  fstatat(AT_FDCWD, root, &o->ust, 0);
+  if (ov_isns) ov_ns_getattr(NS_ROOT, &o->ust);
+  else fstatat(AT_FDCWD, root, &o->ust, 0);
   strcpy(o->canon, "/"); o->cl = 1;
   return 0;
 }
@@ -421,6 +753,112 @@ int ov_at(int dirfd, const char *guest, int follow, struct ovr *o) {
   return ov_resolve(g, follow, o);
 }
 
+// ---- making entries in a name store, as Linux makes them: the guest's umask on the mode (a symlink's
+// 0777), the fs ids the owner, a set-group-ID directory's group (a directory in one set-group-ID too, a
+// group-executable set-group-ID file of a group the caller is not in losing that bit, unless CAP_FSETID)
+mode_t ov_umask = 022;
+static int parent_up(const char *c, size_t n);
+static void ov_unwhite(const char *c, size_t n);
+static int ov_still(const struct ovr *h);
+static int ns_create_at(struct ovr *o, uint32_t mode, uint64_t rdev, const char *target, uint64_t data, char *hp, uint64_t *ino) {
+  if (o->where) return -17;
+  int r = parent_up(o->canon, o->cl);
+  if (r) return r;
+  struct stat ps;
+  size_t pl = o->cl;
+  while (pl && o->canon[pl - 1] != '/') pl--;
+  if (up_get(o->canon, pl > 1 ? pl - 1 : 1, &ps) != 1) return -2;
+  if (!S_ISDIR(ps.st_mode)) return -20;
+  ov_unwhite(o->canon, o->cl);
+  pthread_mutex_lock(&dkl_ids_mu);
+  uint32_t u = fsuid, g = fsgid, ng = IDS->ngroups, groups[DKL_NGROUPS];
+  memcpy(groups, IDS->groups, ng * sizeof *groups);
+  pthread_mutex_unlock(&dkl_ids_mu);
+  if (!S_ISLNK(mode)) mode = (mode & S_IFMT) | (mode & 07777 & ~(uint32_t)__atomic_load_n(&ov_umask, __ATOMIC_RELAXED));
+  else mode = S_IFLNK | 0777;
+  if ((ps.st_mode & S_ISGID) && !S_ISLNK(mode)) {
+    uint32_t own = g;
+    g = ps.st_gid;
+    int member = g == own;
+    for (uint32_t k = 0; k < ng && !member; k++) member = groups[k] == g;
+    if (S_ISDIR(mode)) mode |= S_ISGID;
+    else if ((mode & (S_ISGID | S_IXGRP)) == (S_ISGID | S_IXGRP) && !member && !dkl_cap(CAPS, CAP_FSETID)) mode &= ~(uint32_t)S_ISGID;
+  }
+  uint64_t i;
+  r = ov_ns_make(o->canon, o->cl, mode, u, g, rdev, data, target, target ? strlen(target) : 0, &i, hp);
+  if (r) return r;
+  // a directory made where the image has one (hidden by a whiteout): the image's stays hidden below it
+  if (S_ISDIR(mode) && idx_find(o->canon, o->cl)) { ns_set_flags(ov_ns(), i, NS_OPAQUE); ov_bump(); }
+  if (ino) *ino = i;
+  return 0;
+}
+int ov_ns_create_at(struct ovr *o, uint32_t mode, uint64_t rdev, const char *target, char *hp, uint64_t *ino) {
+  return ns_create_at(o, mode, rdev, target, 0, hp, ino);
+}
+// a unix socket's address in a name store: the host object of the socket there (1: not the layers'); for a
+// name nothing has, a host path a bind may make its socket at, named in the store once it is bound
+// (ov_ns_sock_bound; a connect to it finds nothing there, ENOENT)
+static __thread struct ovr ns_sock_o;
+static __thread uint64_t ns_sock_id;
+int ov_ns_sock(const char *guest, char *host) {
+  struct ovr o;
+  ns_sock_id = 0;
+  int r = ov_at(-100, guest, 0, &o);
+  if (r) return r;
+  if (o.where == 2) return -111;  // (the image's: no socket bound there, ECONNREFUSED)
+  if (o.where == 1) { r = ov_ns_host(o.canon, o.cl, host, NULL, NULL); return r == -95 ? -111 : r; }
+  if ((r = parent_up(o.canon, o.cl))) return r;
+  struct stat ps;
+  size_t pl = o.cl;
+  while (pl && o.canon[pl - 1] != '/') pl--;
+  if (up_get(o.canon, pl > 1 ? pl - 1 : 1, &ps) != 1) return -2;
+  if (!S_ISDIR(ps.st_mode)) return -20;
+  uint64_t id;
+  if (ov_tree_ro(o.canon, o.cl)) return -30;
+  if ((r = ns_data_new(ov_nsp(o.canon, o.cl), &id, host, 4096))) return r;
+  ns_sock_o = o; ns_sock_id = id;
+  return 0;
+}
+void ov_ns_sock_bound(void) {
+  if (!ns_sock_id) return;
+  uint64_t id = ns_sock_id;
+  ns_sock_id = 0;
+  if (ns_create_at(&ns_sock_o, S_IFSOCK | 0777, 0, NULL, id, NULL, NULL)) {
+    char h[1200];
+    ns_data_path(ov_nsp(ns_sock_o.canon, ns_sock_o.cl), id, h, sizeof h);
+    unlink(h);
+  }
+}
+// the same by a call's path (OV_CREATE's lookup): 1 when not the layers' (in a mount: the caller's as before)
+int ov_ns_create(int dirfd, const char *guest, uint32_t mode, uint64_t rdev, const char *target, char *hp) {
+  struct ovr o;
+  int r = ov_at(dirfd, guest, OV_CREATE, &o);
+  if (r) return r;
+  return ov_ns_create_at(&o, mode, rdev, target, hp, NULL);
+}
+// the store's entry a call names (copied up first): 0 and its inode (and attributes, as a stat, in st); 1 not
+// the layers'
+int ov_ns_entry(int dirfd, const char *guest, int follow, uint64_t *ino, struct stat *st) {
+  struct ovr o;
+  int r = ov_at(dirfd, guest, follow, &o);
+  if (r) return r;
+  if (o.held == 3 || (o.held && !ov_still(&o))) return -2;
+  if (o.where == 0) return -2;
+  if (o.where == 2 && (r = ov_copy_up(o.canon, o.cl))) return r;
+  if ((r = ov_ns_walk(o.canon, o.cl, ino))) return -2;
+  return st ? ov_ns_getattr(*ino, st) : 0;
+}
+// a guest's stat of an entry of root's (o where 1), as both layers have it
+void ov_upper_lstat(const struct ovr *o, struct lstat *l) {
+  if (ov_isns) ov_ns_lstat(&o->ust, l);
+  else {
+    char p[8192];
+    snprintf(p, sizeof p, "%s%s", root, o->cl > 1 ? o->canon : "");
+    stat_d2l(&o->ust, l, p, -1);
+  }
+  ov_merged_stat(o->canon, o->cl, &o->ust, l);
+}
+
 // ---- copying up
 static int copy_meta(const char *h, const struct idx_ent *e) {
   struct lstat l;
@@ -431,6 +869,50 @@ static int copy_meta(const char *h, const struct idx_ent *e) {
   }
   struct timespec ts[2] = {{l.atime, l.atime_ns}, {l.mtime, l.mtime_ns}};
   utimensat(AT_FDCWD, h, ts, AT_SYMLINK_NOFOLLOW);
+  return 0;
+}
+// (copy_up_locked, with a name store) the image's entry e at c made in the store, its parent there already: a
+// file's contents copied into its host object, which records the image's entry it came from
+static int ns_copy_up(const char *c, size_t n, const struct idx_ent *e) {
+  nstore *s = ov_ns();
+  struct lstat l;
+  idx_stat(e, &l);
+  uint64_t parent, id = 0, ino;
+  const char *name;
+  size_t nl;
+  if (ov_ns_parent(c, n, &parent, &name, &nl)) return -2;
+  char h[1200];
+  int r = 0;
+  if (S_ISREG(l.mode) || S_ISFIFO(l.mode)) {
+    if ((r = ns_data_new(s, &id, h, sizeof h))) return r;
+    if (S_ISFIFO(l.mode)) r = mkfifo(h, 0600) ? -lerr(errno) : 0;
+    else {
+      int fd = open(h, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+      if (fd < 0) return -lerr(errno);
+      static __thread char buf[1 << 16];
+      uint64_t off = 0;
+      ssize_t k;
+      while ((k = idx_pread(e, buf, sizeof buf, off)) > 0) {
+        if (write(fd, buf, (size_t)k) != k) { r = -lerr(errno); break; }
+        off += (uint64_t)k;
+      }
+      if (k < 0) r = -5;
+      char o[24];  // which of the image's files this is a copy of: an open of it reads this from now on
+      snprintf(o, sizeof o, "%llx", (unsigned long long)e->st.ino);
+      if (!r) fsetxattr(fd, ORIGIN_XATTR, o, strlen(o), 0, 0);
+      struct timespec ts[2] = {{l.atime, l.atime_ns}, {l.mtime, l.mtime_ns}};
+      if (!r) futimens(fd, ts);
+      close(fd);
+    }
+    if (r) { unlink(h); return r; }
+  }
+  size_t tl = 0;
+  const char *t = S_ISLNK(l.mode) ? idx_link(e, &tl) : NULL;
+  r = ns_make(s, parent, name, nl, l.mode, l.uid, l.gid, l.rdev, id, t, tl, &ino);
+  if (r) { if (id) unlink(h); ov_bump(); return r == -17 ? 0 : r; }  // (EEXIST: copied up meanwhile, by another)
+  if (id) ns_mark(h, ino);
+  if (!S_ISREG(l.mode)) ns_utimes(s, ino, l.atime * 1000000000 + l.atime_ns, l.mtime * 1000000000 + l.mtime_ns);
+  ov_bump();
   return 0;
 }
 static int copy_up_locked(const char *c, size_t n) {
@@ -449,6 +931,7 @@ static int copy_up_locked(const char *c, size_t n) {
     int r = copy_up_locked(pc, pl);
     if (r) return r;
   }
+  if (ov_isns) { ov_quiet++; int r = ns_copy_up(c, n, e); ov_quiet--; return r; }
   char h[8192];
   up_host(c, n, h);
   uint32_t mode = idx_mode(e);
@@ -531,6 +1014,14 @@ static int copy_up_tree(const char *c, size_t n) {
 int ov_whiteout(const char *c, size_t n) {
   int r = parent_up(c, n);
   if (r) return r;
+  if (ov_isns) {
+    uint64_t p;
+    const char *nm;
+    size_t nl;
+    r = ov_ns_parent(c, n, &p, &nm, &nl) ? -2 : ns_whiteout(ov_ns(), p, nm, nl);
+    ov_bump();
+    return r;
+  }
   char h[8192];
   up_host(c, n, h);
   int fd = open(h, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW_ANY | O_CLOEXEC, 0600);
@@ -543,6 +1034,14 @@ int ov_whiteout(const char *c, size_t n) {
 static void ov_unwhite(const char *c, size_t n) {
   struct stat st;
   if (up_get(c, n, &st) != 2) return;
+  if (ov_isns) {
+    uint64_t p;
+    const char *nm;
+    size_t nl;
+    if (!ov_ns_parent(c, n, &p, &nm, &nl)) ns_unwhite(ov_ns(), p, nm, nl);
+    ov_bump();
+    return;
+  }
   char h[8192];
   up_host(c, n, h);
   unlink(h);
@@ -557,7 +1056,8 @@ static int ov_still(const struct ovr *h) {
   if (c.where == 2) return 1;
   if (c.where != 1) return 0;
   char p[8192], o[24] = "", want[24];
-  up_host(c.canon, c.cl, p);
+  if (ov_isns) { if (ov_ns_host(c.canon, c.cl, p, NULL, NULL)) return 0; }
+  else up_host(c.canon, c.cl, p);
   ssize_t n = getxattr(p, ORIGIN_XATTR, o, sizeof o - 1, 0, XATTR_NOFOLLOW);
   snprintf(want, sizeof want, "%llx", (unsigned long long)h->e->st.ino);
   return n > 0 && (o[n] = 0, !strcmp(o, want));
@@ -582,6 +1082,13 @@ int ov_host_path(int dirfd, const char *guest, int follow, int write, char *out)
     } else if (up_get(o.canon, o.cl, &st) == 2) return -2;
   }
   if (write) ov_pending = 1;
+  if (ov_isns) {  // (a file's host object; what has none, or is not there, is the store's to answer)
+    char hp[1200];
+    if ((r = ov_ns_host(o.canon, o.cl, hp, NULL, NULL))) return r == -95 ? -95 : write ? -95 : -2;
+    if (write && ov_tree_ro(o.canon, o.cl)) return -30;
+    strlcpy(out, hp, 4096);
+    return 0;
+  }
   up_host(o.canon, o.cl, out);
   return 0;
 }
@@ -615,7 +1122,24 @@ int ov_list(const char *c, size_t n, struct ov_dent **out, int *count) {
   int us = up_get(c, n, &st), opaque = us == 1 && is_opaque(&st);
   char (*wh)[256] = NULL;
   int nwh = 0;
-  if (us == 1 && S_ISDIR(st.st_mode)) {
+  if (us == 1 && S_ISDIR(st.st_mode) && ov_isns) {
+    struct ns_dent *d;
+    int nd;
+    int r = ns_list(ov_ns(), st.st_ino, 1, &d, &nd);
+    if (r) return r;
+    for (int i = 0; i < nd; i++) {
+      if (!d[i].ino) {
+        wh = realloc(wh, (nwh + 1) * sizeof *wh);
+        strlcpy(wh[nwh++], d[i].name, 256);
+        continue;
+      }
+      if (k == cap) { cap = cap ? cap * 2 : 64; l = realloc(l, cap * sizeof *l); }
+      memcpy(l[k].name, d[i].name, (size_t)d[i].len + 1);
+      l[k].type = (uint8_t)((d[i].mode >> 12) & 15); l[k].ino = NS_GINO(d[i].ino);
+      k++;
+    }
+    free(d);
+  } else if (us == 1 && S_ISDIR(st.st_mode)) {
     char h[8192];
     up_host(c, n, h);
     DIR *d = opendir(h);
@@ -695,7 +1219,7 @@ int ov_unlink(int dirfd, const char *guest, int dir) {
   uint32_t mode = o.where == 1 ? o.ust.st_mode : idx_mode(o.e);
   if (dir && !S_ISDIR(mode)) return -20;
   if (!dir && S_ISDIR(mode)) return -21;
-  if (o.cl == 1) return -16;  // EBUSY: the root
+  if (o.cl == 1 || (ov_ntrees && ov_tree_point(o.canon, o.cl))) return -16;  // EBUSY: the root, a mounted store's place
   if (dir) {
     struct ov_dent *l; int k;
     if ((r = ov_list(o.canon, o.cl, &l, &k))) return r;
@@ -706,6 +1230,22 @@ int ov_unlink(int dirfd, const char *guest, int dir) {
   up_host(o.canon, o.cl, h);
   ov_names_lock(1);  // (the removal and its open files' bookkeeping: no lookup's vfd between them)
   vfd_pin(o.canon);  // (an open file copied up meanwhile: reading that copy still)
+  if (ov_isns) {
+    int wh = o.lower_vis && ov_lower_visible(o.canon, o.cl);
+    uint64_t p;
+    const char *nm;
+    size_t nl;
+    if (o.where == 1) r = ov_ns_parent(o.canon, o.cl, &p, &nm, &nl) ? -2 : ns_unlink(ov_ns(), p, nm, nl, dir, wh);
+    else {
+      r = wh ? ov_whiteout(o.canon, o.cl) : 0;
+      if (!r && !ov_ns_parent(o.canon, o.cl, &p, &nm, &nl)) ov_ev_put(0x200, p, nm, nl, 0, mode, 1, 0);  // (the image's entry: hidden now)
+    }
+    if (!r) vfd_removed(o.canon);
+    ov_bump();
+    if (dir) sys_dc_invalidate();
+    ov_names_unlock();
+    return r;
+  }
   if (o.where == 1) {
     if (dir) {  // its whiteouts first: the directory is empty as the guest sees it
       DIR *d = opendir(h);
@@ -719,6 +1259,46 @@ int ov_unlink(int dirfd, const char *guest, int dir) {
   if (dir) sys_dc_invalidate();
   ov_names_unlock();
   return r;
+}
+
+// (ov_rename, with a name store) a's entry, copied up (a directory with all below it), to b's name: the old
+// name a whiteout if the image has it; a directory moved keeps no whiteout below it, and hides the image's
+// directory at its new name
+static int ns_rename_ov(struct ovr *a, struct ovr *b, int fd2, const char *g2, unsigned fl, uint32_t am) {
+  int r;
+  if ((r = copy_up_tree(a->canon, a->cl))) return r;
+  if (fl & 2) { if ((r = copy_up_tree(b->canon, b->cl))) return r; }
+  else if ((r = parent_up(b->canon, b->cl))) return r;
+  nstore *s = ov_ns();
+  uint64_t p1, p2, i1 = 0, i2 = 0;
+  const char *n1, *n2;
+  size_t l1, l2;
+  if (ov_ns_parent(a->canon, a->cl, &p1, &n1, &l1) || ov_ns_parent(b->canon, b->cl, &p2, &n2, &l2)) return -2;
+  int wh = !(fl & 2) && a->lower_vis && ov_lower_visible(a->canon, a->cl);
+  uint32_t bm = b->where == 1 ? b->ust.st_mode : b->where == 2 ? idx_mode(b->e) : 0;
+  ov_names_lock(1);
+  struct ovr now;
+  int replaced = !(fl & 2) && !ov_at(fd2, g2, OV_ENTRY, &now) && now.where != 0;
+  if (replaced) vfd_pin(b->canon);
+  r = ns_rename(s, p1, n1, l1, p2, n2, l2, (fl & 3) | (wh ? NS_WHITEOUT : 0));
+  ov_bump();
+  if (r) { ov_names_unlock(); return r; }
+  ov_ns_walk(b->canon, b->cl, &i1);
+  if (S_ISDIR(am) && i1) {
+    ns_drop_whiteouts(s, i1);
+    struct ns_attr x;
+    if (idx_find(b->canon, b->cl) && !ns_getattr(s, i1, &x)) ns_set_flags(s, i1, x.flags | NS_OPAQUE);
+  }
+  if ((fl & 2) && S_ISDIR(bm) && !ov_ns_walk(a->canon, a->cl, &i2) && i2) {
+    ns_drop_whiteouts(s, i2);
+    struct ns_attr x;
+    if (idx_find(a->canon, a->cl) && !ns_getattr(s, i2, &x)) ns_set_flags(s, i2, x.flags | NS_OPAQUE);
+  }
+  vfd_renamed(a->canon, b->canon, (fl & 2) != 0, replaced);
+  ov_bump();
+  sys_dc_invalidate();
+  ov_names_unlock();
+  return 0;
 }
 
 // rename: what moves is copied up first (a directory, with all below it); the old name, if the image
@@ -746,6 +1326,8 @@ int ov_rename(int fd1, const char *g1, int fd2, const char *g2, unsigned fl) {
       if (S_ISDIR(bm)) { struct ov_dent *l; int k; if ((r = ov_list(b.canon, b.cl, &l, &k))) return r; free(l); if (k) return -39; }
     }
   }
+  if (ov_isns && ov_ntrees && (ov_tree_point(a.canon, a.cl) || ov_tree_point(b.canon, b.cl))) return -16;
+  if (ov_isns) return ns_rename_ov(&a, &b, fd2, g2, fl, am);
   int b_whiteout = 0, ngone = 0;
   char **gone = NULL;
   if ((r = copy_up_tree(a.canon, a.cl))) return r;
@@ -803,7 +1385,14 @@ int ov_mount_point(const char *guest, int dir) {
     *s = 0;
     size_t n = strlen(g);
     if (idx_find(g, n)) { int r = ov_copy_up(g, n); if (r) return r; }
-    else {
+    else if (ov_isns) {
+      struct stat st;
+      if (up_get(g, n, &st) != 1) {
+        ov_unwhite(g, n);
+        int r = ov_ns_make(g, n, (c || dir) ? (S_IFDIR | 0755) : (S_IFREG | 0644), 0, 0, 0, 0, NULL, 0, NULL, NULL);
+        if (r && r != -17) return r;
+      }
+    } else {
       char h[8192];
       up_host(g, n, h);
       struct stat st;

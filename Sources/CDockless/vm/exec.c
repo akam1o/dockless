@@ -69,7 +69,7 @@ const char *vm_exec_socket(void) { return xlisten >= 0 ? xpath : NULL; }
 // a bare command name in envp's PATH (Linux's default PATH when it has none), as runc looks for an exec's:
 // the first regular file with an execute bit, its guest path in found; -2 none
 // (cwd: the guest directory a relative entry is in, an empty one that directory itself, as runc's lookup
-// after its chdir; NULL: the engine's own)
+// after its chdir)
 int vm_find_program(const char *name, char **envp, const char *cwd, char *found, size_t n) {
   const char *pv = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
   for (char **e = envp; e && *e; e++) if (!strncmp(*e, "PATH=", 5)) pv = *e + 5;
@@ -77,11 +77,12 @@ int vm_find_program(const char *name, char **envp, const char *cwd, char *found,
   strlcpy(dirs, pv, sizeof dirs);
   char *rest = dirs, *d;
   while ((d = strsep(&rest, ":"))) {
-    char guest[4096], host[4096];
-    if (cwd && d[0] != '/') snprintf(guest, sizeof guest, "%s/%s%s%s", cwd, d, d[0] ? "/" : "", name);
-    else snprintf(guest, sizeof guest, "%s/%s", d[0] ? d : ".", name);
-    struct stat xst;
-    if (!sys_resolve(guest, host, 1) && !stat(host, &xst) && S_ISREG(xst.st_mode) && (xst.st_mode & 0111)) { strlcpy(found, guest, n); return 0; }
+    char guest[4096];
+    int len;
+    if (d[0] == '/') len = snprintf(guest, sizeof guest, "%s/%s", d, name);
+    else len = snprintf(guest, sizeof guest, "%s/%s%s%s", !strcmp(cwd, "/") ? "" : cwd, d, d[0] ? "/" : "", name);
+    if (len < 0 || (size_t)len >= sizeof guest) continue;
+    if (sys_guest_executable(guest)) { strlcpy(found, guest, n); return 0; }  // (the guest's mode: a name store's host objects are 0600)
   }
   return -2;
 }
@@ -225,7 +226,8 @@ static void *serve(void *arg) {
 
   int err = dup(fds[2]);  // what goes wrong, said where the exec's stderr goes
   char gc[4096];
-  sys_host_to_guest(f[3], gc, sizeof gc);
+  if (f[3][0] == '=') strlcpy(gc, f[3] + 1, sizeof gc);  // (a guest path: client.c)
+  else sys_host_to_guest(f[3], gc, sizeof gc);
   proc_t *p = calloc(1, sizeof *p);
   p->dump_filter = 0x33;
   rlim_init(p);  // (the container's, as runc gives an exec)

@@ -74,6 +74,8 @@ struct lstat {
 #define XC_SIZE 16384
 #define MODE_XATTR "dev.tnayuki.dockless.mode"
 #define ORIGIN_XATTR "dev.tnayuki.dockless.origin"  // a file copied up: the image's entry it came from (its inode, hex)
+#define INO_XATTR "dev.tnayuki.dockless.ino"  // a name store's host object: its inode in the store (hex)
+#define NS_GINO(i) ((uint64_t)(i) | (1ull << 48))  // a store's inode as the guest sees its number (apart from the image's)
 #define MAXEFD 16384  // eventfds and timerfds (one sent and never received holds its place: event.c); two host fds each
 
 struct lutsname { char s[6][65]; };
@@ -135,6 +137,8 @@ int adopt(const int *h, int n, int *g);
 int host_fd(int fd);
 int proc_path(const char *guest, char *out, int follow);
 int read_only(const char *host);
+enum root_shm { ROOT_PATH, ROOT_OVERLAY, ROOT_EVENTS };
+int root_shm_open(const char *dir, enum root_shm kind, int flags);
 void dc_setup(void);
 void sys_dc_invalidate(void);
 int resolve_at(const char *base_host, const char *guest, char *out, int follow, int depth);
@@ -170,6 +174,7 @@ void setid_written(int fd);
 void setid_truncated(const char *path);
 uint32_t guest_mode(const struct stat *st, const char *path, int fd);
 int set_mode(const char *path, int fd, mode_t m);
+int stat_ns(const struct stat *s, struct lstat *l, const char *path, int fd);
 void stat_d2l(const struct stat *s, struct lstat *l, const char *path, int fd);
 int sys_stat_at(int dirfd, const char *gp, int flags, struct lstat *out, int *special);  // newfstatat's (dispatch.c)
 int sys_readlink_at(int dirfd, const char *gp, char *out, size_t cap);  // readlinkat's (dispatch.c)
@@ -284,6 +289,35 @@ void ov_merged_stat(const char *c, size_t n, const struct stat *ust, struct lsta
 int ov_unlink(int dirfd, const char *guest, int dir);
 int ov_rename(int fd1, const char *g1, int fd2, const char *g2, unsigned fl);
 int ov_mount_point(const char *guest, int dir);
+// the upper layer as a name store (root holds names.db: sys/store.c); its stats' st_ino the store's inode
+#include <dockless_store.h>
+int sys_ns_on(void);
+nstore *ov_ns(void);
+void ov_ns_lstat(const struct stat *st, struct lstat *l);
+void ns_mark(const char *hp, uint64_t ino);
+uint64_t ov_ns_inode(const char *path, int fd);
+int ov_ns_getattr(uint64_t ino, struct stat *st);
+int ov_ns_walk(const char *c, size_t n, uint64_t *ino);
+int ov_ns_parent(const char *c, size_t n, uint64_t *pino, const char **name, size_t *nl);
+int ov_ns_make(const char *c, size_t n, uint32_t mode, uint32_t uid, uint32_t gid, uint64_t rdev, uint64_t data, const char *target, size_t tl, uint64_t *ino, char *hp);
+int ov_ns_sock(const char *guest, char *host);
+void ov_ns_sock_bound(void);
+int ov_ns_host(const char *c, size_t n, char *hp, uint64_t *ino, struct ns_attr *a);
+// stores mounted in root's tree (volumes): by guest path, by host path (a host object's), read-only
+extern int ov_ntrees;
+const char *ov_store_dir(int t);
+int ov_ns_mount(const char *host, const char *g, int ro);
+int ov_tree_of(const char *c, size_t n);
+int ov_tree_point(const char *c, size_t n);
+int ov_tree_ro(const char *c, size_t n);
+int ov_tree_of_host(const char *host, int *ro);
+int ov_tree_count(void);
+const char *ov_tree_host(int t, int *ro);
+extern mode_t ov_umask;  // the guest's umask (the store's entries are made with it)
+int ov_ns_create_at(struct ovr *o, uint32_t mode, uint64_t rdev, const char *target, char *hp, uint64_t *ino);
+int ov_ns_create(int dirfd, const char *guest, uint32_t mode, uint64_t rdev, const char *target, char *hp);
+int ov_ns_entry(int dirfd, const char *guest, int follow, uint64_t *ino, struct stat *st);
+void ov_upper_lstat(const struct ovr *o, struct lstat *l);
 const char *sys_mount_guest(int i);
 extern __thread const char *dkl_cwd, *dkl_gcwd;
 int vfd_is(int h);

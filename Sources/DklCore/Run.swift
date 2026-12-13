@@ -42,7 +42,7 @@ public enum Run {
         close(w)
     }
 
-    // a file of the container's root, as text: rootfs's, or (with lower, an image of layers) theirs together
+    // a file of the container's root, as text: the upper over its lower table, or the plain root alone
     static func rootFile(_ rootfs: String, lower: String?, _ path: String) -> String {
         guard let lower else { return (try? String(contentsOfFile: "\(rootfs)\(path)", encoding: .utf8)) ?? "" }
         return Layers.read(lower: lower, upper: rootfs, path)
@@ -218,25 +218,23 @@ public enum Run {
         do { return try Engine.workingDirectory(wd, root: rootfs, image: lower) } catch let e as DocklessError { throw Failure(e.message) }
     }
 
-    // a -v source: a path (relative to startwd, or ~), or a named volume under ~/.dockless/volumes that
-    // starts as a copy of what the image has at guest
+    // Existing host volumes work with either root. New volumes start with the tree at guest.
     static func volumeSource(_ src: String, guest: String, rootfs: String, startwd: String, lower: String? = nil) throws -> String {
         if src.hasPrefix("/") || src.hasPrefix(".") || src.hasPrefix("~") {
             return src.hasPrefix("~") ? NSHomeDirectory() + src.dropFirst() : src.hasPrefix(".") ? "\(startwd)/\(src)" : src
         }
         guard !src.contains("/"), !src.isEmpty else { throw Failure("a volume name is one path component") }
-        Store.mkdirs("\(Store.home)/volumes")
-        let host = "\(Store.home)/volumes/\(src)"
-        if mkdir(host, 0o755) == 0 {  // new: what the image has there
-            if let lower {  // (an image of layers: the container's tree there, both layers, written out)
-                Layers.export(lower: lower, upper: rootfs, guest, to: host)
-            } else {
-                var ls = stat()
-                if let from = Store.beneath(rootfs, String(guest.drop(while: { $0 == "/" }))), lstat(from, &ls) == 0, (ls.st_mode & S_IFMT) == S_IFDIR {  // not a link to one
-                    Store.run("/bin/cp", ["-c", "-R", "-p", "\(from)/.", "\(host)/"], quiet: true)
-                }
-            }
+        let v = Store.volume(src)
+        if v == Store.legacyVolume(src) { return v }
+        guard Layers.isStore(rootfs) else {
+            throw Failure("volume \(src) needs a name store. Recreate the container to use it with the new layout.")
         }
-        return host
+        if Layers.isStore(v) { return v }
+        Store.mkdirs("\(Store.home)/store.noindex/v")
+        let tmp = "\(Store.home)/store.noindex/v/.\(src).\(UUID().uuidString)"
+        try Layers.volume(lower: lower, upper: rootfs, guest, at: tmp)
+        if rename(tmp, v) != 0 { Store.removeRoot(tmp) }  // another container may have made it first
+        guard Layers.isStore(v) else { throw Failure("volume \(src): cannot be made") }
+        return v
     }
 }

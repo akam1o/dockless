@@ -261,7 +261,7 @@ final class Monitor: @unchecked Sendable {
         if !spec.removeOnExit.isEmpty {
             // what its engine left outside its directory too, as Store.removeContainer takes it
             if !spec.rootfs.isEmpty {
-                Store.dropPathCache(root: spec.rootfs)
+                Store.destroyShared(spec.rootfs)
             }
             if let u = spec.unsupported, u.count == 3 { Unsupported.archive(u[0], image: u[1], container: u[2]) }
             for p in spec.removeOnExit { Store.rmrf(p) }

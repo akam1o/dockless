@@ -3,13 +3,22 @@
 //   blobs/sha256/<hex>   layers and configs as fetched (a layer goes once read in)
 //   refs/<ref>           the image (config digest) a reference names, one per platform pulled under it
 //   i/<id>/config.json   an image's config, and chain beside it (its top chain's ID; empty: no layers)
-//   c/<id>/rootfs        a container's root filesystem: what it changed, over its image's chain (lower)
+//   c/<id>/rootfs        a container's root in the older layout
 //   b/                   builds under way, and the build cache
 //   layers/<diffID>      a layer's files' contents, once (CDockless's sys/index.c)
 //   chains/<chainID>     the table of an image's tree up to a layer
 // What dockless 0.1 left there (images as unpacked trees, containers as their clones) is not read, nor
 // 0.2's images (their chains a table of the format before, their layers' contents packed).
-//   volumes/<name>       named volumes
+//   volumes/<name>       named volumes made before 0.4.0 (directories of the Mac's)
+//   store.noindex/       the container file system (docs/storage.md): roots (c/<id>), stages (b/),
+//                        named volumes (v/<name>), build cache mounts (m/<sha256>)
+// On an APFS volume (refused otherwise: the store clones within itself). Kept out of Time Machine (a sticky
+// exclusion on the directory, which a rename keeps): what can be fetched or made again (blobs, refs, i,
+// layers, chains, b, tmp) and each container's root, whole. Backed up: volumes (what a container keeps
+// there may be nothing but that copy; `tmutil addexclusion` on volumes/ or on one of them leaves them out,
+// and dockless never clears an exclusion), containers' records and logs, settings. Spotlight skips
+// ~/.dockless, a hidden directory (.metadata_never_index is not heeded below a volume's root).
+import CDockless
 import CryptoKit
 import Darwin
 import DocklessKit
@@ -42,8 +51,55 @@ public enum Store {
             warn("dockless: \(h) must be a directory owned by you and not writable by others")
             exit(125)
         }
+        if !onAPFS(abs) {
+            warn("dockless: \(h) must be on an APFS volume")
+            exit(125)
+        }
+        keepOut(abs)
         return abs
     }()
+
+    // the store's clones (copy-up, layers, volumes) need APFS: one APFS volume holds all of the store, so a
+    // clone within it never falls back to a copy
+    static func onAPFS(_ path: String) -> Bool {
+        var fs = statfs()
+        guard statfs(path, &fs) == 0 else { return false }
+        return withUnsafeBytes(of: fs.f_fstypename) { String(decoding: $0.prefix(while: { $0 != 0 }), as: UTF8.self) } == "apfs"
+    }
+
+    // what a backup leaves out, whole, beneath the store's top (made now, so each is excluded from the start)
+    static let rebuildable = ["blobs", "refs", "i", "layers", "chains", "b", "tmp"]
+
+    // the store's re-creatable parts out of backups (they and the containers' roots, which may hold a
+    // name store each: names.db and data/ backed up together or not at all)
+    static func keepOut(_ home: String) {
+        for d in rebuildable {
+            mkdir("\(home)/\(d)", 0o700)
+            excludeFromBackup("\(home)/\(d)")
+        }
+        mkdir("\(home)/store.noindex", 0o700)  // (name stores: Spotlight leaves a .noindex directory alone, wherever the home is)
+        mkdir("\(home)/store.noindex/c", 0o700)
+        excludeFromBackup("\(home)/store.noindex/c")
+        mkdir("\(home)/store.noindex/b", 0o700)  // (builds' stage roots)
+        excludeFromBackup("\(home)/store.noindex/b")
+        mkdir("\(home)/store.noindex/m", 0o700)  // (build cache mounts)
+        excludeFromBackup("\(home)/store.noindex/m")
+        for id in (try? FileManager.default.contentsOfDirectory(atPath: "\(home)/c")) ?? [] where isDir("\(home)/c/\(id)/rootfs") {
+            excludeFromBackup("\(home)/c/\(id)/rootfs")
+        }
+    }
+
+    // Time Machine's sticky exclusion on path (tmutil addexclusion's: no admin, follows the item); never cleared
+    static func excludeFromBackup(_ path: String) {
+        var url = URL(fileURLWithPath: path)
+        if (try? url.resourceValues(forKeys: [.isExcludedFromBackupKey]))?.isExcludedFromBackup == true { return }
+        var v = URLResourceValues()
+        v.isExcludedFromBackup = true
+        do { try url.setResourceValues(v) } catch { warn("dockless: \(path): not excluded from backups: \(error.localizedDescription)") }
+    }
+    static func isExcludedFromBackup(_ path: String) -> Bool {
+        (try? URL(fileURLWithPath: path).resourceValues(forKeys: [.isExcludedFromBackupKey]))?.isExcludedFromBackup == true
+    }
 
     static func mkdirs(_ path: String) {
         var p = ""
@@ -316,7 +372,6 @@ public enum Store {
     }
 
     // ---- images as layers
-    // the chain an image's containers read as their lower layer (nil: the image has no layers)
     // the image's architecture, as its config says (arm64 or amd64; arm64 when it does not say)
     public static func arch(ofImage dir: String) -> String {
         let data = FileManager.default.contents(atPath: "\(dir)/config.json") ?? Data()
@@ -334,6 +389,14 @@ public enum Store {
     // docker-init (tini), which docker run --init runs the container's command under, found as the runner is
     static let noInit = "--init runs the command under docker-init, beside dockless (a build from source: make init)"
     static var initBinary: String? { runner(beside: Run.selfPath, "docker-init") }
+    static func effectiveLower(_ chain: String?) throws -> String {
+        if let chain { return chain }
+        let path = "\(home)/chains/empty"
+        do { try Layers.emptyIndex(at: path) } catch let e as DocklessError { throw Failure(e.message) }
+        return path
+    }
+
+    // The image chain alone (nil for an image without layers).
     static func lower(ofImage dir: String) -> String? {
         let id = ((try? String(contentsOfFile: "\(dir)/chain", encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         return isID(id) ? "\(home)/chains/\(id)" : nil
@@ -470,6 +533,34 @@ public enum Store {
 
     // ---- containers
     static func containerDir(_ id: String) -> String { "\(home)/c/\(id)" }
+    // a container's root: store.noindex or the layout before 0.4.0 (docs/storage.md)
+    static func storeRoot(_ id: String) -> String { "\(home)/store.noindex/c/\(id)" }
+    // a path in a name store's root (as Layers.up gives one): the root, and the guest path
+    static func inNameStore(_ path: String) -> (String, String)? {
+        guard path.hasPrefix("\(home)/store.noindex/") else { return nil }
+        var i = path.startIndex
+        while let s = path[path.index(after: i)...].firstIndex(of: "/") ?? (i < path.endIndex ? path.endIndex : nil) {
+            let root = String(path[..<s])
+            if Layers.isStore(root) { return (root, s == path.endIndex ? "/" : String(path[s...])) }
+            if s == path.endIndex { break }
+            i = s
+        }
+        return nil
+    }
+    static func cachePaths(_ id: String) -> (old: String, store: String) {
+        let key = sha256(Data(id.utf8))
+        return ("\(home)/b/mounts/\(key)", "\(home)/store.noindex/m/\(key)")
+    }
+    static func legacyVolume(_ name: String) -> String { "\(home)/volumes/\(name)" }
+    // a named volume: the older directory when there is one, else its name store (made on first use)
+    static func volume(_ name: String) -> String {
+        let old = legacyVolume(name)
+        return isDir(old) ? old : "\(home)/store.noindex/v/\(name)"
+    }
+    static func rootfs(_ id: String) -> String {
+        let s = storeRoot(id)
+        return isDir(s) ? s : "\(containerDir(id))/rootfs"
+    }
 
     // a container's root: empty, over its image's chain (lower names it); a random id unless one is given
     static func createContainer(image dir: String, id given: String?) throws -> (id: String, rootfs: String) {
@@ -482,33 +573,26 @@ public enum Store {
         let cdir = containerDir(id)
         mkdirs(cdir)
         try "\(dir)\n".write(toFile: "\(cdir)/image", atomically: true, encoding: .utf8)  // first: one cut short is still a container to remove
-        // made under another name and renamed when whole: a rootfs that exists is a complete one
-        let rootfs = "\(cdir)/rootfs"
-        let tmp = "\(cdir)/rootfs.tmp"
-        rmrf(tmp)
-        mkdirs(tmp)
-        chmod(tmp, 0o755)
         // the image there still, and its chain named, in one hold of the lock a sweep takes alone (an image
         // removed meanwhile is gone, not taken for one without layers)
         try withLayersLock(exclusive: false) {
             guard isImage(dir), let chain = try? String(contentsOfFile: "\(dir)/chain", encoding: .utf8) else {
                 throw Failure("\((dir as NSString).lastPathComponent.prefix(12)): no such image")
             }
-            let id = chain.trimmingCharacters(in: .whitespacesAndNewlines)  // (empty: an image without layers)
-            try "\(isID(id) ? "\(home)/chains/\(id)" : "")\n".write(toFile: "\(cdir)/lower", atomically: true, encoding: .utf8)
+            let id = chain.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lower = try effectiveLower(isID(id) ? "\(home)/chains/\(id)" : nil)
+            try "\(lower)\n".write(toFile: "\(cdir)/lower", atomically: true, encoding: .utf8)
         }
-        // /dev, /dev/shm, /dev/mqueue and /dev/pts with Docker's modes (POSIX shared memory lives in /dev/shm;
-        // mkdirs makes them 0700)
-        mkdirs("\(tmp)/dev/shm")
-        chmod("\(tmp)/dev", 0o755)
-        chmod("\(tmp)/dev/shm", 0o1777)
-        mkdirs("\(tmp)/dev/mqueue")
-        chmod("\(tmp)/dev/mqueue", 0o1777)
-        mkdirs("\(tmp)/dev/pts")
-        chmod("\(tmp)/dev/pts", 0o755)
-        FileManager.default.createFile(atPath: "\(cdir)/dev-modes", contents: nil)  // (devModesOnce: none to change later)
-        if rename(tmp, rootfs) != 0 { throw Failure("\(rootfs): \(String(cString: strerror(errno)))") }
-        return (id, rootfs)
+        // made under another name and renamed when whole: a root that exists is a complete one
+        let root = storeRoot(id)
+        let tmp = "\(root).tmp"
+        mkdirs("\(home)/store.noindex/c")
+        removeRoot(tmp)
+        mkdirs(tmp)
+        chmod(tmp, 0o755)
+        guard Layers.createStore(tmp) else { throw Failure("\(tmp): cannot make a name store") }
+        if rename(tmp, root) != 0 { throw Failure("\(root): \(String(cString: strerror(errno)))") }
+        return (id, root)
     }
 
     // /dev and /dev/pts 0755, as Docker's (a container made before 0.2.4 has them 0700)
@@ -521,6 +605,7 @@ public enum Store {
     // a container made before 0.2.4: its /dev and /dev/pts given Docker's modes once (a marker
     // beside its root says so), what its processes change them to after that left as they made it
     static func devModesOnce(_ rootfs: String) {
+        if Layers.isStore(rootfs) { return }  // (a name store: made with Docker's modes)
         let mark = "\((rootfs as NSString).deletingLastPathComponent)/dev-modes"
         if exists(mark) { return }
         devModes(rootfs)
@@ -528,7 +613,9 @@ public enum Store {
     }
 
     public static func removeContainer(_ id: String) {
-        dropPathCache(root: "\(containerDir(id))/rootfs")
+        for root in [storeRoot(id), "\(containerDir(id))/rootfs"] { destroyShared(root) }
+        rmrf(storeRoot(id))
+        removeRoot("\(storeRoot(id)).tmp")
         rmrf(containerDir(id))
     }
 
@@ -545,6 +632,15 @@ public enum Store {
             return String(cString: p) + "/" + (root as NSString).lastPathComponent
         }
         return root
+    }
+
+    static func destroyShared(_ root: String) {
+        dkl_root_destroy(realRoot(root))
+    }
+
+    static func removeRoot(_ root: String) {
+        destroyShared(root)
+        rmrf(root)
     }
 
     // the engines' shared path-cache generation for a root (CDockless's sys/path.c names it so, and sys/overlay.c

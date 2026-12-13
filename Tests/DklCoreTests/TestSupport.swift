@@ -18,12 +18,36 @@ enum TestEnv {
                 return String(cString: p)
             } ?? d
         Store.homeOverride = real
+        Store.keepOut(real)  // as the store's first use does
         Run.selfOverride = engine(in: real)
         API.monitorLauncher = { spec in Thread.detachNewThread { _ = Monitor.main(spec) } }  // a monitor in a thread, not a process
         signal(SIGPIPE, SIG_IGN)
         atexit { if let h = Store.homeOverride { Store.rmrf(h) } }  // the store goes with the test process
         return real
     }()
+
+    // Builder tests run relative commands in a private directory and put their output in the stage.
+    static func buildStep(_ args: [String], _ env: [String], _ root: String) throws -> Int32 {
+        guard Layers.isStore(root), let w = args.firstIndex(of: "--workdir"), let l = args.firstIndex(of: "--lower") else {
+            throw Failure("RUN needs a stage store, working directory and lower table")
+        }
+        let guest = args[w + 1]
+        let tmp = dir("step")
+        defer { Store.rmrf(tmp) }
+        let cwd = tmp + guest
+        Store.mkdirs(cwd)
+        let rc = try Run.spawnSelf(args, env: env, in: cwd)
+        guard rc == 0 else { return rc }
+        let store = try Layers.Stage(lower: args[l + 1], upper: root)
+        for name in try FileManager.default.contentsOfDirectory(atPath: cwd) {
+            let fd = open(cwd + "/" + name, O_RDONLY | O_CLOEXEC)
+            guard fd >= 0 else { throw Failure("cannot open \(name)") }
+            defer { close(fd) }
+            let path = Build.Builder.cleanPath(name, base: guest)
+            guard store.file(path, from: fd, mode: 0o644, uid: 0, gid: 0) == 0 else { throw Failure("cannot write \(path)") }
+        }
+        return 0
+    }
 
     // The engine's stand-in: `run [options] ROOT ARGV...` runs ARGV on the Mac in the directory it is
     // started in (the container's working directory, inside its root), with the environment the
@@ -112,6 +136,13 @@ enum TestEnv {
             Store.setRef(ref, id)
             return id
         }
+    }
+
+    static func layerless(_ ref: String) throws -> String {
+        _ = home
+        let config = Data(#"{"architecture":"arm64","os":"linux","config":{"Labels":{"test":"\#(ref)"}},"rootfs":{"type":"layers","diff_ids":[]}}"#.utf8)
+        let id = try Store.registerLayers(chain: nil, config: config, tag: ref)
+        return "\(Store.home)/i/\(id)"
     }
 
     // a fresh directory under the store

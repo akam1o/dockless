@@ -163,6 +163,7 @@ final class Ctr: @unchecked Sendable {
     var pendingAttach = 0  // clients attached before the start: its monitor waits for them
     var watching = false  // the server follows its monitor's events
     var starting = false  // a start request is launching its monitor
+    var storeWriters = 0  // docker cp's archives being put into its name store (lock held to change): no ns_gc meanwhile
     var startError: Error?  // the last start's failure, for the requests that waited on it
     var startEpoch = 0  // starts made: an attach counted for one is that one's
     var startFailures = 0  // starts that failed: an attach waiting for a start ends with one
@@ -201,8 +202,8 @@ final class Ctr: @unchecked Sendable {
 
     var short: String { String(id.prefix(12)) }
     var cdir: String { Store.containerDir(short) }
-    var rootfs: String { "\(cdir)/rootfs" }
-    // its image's chain (nil: the image has no layers): rootfs is only what the container changed
+    var rootfs: String { Store.rootfs(short) }
+    // the persisted lower table (nil for an older plain root without layers)
     var lower: String? {
         let s = ((try? String(contentsOfFile: "\(cdir)/lower", encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         return s.isEmpty ? nil : s

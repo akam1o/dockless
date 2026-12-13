@@ -46,12 +46,41 @@ import Testing
         }
     }()
 
-    // a new, empty directory: a container's own root
-    func upper(_ name: String) -> String {
+    // a new, empty directory: a container's own root (store: a name store, sys/store.c, as 0.4's roots are)
+    func upper(_ name: String, store: Bool = false) -> String {
         _ = Self.chain  // (first: making the chain makes its store anew)
         let d = "\(F.data)/layers-store/\(name)-\(UUID().uuidString.prefix(8))"
         try? FileManager.default.createDirectory(atPath: d, withIntermediateDirectories: true)
+        if store {
+            var s: OpaquePointer?
+            if ns_open(d, 1, &s) == 0 { ns_close(s) }
+        }
         return d
+    }
+    // what a name store holds at path (its root's names, walked), or whether a plain root does
+    func has(_ up: String, _ path: String) -> Bool {
+        var s: OpaquePointer?
+        guard ns_is_store(up) != 0 else { return FileManager.default.fileExists(atPath: up + path) }
+        guard ns_open(up, 0, &s) == 0 else { return false }
+        defer { ns_close(s) }
+        var ino: UInt64 = 1
+        for c in path.split(separator: "/") {
+            var next: UInt64 = 0
+            if ns_lookup(s, ino, String(c), c.utf8.count, &next) != 0 { return false }
+            ino = next
+        }
+        return true
+    }
+    // a name store's root: the names in it (none: nothing copied up)
+    func storeRoot(_ up: String) -> [String] {
+        var s: OpaquePointer?
+        guard ns_open(up, 0, &s) == 0 else { return ["?"] }
+        defer { ns_close(s) }
+        var l: UnsafeMutablePointer<ns_dent>?
+        var n: Int32 = 0
+        guard ns_list(s, 1, 1, &l, &n) == 0 else { return ["?"] }
+        defer { free(l) }
+        return (0..<Int(n)).map { i in withUnsafeBytes(of: l![i].name) { String(decoding: $0.prefix(Int(l![i].len)), as: UTF8.self) } }
     }
     func layered(_ upper: String, _ argv: [String], options: [String] = []) throws -> Fixture.Output {
         let chain = try Self.chain.get()
@@ -91,30 +120,30 @@ import Testing
 
     // reading: what the unpacked root shows, from the image alone; nothing copied into the root for it
     // (a link's own mode and a directory's size left out: Linux's are 0777 and 4096, the unpacked root's the Mac's)
-    @Test func readsAsUnpacked() throws {
-        let up = upper("reads")
+    @Test(arguments: [false, true]) func readsAsUnpacked(store: Bool) throws {
+        let up = upper("reads", store: store)
         let unpacked = F.run(F.binary, ["run", F.pristine, "/bin/sh", "-c", Self.reads])
         let r = try layered(up, ["/bin/sh", "-c", Self.reads])
         let a = unpacked.stdout.split(separator: "\n")
         let b = r.stdout.split(separator: "\n")
         #expect(r.status == 0 && a == b, "\(zip(a, b).filter { $0 != $1 }.prefix(5)) \(a.count) \(b.count) \(r.stderr.prefix(300))")
         #expect(a.contains("notdir-1-1"))  // (a file's /.. and /. : ENOTDIR, as Linux's, both ways)
-        #expect(contents(up).isEmpty)
+        #expect(store ? storeRoot(up).isEmpty : contents(up).isEmpty)
     }
 
     // writing: what a copy of the unpacked root shows, run after run; the root holds only the changes
-    @Test func writesAsUnpacked() throws {
+    @Test(arguments: [false, true]) func writesAsUnpacked(store: Bool) throws {
         _ = try Self.chain.get()  // (first: making the chain makes its store anew)
         let clone = "\(F.data)/layers-store/clone-\(UUID().uuidString.prefix(8))"
         try F.check(F.run("/bin/cp", ["-c", "-R", F.pristine, clone]), "cloning the root")
         defer { try? FileManager.default.removeItem(atPath: clone) }
         let unpacked = F.run(F.binary, ["run", clone, "/bin/sh", "-c", Self.writes])
-        let up = upper("writes")
+        let up = upper("writes", store: store)
         let r = try layered(up, ["/bin/sh", "-c", Self.writes])
         #expect(unpacked.status == 0 && r.status == 0 && r.stdout == unpacked.stdout)
         let after = "ls /etc | wc -l; tail -1 /etc/motd; test -e /etc/os-release || echo gone; ls /etc/apk; stat -c %a /etc/passwd"
         #expect(try layered(up, ["/bin/sh", "-c", after]).stdout == F.run(F.binary, ["run", clone, "/bin/sh", "-c", after]).stdout)
-        #expect(!contents(up).contains("bin/busybox") && contents(up).contains("etc/motd"))
+        #expect(!has(up, "/bin/busybox") && has(up, "/etc/motd"))
     }
 
     // reading below directories the container wrote in (root's /usr, /etc, /usr/share/apk): what a copy
@@ -128,12 +157,12 @@ import Testing
         test -e /usr/q || echo absent; echo again >> /usr/x; touch /usr/q; test -e /usr/q && echo present
         stat -c %F /usr/lib/gone 2>&1 | tail -c 26; mkdir /usr/lib/gone; ls -A /usr/lib/gone | wc -l
         """
-    @Test func readsBelowItsOwnDirectories() throws {
+    @Test(arguments: [false, true]) func readsBelowItsOwnDirectories(store: Bool) throws {
         _ = try Self.chain.get()  // (first: making the chain makes its store anew)
         let clone = "\(F.data)/layers-store/clone-\(UUID().uuidString.prefix(8))"
         try F.check(F.run("/bin/cp", ["-c", "-R", F.pristine, clone]), "cloning the root")
         defer { try? FileManager.default.removeItem(atPath: clone) }
-        let up = upper("own")
+        let up = upper("own", store: store)
         #expect(F.run(F.binary, ["run", clone, "/bin/sh", "-c", Self.ownDirs]).status == 0)
         #expect(try layered(up, ["/bin/sh", "-c", Self.ownDirs]).status == 0)
         for script in [Self.reads, Self.ownDirsAfter] {
@@ -152,8 +181,8 @@ import Testing
     // twice goes to the parent of the place walked, and of the place the working directory is in
     // access asks as the real ids, faccessat2's AT_EACCESS as the effective (fs) ones, of the image's files (whose
     // owners and modes dockless has): root with only its effective uid another's (eaccess.c)
-    @Test func accessAsTheRealIds() throws {
-        #expect(try layered(upper("eaccess"), ["/tmp/dockless-tests/eaccess"]).stdout == "access=0 eaccess=-13 x=-13 other=0 back=0\n")
+    @Test(arguments: [false, true]) func accessAsTheRealIds(store: Bool) throws {
+        #expect(try layered(upper("eaccess", store: store), ["/tmp/dockless-tests/eaccess"]).stdout == "access=0 eaccess=-13 x=-13 other=0 back=0\n")
     }
 
     // a program in a directory mounted twice, run from each place: its /proc/self/exe that place's
@@ -245,8 +274,8 @@ import Testing
     // image's file stays gone); a link to /proc in the image followed; a file open to read sees a write
     // through another open, which copied it up, but not a file put in its place; a rename that fails
     // keeps what it would have moved as it was
-    @Test func locksMountsAndProcLinks() throws {
-        let up = upper("misc")
+    @Test(arguments: [false, true]) func locksMountsAndProcLinks(store: Bool) throws {
+        let up = upper("misc", store: store)
         let m = upper("mount")
         let r = try layered(
             up,
@@ -271,27 +300,27 @@ import Testing
         // an image's directory and file open, each replaced by a rename: the directory's descriptor a deleted
         // one's (nothing below it, renamed on or not), the file's reading what it had
         #expect(
-            try layered(upper("repl"), ["/tmp/dockless-tests/replaced", "/srv", "/etc/issue", "/srv2", "/mnt", "/mnt2", "/etc/motd"]).stdout
+            try layered(upper("repl", store: store), ["/tmp/dockless-tests/replaced", "/srv", "/etc/issue", "/srv2", "/mnt", "/mnt2", "/etc/motd"]).stdout
                 == "nothing-below\n/srv (deleted)\nnothing-below\nfile-kept\n/etc/issue (deleted)\nremoved-stays\ncopy-read no-link\n")
         // an image's directory and a file in it open, the directory renamed: a lookup from its descriptor finds
         // what is below it, and /proc/self/fd says where both are now
         #expect(
-            try layered(upper("rendir"), ["/tmp/dockless-tests/renamedir", "/etc/apk", "world", "/etc/apk2"]).stdout
+            try layered(upper("rendir", store: store), ["/tmp/dockless-tests/renamedir", "/etc/apk", "world", "/etc/apk2"]).stdout
                 == "found\nread\n/etc/apk2\n/etc/apk2/world\n")
         // paths relative to the working directory, an image's directory: chdir, statfs, a program run (and the
         // unpacked root's, for the program's /proc/self/exe, its .. gone as d_path has it)
-        #expect(try layered(upper("rel"), ["/tmp/dockless-tests/relpaths"]).stdout == "/usr/lib\n/bin/busybox\n")
+        #expect(try layered(upper("rel", store: store), ["/tmp/dockless-tests/relpaths"]).stdout == "/usr/lib\n/bin/busybox\n")
         #expect(F.run(F.binary, ["run", F.root, "/tmp/dockless-tests/relpaths"]).stdout == "/usr/lib\n/bin/busybox\n")
         // execveat: a link in the image is still a link to AT_SYMLINK_NOFOLLOW; AT_EMPTY_PATH runs the
         // image's file opened; names below an image's directory's descriptor (unpacked, the same)
         let execat =
             "nofollow ELOOP\nfollow ran\nemptypath ran\nscript cloexec ENOENT\nscript open ran\nimage script ran\ndir script ran\ndir script cloexec ENOENT\n"
             + "dir program cloexec ran\nfile as dir ENOTDIR\nheld dir ran\nheld dir below ran\nheld dir link ran\nheld dir nofollow ELOOP\nheld dir missing ENOENT\nwritable ETXTBSY\nbelow root ok\nroot program ran\nexe by fd /bin/busybox\nexe below dir /bin/busybox\nnullpath EFAULT\nbadargv EFAULT\nbigargv E2BIG\nbelow file ENOTDIR\n"
-        #expect(try layered(upper("execat"), ["/tmp/dockless-tests/execat"]).stdout == execat)
+        #expect(try layered(upper("execat", store: store), ["/tmp/dockless-tests/execat"]).stdout == execat)
         #expect(F.run(F.binary, ["run", F.root, "/tmp/dockless-tests/execat"]).stdout == execat)
         // poll on an image's file opened 100 times (no host fd behind any): all ready at once, as a regular
         // file is; the file asking for nothing, poll waits
-        #expect(try layered(upper("poll"), ["/tmp/dockless-tests/pollfile", "/etc/os-release"]).stdout == "100 100 pipe-not\n0 waited\n")
+        #expect(try layered(upper("poll", store: store), ["/tmp/dockless-tests/pollfile", "/etc/os-release"]).stdout == "100 100 pipe-not\n0 waited\n")
         // an image's file open, opened again by /dev/fd/N (a link to it too) and /proc/self/fd/N: anew (the
         // descriptor's offset not moved), the very file still once another has its path, or none (read
         // only then: no path to write it at); /dev/fd/N a link as Linux has it
@@ -300,7 +329,7 @@ import Testing
             + "; echo new > /tmp/n; mv /tmp/n /etc/alpine-release; grep -c '^3' /dev/fd/3 /proc/self/fd/3; rm /etc/alpine-release; grep -c '^3' /dev/fd/3 /proc/self/fd/3"
             + "; { echo x > /dev/fd/3; } 2>/dev/null || echo refused; read x <&3 && echo read; stat -c %F /dev/fd/3"
         #expect(
-            try layered(upper("reopen"), ["/bin/sh", "-c", reopen]).stdout
+            try layered(upper("reopen", store: store), ["/bin/sh", "-c", reopen]).stdout
                 == "3\n/dev/fd/3:1\n/proc/self/fd/3:1\n/dev/fd/3:1\n/proc/self/fd/3:1\nrefused\nread\nsymbolic link\n")
         // and copied into root since (another open wrote it): that copy, /dev//fd/N too; replaced, not
         // written through it (ENOENT: the file put in its place untouched); its copy gone and another file
@@ -315,7 +344,26 @@ import Testing
             + "; exec 6</etc/shells; chmod 600 /etc/shells; echo w1 > /dev/fd/6; cat /etc/shells; stat -c %a /etc/shells; echo w2 > /dev/fd/4; tail -1 /etc/issue; wc -l < /etc/issue"
             + "; exec 7</etc/profile; chmod 600 /etc/profile; /tmp/dockless-tests/truncro /dev/fd/7; wc -c < /etc/profile"
         #expect(
-            try layered(upper("rewrite"), ["/bin/sh", "-c", rewrite]).stdout == "appended\nrefused\nrefused\nnew\nmore\ngone\ngone\nw1\n600\nw2\n1\nro 0\n0\n")
+            try layered(upper("rewrite", store: store), ["/bin/sh", "-c", rewrite]).stdout == "appended\nrefused\nrefused\nnew\nmore\ngone\ngone\nw1\n600\nw2\n1\nro 0\n0\n")
+    }
+
+    // a name store's root keeps names as Linux has them (issue #7): names that differ only in case, or in
+    // Unicode form (NFC, NFD), apart; 255-byte names; paths past the Mac's 1,024 bytes; as Docker 29 on
+    // Linux 6.8 gives it, run for run
+    static let names = """
+        cd /tmp && touch A a && ls A a | wc -l
+        mkdir Dir dir && echo 1 > Dir/f && echo 2 > dir/f && cat Dir/f dir/f
+        mv a b && ls | grep -c '^[Aab]$' && test -e A && test ! -e a && echo moved
+        touch "$(printf 'caf\\303\\251')" "$(printf 'cafe\\314\\201')" && ls | grep -c '^caf'
+        rm "$(printf 'cafe\\314\\201')" && ls | grep -c '^caf'
+        n=$(printf '%0255d' 0); touch $n && echo name-255; touch ${n}1 2>&1 | grep -c 'too long'
+        p=/tmp/deep; s=$(printf '%060d' 0); for i in $(seq 40); do p=$p/$s; done; mkdir -p $p && echo deep > $p/f && cat $p/f && echo ${#p}
+        cd $p && pwd | wc -c && cd / && rm -r /tmp/deep && echo removed
+        mkdir /usr/LIB && test -d /usr/lib && ls -d /usr/lib /usr/LIB | wc -l
+        """
+    @Test func namesAsLinuxKeepsThem() throws {
+        let r = try layered(upper("names", store: true), ["/bin/sh", "-c", Self.names])
+        #expect(r.status == 0 && F.words(r.stdout) == "2 1 2 2 moved 2 1 name-255 1 deep 2449 2450 removed 2", "\(r.stdout) \(r.stderr.prefix(300))")
     }
 
     // an image's file of 300 MB (a layer of its own over the chain), read whole by one read and one pread:

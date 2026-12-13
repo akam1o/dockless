@@ -2,6 +2,7 @@
 // in it: the calling process is their kernel.
 #pragma once
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -47,6 +48,8 @@ __attribute__((visibility("default"))) int dkl_sandboxed(void);
 // A layer's tar (BLOB: gzip, zstd or plain; DIFFID: its uncompressed digest, hex) on PARENT (a chain's
 // table, or NULL): its data at layers/DIFFID beside OUT's directory, the chain's table at OUT.
 __attribute__((visibility("default"))) int dkl_layer_import(const char *parent, const char *blob, const char *diffid, const char *out, char *err, size_t errlen);
+// The lower table for a root without an image chain: / alone, no blobs.
+__attribute__((visibility("default"))) int dkl_empty_index(const char *path);
 // 1 when PATH is a chain's table of the format this dockless reads (0.2's, with layers not laid out in
 // pages, are not; nor a later dockless's, in a store it left)
 __attribute__((visibility("default"))) int dkl_chain_ok(const char *path);
@@ -60,6 +63,40 @@ __attribute__((visibility("default"))) int dkl_layers_export(const char *lower, 
 // G made present in UPPER: its directories copied up (ALL: G and all below it too; MKDIRS: missing ones
 // made), its host path in OUT
 __attribute__((visibility("default"))) int dkl_layers_up(const char *lower, const char *upper, const char *g, int all, int mkdirs, char *out, size_t outlen);
+// a new container root at DIR (docs/storage.md), with /dev and its directories as Docker makes them
+__attribute__((visibility("default"))) int dkl_store_create(const char *dir);
+// an archive (TAR: plain, gzip or zstd) extracted into the directory at G of the name store UPPER over
+// LOWER, as docker cp's daemon does (OWN_UID, OWN_GID: every entry's owner, -1 for the archive's; FMODE:
+// every regular file's mode, -1 for the archive's); why not in ERR
+__attribute__((visibility("default"))) int dkl_store_put(const char *lower, const char *upper, const char *g, const char *tar, int64_t own_uid, int64_t own_gid, int32_t fmode, int keep_dir_modes, char *err, size_t errlen);
+// a new name store at DST (a volume), a copy of the directory at G of the name store UPPER over LOWER (UPPER
+// NULL: LOWER's alone; an empty one when there is none, or LOWER is NULL); why not in ERR
+__attribute__((visibility("default"))) int dkl_store_volume(const char *lower, const char *upper, const char *g, const char *dst, char *err, size_t errlen);
+// the tree at G of the name store UPPER over LOWER (UPPER NULL: LOWER's alone) written to FD as a tar, its top entry named TOP
+__attribute__((visibility("default"))) int dkl_store_tar(const char *lower, const char *upper, const char *g, const char *top, int fd);
+// COPY source mode, -1 if unreadable or -2 for an unsupported first-layer type; optional digest or wildcard candidates
+__attribute__((visibility("default"))) int dkl_copy_source(const char *lower, const char *g, int first_copy, unsigned char *digest,
+                    void (*child)(void *, const char *, size_t), void *ctx);
+// COPY --from into the first layer: each name a new copy, with its creation time and root ownership
+__attribute__((visibility("default"))) int dkl_first_copy_tar(const char *lower, const char *g, const char *top, int fd);
+// the entry at G (no link followed): Linux's mode, its size, mtime (s) and a link's target; -1: none
+__attribute__((visibility("default"))) int dkl_store_stat(const char *lower, const char *upper, const char *g, uint32_t *mode, int64_t *size, int64_t *mtime, char *link, size_t ln);
+// a build stage's name store UPPER over LOWER, opened for the builder's writes (NULL: not readable)
+__attribute__((visibility("default"))) void *dkl_stage_open(const char *lower, const char *upper);
+__attribute__((visibility("default"))) void dkl_stage_close(void *stage);
+// the entry at P (no link followed): its Linux mode, 0 for none
+__attribute__((visibility("default"))) uint32_t dkl_stage_mode(void *stage, const char *p);
+// a directory at P: one there kept (its owner set unless UID is -1), the image's copied up, else made with MODE
+__attribute__((visibility("default"))) int dkl_stage_mkdir(void *stage, const char *p, uint32_t mode, int64_t uid, int64_t gid);
+// a symlink, or a regular file with what FD reads, at P in place of what is there (not a directory)
+__attribute__((visibility("default"))) int dkl_stage_symlink(void *stage, const char *p, const char *target, uint32_t uid, uint32_t gid);
+__attribute__((visibility("default"))) int dkl_stage_file(void *stage, const char *p, int fd, uint32_t mode, uint32_t uid, uint32_t gid);
+// a mount point made at P removed if nothing was put in it (1: removed)
+__attribute__((visibility("default"))) int dkl_stage_remove_empty(void *stage, const char *p);
+// 1 when the store holds nothing
+__attribute__((visibility("default"))) int dkl_stage_empty(void *stage);
+// Shared generations and event ring of a discarded root or mount (its resolved directory)
+__attribute__((visibility("default"))) void dkl_root_destroy(const char *dir);
 // ROOT's engines forget what they knew of it (the server changed it)
 __attribute__((visibility("default"))) int dkl_layers_touch(const char *root);
 // the layers a chain reads (diff IDs, a line each), malloc'd (a 0.2 chain's too: the sweep keeps them)

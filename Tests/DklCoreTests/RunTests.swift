@@ -1,6 +1,7 @@
 // What a container's start takes from its root (Run.swift): its user, its working directory, its
 // volumes.
 import Darwin
+import DocklessKit
 import Foundation
 import Testing
 
@@ -52,14 +53,36 @@ import Testing
         symlink("/tmp", "\(root)/link")
         #expect(throws: (any Error).self) { try Run.workdir(root, "/link/x") }
         #expect(try Run.workdir(root, "/a/./b") == "\(root)/a/b")
-        Store.mkdirs("\(root)/data")
-        try "image data".write(toFile: "\(root)/data/f", atomically: true, encoding: .utf8)
-        let name = "unit-vs-\(UUID().uuidString.prefix(6))"
-        let host = try Run.volumeSource(name, guest: "/data", rootfs: root, startwd: "/")
-        #expect((try? String(contentsOfFile: "\(host)/f", encoding: .utf8)) == "image data")  // a new volume starts as the image's copy
         #expect(try Run.volumeSource("./rel", guest: "/x", rootfs: root, startwd: "/here") == "/here/./rel")
         #expect(try Run.volumeSource("~/x", guest: "/x", rootfs: root, startwd: "/") == NSHomeDirectory() + "/x")
         #expect(throws: (any Error).self) { try Run.volumeSource("a/b", guest: "/x", rootfs: root, startwd: "/") }
-        Store.rmrf(host)
+    }
+
+    @Test func volumeLayouts() throws {
+        let old = TestEnv.dir("old")
+        let root = TestEnv.dir("root")
+        try #require(Layers.createStore(root))
+        TestEnv.image("unit/volume-base:1", files: ["data/f": "image data"])
+        let lower = try #require(Store.imageDir("unit/volume-base:1").flatMap { Store.lower(ofImage: $0) })
+        func mount(_ name: String, _ dir: String) throws -> String {
+            try Run.volumeSource(name, guest: "/data", rootfs: dir, startwd: "/", lower: lower)
+        }
+        let name = UUID().uuidString
+        let legacy = Store.legacyVolume(name)
+        Store.mkdirs(legacy)
+        try "kept".write(toFile: legacy + "/f", atomically: false, encoding: .utf8)
+        for dir in [old, root] { #expect(try mount(name, dir) == legacy) }
+        #expect(try String(contentsOfFile: legacy + "/f", encoding: .utf8) == "kept")
+        #expect(!Store.exists("\(Store.home)/store.noindex/v/\(name)"))
+
+        let fresh = UUID().uuidString
+        #expect(throws: Failure.self) { try mount(fresh, old) }
+        #expect(!Store.exists(Store.volume(fresh)))
+        let host = try mount(fresh, root)
+        #expect(Layers.isStore(host))
+        #expect(Layers.read(lower: try Store.effectiveLower(nil), upper: host, "/f") == "image data")
+        #expect(try mount(fresh, root) == host)
+        #expect(throws: Failure.self) { try mount(fresh, old) }
+        #expect(!Store.exists(Store.legacyVolume(fresh)))
     }
 }

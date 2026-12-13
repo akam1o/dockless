@@ -609,7 +609,7 @@ extension API {
             let rw = !(p.count > 2 && p[2].contains("ro"))
             let vol = !p[0].hasPrefix("/") && !p[0].hasPrefix(".")
             out.append([
-                "Type": vol ? "volume" : "bind", "Name": vol ? p[0] : "", "Source": vol ? "\(volumesDir)/\(p[0])" : p[0], "Destination": p[1], "Mode": p.count > 2 ? p[2] : "",
+                "Type": vol ? "volume" : "bind", "Name": vol ? p[0] : "", "Source": vol ? Store.volume(p[0]) : p[0], "Destination": p[1], "Mode": p.count > 2 ? p[2] : "",
                 "RW": rw, "Propagation": vol ? "" : "rprivate",
             ])
         }
@@ -617,7 +617,7 @@ extension API {
             let t = m["Type"] as? String ?? "volume"
             let src = m["Source"] as? String ?? ""
             out.append([
-                "Type": t, "Name": t == "volume" ? src : "", "Source": t == "volume" ? "\(volumesDir)/\(src)" : src, "Destination": m["Target"] as? String ?? "",
+                "Type": t, "Name": t == "volume" ? src : "", "Source": t == "volume" ? Store.volume(src) : src, "Destination": m["Target"] as? String ?? "",
                 "Mode": "", "RW": !(m["ReadOnly"] as? Bool ?? false), "Propagation": "",
             ])
         }

@@ -58,6 +58,7 @@ void sys_init(const char *r, const char *self) {
   while (rootlen > 1 && root[rootlen - 1] == '/') root[--rootlen] = 0;
   strlcpy(self_exe, self, sizeof self_exe);
   if (dc_wanted) dc_setup();
+  { mode_t u = umask(022); umask(u); ov_umask = u; }  // (the guest's, as it starts)
   ov_setup();
 }
 
@@ -209,6 +210,10 @@ static int64_t sys_prctl(const uint64_t *x) {
 // newfstatat's answer (flags: AT_SYMLINK_NOFOLLOW, AT_EMPTY_PATH), the guest's view of the file into out: 0
 // or -errno. special (if given) is set for what is none of the container's files, the root's or a mount's
 // (dockless's /proc, the host's devices): no guest's permission applies to it (sys/perm.c)
+int sys_guest_executable(const char *guest) {
+  struct lstat l;
+  return !sys_stat_at(-100, guest, 0, &l, NULL) && S_ISREG(l.mode) && (l.mode & 0111);
+}
 int sys_stat_at(int dirfd, const char *gp, int flags, struct lstat *out, int *special) {
   struct stat s;
   int rr, r;
@@ -222,7 +227,7 @@ int sys_stat_at(int dirfd, const char *gp, int flags, struct lstat *out, int *sp
     if (ir < 0) return ir;
     if (ir == 1 && o.host[0]) { strlcpy(p1, o.host, sizeof p1); walked = 1; }
     if (ir == 0 && o.where != 1) { if (o.where == 2) idx_stat(o.e, out); return o.where == 2 ? 0 : -2; }
-    if (ir == 0) { snprintf(p1, sizeof p1, "%s%s", root, o.cl > 1 ? o.canon : ""); stat_d2l(&o.ust, out, p1, -1); ov_merged_stat(o.canon, o.cl, &o.ust, out); return 0; }
+    if (ir == 0) { ov_upper_lstat(&o, out); return 0; }
   }
   if (!gp[0] && (flags & 0x1000)) {
     rr = fstat(dirfd, &s);
@@ -253,6 +258,7 @@ int sys_readlink_at(int dirfd, const char *gp, char *out, size_t cap) {
       if (n > cap) n = cap;
       memcpy(out, t, n); return (int)n;
     }
+    if (ir == 0 && sys_ns_on()) return S_ISLNK(o.ust.st_mode) ? (int)ns_readlink(ov_ns(), o.ust.st_ino, out, cap) : -22;
   }
   if (!walked && (r = at_path(dirfd, gp, p1, 0))) return r;
   ssize_t n = readlink_nfa(p1, out, cap);
@@ -331,6 +337,7 @@ void sys_dispatch(ctx_t *c) {
     case 33: {  // mknodat: FIFOs and regular files; devices are not the container's to make
       unsigned mode = (unsigned)A2, type = mode & 0170000;
       if (type && type != 0010000 && type != 0100000) { r = -1; break; }  // EPERM
+      if (sys_ns_on() && (r = ov_ns_create((int)A0, PTR(A1), (type ? type : 0100000) | (mode & 07777), 0, NULL, NULL)) != 1) break;
       if ((r = at_path_w((int)A0, PTR(A1), p1, OV_CREATE))) break;
       const char *b; int d = parent_fd(p1, &b);
       if (d < 0) { r = top_exists(p1) ? -17 : R(-1); break; }
@@ -343,14 +350,36 @@ void sys_dispatch(ctx_t *c) {
       if (!r) owned_by_creator_asked(p1, -1, (int)(mode & 07777));
       break;
     }
-    case 34: if (!(r = at_path_w((int)A0, PTR(A1), p1, OV_CREATE)) && !(r = R(mkdir_nfa(p1, (mode_t)A2)))) { owned_by_creator(p1, -1); if (sys_ov_on()) ov_made_dir(p1); } break;
+    case 34: if (sys_ns_on() && (r = ov_ns_create((int)A0, PTR(A1), S_IFDIR | ((mode_t)A2 & 07777), 0, NULL, NULL)) != 1) break;
+      if (!(r = at_path_w((int)A0, PTR(A1), p1, OV_CREATE)) && !(r = R(mkdir_nfa(p1, (mode_t)A2)))) { owned_by_creator(p1, -1); if (sys_ov_on()) ov_made_dir(p1); } break;
     case 35: if ((r = sys_slash_entry((int)A0, PTR(A1)))) break;  // ("link/": ENOTDIR, the link's target left as it is)
       if (sys_ov_on() && (r = ov_unlink((int)A0, PTR(A1), (A2 & 0x200) != 0)) != 1) break;
       if (!(r = at_path_w((int)A0, PTR(A1), p1, OV_ENTRY))) r = R(unlinkat(AT_FDCWD, p1, ((A2 & 0x200) ? AT_REMOVEDIR : 0) | NFA));
       if (!r && (A2 & 0x200)) sys_dc_invalidate();  // a directory gone: its name may be a symlink next (after, never before)
       break;
-    case 36: if (!(r = at_path_w((int)A1, PTR(A2), p1, OV_CREATE)) && !(r = R(symlink_nfa(PTR(A0), p1)))) owned_by_creator(p1, -1); break;
-    case 37: if (!(r = at_path((int)A0, PTR(A1), p1, 0)) && !(r = at_path_w((int)A2, PTR(A3), p2, OV_CREATE))) r = R(linkat(AT_FDCWD, p1, AT_FDCWD, p2, NFA)); break;
+    case 36: if (sys_ns_on() && (r = ov_ns_create((int)A1, PTR(A2), S_IFLNK | 0777, 0, PTR(A0), NULL)) != 1) break;
+      if (!(r = at_path_w((int)A1, PTR(A2), p1, OV_CREATE)) && !(r = R(symlink_nfa(PTR(A0), p1)))) owned_by_creator(p1, -1); break;
+    case 37: if (sys_ns_on()) {
+        struct ovr d;
+        uint64_t ino;
+        int a = ov_ns_entry((int)A0, PTR(A1), (A4 & 0x400) ? 1 : 0, &ino, NULL), b = ov_at((int)A2, PTR(A3), OV_CREATE, &d);
+        if (a < 0) { r = a; break; }
+        if (b < 0) { r = b; break; }
+        if (a != b) { r = -18; break; }  // EXDEV: one in the layers, one in a mount
+        if (!a) {
+          if (d.where) { r = -17; break; }
+          // (its parent made in root, a whiteout of its name gone: as ov_ns_create_at prepares one)
+          char hp[4096];
+          if ((r = ov_host_path((int)A2, PTR(A3), OV_CREATE, 1, hp)) && r != -95 && r != -2) break;
+          uint64_t p;
+          const char *nm;
+          size_t nl;
+          r = ov_ns_parent(d.canon, d.cl, &p, &nm, &nl) ? -2 : ns_link(ov_ns(), ino, p, nm, nl);
+          ov_bump();
+          break;
+        }
+      }
+      if (!(r = at_path((int)A0, PTR(A1), p1, 0)) && !(r = at_path_w((int)A2, PTR(A3), p2, OV_CREATE))) r = R(linkat(AT_FDCWD, p1, AT_FDCWD, p2, NFA)); break;
     case 38: case 276: {
       unsigned fl = nr == 276 ? (unsigned)A4 : 0;
       if (fl & ~3u) { r = -22; break; }
@@ -379,7 +408,8 @@ void sys_dispatch(ctx_t *c) {
       uint64_t *o = PTR(A1); memset(o, 0, 120);
       o[0] = 0xEF53; o[1] = sf.f_bsize; o[2] = sf.f_blocks; o[3] = sf.f_bfree; o[4] = sf.f_bavail; o[5] = sf.f_files; o[6] = sf.f_ffree;
       o[8] = 255; o[9] = sf.f_bsize; r = 0; break; }
-    case 45: if (!(r = sys_resolve(PTR(A0), p1, 1)) && !(r = R(truncate_nfa(p1, (off_t)A1)))) setid_truncated(p1); break;
+    case 45: if ((r = sys_resolve(PTR(A0), p1, 1)) == -95) { r = -21; break; }  // (a name store's directory: no host file)
+      if (!r && !(r = R(truncate_nfa(p1, (off_t)A1)))) setid_truncated(p1); break;
     case 46: r = R(ftruncate((int)A0, A1)); break;
     case 48: case 439: {  // faccessat: the guest's permissions judged already (sys/perm.c); here what is there, and
       // X_OK from the mode bits (the sandbox treats an X_OK probe as an exec)
@@ -391,6 +421,7 @@ void sys_dispatch(ctx_t *c) {
         if (ir == 1 && o.host[0]) { strlcpy(p1, o.host, sizeof p1); walked = 1; }
         if (ir == 0 && o.where == 0) { r = -2; break; }
         if (ir == 0 && o.where == 2) { r = 0; break; }  // the image's (writable too: a write copies it up)
+        if (ir == 0 && sys_ns_on()) { r = (A2 & 1) && !S_ISDIR(o.ust.st_mode) && !(o.ust.st_mode & 0111) ? -13 : 0; break; }
       }
       if (!walked && (r = at_path((int)A0, PTR(A1), p1, 1))) break;
       int mode = (int)A2;
@@ -399,10 +430,30 @@ void sys_dispatch(ctx_t *c) {
       break;
     }
     case 52: r = fd_read_only((int)A0) ? -30 : R(set_mode(NULL, (int)A0, (mode_t)A1)); break;
-    case 53: if (!(r = at_path_w((int)A0, PTR(A1), p1, 1))) r = R(set_mode(p1, -1, (mode_t)A2)); break;
+    case 53: if (sys_ns_on()) {
+        uint64_t ino;
+        struct stat st;
+        if ((r = ov_ns_entry((int)A0, PTR(A1), 1, &ino, &st)) < 0) break;
+        if (!r && !S_ISREG(st.st_mode)) { r = ns_chmod(ov_ns(), ino, (uint32_t)A2); ov_bump(); break; }
+      }
+      if (!(r = at_path_w((int)A0, PTR(A1), p1, 1))) r = R(set_mode(p1, -1, (mode_t)A2)); break;
     case 54: { // fchownat: recorded, not applied
       const char *gp = PTR(A1);
       if (!gp[0] && (A4 & 0x1000)) { r = fd_read_only((int)A0) ? -30 : R(set_owner(NULL, (int)A0, (int32_t)A2, (int32_t)A3)); break; }
+      if (sys_ns_on()) {
+        uint64_t ino;
+        struct stat st;
+        if ((r = ov_ns_entry((int)A0, gp, !(A4 & 0x100), &ino, &st)) < 0) break;
+        if (!r && !S_ISREG(st.st_mode)) {  // (a directory's, a link's: the ids alone; a regular file's loses its set-ID bits too, below)
+          r = ns_chown(ov_ns(), ino, (int32_t)A2 == -1 ? st.st_uid : (uint32_t)A2, (int32_t)A3 == -1 ? st.st_gid : (uint32_t)A3);
+          if (!r && !S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode) && (st.st_mode & (S_ISUID | S_ISGID))) {
+            uint32_t m = st.st_mode & 07777, kill = (m & S_ISUID) | ((m & (S_ISGID | S_IXGRP)) == (S_ISGID | S_IXGRP) ? S_ISGID : 0);
+            if (kill) r = ns_chmod(ov_ns(), ino, m & ~kill);
+          }
+          ov_bump();
+          break;
+        }
+      }
       if (!(r = at_path_w((int)A0, gp, p1, !(A4 & 0x100)))) r = R(set_owner(p1, -1, (int32_t)A2, (int32_t)A3));
       break;
     }
@@ -414,7 +465,7 @@ void sys_dispatch(ctx_t *c) {
       // an image's file reopened by its descriptor (/dev/fd/N, ov_resolve's held): what is opened is
       // checked to be that file (the image's entry's copy, or the copy it had) before anything of it
       // changes, O_TRUNC only then; another file put at its path meanwhile is ENOENT, untouched
-      int held = 0;
+      int held = 0, ns_new = 0;  // (ns_new: made in the name store just now, its host file at p1)
       uint64_t held_ino = 0;
       struct stat held_st = {0};
       if (dkl_open_host[0]) { strlcpy(p1, dkl_open_host, sizeof p1); dkl_open_host[0] = 0; }  // (resolved already: vm/'s /proc)
@@ -435,13 +486,22 @@ void sys_dispatch(ctx_t *c) {
           else if (o.where && S_ISLNK(m) && !(A2 & 010000000)) early = -40;  // O_NOFOLLOW on a symlink
           else {
             int merged = o.where == 1 && S_ISDIR(m) && o.e && S_ISDIR(idx_mode(o.e)) && !(o.ust.st_flags & UF_OPAQUE) && ov_lower_visible(o.canon, o.cl);
-            if (!wr && ((o.where == 2 && (S_ISREG(m) || S_ISDIR(m) || S_ISLNK(m))) || merged)) { r = vfd_open(&o, (int)A2); early = 1; }
+            // (a name store's: a directory, a link (O_PATH), anything without a host file opened as one of the image's is)
+            int ns_own = sys_ns_on() && o.where == 1 && !S_ISREG(m) && !S_ISFIFO(m);
+            if (ns_own && wr && S_ISDIR(m)) early = -21;
+            else if (ns_own && !S_ISDIR(m) && !S_ISLNK(m) && !(A2 & 010000000)) early = -6;  // ENXIO: a device or a socket is not opened
+            else if (!wr && ((o.where == 2 && (S_ISREG(m) || S_ISDIR(m) || S_ISLNK(m))) || merged || ns_own)) { r = vfd_open(&o, (int)A2); early = 1; }
+            else if (sys_ns_on() && o.where == 0) {  // O_CREAT: made in the store, opened below as one there
+              early = ov_ns_create_at(&o, S_IFREG | ((uint32_t)A3 & 07777), 0, NULL, p1, NULL);
+              if (!early) ns_new = 1;
+            }
           }
         }
         ov_names_unlock();
         if (early == 1) break;  // (the vfd)
         if (early) { r = early; break; }
-        if (ir == 0) {
+        if (ns_new) {}
+        else if (ir == 0) {
           if ((r = ov_host_path((int)A0, gp, follow, wr, p1))) break;
           if (o.held == 1) { held = 1; held_ino = o.e->st.ino; }
         } else if (o.host[0]) {  // (in a mount, walked already; O_CREAT|O_EXCL: a link itself, as Linux)
@@ -484,7 +544,8 @@ void sys_dispatch(ctx_t *c) {
       if (trunc) fl &= ~O_TRUNC;
       if (held) fl = (fl & ~(O_CREAT | O_EXCL)) | O_NONBLOCK;  // (nonblocking: a FIFO put there is not waited on)
       if (via_fd) fl &= ~(O_CREAT | O_EXCL);
-      if ((A2 & 0100) && !held && !via_fd && read_only(p1)) {  // O_CREAT on a read-only mount: nothing made, as Linux has it
+      if (ns_new) r = R(open(p1, fl & ~(O_CREAT | O_EXCL | O_TRUNC)));  // (made in the name store, empty, owned already)
+      else if ((A2 & 0100) && !held && !via_fd && read_only(p1)) {  // O_CREAT on a read-only mount: nothing made, as Linux has it
         struct stat es;
         if (fstatat(AT_FDCWD, p1, &es, NFA)) {  // EROFS where it would be made: in a directory there (no parent: ENOENT)
           int e = errno;
@@ -712,6 +773,25 @@ void sys_dispatch(ctx_t *c) {
       if (A2) { memcpy(tsv, PTR(A2), sizeof tsv); tp = tsv;
         for (int k = 0; k < 2; k++) { if (tsv[k].tv_nsec == (1l << 30) - 1) tsv[k].tv_nsec = UTIME_NOW; else if (tsv[k].tv_nsec == (1l << 30) - 2) tsv[k].tv_nsec = UTIME_OMIT; } }
       if (!A1) { r = fd_read_only((int)A0) ? -30 : R(futimens((int)A0, tp)); break; }
+      if (sys_ns_on()) {  // (what has no host file: its times in the store)
+        uint64_t ino;
+        struct stat st;
+        if ((r = ov_ns_entry((int)A0, PTR(A1), !(A3 & 0x100), &ino, &st)) < 0) break;
+        if (!r && !S_ISREG(st.st_mode) && !S_ISFIFO(st.st_mode)) {
+          struct timespec now;
+          clock_gettime(CLOCK_REALTIME, &now);
+          int64_t t[2] = {st.st_atimespec.tv_sec * 1000000000ll + st.st_atimespec.tv_nsec, st.st_mtimespec.tv_sec * 1000000000ll + st.st_mtimespec.tv_nsec};
+          for (int k = 0; k < 2; k++) {
+            struct timespec w = tp ? tsv[k] : now;
+            if (w.tv_nsec == UTIME_OMIT) continue;
+            if (w.tv_nsec == UTIME_NOW) w = now;
+            t[k] = (int64_t)w.tv_sec * 1000000000 + w.tv_nsec;
+          }
+          r = ns_utimes(ov_ns(), ino, t[0], t[1]);
+          ov_bump();
+          break;
+        }
+      }
       if ((r = at_path_w((int)A0, PTR(A1), p1, !(A3 & 0x100)))) break;
       r = R(utimensat(AT_FDCWD, p1, tp, NFA)); break;
     }
@@ -749,8 +829,8 @@ void sys_dispatch(ctx_t *c) {
       if (A5) { r = -22; break; }
       {  // regular files, readable and writable (not appending), and within one file no overlap: else nothing moves
         struct stat si, so;
-        if (fstat((int)A0, &si) || fstat((int)A2, &so)) { r = R(-1); break; }
-        int fi = fcntl((int)A0, F_GETFL), fo = fcntl((int)A2, F_GETFL);
+        if (sys_fd_fstat((int)A0, &si) || sys_fd_fstat((int)A2, &so)) { r = R(-1); break; }
+        int fi = sys_fd_getfl((int)A0), fo = sys_fd_getfl((int)A2);
         if ((fi & O_ACCMODE) == O_WRONLY || (fo & O_ACCMODE) == O_RDONLY || (fo & O_APPEND)) { r = -9; break; }
         if (S_ISDIR(si.st_mode) || S_ISDIR(so.st_mode)) { r = -21; break; }
         if (!S_ISREG(si.st_mode) || !S_ISREG(so.st_mode)) { r = -22; break; }
@@ -822,7 +902,7 @@ void sys_dispatch(ctx_t *c) {
     case 165: { struct rusage ru; r = R(getrusage((int)A0 == -1 ? RUSAGE_CHILDREN : RUSAGE_SELF, &ru));
       if (!r) { int64_t *o = PTR(A1); memset(o, 0, 144); o[0] = ru.ru_utime.tv_sec; o[1] = ru.ru_utime.tv_usec; o[2] = ru.ru_stime.tv_sec; o[3] = ru.ru_stime.tv_usec; o[4] = ru.ru_maxrss / 1024; }
       break; }
-    case 166: r = umask((mode_t)A0); break;
+    case 166: r = umask((mode_t)A0); __atomic_store_n(&ov_umask, (mode_t)A0 & 0777, __ATOMIC_RELAXED); break;
     case 167: r = sys_prctl(x); break;  // (vm/ answers the thread's and process's own first: PDEATHSIG, NAME, ...)
     case 90: case 91: { // capget / capset: the process's own (sys/identity.c), as setuid and its kin left them
       uint32_t *hdr = PTR(A0);
@@ -895,7 +975,8 @@ void sys_dispatch(ctx_t *c) {
       else r = R(nr == 200 ? bind((int)A0, (void *)&ss, dl) : connect((int)A0, (void *)&ss, dl));
       if (nr == 203 && abstract && r == -2) r = -111;  // nothing bound to the name: Linux's ECONNREFUSED, not its file's ENOENT
       if (nr == 200 && !r && un) sp_bound((int)A0, sun);
-      if (nr == 200 && !r && un && sun[0] == '/') owned_by_creator(sun, -1);  // (its file the binder's)
+      if (nr == 200 && !r && un && sys_ns_on()) ov_ns_sock_bound();  // (named in the name store, the binder's)
+      else if (nr == 200 && !r && un && sun[0] == '/') owned_by_creator(sun, -1);  // (its file the binder's)
       if (nr == 200 && !r && !net_dir[0] && (ss.ss_family == AF_INET || ss.ss_family == AF_INET6)) net_asked((int)A0, wild);
       // a TCP connection under way has its own address, peer or not yet (or no more), as an accepted one does
       int st = 0; socklen_t sl = sizeof st;
@@ -1010,11 +1091,16 @@ void sys_dispatch(ctx_t *c) {
         if (ir == 1 && o.host[0]) { strlcpy(p1, o.host, sizeof p1); walked = 1; }
         if (ir == 0 && o.where == 0) { r = -2; break; }
         if (ir == 0 && o.where == 2) { struct lstat l; idx_stat(o.e, &l); statx_lstat(PTR(A4), &l); r = 0; break; }
-        if (ir == 0) { struct lstat l; snprintf(p1, sizeof p1, "%s%s", root, o.cl > 1 ? o.canon : ""); stat_d2l(&o.ust, &l, p1, -1); ov_merged_stat(o.canon, o.cl, &o.ust, &l); statx_lstat(PTR(A4), &l); r = 0; break; }
+        if (ir == 0) { struct lstat l; ov_upper_lstat(&o, &l); statx_lstat(PTR(A4), &l); r = 0; break; }
       }
       if (byfd) rr = fstat((int)A0, &st);
       else { if (!walked && (r = at_path((int)A0, gp, p1, !(A2 & 0x100)))) break; rr = fstatat(AT_FDCWD, p1, &st, NFA); }
       if (rr < 0) { r = R(-1); break; }
+      struct lstat l;
+      if (stat_ns(&st, &l, byfd ? NULL : p1, byfd ? (int)A0 : -1)) {
+        statx_lstat(PTR(A4), &l);
+        r = 0; break;
+      }
       uint32_t ou, og;
       guest_owner(&st, byfd ? NULL : p1, byfd ? (int)A0 : -1, &ou, &og);
       uint8_t *o = PTR(A4);

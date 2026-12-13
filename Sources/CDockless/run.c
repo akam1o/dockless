@@ -1,5 +1,6 @@
 // Process setup: the container's root, identities, network and sandbox, then the VM.
 #include "run.h"
+#include <dockless_store.h>
 
 static void crash(int sig, siginfo_t *si, void *uc);
 static int mkdirs(const char *path);
@@ -90,8 +91,13 @@ int dkl_exec(const dkl_options *o, const char *path, char *const argv[]) {
     struct stat hs;
     if (stat(spec, &hs)) { if (mkdirs(spec) || stat(spec, &hs)) { fprintf(stderr, "dockless: -v %s: %s\n", o->mounts[k], strerror(errno)); return -2; } }
     if (!realpath(spec, host)) return -2;
+    if (!sys_ov_on() && ns_is_store(host)) { fprintf(stderr, "dockless: -v %s: a volume of names in a container whose root has none (made before dockless 0.4.0)\n", o->mounts[k]); return -22; }
     if (sys_ov_on()) {  // with the image as a layer: made in root, the image's directories copied up
       if (ov_mount_point(g, S_ISDIR(hs.st_mode))) { fprintf(stderr, "dockless: -v %s: cannot make its place\n", o->mounts[k]); return -22; }
+      if (ns_is_store(host)) {  // a name store (a volume): mounted in root's
+        if (ov_ns_mount(host, g, ro)) { fprintf(stderr, "dockless: -v %s: a volume of names in a container whose root has none (made before dockless 0.4.0)\n", o->mounts[k]); return -22; }
+        continue;
+      }
       sys_mount(host, g, ro);
       continue;
     }
@@ -121,16 +127,16 @@ int dkl_exec(const dkl_options *o, const char *path, char *const argv[]) {
 
   char **genv = env_or_default(o);
   // a bare command name is looked up in the guest's PATH
-  char found[4096];
+  char found[4096], host[4096], guest[4096];
+  vm_initial_cwd(dkl_workdir, host, guest);
   if (!strchr(path, '/')) {
-    if (vm_find_program(path, genv, NULL, found, sizeof found)) return -2;
+    if (vm_find_program(path, genv, guest, found, sizeof found)) return -2;
     path = found;
   }
   extern char dkl_exe_guest[];
   strlcpy(dkl_exe_guest, path, 4096);
   // the container: one Hypervisor.framework VM, this process its kernel (vm/)
-  extern int vm_start(const char *, char **, char **);
-  exit(vm_start(path, gargv, genv));
+  exit(vm_start(path, gargv, genv, host, guest));
 }
 
 int dkl_sandboxed(void) { return sandbox_check(getpid(), NULL, 0) == 1; }
@@ -156,6 +162,7 @@ int dkl_main(int argc, char **argv) {
     if (!strcmp(a, "--engine-pid")) { engine = atoi(v); i += 2; continue; }
     if (!strcmp(a, "--exec")) { exec_client = 1; i++; continue; }  // a process in ROOT's engine (--accept-execs) instead (client.c)
     if (!strcmp(a, "--hostname")) { sys_set_hostname(v); i += 2; continue; }
+    if (!strcmp(a, "--workdir")) { dkl_workdir = v; i += 2; continue; }  // the working directory, a guest path (the engine runs in ROOT)
     if (!strcmp(a, "--control-fd")) { dkl_control_fd = atoi(v); i += 2; continue; }
     if (!strcmp(a, "--path-cache")) { sys_path_cache(atoi(v)); i += 2; continue; }  // a root only dockless changes (see sys/path.c)
     if (!strcmp(a, "--ulimit")) { if (rlim_option(v)) return 2; i += 2; continue; }  // a limit the container starts with (vm/limits.c)

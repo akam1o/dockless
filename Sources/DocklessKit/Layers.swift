@@ -15,6 +15,10 @@ public enum Layers {
             throw DocklessError(errorText(err))
         }
     }
+    // The runtime lower for a root without layers. The first commit still has a nil parent.
+    public static func emptyIndex(at path: String) throws {
+        guard dkl_empty_index(path) == 0 else { throw DocklessError("\(path): cannot make an empty index") }
+    }
     // a chain's table of the format this dockless reads (0.2's, of the format before, and a later
     // dockless's, in a store it left, are not)
     public static func chainOK(_ path: String) -> Bool { dkl_chain_ok(path) == 1 }

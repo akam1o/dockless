@@ -62,6 +62,8 @@ int dkl_exec_client(pid_t engine, const char *root, const char *ids, const char 
   if (dkl_exec_socket_path(rootbuf, path, sizeof path)) { fprintf(stderr, "dockless: exec: no place for the container's socket\n"); return 125; }
   // the working directory: this process's (the monitor's chdir), the root when it is outside it, as for an engine
   if (!getcwd(cwd, sizeof cwd) || strncmp(cwd, rootbuf, strlen(rootbuf)) || (cwd[strlen(rootbuf)] && cwd[strlen(rootbuf)] != '/')) strlcpy(cwd, rootbuf, sizeof cwd);
+  // (--workdir's, a guest path as it is, '=' before it: a name store's root has no host directory for it)
+  if (dkl_workdir) snprintf(cwd, sizeof cwd, "=%s", dkl_workdir);
   if (tty && !isatty(0)) { fprintf(stderr, "dockless: -t: the input device is not a TTY\n"); return 125; }
   // the engine: there while the container runs. Right after its start (a health check's first probe, an exec
   // the moment the container is up) it may not be listening yet: a few seconds' tries

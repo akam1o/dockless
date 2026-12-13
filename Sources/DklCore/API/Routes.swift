@@ -432,6 +432,30 @@ extension API {
             throw error
         }
         lock.unlock()
+        if let lw = c.lower, Layers.isStore(c.rootfs) {  // a name store: extracted into it as Linux keeps names
+            let path = r.q("path") ?? "/"
+            guard path.hasPrefix("/"), !path.split(separator: "/").contains("..") else { throw APIError(400, "path must be absolute") }
+            let tarFile = "\(c.cdir)/put-\(newID().prefix(8)).tar"
+            try r.body.write(to: URL(fileURLWithPath: tarFile))
+            defer { unlink(tarFile) }
+            lock.lock()
+            c.storeWriters += 1
+            lock.unlock()
+            defer {
+                lock.lock()
+                c.storeWriters -= 1
+                lock.unlock()
+            }
+            do {
+                defer { Layers.touch(c.rootfs) }  // earlier entries survive a later extraction error
+                try Layers.put(lower: lw, upper: c.rootfs, path, tar: tarFile)
+            } catch let f as Failure {
+                if f.message == "no such directory" { throw APIError(404, "Could not find the file \(path) in container \(c.name)") }
+                throw APIError(400, f.message)
+            }
+            conn.respond(200, Data(), type: "text/plain")
+            return true
+        }
         let dst = try containerPath(c, r.q("path") ?? "/")
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: dst, isDirectory: &isDir), isDir.boolValue else {
@@ -446,6 +470,47 @@ extension API {
         conn.respond(200, Data(), type: "text/plain")
         return true
     }
+    // out of a name store: the tar written from its table (Linux's names, owners and modes), not from host files
+    static func getStoreArchive(_ r: Request, _ conn: Conn, _ c: Ctr, _ lw: String, _ path: String) throws -> Bool {
+        guard path.hasPrefix("/"), !path.split(separator: "/").contains("..") else { throw APIError(400, "path must be absolute") }
+        guard let s = Layers.stat(lower: lw, upper: c.rootfs, path) else { throw APIError(404, "Could not find the file \(path) in container \(c.name)") }
+        let fmt = s.mode & UInt32(S_IFMT)
+        var mode = Int(s.mode & 0o777)
+        if fmt == UInt32(S_IFDIR) { mode |= 1 << 31 }
+        if fmt == UInt32(S_IFLNK) { mode |= 1 << 27 }
+        let base = (path as NSString).lastPathComponent
+        let top = base.isEmpty || base == "/" ? "root" : base
+        let j: [String: Any] = [
+            "name": base, "size": Int(s.size), "mode": mode,
+            "mtime": iso(Date(timeIntervalSince1970: Double(s.mtime))), "linkTarget": s.link,
+        ]
+        let st = (try? JSONSerialization.data(withJSONObject: j))?.base64EncodedString() ?? ""
+        if r.method == "HEAD" {
+            conn.respond(200, Data(), type: "application/x-tar", headers: ["X-Docker-Container-Path-Stat": st])
+            return true
+        }
+        var p: [Int32] = [0, 0]
+        guard pipe(&p) == 0 else { throw APIError(500, "pipe: \(String(cString: strerror(errno)))") }
+        let rd = p[0]
+        let wr = p[1]
+        let upper = c.rootfs
+        let t = Thread {
+            _ = Layers.tar(lower: lw, upper: upper, path, top: top, to: wr)
+            close(wr)
+        }
+        t.start()
+        conn.startChunked(type: "application/x-tar", headers: ["X-Docker-Container-Path-Stat": st])
+        var buf = [UInt8](repeating: 0, count: 1 << 16)
+        while true {
+            let k = read(rd, &buf, buf.count)
+            if k < 0 && errno == EINTR { continue }
+            if k <= 0 { break }
+            if !conn.chunk(Data(buf[0..<k])) { break }  // (the client went: closing the read end stops the writer)
+        }
+        close(rd)
+        conn.endChunked()
+        return true
+    }
     static func getArchive(_ r: Request, _ conn: Conn, _ ref: String) throws -> Bool {
         lock.lock()
         let c: Ctr
@@ -455,6 +520,7 @@ extension API {
         }
         lock.unlock()
         let path = r.q("path") ?? "/"
+        if let lw = c.lower, Layers.isStore(c.rootfs) { return try getStoreArchive(r, conn, c, lw, path) }
         var host: String
         var out = ""  // over an image of layers: the tree there, both layers, written out to read from
         defer { if !out.isEmpty { Store.rmrf(out) } }

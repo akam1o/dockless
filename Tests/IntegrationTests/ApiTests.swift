@@ -183,7 +183,7 @@ import Testing
 
         #expect(try Self.call("POST", "/networks/create", ["Name": "app"]).status == 201)
         let web: [String: Any] = [
-            "Image": "alpine:3.22", "ExposedPorts": ["8080/tcp": [String: Any]()],
+            "Image": "alpine:3.22", "ExposedPorts": ["8080/tcp": [String: Any]()], "WorkingDir": "/usr/lib",
             "Cmd": ["sh", "-c", "trap 'echo bye; exit 0' TERM; while :; do echo hello-web | nc -l -p 8080; done & wait"],
             "HostConfig": ["NetworkMode": "app", "PortBindings": ["8080/tcp": [["HostPort": ""]]]],
             "NetworkingConfig": ["EndpointsConfig": ["app": ["Aliases": ["webby"]]]],
@@ -225,6 +225,14 @@ import Testing
         #expect(frames.filter { $0.0 == 1 }.map { $0.1 }.joined() == "piped\n")
         #expect(frames.filter { $0.0 == 2 }.map { $0.1 }.joined() == "oops\n")
         #expect(try Self.json("GET", "/exec/\(eid)/json")["ExitCode"] as? Int == 5)
+        // an exec's working directory: the container's, or its own (the root a name store: guest paths through)
+        for (dir, want) in [(nil, "/usr/lib"), ("/tmp", "/tmp")] as [(String?, String)] {
+            var body: [String: Any] = ["Cmd": ["pwd"], "AttachStdout": true]
+            if let dir { body["WorkingDir"] = dir }
+            let pid = try Self.json("POST", "/containers/web/exec", body)["Id"] as? String ?? ""
+            let out = try Self.hijack("/exec/\(pid)/start", ["Detach": false, "Tty": false], stdin: "")
+            #expect(out.filter { $0.0 == 1 }.map { $0.1 }.joined() == "\(want)\n")
+        }
 
         // stop: SIGTERM reaches the guest, which ends on its own
         #expect(try Self.call("POST", "/containers/web/stop?t=10").status == 204)
@@ -651,6 +659,282 @@ import Testing
         #expect((st["memory_stats"] as? [String: Any])?["usage"] as? Int ?? 0 > 1 << 20)
     }
 
+    // a tar of entries (name, contents; a name ending in "/" a directory), as Linux's tar makes one: names
+    // the Mac's file system would fold together kept apart
+    static func tar(_ entries: [(String, String)]) -> Data {
+        var out = Data()
+        for (name, body) in entries {
+            var h = [UInt8](repeating: 0, count: 512)
+            func put(_ s: String, _ at: Int) { for (i, b) in s.utf8.enumerated() { h[at + i] = b } }
+            let dir = name.hasSuffix("/")
+            put(name, 0)
+            put(dir ? "0000755" : "0000644", 100)
+            put("0000000", 108)
+            put("0000000", 116)
+            put(String(format: "%011o", dir ? 0 : body.utf8.count), 124)
+            put("00000000000", 136)
+            h[156] = dir ? UInt8(ascii: "5") : UInt8(ascii: "0")
+            put("ustar", 257)
+            h[263] = UInt8(ascii: "0")
+            h[264] = UInt8(ascii: "0")
+            for i in 148..<156 { h[i] = 32 }
+            put(String(format: "%06o", h.reduce(0) { $0 + Int($1) }), 148)
+            h[154] = 0
+            out += Data(h)
+            if !dir {
+                out += Data(body.utf8)
+                out += Data(count: (512 - body.utf8.count % 512) % 512)
+            }
+        }
+        return out + Data(count: 1024)
+    }
+    // the names in a tar (no PAX records in these)
+    static func tarNames(_ d: Data) -> [String] {
+        var names: [String] = []
+        var at = 0
+        let b = [UInt8](d)
+        while at + 512 <= b.count, b[at] != 0 {
+            names.append(String(decoding: b[at..<(at + 100)].prefix { $0 != 0 }, as: UTF8.self))
+            let size = Int(String(decoding: b[(at + 124)..<(at + 135)].prefix { $0 != 0 }, as: UTF8.self), radix: 8) ?? 0
+            at += 512 + (size + 511) / 512 * 512
+        }
+        return names
+    }
+
+    @Test func relativeCommandSearch() throws {
+        let server = try Self.startServer()
+        defer {
+            _ = try? Self.call("DELETE", "/containers/relative?force=1")
+            Self.stopServer(server)
+        }
+        try Self.alpine()
+        for path in [".:bin", ":missing"] {
+            let body: [String: Any] = [
+                "Image": "alpine:3.22", "WorkingDir": "/bin", "Env": ["PATH=" + path],
+                "Cmd": ["sh", "-c", "pwd; exec /bin/sleep 60"],
+            ]
+            try #require(try Self.call("POST", "/containers/create?name=relative", body).status == 201)
+            try #require(try Self.call("POST", "/containers/relative/start").status == 204)
+            for (dir, cmd) in [("/bin", ["sh", "-c", "pwd"]), ("/usr", ["env", "/bin/sh", "-c", "pwd"])] {
+                let exec: [String: Any] = ["Cmd": cmd, "WorkingDir": dir, "Env": ["PATH=" + path + ":bin"], "AttachStdout": true]
+                let id = try #require(try Self.json("POST", "/containers/relative/exec", exec)["Id"] as? String)
+                let frames = try Self.hijack("/exec/\(id)/start", ["Detach": false, "Tty": false], stdin: "")
+                #expect(frames.filter { $0.0 == 1 }.map { $0.1 }.joined() == dir + "\n")
+            }
+            #expect(Self.text(try Self.call("GET", "/containers/relative/logs?stdout=1").body) == "/bin\n")
+            #expect(try Self.call("DELETE", "/containers/relative?force=1").status == 204)
+        }
+    }
+
+    @Test func gnuTarExtractsNestedDirectoriesInNameStore() throws {
+        let server = try Self.startServer()
+        defer {
+            _ = try? Self.call("DELETE", "/containers/tar-round-trip?force=1")
+            Self.stopServer(server)
+        }
+        let image = "ubuntu:24.04"
+        if try Self.call("GET", "/images/\(image)/json").status != 200 {
+            _ = try Self.call("POST", "/images/create?fromImage=ubuntu&tag=24.04")
+        }
+        let script = """
+            set -e
+            mkdir -p /build/a/b
+            echo x > /build/a/b/f1
+            cd /
+            tar cf /t.tar build
+            mkdir /x
+            cd /x
+            tar xf /t.tar
+            cat build/a/b/f1
+            """
+        let body: [String: Any] = ["Image": image, "Cmd": ["/bin/sh", "-c", script]]
+        try #require(try Self.call("POST", "/containers/create?name=tar-round-trip", body).status == 201)
+        try #require(try Self.call("POST", "/containers/tar-round-trip/start").status == 204)
+        let status = try Self.json("POST", "/containers/tar-round-trip/wait")["StatusCode"] as? Int
+        let log = Self.text(try Self.call("GET", "/containers/tar-round-trip/logs?stdout=1&stderr=1").body)
+        #expect(status == 0, "\(log)")
+        #expect(log == "x\n")
+        let unsupported = Fixture.run(Fixture.binary, ["unsupported", "tar-round-trip"], env: ["DOCKLESS_HOME": Self.home])
+        #expect(unsupported.status == 0, "\(unsupported.stderr)")
+        #expect(unsupported.stdout.contains("syscall\topenat2\ttar"))
+    }
+
+    @Test func layerlessContainer() throws {
+        let server = try Self.startServer()
+        defer {
+            for name in ["bare", "tools"] { _ = try? Self.call("DELETE", "/containers/\(name)?force=1") }
+            _ = try? Self.call("DELETE", "/images/bare:1")
+            Self.stopServer(server)
+        }
+        func upload(_ request: String, _ data: Data) throws -> String {
+            let fd = try Self.connect()
+            defer { close(fd) }
+            Self.send(fd, "\(request) HTTP/1.1\r\nHost: d\r\nContent-Type: application/x-tar\r\nContent-Length: \(data.count)\r\n\r\n", data)
+            shutdown(fd, SHUT_WR)
+            return String(decoding: Self.readAll(fd), as: UTF8.self)
+        }
+        try Self.alpine()
+        let build = try upload("POST /v1.52/build?t=bare:1", Self.tar([("Dockerfile", "FROM scratch\nCMD [\"/bin/sleep\", \"60\"]\n")]))
+        try #require(build.contains("Successfully built"), "\(build)")
+        try #require(Self.call("POST", "/containers/create?name=bare", ["Image": "bare:1"]).status == 201)
+        try #require(Self.call("POST", "/containers/create?name=tools", ["Image": "alpine:3.22", "Cmd": ["true"]]).status == 201)
+        let put = "PUT /v1.52/containers/bare/archive?path=/"
+        for dir in ["bin", "lib"] {
+            let files = try Self.call("GET", "/containers/tools/archive?path=/\(dir)")
+            try #require(files.status == 200)
+            try #require(upload(put, files.body).hasPrefix("HTTP/1.1 200"))
+        }
+        try #require(upload(put, Self.tar([("n/", ""), ("n/A", "one"), ("n/a", "two")])).hasPrefix("HTTP/1.1 200"))
+        for action in ["start", "restart?t=1"] {
+            try #require(Self.call("POST", "/containers/bare/\(action)").status == 204)
+            let cmd: [String: Any] = ["Cmd": ["/bin/cat", "/n/A", "/n/a"], "AttachStdout": true]
+            let id = try #require(Self.json("POST", "/containers/bare/exec", cmd)["Id"] as? String)
+            let out = try Self.hijack("/exec/\(id)/start", ["Detach": false, "Tty": false], stdin: "")
+            #expect(out.map { $0.1 }.joined() == "onetwo")
+        }
+        let got = try Self.call("GET", "/containers/bare/archive?path=/n")
+        #expect(Self.tarNames(got.body).sorted() == ["n/", "n/A", "n/a"])
+        #expect(try Self.call("DELETE", "/containers/bare?force=1").status == 204)
+    }
+
+    // docker cp into and out of a container: names that differ only in case, as Linux keeps them
+    @Test func archivesKeepLinuxNames() throws {
+        let server = try Self.startServer()
+        defer {
+            _ = try? Self.call("DELETE", "/containers/cpn?force=1")
+            Self.stopServer(server)
+        }
+        try Self.alpine()
+        let body: [String: Any] = ["Image": "alpine:3.22", "Cmd": ["sh", "-c", "cd /tmp/in && ls && cat Makefile makefile"]]
+        #expect(try Self.call("POST", "/containers/create?name=cpn", body).status == 201)
+        let fd = try Self.connect()
+        let t = Self.tar([("in/", ""), ("in/Makefile", "upper\n"), ("in/makefile", "lower\n")])
+        Self.send(fd, "PUT /v1.52/containers/cpn/archive?path=/tmp HTTP/1.1\r\nHost: d\r\nContent-Type: application/x-tar\r\nContent-Length: \(t.count)\r\n\r\n", t)
+        shutdown(fd, SHUT_WR)
+        let resp = String(decoding: Self.readAll(fd), as: UTF8.self)
+        close(fd)
+        #expect(resp.hasPrefix("HTTP/1.1 200"), "\(resp)")
+        #expect(try Self.call("POST", "/containers/cpn/start").status == 204)
+        #expect(try Self.json("POST", "/containers/cpn/wait")["StatusCode"] as? Int == 0)
+        #expect(Fixture.words(Self.text(try Self.call("GET", "/containers/cpn/logs?stdout=1&stderr=1").body)) == "Makefile makefile upper lower")
+        let got = try Self.call("GET", "/containers/cpn/archive?path=/tmp/in")
+        #expect(got.status == 200)
+        #expect(Self.tarNames(got.body).sorted() == ["in/", "in/Makefile", "in/makefile"])
+    }
+
+    // a build's stages in name stores: names that differ only in case, made by a step and copied from a stage
+    @Test func buildsKeepLinuxNames() throws {
+        let server = try Self.startServer()
+        defer {
+            _ = try? Self.call("DELETE", "/containers/bn?force=1")
+            _ = try? Self.call("DELETE", "/images/bn:1")
+            Self.stopServer(server)
+        }
+        try Self.alpine()
+        let df = """
+            FROM alpine:3.22 AS a
+            RUN mkdir /n && echo upper > /n/Makefile && echo lower > /n/makefile
+            FROM alpine:3.22
+            COPY --from=a /n /n
+            COPY <<EOF /n/README
+            readme
+            EOF
+            COPY <<EOF /n/readme
+            small
+            EOF
+            RUN cat /n/Makefile /n/makefile /n/README /n/readme > /out
+            """
+        let ctx = Self.tar([("Dockerfile", df + "\n")])
+        let fd = try Self.connect()
+        Self.send(fd, "POST /v1.52/build?t=bn:1 HTTP/1.1\r\nHost: d\r\nContent-Type: application/x-tar\r\nContent-Length: \(ctx.count)\r\n\r\n", ctx)
+        shutdown(fd, SHUT_WR)
+        let resp = String(decoding: Self.readAll(fd), as: UTF8.self)
+        close(fd)
+        #expect(resp.contains("Successfully built"), "\(resp)")
+        #expect(try Self.call("POST", "/containers/create?name=bn", ["Image": "bn:1", "Cmd": ["cat", "/out"]]).status == 201)
+        #expect(try Self.call("POST", "/containers/bn/start").status == 204)
+        #expect(try Self.json("POST", "/containers/bn/wait")["StatusCode"] as? Int == 0)
+        #expect(Fixture.words(Self.text(try Self.call("GET", "/containers/bn/logs?stdout=1&stderr=1").body)) == "upper lower readme small")
+    }
+
+    // a named volume in a name store: a copy of the image's directory at first, names that differ only in case,
+    // seen by the next container; read-only where mounted so; a build's cache mount keeps such names too
+    @Test func volumesKeepLinuxNames() throws {
+        let server = try Self.startServer()
+        defer {
+            for n in ["vn1", "vn2", "vn3"] { _ = try? Self.call("DELETE", "/containers/\(n)?force=1") }
+            _ = try? Self.call("DELETE", "/volumes/vnames?force=1")
+            _ = try? Self.call("DELETE", "/images/vc:1")
+            Self.stopServer(server)
+        }
+        try Self.alpine()
+        func run(_ name: String, _ binds: [String], _ cmd: String) throws -> String {
+            let body: [String: Any] = ["Image": "alpine:3.22", "Cmd": ["sh", "-c", cmd], "HostConfig": ["Binds": binds]]
+            #expect(try Self.call("POST", "/containers/create?name=\(name)", body).status == 201)
+            #expect(try Self.call("POST", "/containers/\(name)/start").status == 204)
+            #expect(try Self.json("POST", "/containers/\(name)/wait")["StatusCode"] as? Int == 0)
+            return Fixture.words(Self.text(try Self.call("GET", "/containers/\(name)/logs?stdout=1&stderr=1").body))
+        }
+        #expect(try run("vn1", ["vnames:/etc/apk"], "cat /etc/apk/arch; echo upper > /etc/apk/Makefile; echo lower > /etc/apk/makefile") == "aarch64")
+        let mp = try Self.json("GET", "/volumes/vnames")["Mountpoint"] as? String ?? ""
+        #expect(mp.hasSuffix("/store.noindex/v/vnames"), "\(mp)")
+        #expect(try run("vn2", ["vnames:/v"], "cat /v/Makefile /v/makefile") == "upper lower")
+        #expect(try run("vn3", ["vnames:/v:ro"], "touch /v/x 2>&1 | sed 's/.*: //'; rmdir /v 2>&1 | sed 's/.*: //'") == "Read-only file system Resource busy")
+        let df = """
+            FROM alpine:3.22
+            RUN --mount=type=cache,id=vc,target=/c echo upper > /c/Makefile && echo lower > /c/makefile
+            RUN --mount=type=cache,id=vc,target=/c cat /c/Makefile /c/makefile > /out
+            """
+        let ctx = Self.tar([("Dockerfile", df + "\n")])
+        let fd = try Self.connect()
+        Self.send(fd, "POST /v1.52/build?t=vc:1 HTTP/1.1\r\nHost: d\r\nContent-Type: application/x-tar\r\nContent-Length: \(ctx.count)\r\n\r\n", ctx)
+        shutdown(fd, SHUT_WR)
+        let resp = String(decoding: Self.readAll(fd), as: UTF8.self)
+        close(fd)
+        #expect(resp.contains("Successfully built"), "\(resp)")
+        _ = try? Self.call("DELETE", "/containers/vn1?force=1")
+        #expect(try Self.call("POST", "/containers/create?name=vn1", ["Image": "vc:1", "Cmd": ["cat", "/out"]]).status == 201)
+        #expect(try Self.call("POST", "/containers/vn1/start").status == 204)
+        #expect(try Self.json("POST", "/containers/vn1/wait")["StatusCode"] as? Int == 0)
+        #expect(Fixture.words(Self.text(try Self.call("GET", "/containers/vn1/logs?stdout=1&stderr=1").body)) == "upper lower")
+    }
+
+    // inotify in a name store (the root, a volume): by inode, names' changes from the store's events, a write's
+    // and a last close's from the engine; as Linux reports them
+    @Test func watchesInNameStores() throws {
+        let server = try Self.startServer()
+        defer {
+            for n in ["wr", "wv"] { _ = try? Self.call("DELETE", "/containers/\(n)?force=1") }
+            _ = try? Self.call("DELETE", "/volumes/wvol?force=1")
+            Self.stopServer(server)
+        }
+        try Self.alpine()
+        let bind = "\(Fixture.root)/tmp/dockless-tests/watches:/watches:ro"
+        for (name, dir, binds) in [("wr", "/w", [bind]), ("wv", "/v/w", [bind, "wvol:/v"])] {
+            let body: [String: Any] = ["Image": "alpine:3.22", "Cmd": ["/watches", dir], "HostConfig": ["Binds": binds]]
+            #expect(try Self.call("POST", "/containers/create?name=\(name)", body).status == 201)
+            #expect(try Self.call("POST", "/containers/\(name)/start").status == 204)
+            #expect(try Self.json("POST", "/containers/\(name)/wait")["StatusCode"] as? Int == 0)
+            let d = dir
+            let want = """
+                start:
+                create: [\(d) CREATE Makefile]
+                write: [\(d) MODIFY Makefile] [\(d) CLOSE_WRITE Makefile]
+                create2: [\(d) CREATE makefile] [\(d) CLOSE_WRITE makefile]
+                chmod: [\(d) ATTRIB Makefile]
+                rename: [\(d) MOVED_FROM c1 Makefile] [\(d)/sub MOVED_TO c1 M]
+                append: [\(d) MODIFY f] [\(d)/f MODIFY] [\(d) CLOSE_WRITE f] [\(d)/f CLOSE_WRITE]
+                unlink: [\(d)/sub DELETE M]
+                movefile: [\(d) MOVED_FROM c1 f] [\(d) MOVED_TO c1 f2] [\(d)/f MOVE_SELF]
+                unlinkwatched: [\(d)/f ATTRIB] [\(d)/f DELETE_SELF] [\(d)/f IGNORED] [\(d) DELETE f2]
+                rmdir: [\(d)/sub DELETE_SELF] [\(d)/sub IGNORED] [\(d) DELETE ISDIR sub]
+                etc: [/etc CREATE newone] [/etc DELETE newone]
+
+                """
+            #expect(Self.text(try Self.call("GET", "/containers/\(name)/logs?stdout=1").body) == want)
+        }
+    }
+
     // a container's monitor keeps it going without a server; the next server finds it as it is
     @Test func containersOutliveTheServer() throws {
         var server = try Self.startServer()
@@ -716,32 +1000,42 @@ import Testing
         }
         let run = docker(["run", "--rm", "alpine:3.22", "sh", "-c", "echo from-cli; exit 3"])
         #expect(run.stdout.contains("from-cli") && run.status == 3)
-        // the engine's path-cache generation (POSIX shared memory named after the root: sys/path.c) goes with the
-        // container: docker rm's, or --rm's when it ends
-        func pathCache(_ cidfile: String) -> String {
-            let id = ((try? String(contentsOfFile: cidfile, encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            // (named after the root resolved, as the engine and the server name it: a store under /tmp is /private/tmp's)
-            var home = Self.home
-            if let r = realpath(Self.home, nil) {
-                home = String(cString: r)
-                free(r)
+        // The root's path and overlay generations and its event ring go with the container.
+        let home = URL(fileURLWithPath: Self.home).resolvingSymlinksInPath().path
+        func store(_ cidfile: String) throws -> String {
+            let id = try String(contentsOfFile: cidfile, encoding: .utf8)
+            return "\(home)/store.noindex/c/\(id.prefix(12))"
+        }
+        func resources(_ root: String) -> [Int32] {
+            (0...2).filter { kind in
+                let fd = dkl_test_root_open(root, kind, 0)
+                if fd < 0 {
+                    #expect(errno == ENOENT)
+                    return false
+                }
+                close(fd)
+                return true
             }
-            var h: UInt64 = 1_469_598_103_934_665_603
-            for b in "\(home)/c/\(id.prefix(12))/rootfs".utf8 { h = (h ^ UInt64(b)) &* 1_099_511_628_211 }
-            return String(format: "/dkl.%016llx", h)
         }
         let kept = "\(project)/kept.cid"
         let removed = "\(project)/removed.cid"
         unlink(kept)
         unlink(removed)
-        #expect(docker(["run", "--cidfile", kept, "--name", "shm-kept", "alpine:3.22", "true"]).status == 0)
-        #expect(shm_unlink(pathCache(kept)) == 0)  // (there while the container is: the check's own control)
+        #expect(docker(["run", "--cidfile", kept, "--name", "shm-kept", "-v", "shm-volume:/data", "alpine:3.22", "true"]).status == 0)
+        let root = try store(kept)
+        let volume = "\(home)/store.noindex/v/shm-volume"
+        #expect(resources(root) == [0, 1, 2])
+        #expect(resources(volume) == [1, 2])
         #expect(docker(["rm", "shm-kept"]).status == 0)
+        #expect(resources(root).isEmpty)
+        #expect(docker(["volume", "rm", "shm-volume"]).status == 0)
+        #expect(resources(volume).isEmpty)
         #expect(docker(["run", "--rm", "--cidfile", removed, "alpine:3.22", "true"]).status == 0)
         // (its monitor removes it after docker run has its exit code: its directory, gone last)
         let rid = ((try? String(contentsOfFile: removed, encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         for _ in 0..<100 where FileManager.default.fileExists(atPath: "\(Self.home)/c/\(rid.prefix(12))") { usleep(50_000) }
-        #expect(shm_unlink(pathCache(removed)) != 0 && errno == ENOENT)
+        let gone = try store(removed)
+        #expect(resources(gone).isEmpty)
         let up = docker(["compose", "up", "-d"])  // the client starts once web is healthy
         #expect(up.status == 0, "\(up.stdout)")
         let ps = docker(["compose", "ps", "--format", "{{.Service}} {{.Status}}"])

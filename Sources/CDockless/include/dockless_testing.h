@@ -24,14 +24,21 @@ struct vtask;
 // ---- setup: the sys/ state a test starts from
 // root as the container's root and private_dir as dockless's private directory (both host paths the test
 // owns); no mounts, no path cache, no network, the guest's identities all 0, no hostname, no /proc dir
+void dkl_test_root_name(const char *dir, int kind, char name[40]);
+int dkl_test_root_open(const char *dir, int kind, int create);
 void dkl_test_reset(const char *root, const char *private_dir);
 void dkl_test_set_cwd(const char *host);  // this thread's working directory (copied), as vm/ sets it; NULL: none
 void dkl_test_set_exe(const char *guest);  // the program /proc/self/exe names
 void dkl_test_path_reset(void);  // sys/path.c's part of dkl_test_reset
 void dkl_test_net_reset(void);  // sys/net.c's part
 void dkl_test_dc_unlink(void);  // the path cache's shared generation for the current root, removed
-// a system call through sys_dispatch, as vm/ passes one on: its result (a negative Linux errno)
+void dkl_test_overlay_open(const char *lower);
+void dkl_test_overlay_close(void);
+void dkl_test_index_close(void);
+// a system call through sys_dispatch_fds, as vm/ passes one on: its result (a negative Linux errno)
 int64_t dkl_test_syscall(int nr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
+
+int64_t dkl_test_syscall_fds(int nr, uint8_t mask, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
 
 // ---- sys/path.c
 void sys_init(const char *root, const char *self);
@@ -44,6 +51,8 @@ int sys_mount_count(void);
 const char *sys_mount_host(int i, int *ro);
 int read_only(const char *host);
 int fd_read_only(int fd);
+void vm_initial_cwd(const char *workdir, char *host, char *guest);
+int vm_find_program(const char *name, char **envp, const char *cwd, char *found, size_t n);
 void sys_host_to_guest(const char *host, char *out, size_t n);
 void sys_path_cache(int on);
 void sys_dc_invalidate(void);
@@ -99,6 +108,7 @@ void sys_prepare_resolv(void);
 int64_t do_getdents64(int fd, char *buf, size_t n);
 int64_t do_ioctl(int fd, unsigned long req, uint64_t arg);
 int64_t sys_close(int fd);
+int sys_fd_close(int h);
 int efd_index(int fd);
 int64_t do_eventfd(unsigned init, int flags);
 int64_t eventfd_write(int i, const void *buf, size_t n);

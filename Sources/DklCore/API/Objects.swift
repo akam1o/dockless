@@ -2,8 +2,8 @@
 import Darwin
 import Foundation
 
-// ---- volumes: directories under ~/.dockless/volumes (what `dockless run -v NAME:...` uses too), their
-// labels and creation time kept under api/volumes
+// ---- volumes: name stores under ~/.dockless/store.noindex/v, or the older directories under ~/.dockless/volumes
+// (what `dockless run -v NAME:...` uses too, Store.volume), their labels and creation time kept under api/volumes
 extension API {
     static var volumesDir: String { "\(Store.home)/volumes" }
     static func volumeMeta(_ name: String) -> String { "\(dir)/volumes/\(name).json" }
@@ -22,15 +22,16 @@ extension API {
         }
     }
     static func volumeNames() -> [String] {
-        let dirs = ((try? FileManager.default.contentsOfDirectory(atPath: volumesDir)) ?? []).filter { validVolumeName($0) }
+        let dirs = ([volumesDir, "\(Store.home)/store.noindex/v"].flatMap { (try? FileManager.default.contentsOfDirectory(atPath: $0)) ?? [] })
+            .filter { validVolumeName($0) }
         let metas = ((try? FileManager.default.contentsOfDirectory(atPath: "\(dir)/volumes")) ?? []).filter { $0.hasSuffix(".json") }.map { String($0.dropLast(5)) }
         return Array(Set(dirs + metas)).sorted()
     }
     static func volume(_ name: String) -> [String: Any]? {
         let m = load(volumeMeta(name))
-        guard m != nil || Store.isDir("\(volumesDir)/\(name)") else { return nil }
+        guard m != nil || Store.isDir(Store.volume(name)) else { return nil }
         return [
-            "Name": name, "Driver": "local", "Mountpoint": "\(volumesDir)/\(name)", "Labels": m?["Labels"] ?? [String: String](), "Scope": "local",
+            "Name": name, "Driver": "local", "Mountpoint": Store.volume(name), "Labels": m?["Labels"] ?? [String: String](), "Scope": "local",
             "Options": [String: String](), "CreatedAt": m?["CreatedAt"] as? String ?? now(),
         ]
     }
@@ -44,6 +45,7 @@ extension API {
     static func removeVolume(_ name: String) {
         guard validVolumeName(name) else { return }
         Store.rmrf("\(volumesDir)/\(name)")
+        Store.removeRoot("\(Store.home)/store.noindex/v/\(name)")
         unlink(volumeMeta(name))
         event("volume", "destroy", id: name, attrs: ["driver": "local"])
     }

@@ -1,4 +1,6 @@
 // The store's pure parts: image references, digests, and paths kept inside a root.
+import CDockless
+import DocklessKit
 import Foundation
 import Testing
 
@@ -82,28 +84,93 @@ import Testing
     }
 }
 
+@Suite struct EmptyIndexTests {
+    @Test func sharedLower() throws {
+        _ = TestEnv.home
+        let path = TestEnv.dir("index") + "/empty"
+        DispatchQueue.concurrentPerform(iterations: 16) { _ in
+            do {
+                try Layers.emptyIndex(at: path)
+                #expect(Layers.has(lower: path, "/"))
+            } catch { Issue.record(error) }
+        }
+        try Data([0]).write(to: URL(fileURLWithPath: path))
+        try Layers.emptyIndex(at: path)
+        #expect(Layers.has(lower: path, "/"))
+        let lower = try Store.effectiveLower(nil)
+        Store.sweepLayers()
+        #expect(!Store.isID((lower as NSString).lastPathComponent))
+        #expect(Layers.chainOK(lower) && Layers.blobs(lower).isEmpty)
+        let upper = TestEnv.dir("upper")
+        try #require(Layers.createStore(upper, dev: false))
+        let stage = try Layers.Stage(lower: lower, upper: upper)
+        #expect(stage.isEmpty && stage.mode("/") == 0o40755)
+        #expect(stage.mkdir("/first", mode: 0o755) == 0)
+        try Store.withLayersLock(exclusive: false) {
+            let w = try Layers.commit(parent: nil, upper: upper, chains: "\(Store.home)/chains")
+            #expect(w.chain == w.diff)
+            let chain = "\(Store.home)/chains/\(w.chain)"
+            #expect(try Store.effectiveLower(chain) == chain)
+            #expect(Layers.blobs(chain) == [w.diff])
+        }
+    }
+}
+
 @Suite(.serialized) struct ContainerDevTests {
     init() { _ = TestEnv.home }
 
-    // /dev and /dev/pts made 0755; a container from before has them so once, a guest's later 0700 kept
-    @Test func devModesOnceNotAtEachStart() throws {
+    // a new container's root: a name store whose /dev, /dev/shm, /dev/mqueue and /dev/pts have Docker's modes
+    @Test func devInANewRoot() throws {
         let image = "\(Store.home)/i/\(TestEnv.image("unit/devmodes:1"))"
         let (id, root) = try Store.createContainer(image: image, id: nil)
         defer { Store.removeContainer(id) }
+        #expect(root == Store.storeRoot(id) && Layers.isStore(root))
+        let lower = "\(Store.home)/chains/\(try String(contentsOfFile: "\(image)/chain", encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines))"
+        for (d, m) in [("/dev", 0o40755), ("/dev/shm", 0o41777), ("/dev/mqueue", 0o41777), ("/dev/pts", 0o40755)] {
+            #expect(Layers.stat(lower: lower, upper: root, d)?.mode == UInt32(m), "\(d)")
+        }
+    }
+
+    @Test func layerlessRoot() throws {
+        let dir = try TestEnv.layerless("unit/bare:1")
+        let (id, root) = try Store.createContainer(image: dir, id: nil)
+        defer { Store.removeContainer(id) }
+        let lower = try String(contentsOfFile: "\(Store.containerDir(id))/lower", encoding: .utf8).trimmingCharacters(in: .newlines)
+        #expect(lower == (try Store.effectiveLower(nil)))
+        #expect(Store.lower(ofImage: dir) == nil && Store.diffIDs(ofImage: dir).isEmpty)
+        #expect(Store.rootfs(id) == root && Layers.isStore(root))
+        #expect(Layers.stat(lower: lower, upper: root, "/dev/shm")?.mode == 0o41777)
+        #expect(!Store.exists("\(Store.containerDir(id))/rootfs"))
+    }
+
+    @Test func plainRoot() throws {
+        let id = String(UUID().uuidString.prefix(12))
+        defer { Store.removeContainer(id) }
+        let dir = Store.containerDir(id)
+        Store.mkdirs("\(dir)/rootfs")
+        try "\n".write(toFile: "\(dir)/lower", atomically: true, encoding: .utf8)
+        try "old".write(toFile: "\(dir)/rootfs/entry", atomically: true, encoding: .utf8)
+        #expect(Run.rootFile(Store.rootfs(id), lower: nil, "/entry") == "old")
+        #expect(!Store.exists(Store.storeRoot(id)))
+    }
+
+    // the older layout's /dev and /dev/pts made 0755 once (a marker beside the root says so), a guest's later 0700 kept
+    @Test func devModesOnceNotAtEachStart() throws {
+        let cdir = "\(Store.home)/tmp/devmodes-\(getpid())"
+        let root = "\(cdir)/rootfs"
+        defer { Store.rmrf(cdir) }
+        Store.mkdirs("\(root)/dev/pts")
+        chmod("\(root)/dev", 0o700)
+        chmod("\(root)/dev/pts", 0o700)
         func mode(_ d: String) -> mode_t {
             var st = stat()
             return lstat("\(root)\(d)", &st) == 0 ? st.st_mode & 0o7777 : 0
         }
+        Store.devModesOnce(root)
         #expect(mode("/dev") == 0o755 && mode("/dev/pts") == 0o755)
         chmod("\(root)/dev", 0o700)
         Store.devModesOnce(root)
         #expect(mode("/dev") == 0o700)  // (the guest's)
-        unlink("\(Store.containerDir(id))/dev-modes")  // (one made before the marker)
-        Store.devModesOnce(root)
-        #expect(mode("/dev") == 0o755)
-        chmod("\(root)/dev", 0o700)
-        Store.devModesOnce(root)
-        #expect(mode("/dev") == 0o700)
     }
 }
 
@@ -128,5 +195,104 @@ import Testing
         #expect(Store.runner(beside: "\(staged)/dockless", "docker-init") == nil)
         FileManager.default.createFile(atPath: "\(staged)/docker-init", contents: Data(), attributes: [.posixPermissions: 0o755])
         #expect(Store.runner(beside: "\(staged)/dockless", "docker-init") == "\(staged)/docker-init")
+    }
+}
+
+// the store is refused off APFS (its clones never fall back to copies)
+@Suite struct APFSTests {
+    @Test func theStoresVolumeIsAPFS() {
+        #expect(Store.onAPFS(NSTemporaryDirectory()))
+        #expect(!Store.onAPFS("/dev"))  // devfs
+        #expect(!Store.onAPFS("/nonexistent-\(getpid())"))
+    }
+}
+
+// what Time Machine leaves out (re-creatable, whole) and what it keeps (volumes, records)
+@Suite(.serialized) struct BackupExclusionTests {
+    init() { _ = TestEnv.home }
+
+    @Test func rebuildablePartsAreExcluded() {
+        for d in Store.rebuildable { #expect(Store.isExcludedFromBackup("\(Store.home)/\(d)"), "\(d)") }
+        #expect(!Store.isExcludedFromBackup(Store.home))  // the store's top, records and logs: backed up
+    }
+
+    // a container's root, whole, from when it is made; its record beside it is backed up
+    @Test func aContainersRootIsExcluded() throws {
+        let layered = "\(Store.home)/i/\(TestEnv.image("unit/backup:1"))"
+        for image in [layered, try TestEnv.layerless("unit/backup:bare")] {
+            let (id, root) = try Store.createContainer(image: image, id: nil)
+            defer { Store.removeContainer(id) }
+            #expect(Store.isExcludedFromBackup(root))
+            #expect(!Store.isExcludedFromBackup(Store.containerDir(id)))
+        }
+    }
+
+    // the containers' stores (or one older root) whose exclusion went: excluded again at the next start
+    @Test func anExistingRootIsExcludedAtStart() throws {
+        let image = "\(Store.home)/i/\(TestEnv.image("unit/backup:2"))"
+        let (id, made) = try Store.createContainer(image: image, id: nil)
+        defer { Store.removeContainer(id) }
+        let root = (made as NSString).deletingLastPathComponent  // (store.noindex/c, all the stores)
+        var url = URL(fileURLWithPath: root)
+        var v = URLResourceValues()
+        v.isExcludedFromBackup = false
+        try url.setResourceValues(v)
+        #expect(!Store.isExcludedFromBackup(root))
+        Store.keepOut(Store.home)
+        #expect(Store.isExcludedFromBackup(root))
+    }
+
+    // volumes are user data: backed up unless the user excludes them (and dockless leaves that be)
+    @Test func volumesAreBackedUp() throws {
+        let root = TestEnv.dir("root")
+        try #require(Layers.createStore(root))
+        let host = try Run.volumeSource("unit-backup-vol", guest: "/data", rootfs: root, startwd: "/")
+        defer { Store.rmrf(host) }
+        #expect(!Store.isExcludedFromBackup(host))
+        #expect(!Store.isExcludedFromBackup("\(Store.home)/store.noindex/v"))
+        Store.excludeFromBackup(host)  // (as `tmutil addexclusion` does)
+        Store.keepOut(Store.home)
+        #expect(Store.isExcludedFromBackup(host))
+    }
+}
+
+@Suite struct RootResourceTests {
+    @Test func sharedNames() {
+        let root = Store.realRoot("/tmp/dockless")
+        for (i, prefix) in ["dkl", "dklo", "dkle"].enumerated() {
+            var name = [CChar](repeating: 0, count: 40)
+            dkl_test_root_name(root, Int32(i), &name)
+            #expect(String(decoding: name.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self) == "/\(prefix).12a79014c7bc5578")
+        }
+    }
+
+    @Test(.enabled(if: dkl_sandboxed() == 0, "Needs POSIX shared memory"))
+    func disposal() throws {
+        let id = UUID().uuidString
+        let stage = "\(TestEnv.home)/store.noindex/b/\(id)"
+        let volume = "\(Store.home)/store.noindex/v/\(id)"
+        let roots = [stage, volume, Store.storeRoot(id), Store.storeRoot(id) + ".tmp"]
+        defer { for root in roots { Store.removeRoot(root) } }
+        for root in roots {
+            Store.mkdirs(root)
+            for kind: Int32 in 0...2 {
+                let fd = dkl_test_root_open(root, kind, 1)
+                try #require(fd >= 0, "shm_open errno \(errno)")
+                close(fd)
+            }
+        }
+        var st = Build.Stage(root: stage)
+        try Build.Builder.resetRoot(&st)
+        API.lock.lock()
+        API.removeVolume(id)
+        API.lock.unlock()
+        Store.removeContainer(id)
+        for root in roots {
+            for kind: Int32 in 0...2 {
+                let fd = dkl_test_root_open(root, kind, 0)
+                #expect(fd == -1 && errno == ENOENT)
+                if fd >= 0 { close(fd) }
+            }
+        }
     }
 }

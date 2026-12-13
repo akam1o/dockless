@@ -626,6 +626,30 @@ import Testing
         #expect(bad.status == 2)
     }
 
+    @Test func statAfterLastUnlink() throws {
+        let layers = LayerTests()
+        let r = try layers.layered(layers.upper("unlink", store: true), ["/tmp/dockless-tests/storefd"])
+        #expect(r.status == 0, "\(r.stderr)")
+        #expect(r.stdout == "5 0\n")
+    }
+
+    @Test func volumeAtAnotherTreeNumber() throws {
+        let layers = LayerTests()
+        let v1 = layers.upper("v1", store: true)
+        let v2 = layers.upper("v2", store: true)
+        let a = try layers.layered(
+            layers.upper("a", store: true), ["/bin/sh", "-ec", "echo hi >/two/f; chown 123:45 /two/f"],
+            options: ["-v", "\(v1):/one", "-v", "\(v2):/two"])
+        try F.check(a, "writing the second volume")
+        let b = try layers.layered(
+            layers.upper("b", store: true),
+            ["/bin/sh", "-ec", "stat -c %u:%g /vol/f; /tmp/dockless-tests/storefd /vol/f; exec 3</vol/f; readlink /proc/self/fd/3; ls -l /vol"],
+            options: ["-v", "\(v2):/vol"])
+        #expect(b.status == 0, "\(b.stderr)")
+        #expect(b.stdout.hasPrefix("123:45\n123:45\n/vol/f\n"), "\(b.stdout)")
+        #expect(b.stdout.hasSuffix(" f\n"), "\(b.stdout)")
+    }
+
     // a directory written through, a single file read-only, and leaving a mount by ..
     @Test func bindMounts() throws {
         let m = "\(F.data)/mount"

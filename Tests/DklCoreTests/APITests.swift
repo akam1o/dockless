@@ -1,5 +1,6 @@
 // The Docker Engine API server, in process: requests go through one end of a socket pair into the
 // server's own connection loop; containers run on the stand-in engine (TestSupport.swift).
+import CDockless
 import Darwin
 import Foundation
 import Testing
@@ -244,7 +245,7 @@ enum Wire {
 
     @Test func volumes() {
         let v = Wire.call("POST", "/volumes/create", ["Name": "unit-vol", "Labels": ["k": "v"]])
-        #expect(v.status == 201 && (v.json["Mountpoint"] as? String ?? "").hasSuffix("/volumes/unit-vol"))
+        #expect(v.status == 201 && (v.json["Mountpoint"] as? String ?? "").hasSuffix("/store.noindex/v/unit-vol"))
         #expect(Wire.call("POST", "/volumes/create", ["Name": "../bad"]).status == 400)
         #expect(Wire.call("GET", "/volumes?filters=\(Wire.q(#"{"label":["k=v"]}"#))").json["Volumes"].map { ($0 as? [Any])?.count } == 1)
         #expect(Wire.call("GET", "/volumes/unit-vol").json["Name"] as? String == "unit-vol")
@@ -535,6 +536,56 @@ enum Wire {
         remove("unit-slow")
         #expect(Monitor.goDuration(30) == "30s" && Monitor.goDuration(90) == "1m30s" && Monitor.goDuration(3600) == "1h0m0s")
         #expect(Monitor.goDuration(1.5) == "1.5s" && Monitor.goDuration(0.25) == "250ms" && Monitor.goDuration(0) == "0s")
+    }
+
+    @Test func layerlessArchives() throws {
+        _ = try TestEnv.layerless("unit/cp:bare")
+        let id = create("unit-bare", ["Image": "unit/cp:bare", "Cmd": ["/A"]])
+        defer { remove("unit-bare") }
+        let dir = TestEnv.dir("bare")
+        let archive = "/containers/unit-bare/archive?path=/"
+        for name in ["A", "a"] {
+            try name.write(toFile: "\(dir)/\(name)", atomically: true, encoding: .utf8)
+            try #require(chmod("\(dir)/\(name)", 0o755) == 0)
+            try #require(Store.run("/usr/bin/tar", ["--no-mac-metadata", "-cf", "\(dir).tar", "-C", dir, name]) == 0)
+            let data = try Data(contentsOf: URL(fileURLWithPath: "\(dir).tar"))
+            #expect(Wire.call("PUT", archive, raw: data).status == 200)
+            unlink("\(dir)/\(name)")
+        }
+        for name in ["A", "a"] {
+            let got = Wire.call("GET", archive + name)
+            try got.body.write(to: URL(fileURLWithPath: "\(dir).tar"))
+            #expect(Store.lines("/usr/bin/tar", ["-xOf", "\(dir).tar", name]).lines == [name])
+        }
+        let root = Store.storeRoot(String(id.prefix(12)))
+        #expect(Store.exists(root))
+        #expect(Wire.call("DELETE", "/containers/unit-bare").status == 204)
+        #expect(!Store.exists(root))
+    }
+
+    @Test func partialArchive() throws {
+        let id = create("unit-partial", ["Cmd": ["true"]])
+        defer { remove("unit-partial") }
+        let src = TestEnv.dir("partial")
+        try "first".write(toFile: src + "/first", atomically: true, encoding: .utf8)
+        try #require(Store.run("/usr/bin/tar", ["--no-mac-metadata", "--format=ustar", "-cf", src + ".tar", "-C", src, "first"]) == 0)
+        var body = try Data(contentsOf: URL(fileURLWithPath: src + ".tar"))
+        body[1024] = 1  // corrupt the header after the first file
+        let root = Store.storeRoot(String(id.prefix(12)))
+        let fd = dkl_test_root_open(root, 1, 1)
+        defer { if fd >= 0 { close(fd) } }
+        if fd >= 0 { try #require(ftruncate(fd, 4096) == 0) }
+        let archive = "/containers/unit-partial/archive?path=/"
+        #expect(Wire.call("PUT", archive, raw: body).status == 400)
+        #expect(Wire.call("HEAD", archive + "first").status == 200)
+        if fd < 0 {
+            #expect(dkl_sandboxed() != 0)
+            return
+        }
+        let page = mmap(nil, 4096, PROT_READ, MAP_SHARED, fd, 0)
+        try #require(page != MAP_FAILED)
+        defer { munmap(page, 4096) }
+        #expect(page!.load(as: UInt32.self) == 1)
     }
 
     @Test func archivesInAndOut() throws {

@@ -13,6 +13,45 @@ extension Engine {
         private let nofollow: Int32 = 0o100000
         private let directory: Int32 = 0o40000
 
+        @Test func syscallsOnNameStoreDirectories() throws {
+            let box = Box()
+            let lower = box.base + "/empty"
+            let store = NS(dir: box.base)
+            try #require(dkl_empty_index(lower) == 0)
+            try #require(store.mkdir(UInt64(NS_ROOT), "build").0 == 0)
+            dkl_test_reset(box.base + "/store", box.priv)
+            dkl_test_overlay_open(lower)
+            defer {
+                dkl_test_overlay_close()
+                dkl_root_destroy(box.base + "/store")
+            }
+
+            let dir = box.open("/build", 0o200000)  // O_DIRECTORY
+            try #require(dir >= 65536)
+            defer { _ = sys_fd_close(dir) }
+            func call(_ nr: Int32, _ mask: UInt8, _ a: UInt64...) -> Int64 {
+                let r = a + [UInt64](repeating: 0, count: 6 - a.count)
+                return dkl_test_syscall_fds(nr, mask, r[0], r[1], r[2], r[3], r[4], r[5])
+            }
+            try #require(call(34, 1, reg(dir), box.c("a"), 0o755) == 0)
+            let how = box.buf(24)
+            #expect(call(437, 1, reg(dir), box.c("a/b"), addr(how), 24) == -38)  // openat2
+            #expect(call(264, 1, reg(dir)) == -38)  // name_to_handle_at
+            #expect(call(87, 1, reg(dir), addr(box.buf(32))) == -22)  // timerfd_gettime
+            #expect(call(210, 1, reg(dir), 1) == -88)  // shutdown
+            #expect(call(47, 1, reg(dir), 0, 0, 4096) == -9)  // fallocate
+            let ep = Int32(sys(20, 0))
+            try #require(ep >= 0)
+            defer { _ = sys_fd_close(ep) }
+            #expect(call(21, 5, reg(ep), 1, reg(dir), addr(box.buf(16))) == -1)  // epoll_ctl
+            #expect(call(22, 1, reg(dir), addr(box.buf(16)), 1, 0) == -22)  // epoll_pwait
+
+            let dst = Int32(sys(56, atFdcwd, box.c("/out"), 0o101, 0o644))  // O_WRONLY | O_CREAT
+            try #require(dst >= 0)
+            defer { _ = sys_fd_close(dst) }
+            #expect(call(285, 5, reg(dir), 0, reg(dst), 0, 1) == -21)  // copy_file_range
+        }
+
         @Test func openWriteReadStat() {
             let b = Box()
             let fd = b.open("/f", rdwr | creat | excl, 0o640)

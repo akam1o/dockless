@@ -59,12 +59,28 @@ static int dc_on;  // only for a root dockless owns (a container's, a build stag
 // POSIX shared memory named after the root, so a removal in one is seen by all.
 int dc_wanted = 0;
 void sys_path_cache(int on) { dc_wanted = on; }  // (set up once the root is known: sys_init)
-void dc_setup(void) {
-  uint64_t h = 1469598103934665603ull;
-  for (const char *s = root; *s; s++) h = (h ^ (uint8_t)*s) * 1099511628211ull;
+// dir as the engine has it (resolved before entering the sandbox)
+static void shm_name(char name[40], const char *dir, enum root_shm kind) {
+  static const char *prefix[] = { [ROOT_PATH] = "dkl", [ROOT_OVERLAY] = "dklo", [ROOT_EVENTS] = "dkle" };
+  snprintf(name, 40, "/%s.%016llx", prefix[kind], (unsigned long long)dc_hash(dir));
+}
+void dkl_test_root_name(const char *dir, int kind, char name[40]) {
+  if (kind >= ROOT_PATH && kind <= ROOT_EVENTS) shm_name(name, dir, kind);
+}
+int root_shm_open(const char *dir, enum root_shm kind, int flags) {
   char name[40];
-  snprintf(name, sizeof name, "/dkl.%016llx", (unsigned long long)h);
-  int fd = shm_open(name, O_RDWR | O_CREAT, 0600);
+  shm_name(name, dir, kind);
+  return shm_open(name, flags, 0600);
+}
+void dkl_root_destroy(const char *dir) {
+  char name[40];
+  for (int i = ROOT_PATH; i <= ROOT_EVENTS; i++) {
+    shm_name(name, dir, i);
+    shm_unlink(name);
+  }
+}
+void dc_setup(void) {
+  int fd = root_shm_open(root, ROOT_PATH, O_RDWR | O_CREAT);
   if (fd < 0) return;  // (no cache, rather than one the others cannot invalidate)
   struct stat st;
   if (fstat(fd, &st) || (st.st_size < 4096 && ftruncate(fd, 4096))) { close(fd); return; }
@@ -568,11 +584,21 @@ int fd_read_only(int fd) {
 int at_path_w(int dirfd, const char *guest, char *out, int follow) {
   int r = sys_ov_on() ? at_path_ov(dirfd, guest, out, follow, 1) : 2;
   if (r == 2) r = at_path(dirfd, guest, out, follow);
-  return r ? r : read_only(out) ? -30 : 0;
+  int tro = 0;
+  return r ? r : read_only(out) || (ov_ntrees && ov_tree_of_host(out, &tro) && tro) ? -30 : 0;
 }
 
-// guest view of a host path (strip root)
+// guest view of a host path (strip root; a name store's host object: a path its inode has there)
 void host_to_guest(const char *host, char *out, size_t n) {
+  int t = sys_ns_on() && ov_ntrees ? ov_tree_of_host(host, NULL) : 0;
+  size_t hl = t ? strlen(ov_tree_host(t, NULL)) : rootlen;
+  if (sys_ns_on() && (t || !strncmp(host, root, rootlen)) && !strncmp(host + hl, "/data/", 6)) {
+    uint64_t i = ov_ns_inode(host, -1);
+    char g[4096];
+    if (i && ns_path(ov_ns(), i, g, sizeof g) > 0) { strlcpy(out, g, n); return; }
+    strlcpy(out, "/", n);  // (one no name has now: removed)
+    return;
+  }
   for (int i = 0; i < nmnt; i++)
     if (under(host, mnts[i].host)) { snprintf(out, n, "%s%s", mnts[i].guest, host + strlen(mnts[i].host)); return; }
   if (!strncmp(host, root, rootlen) && (host[rootlen] == '/' || host[rootlen] == 0)) strlcpy(out, host[rootlen] ? host + rootlen : "/", n);

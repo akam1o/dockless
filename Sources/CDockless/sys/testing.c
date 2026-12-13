@@ -3,6 +3,11 @@
 #include "sys.h"
 #include <dockless_testing.h>
 
+int dkl_test_root_open(const char *dir, int kind, int create) {
+  if (kind < ROOT_PATH || kind > ROOT_EVENTS) return -1;
+  return root_shm_open(dir, kind, O_RDWR | (create ? O_CREAT : 0));
+}
+
 void dkl_test_reset(const char *r, const char *private_dir) {
   dkl_test_path_reset();
   dkl_test_net_reset();
@@ -36,13 +41,18 @@ void dkl_test_dc_unlink(void) {
   shm_unlink(name);
 }
 
-int64_t dkl_test_syscall(int nr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
+void dkl_test_overlay_open(const char *lower) {
+  sys_set_lower(lower);
+  ov_setup();
+}
+
+int64_t dkl_test_syscall_fds(int nr, uint8_t mask, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
   ctx_t c = {0};
   c.x[0] = a0; c.x[1] = a1; c.x[2] = a2; c.x[3] = a3; c.x[4] = a4; c.x[5] = a5; c.x[8] = (uint64_t)nr;
-  int64_t denied = perm_gate(&c);  // (as sys_dispatch_fds judges it first)
-  if (denied) return denied;
-  if (perm_moves(nr)) sys_perm_changed();
-  sys_dispatch(&c);
-  if (perm_moves(nr)) sys_perm_changed();
+  sys_dispatch_fds(&c, mask);
   return (int64_t)c.x[0];
+}
+
+int64_t dkl_test_syscall(int nr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
+  return dkl_test_syscall_fds(nr, 0, a0, a1, a2, a3, a4, a5);
 }

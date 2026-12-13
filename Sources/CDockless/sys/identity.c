@@ -5,6 +5,8 @@
 static void ids_spec(char *out, size_t n);
 static int dk_xattrs(const struct stat *st, const char *path, int fd);
 static int dk_xattrs_list(const char *path, int fd);
+static uint32_t setid_kill(uint32_t m);
+static void setid_remember(const struct stat *st);
 static void host_ids_init(void);
 static void guest_owner_m(const struct stat *st, const char *path, int fd, uint32_t *u, uint32_t *g, int have);
 static int needs_record(mode_t m, int dir);
@@ -281,7 +283,7 @@ static int dk_xattrs(const struct stat *st, const char *path, int fd) {
     int f = path ? link_fd(path) : -1;
     int have = f >= 0 ? dk_xattrs_list(NULL, f) : 0;
     if (f >= 0) close(f);
-    return have == 3 ? 0 : have;
+    return have == 7 ? 0 : have;
   }
   unsigned h = (unsigned)((st->st_ino * 0x9E3779B97F4A7C15ull ^ (uint64_t)st->st_dev) >> 50) & (XC_SIZE - 1);
   os_unfair_lock_lock(&xc_lock);
@@ -291,7 +293,7 @@ static int dk_xattrs(const struct stat *st, const char *path, int fd) {
   os_unfair_lock_unlock(&xc_lock);
   if (hit) return have;
   have = dk_xattrs_list(path, fd);
-  if (have == 3) return have;  // (a listing that failed is not remembered)
+  if (have == 7) return have;  // (a listing that failed is not remembered)
   if (path) {  // a path may name another file by now: remembered only if it is still the one stat'ed
     struct stat again;
     if (fstatat(AT_FDCWD, path, &again, AT_SYMLINK_NOFOLLOW_ANY) || again.st_ino != st->st_ino || again.st_dev != st->st_dev ||
@@ -306,13 +308,28 @@ static int dk_xattrs(const struct stat *st, const char *path, int fd) {
 static int dk_xattrs_list(const char *path, int fd) {
   char names[2048];
   ssize_t n = path ? listxattr(path, names, sizeof names, XATTR_NOFOLLOW_ANY) : flistxattr(fd, names, sizeof names, 0);
-  if (n < 0) return 3;  // no listing (too long, or refused): ask for each, as before
+  if (n < 0) return 7;  // no listing (too long, or refused): ask for each, as before
   int m = 0;
   for (ssize_t k = 0; k < n; k += strlen(names + k) + 1) {
     if (!strcmp(names + k, "dev.tnayuki.dockless.owner")) m |= 1;
     else if (!strcmp(names + k, "dev.tnayuki.dockless.mode")) m |= 2;
+    else if (!strcmp(names + k, INO_XATTR)) m |= 4;
   }
   return m;
+}
+
+// a name store's host object (have's bit 4: sys/overlay.c): its inode's attributes there, the guest's (1)
+static int ns_of(const struct stat *st, const char *path, int fd, struct stat *out, uint64_t *ino) {
+  if (!sys_ns_on() || S_ISLNK(st->st_mode)) return 0;
+  uint64_t i = ov_ns_inode(path, path ? -1 : fd);
+  if (!i) return 0;
+  if (ino) *ino = i;
+  return out ? !ov_ns_getattr(i, out) : 1;
+}
+static int ns_ino_of(const char *path, int fd, uint64_t *ino) {
+  struct stat st;
+  if (!sys_ns_on() || (path ? lstat(path, &st) : fstat(fd, &st))) return 0;
+  return (dk_xattrs(&st, path, fd) & 4) && ns_of(&st, path, fd, NULL, ino);
 }
 
 static uid_t me_u;
@@ -320,6 +337,8 @@ static gid_t me_g;
 static void host_ids_init(void) { me_u = getuid(); me_g = getgid(); }
 static void guest_owner_m(const struct stat *st, const char *path, int fd, uint32_t *u, uint32_t *g, int have) {
   char v[64];
+  struct stat ns;
+  if ((have & 4) && ns_of(st, path, fd, &ns, NULL)) { *u = ns.st_uid; *g = ns.st_gid; return; }
   ssize_t n = -1;
   if ((have & 1) && S_ISLNK(st->st_mode) && path) {
     int f = link_fd(path);
@@ -337,6 +356,14 @@ void guest_owner(const struct stat *st, const char *path, int fd, uint32_t *u, u
 // the owner recorded (-1 keeps one); what was stat'ed before, in st
 static int record_owner(const char *path, int fd, int64_t u, int64_t g, struct stat *st) {
   if (path ? lstat(path, st) : fstat(fd, st)) return -1;
+  uint64_t ino;
+  if (ns_ino_of(path, fd, &ino)) {  // (a name store's file: its inode's owner)
+    struct stat ns;
+    if (ov_ns_getattr(ino, &ns)) { errno = ENOENT; return -1; }
+    int r = ns_chown(ov_ns(), ino, u == -1 || (uint32_t)u == 0xffffffff ? ns.st_uid : (uint32_t)u, g == -1 || (uint32_t)g == 0xffffffff ? ns.st_gid : (uint32_t)g);
+    if (r) { errno = -r == 2 ? ENOENT : EIO; return -1; }
+    return 0;
+  }
   uint32_t cu, cg;
   guest_owner(st, path, fd, &cu, &cg);
   if (u != -1 && (uint32_t)u != 0xffffffff) cu = (uint32_t)u;
@@ -490,6 +517,8 @@ static mode_t host_mode(mode_t m, int dir) { return (m & ~06000) | (dir ? 0700 :
 static uint32_t guest_mode_m(const struct stat *st, const char *path, int fd, int have) {
   if (S_ISLNK(st->st_mode)) return S_IFLNK | 0777;  // (a symlink's: always 0777 on Linux; the Mac's takes the umask)
   char v[16];
+  struct stat ns;
+  if ((have & 4) && ns_of(st, path, fd, &ns, NULL)) return ns.st_mode;
   ssize_t n = !(have & 2) ? -1 : path ? getxattr(path, MODE_XATTR, v, sizeof v - 1, 0, XATTR_NOFOLLOW_ANY) : fgetxattr(fd, MODE_XATTR, v, sizeof v - 1, 0, 0);
   if (n <= 0) return st->st_mode;
   v[n] = 0;
@@ -501,6 +530,13 @@ uint32_t guest_mode(const struct stat *st, const char *path, int fd) { return gu
 int set_mode(const char *path, int fd, mode_t m) {
   struct stat st;
   if (path ? lstat(path, &st) : fstat(fd, &st)) return -1;
+  uint64_t ino;
+  if (ns_ino_of(path, fd, &ino)) {  // (a name store's file: its inode's mode; the host file stays its owner's)
+    int r = ns_chmod(ov_ns(), ino, m & 07777);
+    if (r) { errno = -r == 2 ? ENOENT : EIO; return -1; }
+    if (S_ISREG(st.st_mode) && setid_kill(m & 07777)) setid_remember(&st);
+    return 0;
+  }
   int dir = S_ISDIR(st.st_mode);
   m &= 07777;
   if (needs_record(m, dir)) {
@@ -522,9 +558,23 @@ int set_mode(const char *path, int fd, mode_t m) {
   return path ? fchmodat(AT_FDCWD, path, m, AT_SYMLINK_NOFOLLOW_ANY) : fchmod(fd, m);
 }
 
+int stat_ns(const struct stat *s, struct lstat *l, const char *path, int fd) {
+  struct stat ns;
+  if (!ns_of(s, path, fd, &ns, NULL)) return 0;
+  if (S_ISREG(ns.st_mode)) {  // (the descriptor still has the file after its last name goes)
+    ns.st_size = s->st_size; ns.st_blocks = s->st_blocks;
+    ns.st_atimespec = s->st_atimespec; ns.st_mtimespec = s->st_mtimespec;
+    struct timespec h = s->st_ctimespec, c = ns.st_ctimespec;
+    if (h.tv_sec > c.tv_sec || (h.tv_sec == c.tv_sec && h.tv_nsec > c.tv_nsec)) ns.st_ctimespec = h;
+  }
+  ov_ns_lstat(&ns, l);
+  return 1;
+}
+
 void stat_d2l(const struct stat *s, struct lstat *l, const char *path, int fd) {
   memset(l, 0, sizeof *l);
   int have = dk_xattrs(s, path, fd);  // one listing for both
+  if ((have & 4) && stat_ns(s, l, path, fd)) return;
   l->dev = dev_d2l(s->st_dev); l->ino = s->st_ino; l->mode = guest_mode_m(s, path, fd, have); l->nlink = s->st_nlink;
   guest_owner_m(s, path, fd, &l->uid, &l->gid, have); l->rdev = rdev_d2l64(s->st_rdev); l->size = s->st_size;
   l->blksize = s->st_blksize; l->blocks = s->st_blocks;

@@ -77,6 +77,31 @@ extension Engine {
             #expect(b.resolve("/nope/deeper/file") == (0, b.host("/nope/deeper/file")))
         }
 
+        @Test func initialCommandInWorkingDirectory() {
+            let b = Box()
+            b.dir("/work/bin")
+            b.file("/work/bin/tool", mode: 0o755)
+            b.file("/work/tool", mode: 0o644)
+            b.file("/tool", mode: 0o755)
+            var host = [CChar](repeating: 0, count: 4096)
+            var guest = host
+            vm_initial_cwd("/work", &host, &guest)
+            #expect(str(host) == b.host("/work"))
+            #expect(str(guest) == "/work")
+            func find(_ path: String) -> String? {
+                var env = cArgs(["PATH=" + path])
+                defer { for p in env { free(p) } }
+                var found = [CChar](repeating: 0, count: 4096)
+                return vm_find_program("tool", &env, guest, &found, 4096) == 0 ? str(found) : nil
+            }
+            #expect(find(".:bin") == "/work/bin/tool")
+            #expect(find(":") == nil)
+            chmod(b.host("/work/tool"), 0o755)
+            #expect(find(":bin") == "/work/tool")
+            #expect(find("bin:") == "/work/bin/tool")
+            #expect(find("") == "/work/tool")
+        }
+
         @Test func relativePathsUseTheWorkingDirectory() {
             let b = Box()
             b.dir("/home/u")

@@ -212,10 +212,14 @@ typedef struct ino_ev { struct ino_ev *next; int wd; uint32_t mask, cookie; char
 typedef struct {
   int used, rfd, wfd, fl, next_wd, dirty;  // fl: the guest's file status flags (O_NONBLOCK, ...); atomic
   int nw;
-  struct { int wd; uint32_t mask; char path[1024]; char **known; int nknown, capknown; } w[MAXWATCH];  // host paths, resolved; entries seen
+  // host paths, resolved; entries seen. Or (ino set) a name store's inode, tagged with its tree (sys/overlay.c)
+  struct { int wd; uint32_t mask; char path[1024]; char **known; int nknown, capknown; uint64_t ino; } w[MAXWATCH];
   ino_ev_t *head, *tail;
   int queued;
   FSEventStreamRef stream;
+  dispatch_source_t timer;  // with store watches: their stores' events read
+  uint64_t pos[64];         // (each store's next event to read; posset: read from)
+  uint8_t posset[64];
   pthread_mutex_t lock;
 } vino_t;
 
@@ -295,6 +299,7 @@ typedef struct { int used; proc_t *p; int tid, notify, signo; uint64_t value, in
 #define IN_DELETE 0x200
 #define IN_DELETE_SELF 0x400
 #define IN_MOVE_SELF 0x800
+#define IN_Q_OVERFLOW 0x4000
 #define IN_IGNORED 0x8000
 #define IN_ISDIR 0x40000000
 #define IN_ONLYDIR 0x01000000
@@ -328,6 +333,7 @@ extern int vm_stats;
 extern uint64_t kernel_root, vectors_pa;
 extern int vcpu_demand;
 extern int hrefs[HREF_MAX];
+extern uint64_t hwino[HREF_MAX];
 extern uint8_t hkind[HREF_MAX];
 struct vsfds_entry { int used, rfd, wfd, fl; proc_t *p; uint64_t mask; };  // fl: as vino_t's
 extern struct vsfds_entry vsfds[MAXSFD];

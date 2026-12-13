@@ -86,6 +86,16 @@ void enter_sandbox(const char *root, const char *self) {
     if (rn < 0 || rn >= (int)sizeof rule) sandbox_fail("rule too long");
     if (strlcat(prof, rule, sizeof prof) >= sizeof prof) sandbox_fail("profile too long");
   }
+  for (int t = 1; t <= ov_tree_count(); t++) {  // volumes of names: the store, read and written (SQLite writes its
+    // journal even to read; a read-only one's entries refused by the engine), sockets bound in its data
+    const char *h = ov_tree_host(t, NULL);
+    char q[2100], q2[2100], alt2[PATH_MAX], rule[8800];
+    sbpl_quote(q, sizeof q, h);
+    nofirmlink(h, alt2, sizeof alt2); sbpl_quote(q2, sizeof q2, alt2);
+    int rn = snprintf(rule, sizeof rule, "(allow file-read* file-write* (subpath %s) (subpath %s))(allow network* (local unix-socket (subpath %s) (subpath %s)) (remote unix-socket (subpath %s) (subpath %s)))", q, q2, q, q2, q, q2);
+    if (rn < 0 || rn >= (int)sizeof rule) sandbox_fail("rule too long");
+    if (strlcat(prof, rule, sizeof prof) >= sizeof prof) sandbox_fail("profile too long");
+  }
   if (sys_lower_path()) {  // the image read as a layer (sys/overlay.c)
     char q[2100], rule[2300];
     sbpl_quote(q, sizeof q, sys_lower_path());
