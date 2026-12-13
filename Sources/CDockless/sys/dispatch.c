@@ -50,7 +50,6 @@ int sys_poll_until(struct pollfd *pf, unsigned int n, const int64_t *ts) {
 int adopt(const int *h, int n, int *g) { if (dkl_adopt_hook) return dkl_adopt_hook(h, n, g); memcpy(g, h, n * sizeof *g); return 0; }
 __thread int dkl_uname26;
 int host_fd(int fd) { return dkl_fd_hook ? dkl_fd_hook(fd) : fd; }
-const char *sys_proc_dir(void) { return proc_dir_ready() ? proc_dir : NULL; }
 
 void sys_init(const char *r, const char *self) {
   strlcpy(root, r, sizeof root);

@@ -145,6 +145,24 @@ int dkl_exec(const dkl_options *o, const char *path, char *const argv[]) {
 
 int dkl_sandboxed(void) { return sandbox_check(getpid(), NULL, 0) == 1; }
 
+// The initial process reports every loader failure as 127. An exec distinguishes a missing path.
+int vm_launch_error(int fd, const char *name, int r, int is_exec) {
+  int e = -r;
+  switch (r) {
+    case -2: e = ENOENT; break;
+    case -8: e = ENOEXEC; break;
+    case -13: e = EACCES; break;
+    case -20: e = ENOTDIR; break;
+    case -40: e = ELOOP; break;
+  }
+  if (is_exec) {
+    dprintf(fd, "dockless: exec: \"%s\": %s\n", name, strerror(e));
+    return e == ENOENT || e == ENOTDIR ? 127 : 126;
+  }
+  dprintf(fd, "dockless: %s: %s\n", name, strerror(e));
+  return 127;
+}
+
 int dkl_main(int argc, char **argv) {
   int i = 2;
   dkl_options o = {0};
@@ -230,5 +248,5 @@ int dkl_main(int argc, char **argv) {
   if (exec_client) return dkl_exec_client(engine, o.root, ids, groups, o.tty, env_or_default(&o), &argv[i + 1]);
   int r = dkl_exec(&o, argv[i + 1], &argv[i + 1]);
   fprintf(stderr, "dockless: %s: cannot execute (errno %d)\n", argv[i + 1], -r);
-  return r == -2 ? 127 : 126;  // as a shell (and Docker) tells them apart: not found, or not runnable
+  return r == -2 ? 127 : 126;  // before VM startup only ENOENT gets 127
 }

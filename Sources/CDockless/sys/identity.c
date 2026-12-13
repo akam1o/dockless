@@ -2,7 +2,6 @@
 // file in extended attributes (and remembers by ctime), turned into Linux stat structures.
 #include "sys.h"
 
-static void ids_spec(char *out, size_t n);
 static int dk_xattrs(const struct stat *st, const char *path, int fd);
 static int dk_xattrs_list(const char *path, int fd);
 static uint32_t setid_kill(uint32_t m);
@@ -255,7 +254,6 @@ int64_t ids_change(int nr, uint64_t a0, uint64_t a1, uint64_t a2, uint32_t moved
   pthread_mutex_unlock(mu);
   return r;
 }
-static void ids_spec(char *out, size_t n) { snprintf(out, n, "%u:%u:%u:%u:%u:%u", ruid, euid, suid, rgid, egid, sgid); }
 
 // the owner a guest sees: the recorded one, else root for what the Mac user owns
 // which of dockless's attributes a file carries (1: owner, 2: mode). Asking APFS for an attribute a file

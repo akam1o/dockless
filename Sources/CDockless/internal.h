@@ -66,6 +66,7 @@ struct dkl_xhdr { uint32_t magic, proto, len, pad; };
 struct dkl_xrec { char op, pad[3]; int32_t v; };
 int vm_exec_listen(void);  // vm/exec.c: before the sandbox, with --accept-execs: the socket bound (-1: said, no execs)
 const char *vm_exec_socket(void);  // its path, NULL for none (the sandbox lets it be listened on)
+int vm_launch_error(int fd, const char *name, int r, int is_exec);  // negative Linux errno to diagnostic and exit status
 void vm_initial_cwd(const char *workdir, char *host, char *guest);
 int vm_start(const char *path, char **argv, char **envp, const char *host, const char *guest);
 int vm_find_program(const char *name, char **envp, const char *cwd, char *found, size_t n);  // vm/exec.c: a bare command in envp's PATH (0, or -2)

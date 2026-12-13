@@ -253,7 +253,6 @@ struct idx_hdr { uint64_t magic; uint32_t nbuckets, nentries; uint64_t entries_o
 struct idx_blob { char name[72]; };  // a layer's data file in layers/ (its diff id); "": the table's own
 struct idx_ent { uint64_t hash; uint32_t path_off, path_len, link_off, link_len, child_start, child_count, name_off, blob; uint64_t data; struct lstat st; };
 int idx_setup(void);
-int idx_on(void);
 const char *sys_lower_path(void);
 const char *sys_lower_layers(void);
 const struct idx_ent *idx_find(const char *p, size_t n);

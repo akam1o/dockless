@@ -281,14 +281,14 @@ static void *serve(void *arg) {
   dkl_ids_cur = NULL;
   dkl_caps_cur = NULL;
   if (r) {
-    dprintf(err, "dockless: exec: \"%s\": %s\n", argv[0], strerror(r == -2 ? ENOENT : r == -13 ? EACCES : r == -8 ? ENOEXEC : r == -40 ? ELOOP : -r));
+    int status = vm_launch_error(err, argv[0], r, 1);
     pthread_mutex_lock(&proc_lock);
     if (p->files) files_put(p->files);  // (none once its start failed: ended then, as a process ends)
     p->files = NULL;
     vm_tty_detach(x->term);
     proc_reap_locked(p);
     pthread_mutex_unlock(&proc_lock);
-    xsend(c, 'e', r == -2 || r == -20 ? 127 : 126);  // (as runc's: not found, or not runnable)
+    xsend(c, 'e', status);
     close(err);
     free(x);
     goto out;

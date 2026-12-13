@@ -400,6 +400,29 @@ enum Wire {
         #expect(waitpid(pid, nil, WNOHANG) == 0)
     }
 
+    @Test func logResumesAtAnIncompleteRecord() throws {
+        let path = TestEnv.dir("logs") + "/log"
+        API.appendLog(path, 1, Data("out".utf8))
+        API.appendLog(path, 2, Data("err".utf8))
+        let url = URL(fileURLWithPath: path)
+        let data = try Data(contentsOf: url)
+        try data.dropLast().write(to: url)
+        var streams: [UInt8] = []
+        let offset = API.eachLogRecord(path) { stream, _, _ in
+            streams.append(stream)
+            return true
+        }
+        #expect(streams == [1])
+        try data.write(to: url)
+        let end = API.eachLogRecord(path, from: offset) { stream, _, bytes in
+            streams.append(stream)
+            #expect(bytes == Data("err".utf8))
+            return true
+        }
+        #expect(streams == [1, 2])
+        #expect(end == UInt64(data.count))
+    }
+
     @Test func runsWaitsAndLogs() {
         _ = create(
             "unit-run",

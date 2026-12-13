@@ -522,7 +522,6 @@ static int t_chmod(nstore *s, uint64_t ino, uint32_t mode) { return set1(s, Q_SE
 static int t_chown(nstore *s, uint64_t ino, uint32_t uid, uint32_t gid) { return set1(s, Q_SET_OWNER, ino, 3, uid, gid, ns_now()); }
 // times of what is not a regular file (a regular file's are its host file's: utimensat there)
 static int t_utimes(nstore *s, uint64_t ino, int64_t atime, int64_t mtime) { return set1(s, Q_SET_TIMES, ino, 3, atime, mtime, ns_now()); }
-static int t_touch_ctime(nstore *s, uint64_t ino) { return set1(s, Q_SET_CTIME, ino, 1, ns_now(), 0, 0); }
 static int t_set_flags(nstore *s, uint64_t ino, uint32_t flags) { return set1(s, Q_SET_FLAGS, ino, 1, flags, 0, 0); }
 
 // a whiteout at a name nothing has (EEXIST when an entry has it; one there already: nothing to do)
@@ -924,7 +923,6 @@ int ns_rename(nstore *s, uint64_t p1, const char *n1, size_t l1, uint64_t p2, co
 int ns_chmod(nstore *s, uint64_t ino, uint32_t mode) { ROUTE(ino); RW(); ATTRIB(t_chmod(s_, RAW(ino), mode)); }
 int ns_chown(nstore *s, uint64_t ino, uint32_t uid, uint32_t gid) { ROUTE(ino); RW(); ATTRIB(t_chown(s_, RAW(ino), uid, gid)); }
 int ns_utimes(nstore *s, uint64_t ino, int64_t atime, int64_t mtime) { ROUTE(ino); RW(); ATTRIB(t_utimes(s_, RAW(ino), atime, mtime)); }
-int ns_touch_ctime(nstore *s, uint64_t ino) { ROUTE(ino); RW(); return t_touch_ctime(s_, RAW(ino)); }
 int ns_set_flags(nstore *s, uint64_t ino, uint32_t flags) { ROUTE(ino); RW(); return t_set_flags(s_, RAW(ino), flags); }
 int ns_list(nstore *s, uint64_t dir, int whiteouts, struct ns_dent **out, int *count) {
   ROUTE(dir);

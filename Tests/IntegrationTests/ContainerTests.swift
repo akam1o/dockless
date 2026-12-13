@@ -60,102 +60,76 @@ import Testing
         #expect(r.stdout == "received 1 MSG_CTRUNC\npipe eof\n", "\(r.stderr)")
     }
 
-    // SO_PEERCRED between a container's server and docker exec's client as another uid (psql to postgres's peer
-    // authentication); each sees the other as it is
-    @Test func peerCredentialsWithAnExec() throws {
+    // A short mount path for Unix sockets. Only some clients wait for the server's first line.
+    private func execPair(
+        _ program: String, _ server: String, _ client: String, mount: String, file: String = "", ready: String? = nil,
+        env: [String: String] = [:], options: [String] = [], check: (F.Output, F.Output, String) throws -> Void
+    ) throws {
         try F.ready.get()
-        let dir = "/tmp/dockless-pe-\(getpid())"  // (the socket file's host path within macOS's 104 bytes)
-        try? FileManager.default.removeItem(atPath: dir)
-        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let dir = "/tmp/dkl-\(UUID().uuidString)"
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(atPath: dir) }
+        let path = file.isEmpty ? mount : "\(mount)/\(file)"
+        let exe = "/tmp/dockless-tests/\(program)"
         let p = Process()
         p.executableURL = URL(fileURLWithPath: F.binary)
-        p.arguments = ["run", "--accept-execs", "-v", "\(dir):/run/pc", F.root, "/tmp/dockless-tests/crossfds", "serve", "/run/pc/s"]
+        p.arguments = ["run", "--accept-execs", "-v", "\(dir):\(mount)", F.root, exe, server, path]
+        p.environment = ProcessInfo.processInfo.environment.merging(env) { $1 }
         let out = Pipe()
         p.standardOutput = out
         p.standardError = FileHandle.nullDevice
         try p.run()
         let pid = p.processIdentifier
-        DispatchQueue.global().asyncAfter(deadline: .now() + 30) { if p.isRunning { kill(pid, SIGKILL) } }  // (no client came: not a hang)
-        defer { if p.isRunning { kill(pid, SIGKILL) } }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 30) { if p.isRunning { kill(pid, SIGKILL) } }
+        defer {
+            if p.isRunning {
+                kill(pid, SIGKILL)
+                p.waitUntilExit()
+            }
+        }
         let h = out.fileHandleForReading
         var seen = Data()
-        while !String(decoding: seen, as: UTF8.self).contains("listening") {
-            let d = h.availableData
-            if d.isEmpty { break }
-            seen += d
+        if let ready {
+            while !String(decoding: seen, as: UTF8.self).contains(ready) {
+                let d = h.availableData
+                try #require(!d.isEmpty, "server exited before \(ready)")
+                seen += d
+            }
         }
-        let c = try F.dockless(
-            ["/tmp/dockless-tests/crossfds", "connect", "/run/pc/s"], options: ["--exec", "--ids", "1000:1000:1000:1000:1000:1000"],
-            timeout: 30)
-        if c.status != 0 { kill(pid, SIGKILL) }  // (the server waits for none then)
+        let c = try F.dockless([exe, client, path], options: ["--exec"] + options, timeout: 30)
+        if c.status != 0 && p.isRunning { kill(pid, SIGKILL) }
         seen += h.readDataToEndOfFile()
         p.waitUntilExit()
-        #expect(c.stdout == "peer pid=1 uid=0 gid=0\n")
-        #expect(String(decoding: seen, as: UTF8.self) == "listening\npeer pid=other uid=1000 gid=1000\n")
+        try check(F.Output(stdout: String(decoding: seen, as: UTF8.self), stderr: "", status: p.terminationStatus, pid: pid), c, dir)
+    }
+
+    // SO_PEERCRED between a container's server and docker exec's client as another uid (psql to postgres's peer
+    // authentication); each sees the other as it is
+    @Test func peerCredentialsWithAnExec() throws {
+        try execPair("crossfds", "serve", "connect", mount: "/run/pc", file: "s", ready: "listening", options: ["--ids", "1000:1000:1000:1000:1000:1000"]) { server, c, _ in
+            #expect(c.stdout == "peer pid=1 uid=0 gid=0\n")
+            #expect(server.stdout == "listening\npeer pid=other uid=1000 gid=1000\n")
+        }
     }
 
     // an exec's connect as soon as the container's server listens (before the listen's call has returned to it:
     // DKL_PEERCRED_LISTEN_PAUSE holds it there) still sees that server, and is seen by it
     @Test func peerCredentialsRightAsItListens() throws {
-        try F.ready.get()
-        let dir = "/tmp/dockless-pl-\(getpid())"  // (the socket file's host path within macOS's 104 bytes)
-        try? FileManager.default.removeItem(atPath: dir)
-        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(atPath: dir) }
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: F.binary)
-        p.arguments = ["run", "--accept-execs", "-v", "\(dir):/run/pc", F.root, "/tmp/dockless-tests/crossfds", "serve", "/run/pc/s"]
-        p.environment = ProcessInfo.processInfo.environment.merging(["DKL_PEERCRED_LISTEN_PAUSE": "2000"]) { $1 }
-        let out = Pipe()
-        p.standardOutput = out
-        p.standardError = FileHandle.nullDevice
-        try p.run()
-        let pid = p.processIdentifier
-        DispatchQueue.global().asyncAfter(deadline: .now() + 30) { if p.isRunning { kill(pid, SIGKILL) } }
-        defer { if p.isRunning { kill(pid, SIGKILL) } }
-        // (not waiting for "listening": the client connects, retrying, while the listen is still held)
-        let c = try F.dockless(
-            ["/tmp/dockless-tests/crossfds", "connect", "/run/pc/s"], options: ["--exec", "--ids", "1000:1000:1000:1000:1000:1000"],
-            timeout: 30)
-        if c.status != 0 { kill(pid, SIGKILL) }
-        let seen = out.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        #expect(c.stdout == "peer pid=1 uid=0 gid=0\n")
-        #expect(String(decoding: seen, as: UTF8.self) == "listening\npeer pid=other uid=1000 gid=1000\n")
+        try execPair("crossfds", "serve", "connect", mount: "/run/pc", file: "s", env: ["DKL_PEERCRED_LISTEN_PAUSE": "2000"], options: ["--ids", "1000:1000:1000:1000:1000:1000"]) {
+            server, c, _ in
+            #expect(c.stdout == "peer pid=1 uid=0 gid=0\n")
+            #expect(server.stdout == "listening\npeer pid=other uid=1000 gid=1000\n")
+        }
     }
 
     // tgkill and tkill from docker exec at a thread of the container's process but its first (a JVM's, a Go
     // runtime's), as Linux reaches it in the one pid namespace; at that tid as another process's, ESRCH
     @Test func threadsReachedFromAnExec() throws {
-        try F.ready.get()
-        let dir = "\(F.data)/peertids-\(getpid())"
-        try? FileManager.default.removeItem(atPath: dir)
-        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(atPath: dir) }
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: F.binary)
-        p.arguments = ["run", "--accept-execs", "-v", "\(dir):/run/pt", F.root, "/tmp/dockless-tests/peertids", "hold", "/run/pt/t"]
-        let out = Pipe()
-        p.standardOutput = out
-        p.standardError = FileHandle.nullDevice
-        try p.run()
-        let pid = p.processIdentifier
-        DispatchQueue.global().asyncAfter(deadline: .now() + 30) { if p.isRunning { kill(pid, SIGKILL) } }
-        defer { if p.isRunning { kill(pid, SIGKILL) } }
-        let h = out.fileHandleForReading
-        var seen = Data()
-        while !String(decoding: seen, as: UTF8.self).contains("ready") {
-            let d = h.availableData
-            if d.isEmpty { break }
-            seen += d
+        try execPair("peertids", "hold", "send", mount: "/run/pt", file: "t", ready: "ready") { server, c, _ in
+            // (its priority changed and read)
+            #expect(c.stdout == "tgkill=0 tkill=0 wrong=-3\npriority set=0 get=0\n")
+            #expect(server.stdout == "ready\nthread usr1=1 usr2=1 first=1\n")
         }
-        let c = try F.dockless(["/tmp/dockless-tests/peertids", "send", "/run/pt/t"], options: ["--exec"], timeout: 30)
-        seen += h.readDataToEndOfFile()
-        p.waitUntilExit()
-        // (its priority changed and read)
-        #expect(c.stdout == "tgkill=0 tkill=0 wrong=-3\npriority set=0 get=0\n")
-        #expect(String(decoding: seen, as: UTF8.self) == "ready\nthread usr1=1 usr2=1 first=1\n")
     }
 
     // the container's process seen from docker exec's process: its /proc/<pid>/status with its signal lines and
@@ -163,104 +137,44 @@ import Testing
     // (its status's lines still), as Docker on arm64 Linux prints peerstate.c's lines with
     // both processes in one container
     @Test func stateSeenFromAnExec() throws {
-        try F.ready.get()
-        let dir = "\(F.data)/peerstate-\(getpid())"
-        try? FileManager.default.removeItem(atPath: dir)
-        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(atPath: dir) }
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: F.binary)
-        p.arguments = ["run", "--accept-execs", "-v", "\(dir):/run/ps", F.root, "/tmp/dockless-tests/peerstate", "hold", "/run/ps/f"]
-        let out = Pipe()
-        p.standardOutput = out
-        p.standardError = FileHandle.nullDevice
-        try p.run()
-        let pid = p.processIdentifier
-        DispatchQueue.global().asyncAfter(deadline: .now() + 30) { if p.isRunning { kill(pid, SIGKILL) } }
-        defer { if p.isRunning { kill(pid, SIGKILL) } }
-        let c = try F.dockless(["/tmp/dockless-tests/peerstate", "ask", "/run/ps/f"], options: ["--exec"], timeout: 30)
-        let seen = out.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        #expect(c.stdout == "status lines=4 blk-hup=1 ign-usr2=1 cgt-usr1=1\ncapget process=0 same-as-status=1 kill=1 thread=0 kill=0\nzombie state=Z lines=3\n", "\(c.stderr)")
-        #expect(String(decoding: seen, as: UTF8.self) == "held\n")
+        try execPair("peerstate", "hold", "ask", mount: "/run/ps", file: "f") { server, c, _ in
+            #expect(c.stdout == "status lines=4 blk-hup=1 ign-usr2=1 cgt-usr1=1\ncapget process=0 same-as-status=1 kill=1 thread=0 kill=0\nzombie state=Z lines=3\n", "\(c.stderr)")
+            #expect(server.stdout == "held\n")
+        }
     }
 
     // the container's process whose first thread has ended (its second going on), seen from docker exec's process:
     // its status's signal and capability lines still there, as Linux keeps the ended first thread (Threads: 2,
     // and its mask as it was, which musl's pthread_exit left blocking every signal: SIGUSR2 too)
     @Test func stateOfAProcessWhoseFirstThreadEnded() throws {
-        try F.ready.get()
-        let dir = "\(F.data)/peerlead-\(getpid())"
-        try? FileManager.default.removeItem(atPath: dir)
-        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(atPath: dir) }
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: F.binary)
-        p.arguments = ["run", "--accept-execs", "-v", "\(dir):/run/ps", F.root, "/tmp/dockless-tests/peerstate", "lead", "/run/ps/f"]
-        p.standardOutput = FileHandle.nullDevice
-        p.standardError = FileHandle.nullDevice
-        try p.run()
-        let pid = p.processIdentifier
-        DispatchQueue.global().asyncAfter(deadline: .now() + 30) { if p.isRunning { kill(pid, SIGKILL) } }
-        defer { if p.isRunning { kill(pid, SIGKILL) } }
-        let c = try F.dockless(["/tmp/dockless-tests/peerstate", "led", "/run/ps/f"], options: ["--exec"], timeout: 30)
-        p.waitUntilExit()
-        #expect(c.stdout == "led threads=2 lines=3 blk-usr2=1\n", "\(c.stderr)")
-        #expect(p.terminationStatus == 0)
+        try execPair("peerstate", "lead", "led", mount: "/run/ps", file: "f") { server, c, _ in
+            #expect(c.stdout == "led threads=2 lines=3 blk-usr2=1\n", "\(c.stderr)")
+            #expect(server.status == 0)
+        }
     }
 
     // a kill from docker exec's process to the container's process: its siginfo names the sender (SI_USER, its pid),
     // as Linux's in one pid namespace; its priority read and changed, its /proc's cwd, environ, maps, fd and task
     @Test func aSignalFromAnExecCarriesItsSender() throws {
-        try F.ready.get()
-        let dir = "\(F.data)/xkill-\(getpid())"
-        try? FileManager.default.removeItem(atPath: dir)
-        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(atPath: dir) }
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: F.binary)
-        p.arguments = ["run", "--accept-execs", "-v", "\(dir):/run/xk", F.root, "/tmp/dockless-tests/xkill", "wait", "/run/xk/pid"]
-        p.standardOutput = FileHandle.nullDevice
-        p.standardError = FileHandle.nullDevice
-        try p.run()
-        let pid = p.processIdentifier
-        DispatchQueue.global().asyncAfter(deadline: .now() + 30) { if p.isRunning { kill(pid, SIGKILL) } }
-        defer { if p.isRunning { kill(pid, SIGKILL) } }
-        let c = try F.dockless(["/tmp/dockless-tests/xkill", "send", "/run/xk/pid"], options: ["--exec"], timeout: 30)
-        p.waitUntilExit()
-        let lines = c.stdout.split(separator: "\n").map(String.init)
-        let sender = lines.last ?? ""
-        let got = (try? String(contentsOfFile: "\(dir)/pid.out", encoding: .utf8)) ?? ""
-        #expect(lines.first == "nice=7 ", "\(c.stdout)")  // (getpriority of it: its nice)
-        // (its /proc entries: cwd, environ, maps, fd, task; its priority changed by it)
-        #expect(lines.count == 4 && lines[2] == "cwd=/run/xk environ=1 maps=1 fds=1 tasks=1 set=0 nice=9", "\(c.stdout)")
-        #expect(lines.count == 4 && lines[1] == "sigq=1", "\(c.stdout)")  // (its own status's SigQ: the exec's pending one counted)
-        #expect(!sender.isEmpty && got == "0 \(sender)\n", "\(got) \(sender) \(c.stderr)")
+        try execPair("xkill", "wait", "send", mount: "/run/xk", file: "pid") { _, c, dir in
+            let lines = c.stdout.split(separator: "\n").map(String.init)
+            let sender = lines.last ?? ""
+            let got = (try? String(contentsOfFile: "\(dir)/pid.out", encoding: .utf8)) ?? ""
+            #expect(lines.first == "nice=7 ", "\(c.stdout)")  // (getpriority of it: its nice)
+            // (its /proc entries: cwd, environ, maps, fd, task; its priority changed by it)
+            #expect(lines.count == 4 && lines[2] == "cwd=/run/xk environ=1 maps=1 fds=1 tasks=1 set=0 nice=9", "\(c.stdout)")
+            #expect(lines.count == 4 && lines[1] == "sigq=1", "\(c.stdout)")  // (its own status's SigQ: the exec's pending one counted)
+            #expect(!sender.isEmpty && got == "0 \(sender)\n", "\(got) \(sender) \(c.stderr)")
+        }
     }
 
     // an eventfd and a socketpair's end sent by the container's process to docker exec's by SCM_RIGHTS: the
     // eventfd still one (a count written on either side read on the other), the socket's SO_PEERCRED its sender's
     @Test func eventfdsAndPeerCredsPassedToAnExec() throws {
-        try F.ready.get()
-        let dir = "\(F.data)/xefd-\(getpid())"
-        try? FileManager.default.removeItem(atPath: dir)
-        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(atPath: dir) }
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: F.binary)
-        p.arguments = ["run", "--accept-execs", "-v", "\(dir):/run/xe", F.root, "/tmp/dockless-tests/xefd", "a", "/run/xe"]
-        let out = Pipe()
-        p.standardOutput = out
-        p.standardError = FileHandle.nullDevice
-        try p.run()
-        let pid = p.processIdentifier
-        DispatchQueue.global().asyncAfter(deadline: .now() + 30) { if p.isRunning { kill(pid, SIGKILL) } }
-        defer { if p.isRunning { kill(pid, SIGKILL) } }
-        let c = try F.dockless(["/tmp/dockless-tests/xefd", "b", "/run/xe"], options: ["--exec"], timeout: 30)
-        let a = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        p.waitUntilExit()
-        #expect(c.stdout == "b read=8 got=4 peercred-is-a=1\n", "\(c.stdout) \(c.stderr)")
-        #expect(a == "a got=3\n")
+        try execPair("xefd", "a", "b", mount: "/run/xe") { server, c, _ in
+            #expect(c.stdout == "b read=8 got=4 peercred-is-a=1\n", "\(c.stdout) \(c.stderr)")
+            #expect(server.stdout == "a got=3\n")
+        }
     }
 
     // capabilities in /proc/<pid>/status, as an exec gives them: root's every one, another uid's none
@@ -769,6 +683,13 @@ import Testing
         let u = try F.dockless(["/tmp/dockless-tests/x86-root", "ids"], options: fex + ["--ids", "1000:1000:1000:1000:1000:1000"])
         #expect(u.stdout == "r=1000 e=1000\n")
     }
+    @Test func missingInitialExecutable() throws {
+        let path = try F.dockless(["/no-such-command"])
+        #expect(path.status == 127 && path.stderr.contains("No such file or directory"))
+        let name = try F.dockless(["no-such-command"])
+        #expect(name.status == 127 && name.stderr.contains("cannot execute (errno 2)"))
+    }
+
     @Test func x86ProgramsWithoutFEX() throws {
         let r = try F.dockless(["/tmp/dockless-tests/x86"])
         #expect(r.status == 127 && r.stderr.contains("Exec format error"))
@@ -1043,6 +964,8 @@ import Testing
         // (what it leaves not holding the client's stdout: the client hands the engine its own, which stays
         // open while anything has it; the server's monitor stops reading 2 s after the exec, as dockerd does)
         let left = try F.dockless(["/bin/sh", "-c", "sleep 60 >/dev/null 2>&1 & echo $! > /tmp/exec-left.pid; exit 3"], options: ["--exec"])
+        let missing = try F.dockless(["/no-such-command"], options: ["--exec"])
+        #expect(missing.status == 127 && missing.stderr.contains("No such file or directory"))
         let notFound = try F.dockless(["no-such-command"], options: ["--exec"])
         // its program checked as its user (--user's), not the container's
         let denied = try F.dockless(["/tmp/exec-own", "true"], options: ["--exec", "--ids", "1000:1000:1000:1000:1000:1000"])

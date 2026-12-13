@@ -217,7 +217,6 @@ extension API {
         rec.withUnsafeBytes { _ = write(fd, $0.baseAddress!, $0.count) }
         close(fd)
     }
-    static func readLog(_ path: String) -> [(stream: UInt8, ns: UInt64, data: Data)] { parseLog(FileManager.default.contents(atPath: path) ?? Data()).records }
     // the log's whole records from offset on, read a piece at a time (4 MB, or a record's length if more),
     // each to visit (false: stop there), none at or past `to`; the offset past the last one visited
     @discardableResult
@@ -249,20 +248,6 @@ extension API {
             buf.removeFirst(i)
             if n < piece.count && buf.isEmpty { return off }
         }
-    }
-    // the whole records in d, and the bytes they take (a record being written is left for later)
-    static func parseLog(_ d: Data) -> (records: [(stream: UInt8, ns: UInt64, data: Data)], consumed: Int) {
-        var out: [(UInt8, UInt64, Data)] = []
-        var i = 0
-        let b = [UInt8](d)
-        while i + 13 <= b.count {
-            let ns = b[(i + 1)..<(i + 9)].reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
-            let n = Int(b[(i + 9)..<(i + 13)].reduce(UInt32(0)) { $0 << 8 | UInt32($1) })
-            guard i + 13 + n <= b.count else { break }
-            out.append((b[i], ns, Data(b[(i + 13)..<(i + 13 + n)])))
-            i += 13 + n
-        }
-        return (out, i)
     }
 
     // ---- monitors: each container's (and exec's) own process, found by a short socket path (a unix

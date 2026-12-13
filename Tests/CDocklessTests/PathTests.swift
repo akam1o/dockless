@@ -77,6 +77,20 @@ extension Engine {
             #expect(b.resolve("/nope/deeper/file") == (0, b.host("/nope/deeper/file")))
         }
 
+        @Test func launchErrors() throws {
+            let cases: [(Int32, Int32, Int32)] = [(-2, ENOENT, 127), (-20, ENOTDIR, 127), (-13, EACCES, 126), (-8, ENOEXEC, 126), (-40, ELOOP, 126)]
+            for (r, host, status) in cases {
+                let pipe = Pipe()
+                let fd = pipe.fileHandleForWriting.fileDescriptor
+                #expect(vm_launch_error(fd, "/tool", r, 0) == 127)
+                #expect(vm_launch_error(fd, "/tool", r, 1) == status)
+                try pipe.fileHandleForWriting.close()
+                let text = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                let message = String(cString: strerror(host))
+                #expect(text == "dockless: /tool: \(message)\ndockless: exec: \"/tool\": \(message)\n")
+            }
+        }
+
         @Test func initialCommandInWorkingDirectory() {
             let b = Box()
             b.dir("/work/bin")

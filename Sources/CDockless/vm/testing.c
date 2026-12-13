@@ -62,7 +62,6 @@ uint64_t dkl_test_task_clear_tid(vtask_t *t) { return t->clear_tid; }
 int dkl_test_proc_nice(proc_t *p) { return p->tasks ? p->tasks->nice : 0; }  // (its first task's: each thread's own)
 extern int next_tid_;
 void dkl_test_set_next_pid(int pid) { pthread_mutex_lock(&proc_lock); next_tid_ = pid; pthread_mutex_unlock(&proc_lock); }
-int dkl_test_proc_ids(proc_t *p, int *pgid, int *sid) { *pgid = p->pgid; *sid = p->sid; return p->pid; }
 void dkl_test_proc_exit(proc_t *p, int status, int exit_signal) {  // as exit_group would, with clone's exit signal
   p->exit_signal = exit_signal;
   pthread_mutex_lock(&proc_lock);
@@ -116,13 +115,6 @@ vtask_t *dkl_test_task_new(proc_t *p, int tid) {
   t->next = p->tasks; p->tasks = t; p->ntasks++;
   pthread_mutex_unlock(&proc_lock);
   return t;
-}
-void dkl_test_task_free(vtask_t *t) {
-  pthread_mutex_lock(&proc_lock);
-  for (vtask_t **pp = &t->proc->tasks; *pp; pp = &(*pp)->next) if (*pp == t) { *pp = t->next; t->proc->ntasks--; break; }
-  pthread_mutex_unlock(&proc_lock);
-  seccomp_drop(t);
-  free(t);
 }
 // (under proc_lock: a timer's dispatch worker sets them)
 uint64_t dkl_test_proc_pending(proc_t *p) { pthread_mutex_lock(&proc_lock); uint64_t v = p->pending; pthread_mutex_unlock(&proc_lock); return v; }

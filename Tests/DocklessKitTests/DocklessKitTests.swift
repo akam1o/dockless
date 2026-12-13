@@ -206,9 +206,12 @@ private func readAll(_ h: FileHandle) -> String { String(decoding: h.readDataToE
     @Test func workingDirectoryStaysInside() throws {
         let root = tempDir()
         #expect(throws: DocklessError.self) { try Engine.workingDirectory("/a/../../etc", root: root) }
-        symlink("/etc", "\(root)/link")
+        try #require(symlink("/etc", "\(root)/link") == 0)
+        #expect(throws: DocklessError.self) { try Engine.workingDirectory("/link", root: root) }
         #expect(throws: DocklessError.self) { try Engine.workingDirectory("/link/x", root: root) }
         #expect(try Engine.workingDirectory("/a/./b", root: root) == "\(root)/a/b")
+        var isDir: ObjCBool = false
+        #expect(FileManager.default.fileExists(atPath: "\(root)/a/b", isDirectory: &isDir) && isDir.boolValue)
     }
 
     // a root filesystem's tar (as ubuntu-base comes) made an image, with no registry: its files read through it

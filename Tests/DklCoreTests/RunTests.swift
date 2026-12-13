@@ -90,10 +90,8 @@ import Testing
         #expect(names.contains("CAP_CHOWN") && !names.contains("CAP_SYS_ADMIN") && names.count == 14)
         #expect(API.capabilities(["CapAdd": ["SYS_ADMIN"], "CapDrop": ["CHOWN"]]).contains("CAP_SYS_ADMIN"))
         #expect(!API.capabilities(["CapAdd": ["SYS_ADMIN"], "CapDrop": ["CHOWN"]]).contains("CAP_CHOWN"))
-        // a working directory through a link is refused; one through plain directories is made
-        symlink("/tmp", "\(root)/link")
-        #expect(throws: (any Error).self) { try Run.workdir(root, "/link/x") }
-        #expect(try Run.workdir(root, "/a/./b") == "\(root)/a/b")
+        // the command reports the engine's working directory error as a Failure
+        #expect(throws: Failure.self) { try Run.workdir(root, "/../outside") }
         #expect(try Run.volumeSource("./rel", guest: "/x", rootfs: root, startwd: "/here") == "/here/./rel")
         #expect(try Run.volumeSource("~/x", guest: "/x", rootfs: root, startwd: "/") == NSHomeDirectory() + "/x")
         #expect(throws: (any Error).self) { try Run.volumeSource("a/b", guest: "/x", rootfs: root, startwd: "/") }

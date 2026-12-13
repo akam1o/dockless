@@ -257,25 +257,6 @@ public enum Store {
         return lower(ofImage: dir).map(Layers.chainOK) ?? true
     }
 
-    struct ImageConfig {
-        var env: [String] = [], entrypoint: [String] = [], cmd: [String] = []
-        var workdir = "", user = ""
-        var healthcheck: [String: Any]?  // Test, Interval, Timeout, StartPeriod, StartInterval (ns), Retries: compose reads it
-    }
-    static func imageConfig(_ dir: String) -> ImageConfig? {
-        guard let data = FileManager.default.contents(atPath: "\(dir)/config.json"),
-            let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let c = j["config"] as? [String: Any]
-        else { return nil }
-        var out = ImageConfig()
-        out.env = (c["Env"] as? [Any])?.compactMap { $0 as? String } ?? []
-        out.entrypoint = (c["Entrypoint"] as? [Any])?.compactMap { $0 as? String } ?? []
-        out.cmd = (c["Cmd"] as? [Any])?.compactMap { $0 as? String } ?? []
-        out.workdir = c["WorkingDir"] as? String ?? ""
-        out.user = c["User"] as? String ?? ""
-        out.healthcheck = c["Healthcheck"] as? [String: Any]
-        return out
-    }
-
     // the images a ref file names, by architecture (those still here)
     static func refImages(_ path: String) -> [String: String] {
         let l = ((try? String(contentsOfFile: path, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)

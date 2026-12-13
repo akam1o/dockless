@@ -589,7 +589,7 @@ int vm_start(const char *path, char **argv, char **envp, const char *host, const
   host_signals(dkl_tty_path() != NULL);
   host_control();
   int r = proc_launch(p, path, argv, envp);
-  if (r) { fprintf(stderr, "dockless: %s: %s\n", path, strerror(r == -2 ? ENOENT : r == -13 ? EACCES : r == -8 ? ENOEXEC : r == -40 ? ELOOP : -r)); return 127; }
+  if (r) return vm_launch_error(STDERR_FILENO, path, r, 0);
   vm_exec_serve();  // (docker exec's: vm/exec.c)
   pthread_mutex_lock(&proc_lock);
   while (container_status < 0) pthread_cond_wait(&proc_cond, &proc_lock);

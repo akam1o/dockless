@@ -148,7 +148,6 @@ int idx_setup(void) {
   G.dev = !stat(root, &rs) ? dev_d2l(rs.st_dev) : 0;
   return 0;
 }
-int idx_on(void) { return G.h != NULL; }
 // (below a mounted store's place: none of the image's)
 const struct idx_ent *idx_find(const char *p, size_t n) { return ov_ntrees && ov_tree_of(p, n) ? NULL : ix_find(&G, p, n); }
 const struct idx_ent *idx_find_h(const char *p, size_t n, uint64_t st) { return ov_ntrees && ov_tree_of(p, n) ? NULL : ix_find_h(&G, p, n, st); }
@@ -756,48 +755,6 @@ static int sx_is(const char *upper) { return upper && upper[0] && ns_is_store(up
 // ---- for the server (DklCore): a container's root of two layers, upper
 // (its directory) over lower (its image's chain), outside any engine
 static int up_whiteout(const struct stat *st) { return S_ISREG(st->st_mode) && (st->st_flags & UF_OPAQUE) && st->st_size == 0; }
-// the lower entry at guest path g, symlinks followed (inside the image: a link's target is the image's)
-static const struct idx_ent *ix_follow(const struct ix *x, const char *g, char *canon) {
-  char p[4096];
-  strlcpy(p, g, sizeof p);
-  for (int links = 0; links < 40; links++) {
-    if (tar_path(p, canon, 4096)) return NULL;
-    // each component: a link on the way is followed
-    char cur[4096] = "";
-    size_t cl = 0;
-    const char *r = canon + 1;
-    int again = 0;
-    while (*r) {
-      const char *e = strchr(r, '/');
-      size_t n = e ? (size_t)(e - r) : strlen(r);
-      cur[cl++] = '/'; memcpy(cur + cl, r, n); cl += n; cur[cl] = 0;
-      r += n; if (*r) r++;
-      const struct idx_ent *en = ix_find(x, cur, cl);
-      if (!en) return NULL;
-      if (S_ISLNK(en->st.mode)) {
-        char np[4096], t[4096];
-        snprintf(t, sizeof t, "%.*s", (int)en->link_len, x->strs + en->link_off);
-        while (cl && cur[cl - 1] != '/') cl--;
-        if (cl) cl--;
-        cur[cl] = 0;
-        snprintf(np, sizeof np, "%s%s%s%s%s", t[0] == '/' ? "" : cur, t[0] == '/' ? "" : "/", t, *r ? "/" : "", r);
-        // ".." against the canonical part, as the walk goes
-        char *w = np, out[4096] = "";
-        size_t ol = 0;
-        for (char *tok = strtok(w, "/"); tok; tok = strtok(NULL, "/")) {
-          if (!strcmp(tok, ".")) continue;
-          if (!strcmp(tok, "..")) { while (ol && out[ol - 1] != '/') ol--; if (ol) ol--; out[ol] = 0; continue; }
-          ol += (size_t)snprintf(out + ol, sizeof out - ol, "/%s", tok);
-        }
-        strlcpy(p, ol ? out : "/", sizeof p);
-        again = 1;
-        break;
-      }
-    }
-    if (!again) return ix_find(x, canon, strlen(canon));
-  }
-  return NULL;
-}
 // g through both layers as the engine sees them (sys/overlay.c): each component in upper first (a
 // whiteout hides the image's, an opaque directory the image's below it), else in the image; a link in
 // either followed (one at the end too). 0: found, in upper (*h, its host path) or the image's (*e)

@@ -59,7 +59,6 @@ int ns_rename(nstore *s, uint64_t p1, const char *n1, size_t l1, uint64_t p2, co
 int ns_chmod(nstore *s, uint64_t ino, uint32_t mode);
 int ns_chown(nstore *s, uint64_t ino, uint32_t uid, uint32_t gid);
 int ns_utimes(nstore *s, uint64_t ino, int64_t atime, int64_t mtime);
-int ns_touch_ctime(nstore *s, uint64_t ino);
 int ns_set_flags(nstore *s, uint64_t ino, uint32_t flags);
 
 int ns_list(nstore *s, uint64_t dir, int whiteouts, struct ns_dent **out, int *count);  // *out: free()

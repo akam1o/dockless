@@ -175,10 +175,6 @@ extension API {
             conn.json(status, obj)
             return true
         }
-        func noContent(_ status: Int = 204) -> Bool {
-            conn.respond(status)
-            return true
-        }
         switch (m, p.first ?? "", p.count) {
         case ("GET", "_ping", 1), ("HEAD", "_ping", 1):
             conn.respond(
