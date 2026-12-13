@@ -455,7 +455,7 @@ void setid_truncated(const char *path) {
 // rest of the mode is as the Mac's open made it, through the umask)
 void created_set_id(int fd, mode_t m) {
   struct stat st;
-  if ((m & 06000) && !fstat(fd, &st)) set_mode(NULL, fd, (st.st_mode & 01777) | (m & 06000));
+  if ((m & 06000) && !fstat(fd, &st)) set_mode(NULL, fd, (guest_mode(&st, NULL, fd) & 01777) | (m & 06000));  // (the guest's: the host's may be kept usable)
 }
 // a file just made by the guest, in a set-group-ID directory: its group the directory's, a directory set-
 // group-ID too (inode_init_owner, *dir_sgid set); g the caller's fs gid otherwise
@@ -475,6 +475,17 @@ static uint32_t new_group(const char *path, int fd, uint32_t g, int *dir_sgid) {
   guest_owner(&st, dir, -1, &du, &dg);
   *dir_sgid = 1;
   return dg;
+}
+// a file the guest just made on the Mac (a -v mount, an image's upper directory): its mode as Linux makes it,
+// what the call asked less the guest's umask. That umask is not the process's own: the engine's files (the
+// name store's, made 0600) must stay its user's under umask 0777. Made with the guest's umask already, the
+// file has here what the Mac's umask took away too, put back. (The set-ID bits: the caller's, after.)
+void guest_made_mode(const char *path, int fd, mode_t asked) {
+  struct stat st;
+  if (path ? lstat(path, &st) : fstat(fd, &st)) return;
+  if (S_ISLNK(st.st_mode)) return;
+  mode_t want = (st.st_mode & 06000) | (asked & 01777 & ~__atomic_load_n(&ov_umask, __ATOMIC_RELAXED));
+  if ((st.st_mode & 07777) != want) set_mode(path, fd, want);
 }
 // a file the guest made: its owner (the fs ids; the group a set-group-ID directory's, a directory set-group-ID
 // too, as Linux's inode_init_owner)

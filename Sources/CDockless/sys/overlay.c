@@ -822,8 +822,8 @@ int ov_ns_sock(const char *guest, char *host) {
   ns_sock_o = o; ns_sock_id = id;
   return 0;
 }
-void ov_ns_sock_bound(void) {
-  if (!ns_sock_id) return;
+int ov_ns_sock_bound(void) {  // 0: not the name store's (a mount's: the caller's, a host file)
+  if (!ns_sock_id) return 0;
   uint64_t id = ns_sock_id;
   ns_sock_id = 0;
   if (ns_create_at(&ns_sock_o, S_IFSOCK | 0777, 0, NULL, id, NULL, NULL)) {
@@ -831,6 +831,7 @@ void ov_ns_sock_bound(void) {
     ns_data_path(ov_nsp(ns_sock_o.canon, ns_sock_o.cl), id, h, sizeof h);
     unlink(h);
   }
+  return 1;
 }
 // the same by a call's path (OV_CREATE's lookup): 1 when not the layers' (in a mount: the caller's as before)
 int ov_ns_create(int dirfd, const char *guest, uint32_t mode, uint64_t rdev, const char *target, char *hp) {

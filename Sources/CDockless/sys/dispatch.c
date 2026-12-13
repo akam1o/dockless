@@ -57,7 +57,7 @@ void sys_init(const char *r, const char *self) {
   while (rootlen > 1 && root[rootlen - 1] == '/') root[--rootlen] = 0;
   strlcpy(self_exe, self, sizeof self_exe);
   if (dc_wanted) dc_setup();
-  { mode_t u = umask(022); umask(u); ov_umask = u; }  // (the guest's, as it starts)
+  { mode_t u = umask(022); umask(u); ov_umask = u; }  // (the guest's, as it starts; the process's own stays the Mac's: guest_made_mode)
   ov_setup();
 }
 
@@ -382,16 +382,18 @@ void sys_dispatch(ctx_t *c) {
       const char *b; int d = parent_fd(p1, &b);
       if (d < 0) { r = top_exists(p1) ? -17 : R(-1); break; }
       // (the set-ID bits recorded after: the Mac makes no FIFO set-group-ID for a group its user is not in)
-      if (type == 0010000) r = R(mkfifoat(d, b, mode & 01777));
-      else { int f = openat(d, b, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, mode & 01777); r = f < 0 ? R(-1) : (close(f), 0); }
+      mode_t um = __atomic_load_n(&ov_umask, __ATOMIC_RELAXED);
+      if (type == 0010000) r = R(mkfifoat(d, b, mode & 01777 & ~um));
+      else { int f = openat(d, b, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, mode & 01777 & ~um); r = f < 0 ? R(-1) : (close(f), 0); }
       close(d);
+      if (!r) guest_made_mode(p1, -1, mode);
       struct stat ms;
-      if (!r && (mode & 06000) && !fstatat(AT_FDCWD, p1, &ms, NFA)) set_mode(p1, -1, (ms.st_mode & 01777) | (mode & 06000));
+      if (!r && (mode & 06000) && !fstatat(AT_FDCWD, p1, &ms, NFA)) set_mode(p1, -1, (guest_mode(&ms, p1, -1) & 01777) | (mode & 06000));  // (the guest's mode: the host's may be kept usable)
       if (!r) owned_by_creator_asked(p1, -1, (int)(mode & 07777));
       break;
     }
     case 34: if (sys_ns_on() && (r = ov_ns_create((int)A0, PTR(A1), S_IFDIR | ((mode_t)A2 & 07777), 0, NULL, NULL)) != 1) break;
-      if (!(r = at_path_w((int)A0, PTR(A1), p1, OV_CREATE)) && !(r = R(mkdir_nfa(p1, (mode_t)A2)))) { owned_by_creator(p1, -1); if (sys_ov_on()) ov_made_dir(p1); } break;
+      if (!(r = at_path_w((int)A0, PTR(A1), p1, OV_CREATE)) && !(r = R(mkdir_nfa(p1, (mode_t)A2 & 07777 & ~__atomic_load_n(&ov_umask, __ATOMIC_RELAXED))))) { guest_made_mode(p1, -1, (mode_t)A2); owned_by_creator(p1, -1); if (sys_ov_on()) ov_made_dir(p1); } break;
     case 35: if ((r = sys_slash_entry((int)A0, PTR(A1)))) break;  // ("link/": ENOTDIR, the link's target left as it is)
       if (sys_ov_on() && (r = ov_unlink((int)A0, PTR(A1), (A2 & 0x200) != 0)) != 1) break;
       if (!(r = at_path_w((int)A0, PTR(A1), p1, OV_ENTRY))) r = R(unlinkat(AT_FDCWD, p1, ((A2 & 0x200) ? AT_REMOVEDIR : 0) | NFA));
@@ -608,7 +610,7 @@ void sys_dispatch(ctx_t *c) {
         }
       } else if ((A2 & 0100) && !(A2 & 0200) && !held && !via_fd) {  // O_CREAT alone: whether this call made the file, from an exclusive try
         for (int tries = 0; tries < 8; tries++) {  // (an entry removed between the two: try again)
-          int h = open(p1, fl | O_EXCL, (int)A3);
+          int h = open(p1, fl | O_EXCL, (int)(A3 & 07777 & ~__atomic_load_n(&ov_umask, __ATOMIC_RELAXED)));
           if (h >= 0) { r = h; created = 1; break; }
           if (errno != EEXIST) { r = R(h); break; }
           struct stat ds;
@@ -618,7 +620,7 @@ void sys_dispatch(ctx_t *c) {
           if (r != -2) break;
         }
       } else {
-        r = R(open(p1, fl, (int)A3));
+        r = R(open(p1, fl, (int)(A3 & 07777 & ~__atomic_load_n(&ov_umask, __ATOMIC_RELAXED))));
         created = r >= 0 && (A2 & 0100) && !held && !via_fd;  // (a file reopened by its descriptor: made before)
       }
       if (via_fd && (r == -2 || r == -40 || r >= 0)) {  // (removed, or another file put at its path: the duplicate)
@@ -664,7 +666,7 @@ void sys_dispatch(ctx_t *c) {
         fd_closed((int)r);
         if (hn >= 0) memfd_copy(hn, (int)r);
         if (place[0]) sys_fd_place_note((int)r, p1, place);
-        if (created) { created_set_id((int)r, (mode_t)A3); owned_by_creator_asked(NULL, (int)r, (int)(A3 & 07777)); }
+        if (created) { guest_made_mode(NULL, (int)r, (mode_t)A3); created_set_id((int)r, (mode_t)A3); owned_by_creator_asked(NULL, (int)r, (int)(A3 & 07777)); }
         else if ((A2 & 3) || trunc) setid_opened((int)r, (A2 & 01000) != 0);  // (O_RDONLY|O_TRUNC, truncated above, too)
       }
       break;
@@ -948,7 +950,7 @@ void sys_dispatch(ctx_t *c) {
     case 165: { struct rusage ru; r = R(getrusage((int)A0 == -1 ? RUSAGE_CHILDREN : RUSAGE_SELF, &ru));
       if (!r) { int64_t *o = PTR(A1); memset(o, 0, 144); o[0] = ru.ru_utime.tv_sec; o[1] = ru.ru_utime.tv_usec; o[2] = ru.ru_stime.tv_sec; o[3] = ru.ru_stime.tv_usec; o[4] = ru.ru_maxrss / 1024; }
       break; }
-    case 166: r = umask((mode_t)A0); __atomic_store_n(&ov_umask, (mode_t)A0 & 0777, __ATOMIC_RELAXED); break;
+    case 166: r = __atomic_exchange_n(&ov_umask, (mode_t)A0 & 0777, __ATOMIC_RELAXED); break;  // (the guest's alone: guest_made_mode)
     case 167: r = sys_prctl(x); break;  // (vm/ answers the thread's and process's own first: PDEATHSIG, NAME, ...)
     case 90: case 91: { // capget / capset: the process's own (sys/identity.c), as setuid and its kin left them
       uint32_t *hdr = PTR(A0);
@@ -1026,8 +1028,8 @@ void sys_dispatch(ctx_t *c) {
       else r = R(nr == 200 ? bind((int)A0, (void *)&ss, dl) : connect((int)A0, (void *)&ss, dl));
       if (nr == 203 && abstract && r == -2) r = -111;  // nothing bound to the name: Linux's ECONNREFUSED, not its file's ENOENT
       if (nr == 200 && !r && un) sp_bound((int)A0, sun);
-      if (nr == 200 && !r && un && sys_ns_on()) ov_ns_sock_bound();  // (named in the name store, the binder's)
-      else if (nr == 200 && !r && un && sun[0] == '/') owned_by_creator(sun, -1);  // (its file the binder's)
+      if (nr == 200 && !r && un && sys_ns_on() && ov_ns_sock_bound()) {}  // (named in the name store, the binder's)
+      else if (nr == 200 && !r && un && sun[0] == '/') { guest_made_mode(sun, -1, 0777); owned_by_creator(sun, -1); }  // (its file the binder's)
       if (nr == 200 && !r && !net_dir[0] && (ss.ss_family == AF_INET || ss.ss_family == AF_INET6)) net_asked((int)A0, wild);
       // a TCP connection under way has its own address, peer or not yet (or no more), as an accepted one does
       int st = 0; socklen_t sl = sizeof st;

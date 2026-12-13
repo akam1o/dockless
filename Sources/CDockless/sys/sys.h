@@ -172,6 +172,7 @@ void ids_snapshot(int u, uint32_t *out);
 void created_set_id(int fd, mode_t m);
 void owned_by_creator(const char *path, int fd);
 void owned_by_creator_asked(const char *path, int fd, int asked);
+void guest_made_mode(const char *path, int fd, mode_t asked);
 void setid_opened(int fd, int truncated);  // a non-root guest's write takes set-ID bits away (identity.c)
 void setid_written(int fd);
 void setid_truncated(const char *path);
@@ -305,7 +306,7 @@ int ov_ns_walk(const char *c, size_t n, uint64_t *ino);
 int ov_ns_parent(const char *c, size_t n, uint64_t *pino, const char **name, size_t *nl);
 int ov_ns_make(const char *c, size_t n, uint32_t mode, uint32_t uid, uint32_t gid, uint64_t rdev, uint64_t data, const char *target, size_t tl, uint64_t *ino, char *hp);
 int ov_ns_sock(const char *guest, char *host);
-void ov_ns_sock_bound(void);
+int ov_ns_sock_bound(void);
 int ov_ns_host(const char *c, size_t n, char *hp, uint64_t *ino, struct ns_attr *a);
 // stores mounted in root's tree (volumes): by guest path, by host path (a host object's), read-only
 extern int ov_ntrees;

@@ -52,6 +52,75 @@ extension Engine {
             #expect(call(285, 5, reg(dir), 0, reg(dst), 0, 1) == -21)  // copy_file_range
         }
 
+        @Test func guestUmaskOnNameStoreFiles() throws {
+            let box = Box()
+            let lower = box.base + "/empty"
+            let store = NS(dir: box.base)
+            try #require(dkl_empty_index(lower) == 0)
+            try #require(store.mkdir(UInt64(NS_ROOT), "build").0 == 0)
+            dkl_test_reset(box.base + "/store", box.priv)
+            dkl_test_overlay_open(lower)
+            defer {
+                dkl_test_overlay_close()
+                dkl_root_destroy(box.base + "/store")
+            }
+            // umask 0777: the guest's files mode 0, the store's own still its user's to open
+            let was = sys(166, 0o777)
+            defer { sys(166, UInt64(was)) }
+            let fd = box.open("/build/f", rdwr | creat | excl, 0o644)
+            #expect(fd >= 0)
+            if fd >= 0 { sys_close(fd) }
+            #expect(box.stat("/build/f")?.mode == UInt32(S_IFREG))
+            #expect(sys(34, atFdcwd, box.c("/build/d"), 0o755) == 0)
+            #expect(box.stat("/build/d")?.mode == UInt32(S_IFDIR))
+            #expect(sys(166, 0o77) == 0o777)
+            let g = box.open("/build/g", rdwr | creat, 0o666)
+            #expect(g >= 0)
+            if g >= 0 { sys_close(g) }
+            #expect(box.stat("/build/g")?.mode == UInt32(S_IFREG) | 0o600)
+        }
+
+        @Test func guestUmaskOnMacFiles() {
+            let b = Box()
+            let host = umask(0o22)
+            defer { umask(host) }
+            let was = sys(166, 0o777)
+            defer { sys(166, UInt64(was)) }
+            #expect(umask(0o22) == 0o22)  // (the process's own: the Mac's, untouched)
+            let fd = b.open("/f", rdwr | creat | excl, 0o644)
+            #expect(fd >= 0)
+            if fd >= 0 { sys_close(fd) }
+            #expect(b.stat("/f")?.mode == UInt32(S_IFREG))
+            #expect(access(b.host("/f"), R_OK | W_OK) == 0)  // (the Mac user's still)
+            // a umask the Mac's would take more from: what Linux gives, not what the Mac's umask leaves
+            sys(166, 0o2)
+            let g = b.open("/g", rdwr | creat, 0o666)
+            #expect(g >= 0)
+            if g >= 0 { sys_close(g) }
+            #expect(b.stat("/g")?.mode == UInt32(S_IFREG) | 0o664)
+            #expect(sys(34, atFdcwd, b.c("/d"), 0o1777) == 0)
+            #expect(b.stat("/d")?.mode == UInt32(S_IFDIR) | 0o1775)
+            #expect(sys(33, atFdcwd, b.c("/p"), UInt64(S_IFIFO) | 0o666, 0) == 0)
+            #expect(b.stat("/p")?.mode == UInt32(S_IFIFO) | 0o664)
+            sys(166, 0o77)
+            let h = b.open("/h", rdwr | creat, 0o666)
+            #expect(h >= 0)
+            if h >= 0 { sys_close(h) }
+            #expect(b.stat("/h")?.mode == UInt32(S_IFREG) | 0o600)
+            let so = Int32(truncatingIfNeeded: sys(198, 1, 1, 0))  // a unix socket's file: 0777 less the umask
+            #expect(so >= 0 && sys(200, reg(so), b.sun("/s"), 110) == 0)
+            sys_close(so)
+            #expect(b.stat("/s")?.mode == UInt32(S_IFSOCK) | 0o700)
+            // a set-ID mode recorded (its owner may not write): the guest's mode with the bit, not the host's
+            sys(166, 0)
+            let u = b.open("/u", rdwr | creat, 0o4446)
+            #expect(u >= 0)
+            if u >= 0 { sys_close(u) }
+            #expect(b.stat("/u")?.mode == UInt32(S_IFREG) | 0o4446)
+            #expect(sys(33, atFdcwd, b.c("/q"), UInt64(S_IFIFO) | 0o2446, 0) == 0)
+            #expect(b.stat("/q")?.mode == UInt32(S_IFIFO) | 0o2446)
+        }
+
         @Test func openWriteReadStat() {
             let b = Box()
             let fd = b.open("/f", rdwr | creat | excl, 0o640)
