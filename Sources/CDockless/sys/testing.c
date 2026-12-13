@@ -21,6 +21,7 @@ void dkl_test_reset(const char *r, const char *private_dir) {
   memset(sys_caps(), 0, sizeof *sys_caps());
   sys_perm_changed();  // (a new root: what perm.c remembers of another's paths goes)
   dkl_ids_cur = NULL;
+  __atomic_store_n(&ids_pflags()->undumpable, 0, __ATOMIC_RELAXED);  // (a test before changed its ids: dumpable again)
   sys_set_hostname("");
   dkl_exe_guest[0] = 0;
   dkl_test_proc_reset();

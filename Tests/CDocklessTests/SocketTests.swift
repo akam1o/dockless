@@ -508,7 +508,8 @@ extension Engine {
                 #expect(str(text) == ip && port(peer) == vport, "\(ip)")
             }
             // connected again and again from the one port: one file for it, its newest lines alone
-            for k in 0..<12 { _ = sys(203, reg(u2), b.sin("10.89.0.5", UInt16(9100 + k)), 16) }
+            // (to loopback, no one bound there: the Mac's connect needs no route, as one to 10.89.0.5 does)
+            for k in 0..<12 { _ = sys(203, reg(u2), b.sin("127.0.0.1", UInt16(9100 + k)), 16) }
             let files = (try? FileManager.default.contentsOfDirectory(atPath: net + "/peers")) ?? []
             #expect(files.filter { $0.hasPrefix("udp-\(pub)") } == ["udp-\(pub)"])
             #expect((b.text(net + "/peers/udp-\(pub)") ?? "").split(separator: "\n").count == 8)
