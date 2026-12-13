@@ -1,7 +1,7 @@
 dockless
 Copyright 2026 Toru Nayuki
 
-Licensed under the Apache License, Version 2.0 (LICENSE).
+Licensed under the MIT License (LICENSE).
 
 dockless includes third-party software, each part under its own license. The
 full texts are in LICENSES/, one file per part, as each part's sources at the

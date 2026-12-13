@@ -384,6 +384,6 @@ installing, formatting, debugging.
 
 ## License
 
-[Apache License 2.0](LICENSE). dockless includes Zstandard's decompressor (BSD,
+[MIT License](LICENSE). dockless includes Zstandard's decompressor (BSD,
 `Sources/CZstd`), the x86-64 runner FEX and the libraries built into it, and `--init`'s tini; [NOTICE](NOTICE)
 lists them, [LICENSES/](LICENSES) has their texts, and the release's dockless.zip carries all three.
