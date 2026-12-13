@@ -1,12 +1,12 @@
 # Mesa df1275b (gfxstream guest). Expose DRM and PCI identity for device matching.
 # Route opaque Linux fds through the dma-buf path and supply missing linear
 # layouts and row pitches for shared images. The 256-byte fallback is host-specific.
+# Do not cache combined requirements for disjoint images; the host leaves them to plane queries.
 # Upstream: local workaround, submission status unknown.
 # SPDX-License-Identifier: MIT
 
-diff -ruN a/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp b/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp
 --- a/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp	2026-11-18 20:41:36
-+++ b/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp	2026-11-19 15:53:04
++++ b/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp	2026-12-13 13:40:30
 @@ -150,6 +150,10 @@
  #endif
      VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
@@ -18,9 +18,8 @@ diff -ruN a/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp b/src/gfxstream/g
  };
  
  static bool isGuestEmulatedDeviceExtension(const char* name) {
-diff -ruN a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
 --- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp	2026-11-18 20:41:36
-+++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp	2026-11-19 15:53:04
++++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp	2026-12-13 13:40:30
 @@ -3,6 +3,7 @@
   * SPDX-License-Identifier: MIT
   */
@@ -86,7 +85,18 @@ diff -ruN a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp b/src/gfxstream/g
          const wsi_image_create_info* wsiImageCi =
              vk_find_struct_const(pCreateInfo, WSI_IMAGE_CREATE_INFO_MESA);
          if (wsiImageCi) {
-@@ -4988,7 +4990,7 @@
+@@ -4942,7 +4944,9 @@
+     info.hasAnb = (anbInfoPtr != nullptr);
+ #endif  // VK_USE_PLATFORM_ANDROID_KHR
+ 
+-    if (supportsCreateResourcesWithRequirements()) {
++    // The host skips the combined query for DISJOINT. Never cache its empty reply.
++    if (supportsCreateResourcesWithRequirements() &&
++        !(localCreateInfo.flags & VK_IMAGE_CREATE_DISJOINT_BIT)) {
+         info.baseRequirementsKnown = true;
+     }
+ 
+@@ -4988,7 +4992,7 @@
      if (mCaps.vulkanCapset.colorBufferMemoryIndex == 0xFFFFFFFF) {
          mCaps.vulkanCapset.colorBufferMemoryIndex = getColorBufferMemoryIndex(context, device);
      }
@@ -95,7 +105,7 @@ diff -ruN a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp b/src/gfxstream/g
          updateMemoryTypeBits(&memReqs.memoryTypeBits, mCaps.vulkanCapset.colorBufferMemoryIndex);
      }
  #endif
-@@ -6028,6 +6030,15 @@
+@@ -6028,6 +6032,15 @@
      }
  #endif
      enc->vkGetImageSubresourceLayout(device, image, pSubresource, pLayout, true /* do lock */);
@@ -111,7 +121,7 @@ diff -ruN a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp b/src/gfxstream/g
  }
  
  VkResult ResourceTracker::on_vkBindImageMemory(void* context, VkResult, VkDevice device,
-@@ -6528,7 +6539,7 @@
+@@ -6528,7 +6541,7 @@
      void* context, VkResult, VkDevice device, VkExternalMemoryHandleTypeFlagBits handleType, int fd,
      VkMemoryFdPropertiesKHR* pMemoryFdProperties) {
  #ifdef LINUX_GUEST_BUILD
@@ -120,7 +130,7 @@ diff -ruN a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp b/src/gfxstream/g
          mesa_loge("%s: VK_KHR_external_memory_fd behavior not defined for handleType: 0x%x\n",
                    __func__, handleType);
          return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-@@ -6566,7 +6577,7 @@
+@@ -6566,7 +6579,7 @@
      if (!pGetFdInfo) return VK_ERROR_OUT_OF_HOST_MEMORY;
      if (!pGetFdInfo->memory) return VK_ERROR_OUT_OF_HOST_MEMORY;
  
@@ -129,7 +139,7 @@ diff -ruN a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp b/src/gfxstream/g
          mesa_loge("%s: Export operation not defined for handleType: 0x%x\n", __func__,
                    pGetFdInfo->handleType);
          return VK_ERROR_OUT_OF_HOST_MEMORY;
-@@ -7961,7 +7972,7 @@
+@@ -7961,7 +7974,7 @@
      supportedHandleType |= VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
  #endif
  #ifdef LINUX_GUEST_BUILD
@@ -138,7 +148,7 @@ diff -ruN a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp b/src/gfxstream/g
  #endif
      const VkPhysicalDeviceExternalImageFormatInfo* ext_img_info =
          vk_find_struct_const(pImageFormatInfo, PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
-@@ -7974,7 +7985,7 @@
+@@ -7974,7 +7987,7 @@
  
  #ifdef LINUX_GUEST_BUILD
      const bool isLinuxDmaBufQuery =
@@ -147,7 +157,7 @@ diff -ruN a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp b/src/gfxstream/g
      if (isLinuxDmaBufQuery &&
          (!getVirglFormat(pImageFormatInfo->format) || pImageFormatInfo->type != VK_IMAGE_TYPE_2D)) {
          return VK_ERROR_FORMAT_NOT_SUPPORTED;
-@@ -8029,14 +8040,14 @@
+@@ -8029,14 +8042,14 @@
      }
      if (ext_img_properties) {
          if (ext_img_info) {
@@ -165,7 +175,7 @@ diff -ruN a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp b/src/gfxstream/g
                  };
              }
          }
-@@ -8100,7 +8111,7 @@
+@@ -8100,7 +8113,7 @@
      supportedHandleType |= VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID;
  #endif
  #ifdef LINUX_GUEST_BUILD

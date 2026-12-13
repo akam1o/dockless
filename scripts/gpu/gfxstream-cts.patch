@@ -1,0 +1,113 @@
+# gfxstream cf47bd2 after the dockless host patches. Match the instance API version
+# used for dispatch, query emulated image formats and leave disjoint sizes to plane
+# queries. Vulkan CTS otherwise hits a null entry point or invalid Metal layouts.
+# SPDX-License-Identifier: Apache-2.0
+
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index 5a16efc..3d8a236 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -1659,10 +1659,14 @@ class VkDecoderGlobalState::Impl {
+         createInfoFiltered.enabledExtensionCount = static_cast<uint32_t>(finalExts.size());
+         createInfoFiltered.ppEnabledExtensionNames = finalExts.data();
+         if (createInfoFiltered.pApplicationInfo != nullptr) {
+-            const_cast<VkApplicationInfo*>(createInfoFiltered.pApplicationInfo)->apiVersion =
+-                apiVersion;
+             appInfo = *createInfoFiltered.pApplicationInfo;
++        } else {
++            appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+         }
++        // Resolve core entry points at the version recorded in InstanceInfo even when
++        // the guest omitted VkApplicationInfo (which would otherwise select Vulkan 1.0).
++        appInfo.apiVersion = apiVersion;
++        createInfoFiltered.pApplicationInfo = &appInfo;
+ 
+         vk_struct_chain_filter<VkDebugReportCallbackCreateInfoEXT>(&createInfoFiltered);
+         vk_struct_chain_filter<VkDebugUtilsMessengerCreateInfoEXT>(&createInfoFiltered);
+@@ -3432,14 +3436,6 @@ class VkDecoderGlobalState::Impl {
+         auto device = unbox_VkDevice(boxed_device);
+         auto vk = dispatch_VkDevice(boxed_device);
+ 
+-        if (vk->vkGetDeviceImageMemoryRequirements) {
+-            vk->vkGetDeviceImageMemoryRequirements(device, pInfo, pMemoryRequirements);
+-        } else if (vk->vkGetDeviceImageMemoryRequirementsKHR) {
+-            vk->vkGetDeviceImageMemoryRequirementsKHR(device, pInfo, pMemoryRequirements);
+-        } else {
+-            GFXSTREAM_FATAL("%s: function implementation cannot be found!");
+-        }
+-
+         std::lock_guard<std::mutex> lock(mMutex);
+ 
+         auto* deviceInfo = gfxstream::base::find(mDeviceInfo, device);
+@@ -3456,34 +3452,40 @@ class VkDecoderGlobalState::Impl {
+         }
+         auto& physicalDeviceMemHelper = physicalDeviceInfo->memoryPropertiesHelper;
+ 
+-        const VkFormat format = pInfo->pCreateInfo->format;
+-        const bool needDecompression =
+-            (isEtc2(format) || isAstc(format)) && deviceInfo->needEmulatedDecompression(format);
+-        if (!needDecompression) {
+-            physicalDeviceMemHelper->transformToGuestImageMemoryRequirements(
+-                pInfo->pCreateInfo->tiling, &pMemoryRequirements->memoryRequirements);
+-            return;
++        // Query the same output image as on_vkCreateImage, including any pNext results.
++        VkDeviceImageMemoryRequirements localInfo = *pInfo;
++        VkImageCreateInfo decompInfo;
++        std::optional<CompressedImageInfo> cmpInfo;
++        if (deviceInfo->needEmulatedDecompression(pInfo->pCreateInfo->format)) {
++            cmpInfo.emplace(device, *pInfo->pCreateInfo, deviceInfo->decompPipelines.get());
++            decompInfo = cmpInfo->getOutputCreateInfo(*pInfo->pCreateInfo);
++            localInfo.pCreateInfo = &decompInfo;
+         }
+ 
+-        // Create CompressedImageInfo on the fly to get requirements to use when creating the image
+-        CompressedImageInfo cmpInfo =
+-            CompressedImageInfo(device, *pInfo->pCreateInfo, deviceInfo->decompPipelines.get());
+-        {
+-            VkImageCreateInfo decompInfo = cmpInfo.getOutputCreateInfo(*pInfo->pCreateInfo);
++        if (vk->vkGetDeviceImageMemoryRequirements) {
++            vk->vkGetDeviceImageMemoryRequirements(device, &localInfo, pMemoryRequirements);
++        } else if (vk->vkGetDeviceImageMemoryRequirementsKHR) {
++            vk->vkGetDeviceImageMemoryRequirementsKHR(device, &localInfo, pMemoryRequirements);
++        } else {
++            GFXSTREAM_FATAL("%s: function implementation cannot be found!", __func__);
++        }
++
++        if (cmpInfo) {
++            // The guest allocation also backs the compressed mipmaps.
+             VkImage tempImage;
+             VkResult createRes = vk->vkCreateImage(device, &decompInfo, nullptr, &tempImage);
+             if (createRes != VK_SUCCESS) {
+-                GFXSTREAM_ERROR("%s: Failed to find device info for device: %p", __func__, device);
++                GFXSTREAM_ERROR("%s: Failed to create temporary image: %s", __func__,
++                                string_VkResult(createRes));
+                 return;
+             }
+ 
+-            cmpInfo.setOutputImage(tempImage);
+-            cmpInfo.createCompressedMipmapImages(vk, decompInfo);
++            cmpInfo->setOutputImage(tempImage);
++            cmpInfo->createCompressedMipmapImages(vk, decompInfo);
++            pMemoryRequirements->memoryRequirements = cmpInfo->getMemoryRequirements();
++            cmpInfo->destroy(vk);
+         }
+ 
+-        pMemoryRequirements->memoryRequirements = cmpInfo.getMemoryRequirements();
+-        cmpInfo.destroy(vk);
+-
+         physicalDeviceMemHelper->transformToGuestImageMemoryRequirements(
+             pInfo->pCreateInfo->tiling, &pMemoryRequirements->memoryRequirements);
+     }
+@@ -9765,6 +9767,12 @@ class VkDecoderGlobalState::Impl {
+             return imageCreateRes;
+         }
+ 
++        // Disjoint images have no combined requirements. Leave the cache entry zeroed.
++        // The guest queries each plane separately with vkGetImageMemoryRequirements2.
++        if (pCreateInfo->flags & VK_IMAGE_CREATE_DISJOINT_BIT) {
++            return imageCreateRes;
++        }
++
+         VkImage image = try_unbox_VkImage(*pImage);
+         if (image == VK_NULL_HANDLE) {
+             // This should not happen on valid Vulkan apps and the boxed image

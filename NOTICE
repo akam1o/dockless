@@ -91,6 +91,28 @@ musl libc (as zig 0.17.1 carries it)
   MIT: LICENSES/musl.txt
 
 --------------------------------------------------------------------------------
+libgfxstream_backend.dylib and libvulkan_kosmickrisp.dylib (scripts/build-gpu.sh)
+
+gfxstream (https://github.com/google/gfxstream)
+  Commit cf47bd2660e7217f5729c91664d36d81c1b3282a, with scripts/gpu/gfxstream.patch
+  and scripts/gpu/gfxstream-fault-signals.patch
+  Apache-2.0: LICENSES/gfxstream.txt
+
+Linked statically into gfxstream:
+
+Protocol Buffers 36.2 (https://github.com/protocolbuffers/protobuf)
+  Copyright 2008 Google Inc. All rights reserved.
+  BSD-3-Clause: LICENSES/protobuf.txt
+
+Abseil 20260817.0 (https://github.com/abseil/abseil-cpp)
+  Apache-2.0: LICENSES/abseil.txt
+
+Mesa's KosmicKrisp (https://gitlab.freedesktop.org/mesa/mesa)
+  Commit fda2a4b55540f77e9b0963500933da7343c58ecc, with the three
+  scripts/gpu/mesa-kosmickrisp-*.patch changes
+  MIT and Apache-2.0 (Khronos headers): LICENSES/mesa.txt
+
+--------------------------------------------------------------------------------
 contrib/gpu (example container image)
 
 Mesa (https://gitlab.freedesktop.org/mesa/mesa)

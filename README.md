@@ -367,7 +367,7 @@ Not yet:
 With Xcode's Swift 6 toolchain:
 
 ```sh
-make release && make install   # bin/dockless, signed with the hypervisor entitlement (and make fex's bin/dkl-amd64, make init's bin/docker-init), into /usr/local/bin (DEST_DIR=... elsewhere)
+make release && make install   # bin/dockless, signed with the hypervisor entitlement (and make fex's bin/dkl-amd64, make init's bin/docker-init, make gpu's libraries), into /usr/local/bin (DEST_DIR=... elsewhere)
 dockless service install            # then the docker context, as above; brew install docker docker-compose for the CLI
 ```
 

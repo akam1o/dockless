@@ -67,6 +67,30 @@ jobs:
         # program, not signed; the cask's dockless finds it beside itself, as it finds dkl-amd64
         run: scripts/build-init.sh bin
 
+      - name: The GPU's sources and build, from an earlier run
+        id: gpu
+        uses: actions/cache@v4
+        with:
+          path: .build/gpu
+          key: gpu-${{ hashFiles('scripts/build-gpu.sh', 'scripts/gpu/*') }}
+
+      - name: Tools for gfxstream and Mesa
+        # cmake and ninja are here already for FEX. LLVM builds the compilers Mesa runs at build time.
+        if: steps.gpu.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          missing=()
+          command -v meson >/dev/null || missing+=(meson)
+          command -v python3 >/dev/null || missing+=(python)
+          command -v pkg-config >/dev/null || missing+=(pkgconf)
+          for formula in llvm spirv-llvm-translator libclc spirv-tools glslang bison; do
+            [ -d "$(brew --prefix "$formula")" ] || missing+=("$formula")
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then brew install "${missing[@]}"; fi
+
+      - name: The GPU's Mac libraries
+        run: scripts/build-gpu.sh bin
+
       - name: The tag names this version
         if: ${{ startsWith(github.ref, 'refs/tags/v') }}
         run: |
@@ -78,10 +102,9 @@ jobs:
           fi
 
       - name: Zip
-        # ditto keeps the signature and its entitlements as they are. dockless, dkl-amd64, docker-init,
-        # LICENSE, NOTICE and LICENSES/ at the archive's top, no directory around them: the cask's
-        # `binary "dockless"` and its postflight name {{staged_path}}/dockless, and dockless finds
-        # dkl-amd64 and docker-init beside it.
+        # ditto keeps the signatures and dockless's entitlements. Everything at the archive's top:
+        # the cask names {{staged_path}}/dockless, and dockless finds dkl-amd64, docker-init and
+        # the GPU's libraries beside itself.
         run: |
           set -euo pipefail
           stage="$RUNNER_TEMP/dockless.zip.d"
@@ -89,6 +112,10 @@ jobs:
           /usr/bin/ditto bin/dockless "$stage/dockless"
           /usr/bin/ditto bin/dkl-amd64 "$stage/dkl-amd64"
           /usr/bin/ditto bin/docker-init "$stage/docker-init"
+          for lib in libgfxstream_backend.dylib libvulkan_kosmickrisp.dylib; do
+            /usr/bin/ditto "bin/$lib" "$stage/$lib"
+            /usr/bin/codesign --verify --strict "$stage/$lib"
+          done
           cp -R LICENSE NOTICE LICENSES "$stage/"
           /usr/bin/codesign --verify --strict "$stage/dockless"
           /usr/bin/ditto -c -k --sequesterRsrc "$stage" dockless.zip

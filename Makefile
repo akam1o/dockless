@@ -52,6 +52,12 @@ fex:
 init:
 	@scripts/build-init.sh bin
 
+# the GPU's Mac libraries, gfxstream and Mesa's KosmicKrisp, beside bin/dockless (which loads
+# them there), their sources and build in .build/gpu
+.PHONY: gpu
+gpu:
+	@scripts/build-gpu.sh bin
+
 # dockless on Linux programs; needs zig, and network access once for an Alpine rootfs (in .test-data)
 .PHONY: integration
 integration: dockless init
@@ -89,6 +95,10 @@ install: release
 	  echo "installed $(INSTALL_BIN)/dkl-amd64"; else echo "no bin/dkl-amd64 (make fex): linux/amd64 images will not run"; fi
 	@if [ -f bin/docker-init ]; then install -m 755 bin/docker-init "$(INSTALL_BIN)/docker-init" && \
 	  echo "installed $(INSTALL_BIN)/docker-init"; else echo "no bin/docker-init (make init): --init will not run"; fi
+	@if [ -f bin/libgfxstream_backend.dylib ] && [ -f bin/libvulkan_kosmickrisp.dylib ]; then \
+	  for l in libgfxstream_backend.dylib libvulkan_kosmickrisp.dylib; do \
+	    install -m 755 "bin/$$l" "$(INSTALL_BIN)/$$l" && echo "installed $(INSTALL_BIN)/$$l"; done; \
+	  else echo "no GPU libraries in bin (make gpu): --gpus will not run"; fi
 
 .PHONY: fmt
 fmt:

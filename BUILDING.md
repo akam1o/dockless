@@ -46,6 +46,26 @@ built with glibc and libstdc++), and one fix; the patch says why, hunk by hunk. 
 a backward conditional branch a safe point too, so a signal reaches a loop with no system call in it.
 The integration tests run x86-64 programs with it when it is there (`$DOCKLESS_AMD64` for another one).
 
+## GPU
+
+```sh
+make gpu            # libgfxstream_backend.dylib and libvulkan_kosmickrisp.dylib beside bin/dockless
+```
+
+`scripts/build-gpu.sh` builds gfxstream and Mesa's KosmicKrisp on the Mac. Allow about 12 minutes
+for a first build on a MacBook Air. It needs network access and the following tools (LLVM is
+for Mesa's build-time compilers only):
+
+```sh
+brew install cmake meson ninja pkgconf python llvm spirv-llvm-translator libclc spirv-tools glslang bison
+```
+
+The script installs Mako, PyYAML and packaging in its own Python environment. It keeps the sources,
+build and signed libraries in `.build/gpu` and copies the libraries from there on subsequent runs
+until the script or a patch in `scripts/gpu/` changes. It refreshes the four license texts in
+`LICENSES/` from the same sources on every run. dockless looks for the libraries beside itself, and
+`make install` installs them with dockless.
+
 ## Test
 
 ```sh

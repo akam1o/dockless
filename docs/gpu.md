@@ -1,7 +1,7 @@
 # GPU
 
-How a container uses the Mac's GPU (prototype on branch gpu-0-4-0). Items are marked
-**Implemented** (works on this branch) or **Planned**.
+How a container uses the Mac's GPU (since 0.4.0). Items are marked **Implemented** or
+**Planned**.
 
 ## Enabling the GPU per container
 
@@ -47,8 +47,9 @@ Container (arm64 or x86-64 under FEX)
                                               Metal
 ```
 
-With the KosmicKrisp patches for polygon mode, transform feedback and RGB32 texel buffers,
-Zink exposes OpenGL 4.6 in the container.
+[`make gpu`](../scripts/build-gpu.sh) builds gfxstream and KosmicKrisp for the Mac. With the
+KosmicKrisp patches for polygon mode, transform feedback and RGB32 texel buffers, Zink exposes
+OpenGL 4.6 in the container.
 
 ## The render node (implemented)
 
@@ -287,8 +288,27 @@ determines which calls the guest driver uses.
 
 | Component | Source | License | Size |
 |---|---|---|---|
-| libgfxstream_backend.dylib (renderer) | google/gfxstream cf47bd2 with local patches, abseil and protobuf linked statically | Apache-2.0 (abseil also Apache-2.0, protobuf BSD-3-Clause) | 11 MB |
-| libvulkan_kosmickrisp.dylib | Mesa fda2a4b, 3 KosmicKrisp patches | MIT (Mesa) | 8.6 MB |
+| libgfxstream_backend.dylib (renderer) | google/gfxstream cf47bd2, 3 patches in `scripts/gpu/gfxstream*.patch`, abseil and protobuf linked statically. `make gpu` | Apache-2.0 (abseil also Apache-2.0, protobuf BSD-3-Clause) | 11 MB |
+| libvulkan_kosmickrisp.dylib | Mesa fda2a4b, 3 KosmicKrisp patches. `make gpu` | MIT (Mesa) | 8.6 MB |
+
+`scripts/gpu/gfxstream-cts.patch` fixes host-side gfxstream bugs found by Vulkan CTS
+(`host/vulkan/vk_decoder_global_state.cpp`).
+
+- **ASTC and ETC2 emulation.** Like `vkCreateImage`, `vkGetDeviceImageMemoryRequirements` first
+  decides whether to emulate the format. If so it queries the driver with the creation info for
+  the decompressed image. Passing the original ASTC format and linear tiling to KosmicKrisp
+  crashes the renderer on a Metal assertion (`minimumLinearTextureAlignmentForPixelFormat`)
+  during linear layout calculation.
+- **Disjoint multiplanar images.** For an image with `VK_IMAGE_CREATE_DISJOINT_BIT`,
+  `vkCreateImageWithRequirementsGOOGLE` leaves the requirements at 0 without querying the whole
+  image. The specification forbids `vkGetImageMemoryRequirements` without a plane here
+  (KosmicKrisp dereferences a NULL plane pointer and crashes). The guest driver
+  (`contrib/gpu/mesa-gfxstream-guest.patch`) skips caching this 0 and queries each plane with
+  `vkGetImageMemoryRequirements2`.
+- **Instances without `VkApplicationInfo`.** Even when the guest omits `VkApplicationInfo`, the
+  host instance uses the API version gfxstream records (1.3 on KosmicKrisp). With the previous
+  default of 1.0, KosmicKrisp withheld 1.1 functions such as `vkGetPhysicalDeviceProperties2`,
+  but gfxstream called them as for 1.3 and hit a NULL function pointer.
 
 ## What the container needs
 
@@ -354,9 +374,11 @@ The example image and demo select drivers with these environment variables.
   return EIO. All outstanding fences count as complete, sync files become readable and syncobj
   waiters wake up. Pages already in the guest remain readable and writable until resource
   release. The container keeps running. The renderer does not restart.
-- `scripts/gpu/gfxstream-fault-signals.patch` leaves synchronous exception signals unblocked
-  even in gfxstream's Thread::maskAllSignals. Rebuild with this patch to detect the CTS faults
-  below promptly. Hangs go undetected while no reply is due.
+- `scripts/gpu/gfxstream-fault-signals.patch` leaves synchronous exception signals (SIGSEGV,
+  SIGBUS, SIGILL) unblocked even in gfxstream's Thread::maskAllSignals. gfxstream blocks all
+  signals when creating a RenderThread. On macOS a faulting thread with signals blocked repeats
+  the same instruction instead of dying. With the patch the child crashes and the engine detects
+  a disconnect. Hangs go undetected while no reply is due.
 
 ## Test results
 
@@ -373,31 +395,41 @@ M4.
 
 - Large windows are slow because the display path reads back GPU memory, copies it on the CPU
   and sends it over the X11 socket. Rendering itself is fast.
-- **Vulkan CTS** (deqp-vk from VK-GL-CTS vulkan-cts-1.4.7.2, built in an arm64 container)
-  compares 54,254 cases on dockless and on KosmicKrisp directly on the Mac.
+- **Vulkan CTS** (deqp-vk from VK-GL-CTS vulkan-cts-1.4.7.2) compares 54,254 cases on dockless
+  and on KosmicKrisp directly on the Mac. The renderer runs in a separate process and the guest
+  driver is Mesa df1275b (`contrib/gpu/mesa-gfxstream-guest.patch`).
   - The selection covers all of memory and all of api except copy_and_blit and image_clearing
     (too large) and external (no PRIME). For synchronization and synchronization2 it covers the
     basics including basic, smoke, implicit and timeline_semaphore (excluding external
     semaphores such as cross_instance), plus 1/4 of synchronization2.op. It covers 1/2 of
     compute.pipeline.
-  - Directly on the Mac, 26,969 Pass and 0 Fail. On dockless, 26,369 Pass, 1 Fail and 2 Crash.
-  - Most differences are NotSupported results for extensions gfxstream omits (1,525 cases, 1,428
-    for `workgroup_memory_explicit_layout`, the rest for Metal WSI and buffer_marker).
-    Conversely, 968 cases run only on gfxstream.
-  - As on the Mac, synchronization(2) and compute have no failures. The 1 Fail and 2 Crash
-    results all come from host-side gfxstream bugs (see "Open issues" below). A fix in dockless
-    detaches the resource from the context on GEM_CLOSE. Tests also turned up fstat reporting
-    the node as a FIFO, close-on-exec always set on the node and a node limit of 64. All three
-    are fixed.
-  - Run `.build/gpu-test/cts-run.sh` inside the container. It records a crashed case as Crash
-    and continues with the rest. If the engine crashes too, `cts-dkl.sh` recreates the container
-    and continues.
+
+    | | Pass | NotSupported | QualityWarning | Fail | Crash |
+    |---|---|---|---|---|---|
+    | Mac directly | 26,969 | 27,281 | 4 | 0 | 0 |
+    | dockless | 26,372 | 27,839 | 43 | 0 | 0 |
+
+  - The 1,525 cases that pass directly on the Mac but give NotSupported on dockless need
+    extensions gfxstream omits (1,428 for `workgroup_memory_explicit_layout`, the rest for Metal
+    WSI and buffer_marker). Conversely, 967 cases run only on gfxstream.
+  - The 39 extra QualityWarning results are "Allocation callbacks not called" in
+    `api.object_management.alloc_callback_fail`. The guest driver skips the application's
+    allocation callbacks.
+  - The run takes about 15 minutes directly on the Mac and about 1½ hours on dockless. Some
+    cases take about 10 seconds each on dockless (multiplanar format queries, for example, about
+    1 second on the Mac).
+  - See [scripts/gpu/cts](../scripts/gpu/cts/README.md) for instructions. `build.sh` builds the
+    container image, deqp-vk for arm64 and the Mac and the case list. `cts-mac.sh` and
+    `cts-dkl.sh` run the tests and `compare.sh` compares results. `cts-run.sh` records a crashed
+    case as Crash and continues with the rest. `cts-dkl.sh` recreates the container if the
+    renderer crashes or deqp-vk exits abnormally. On dockless, deqp-vk restarts every 500 cases
+    (see "The guest driver leaves the node open" below).
 - **Tests specific to dockless** (`.build/gpu-test/stress`). All 7 pass, covering 200
   computations on 1M elements, 8 threads × 100 iterations, fork, creating and freeing 200 blobs
   (a leak would exceed the limit of 4096), large allocations up to 256 MiB and 2 concurrent
   processes.
-- This branch fixes 3 general bugs unrelated to the GPU (ec1893b7, a candidate for 0.3.3). They
-  concern slow sched_yield on macOS, write prefaulting and futex deadline overflow.
+- The GPU work found 3 general bugs unrelated to the GPU, fixed in 0.3.3: slow sched_yield on
+  macOS, write prefaulting and futex deadline overflow.
 
 ## Trying it
 
@@ -424,7 +456,7 @@ docker run --rm --gpus all ubuntu:24.04 sh -ec '
   - Without a CRTC, Present gets a simulated vblank once a second.
 - dockless build makes only arm64 images. For x86-64, install and test inside a
   `--platform linux/amd64` container.
-- Put the FEX that matches the branch's kernel at `bin/dkl-amd64`.
+- Put the FEX that matches this dockless at `bin/dkl-amd64`.
 
 ## Open issues
 
@@ -444,7 +476,8 @@ docker run --rm --gpus all ubuntu:24.04 sh -ec '
   - dockless keeps the resource table (res, ctx and chunks holding blobs) and timeline fence
     values. On restore, have the renderer export the blobs again and put them back in the same
     chunks.
-  - Save timeline semaphore values across restores. Reuse fences to avoid exhausting
+  - [`gfxstream.patch`](../scripts/gpu/gfxstream.patch) saves and restores timeline semaphore
+    values. It also reuses one fence per device for semaphore exports to avoid exhausting
     `MTLSharedEvent` objects.
 - **Stippled lines.** KosmicKrisp lacks Vulkan line stippling (`stippledBresenhamLines` and the
   like). Zink (25.2.8) emulates it with geometry and fragment shaders (`no_linestipple` in
@@ -489,36 +522,17 @@ docker run --rm --gpus all ubuntu:24.04 sh -ec '
     `zink-wide-lines.patch`). Neither has gone upstream yet.
 - Both patches apply to the container's Mesa (Zink). Production use needs a patched Mesa in the
   container or an upstream fix.
-- **Host-side gfxstream bugs found by CTS.** The measurements above predate the move to a
-  separate renderer process.
-  - For `memory.requirements.create_info.image.regular_tiling_linear`,
-    `on_vkGetDeviceImageMemoryRequirements` (vk_decoder_global_state.cpp:3393) passes the
-    original ASTC format and linear tiling to KosmicKrisp before checking whether ASTC needs
-    emulation. KosmicKrisp calls `minimumLinearTextureAlignmentForPixelFormat` to compute the
-    linear layout and a Metal assertion crashes the process.
-    KosmicKrisp does not expose linear ASTC, so gfxstream always emulates ASTC even though the
-    Apple GPU supports it (`needEmulatedAstc`).
-  - For `memory.requirements.multiplane_image.regular_linear`,
-    `on_vkCreateImageWithRequirementsGOOGLE` calls `vkGetImageMemoryRequirements` without a
-    plane for a disjoint multiplanar image. The specification forbids this. KosmicKrisp
-    dereferences the NULL plane pointer and crashes.
-  - For programs that omit `VkApplicationInfo` (expecting Vulkan 1.0), a call downstream of
-    `on_vkGetPhysicalDeviceProperties2` goes through a NULL function pointer (PC is 0 in the
-    sample, the function's identity is a guess). Passing `VkApplicationInfo` works for both 1.0
-    and 1.3.
-  - **What should crash appears to spin at 100% CPU.** gfxstream blocks all signals when
-    creating a RenderThread (`Thread::maskAllSignals`, `sigfillset`). On macOS a faulting thread
-    with SIGSEGV blocked repeats the same instruction instead of dying. The patch above leaves
-    SIGSEGV, SIGBUS and SIGILL unblocked on RenderThread.
-  - In `api.info.get_physical_device_properties2.properties.basic`, gfxstream exposes
-    `VK_EXT_pci_bus_info` but leaves `VkPhysicalDevicePCIBusInfoPropertiesEXT` unfilled.
 - **The guest driver leaves the node open.** Each pair of vkCreateInstance and vkDestroyInstance
-  calls adds one fd (the gfxstream guest driver is the suspected cause). Open nodes keep their
-  contexts, so gfxstream's RenderThread count keeps growing too. This accounts for the "High
-  number of active render threads" warning in CTS.
-  - With room for only 64 open nodes (`MAXGPUFD`), dockless stopped finding a VkPhysicalDevice
-    around iteration 64. With the limit raised to 1024, 150 iterations pass. The leak itself is
-    in the guest driver. A long-running process eventually hits even a higher limit.
+  calls adds one node fd (Mesa df1275b's gfxstream guest driver). Open nodes keep their
+  contexts, so gfxstream's RenderThread count keeps growing too ("High number of active render
+  threads").
+  - dockless can open 1024 nodes (`MAXGPUFD`). Repeatedly creating and destroying an instance
+    and device makes `vkEnumeratePhysicalDevices` return `VK_ERROR_INITIALIZATION_FAILED` on
+    iteration 1,020. When deqp-vk creates over a thousand instances in one process, SIGKILL ends
+    it (sender unknown). CTS avoids this by restarting deqp-vk every 500 cases.
+  - The leak is in the guest driver. A long-running process eventually hits even a higher limit.
+- **ASTC is always emulated.** KosmicKrisp does not expose linear ASTC, so gfxstream always
+  decompresses ASTC to emulate it even though the Apple GPU supports it (`needEmulatedAstc`).
 - gfxstream crashed once at exit (`BoxedHandleManager::eraseReverseMappingLocked`, when vkcube
   aborted).
 - poll on the node.
