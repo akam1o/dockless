@@ -10,6 +10,22 @@ import Testing
 @Suite(.serialized) struct RunHelperTests {
     init() { _ = TestEnv.home }
 
+    @Test func spawnEnvironments() {
+        let dir = TestEnv.dir("spawn")
+        let payload = String(repeating: "a", count: 90000)
+        DispatchQueue.concurrentPerform(iterations: 6) { i in
+            let args = ["run", dir, "/bin/sh", "-c", #"test "$ID" = "\#(i)" && test "${#VALUE}" = 90000"#]
+            let env = ["ID=\(i)", "VALUE=" + payload]
+            #expect((try? Run.spawnSelf(args, env: env, in: dir, stdin: false)) == 0)
+        }
+        func openCount() -> Int { (0..<256).filter { fcntl(Int32($0), F_GETFD) >= 0 }.count }
+        let before = openCount()
+        for _ in 0..<128 {
+            #expect(throws: Failure.self) { try Run.spawnSelf(["run"], env: ["ID=bad"], in: dir + "/missing") }
+        }
+        #expect(openCount() <= before + 32)
+    }
+
     @Test func usersPathsAndVolumes() throws {
         let root = TestEnv.dir("root")
         Store.mkdirs("\(root)/etc")

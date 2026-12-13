@@ -192,19 +192,21 @@ public enum Engine {
             for o in ch.output { close(o.fd) }
             throw DocklessError("cannot start dockless: \(String(cString: strerror(r)))")
         }
-        let env = Data(environment.joined(separator: "\0").utf8)
         let w = ep[1]
-        Thread.detachNewThread {
-            env.withUnsafeBytes { b in
-                var off = 0
-                while off < b.count {
-                    let n = write(w, b.baseAddress! + off, b.count - off)
-                    if n <= 0 { break }
-                    off += n
-                }
-            }
-            close(w)
-        }
+        Thread.detachNewThread { sendEnvironment(environment, to: w) }
         return ch
+    }
+
+    package static func sendEnvironment(_ environment: [String], to w: Int32) {
+        defer { close(w) }
+        Data(environment.joined(separator: "\0").utf8).withUnsafeBytes { b in
+            var off = 0
+            while off < b.count {
+                let n = write(w, b.baseAddress! + off, b.count - off)
+                if n < 0 && errno == EINTR { continue }
+                if n <= 0 { break }
+                off += n
+            }
+        }
     }
 }

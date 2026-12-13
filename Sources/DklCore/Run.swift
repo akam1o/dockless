@@ -7,39 +7,20 @@ import DocklessKit
 import Foundation
 
 public enum Run {
-    // posix_spawn file actions handing env to the child as fd 3 (the read end of a pipe); returns the
-    // write end, for the parent to fill once the child runs
-    static func envPipe(_ env: [String], _ fa: inout posix_spawn_file_actions_t?) throws -> Int32? {
-        if env.isEmpty { return nil }
+    // The child's fd 3 and its writer, both owned by this spawn.
+    static func envPipe(_ fa: inout posix_spawn_file_actions_t?) throws -> (reader: Int32, writer: Int32) {
         var p: [Int32] = [0, 0]
         guard pipe(&p) == 0 else { throw Failure("pipe: \(String(cString: strerror(errno)))") }
-        _ = fcntl(p[1], F_SETFD, FD_CLOEXEC)
-        // the read end above 3 first: were it 3 already, the dup2 would do nothing and the close undo it
+        defer { close(p[0]) }
         let r = fcntl(p[0], F_DUPFD_CLOEXEC, 10)
-        close(p[0])
-        guard r >= 0 else {
+        guard r >= 0, fcntl(p[1], F_SETFD, FD_CLOEXEC) == 0, fcntl(p[1], F_SETNOSIGPIPE, 1) == 0,
+            posix_spawn_file_actions_adddup2(&fa, r, 3) == 0
+        else {
+            if r >= 0 { close(r) }
             close(p[1])
-            throw Failure("dup: \(String(cString: strerror(errno)))")
+            throw Failure("cannot prepare the environment pipe")
         }
-        posix_spawn_file_actions_adddup2(&fa, r, 3)
-        envReadEnds.append(r)
-        return p[1]
-    }
-    nonisolated(unsafe) static var envReadEnds: [Int32] = []
-    static func envSend(_ env: [String], to w: Int32?) {
-        guard let w else { return }
-        for r in envReadEnds { close(r) }
-        envReadEnds.removeAll()
-        let data = Data(env.joined(separator: "\0").utf8)
-        data.withUnsafeBytes { b in
-            var off = 0
-            while off < b.count {
-                let n = write(w, b.baseAddress! + off, b.count - off)
-                if n <= 0 { break }
-                off += n
-            }
-        }
-        close(w)
+        return (r, p[1])
     }
 
     // a file of the container's root, as text: the upper over its lower table, or the plain root alone
@@ -184,23 +165,27 @@ public enum Run {
         var saved = termios()
         let restore = tty && tcgetattr(0, &saved) == 0
         defer { if restore { tcsetattr(0, TCSANOW, &saved) } }  // whatever the container left it in, even if dockless was killed
-        let w = try envPipe(env, &fa)
+        var attr: posix_spawnattr_t?
+        posix_spawnattr_init(&attr)
+        defer { posix_spawnattr_destroy(&attr) }
+        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT))
+        for fd: Int32 in (stdin ? 0 : 1)...2 where fcntl(fd, F_GETFD) >= 0 {
+            posix_spawn_file_actions_addinherit_np(&fa, fd)
+        }
+        let pipe = env.isEmpty ? nil : try envPipe(&fa)
         var full = args
-        if w != nil, let cmd = full.first { full = [cmd, "--env-fd", "3"] + full.dropFirst() }
+        if pipe != nil, let cmd = full.first { full = [cmd, "--env-fd", "3"] + full.dropFirst() }
         let path = selfPath
         let argv = ([path] + full).map { strdup($0) } + [nil]
         defer { argv.forEach { free($0) } }
         var pid: pid_t = 0
-        let r = posix_spawn(&pid, path, &fa, nil, argv, environ)
+        let r = posix_spawn(&pid, path, &fa, &attr, argv, environ)
+        if let pipe { close(pipe.reader) }
         if r != 0 {
-            if let w {
-                close(w)
-                for e in envReadEnds { close(e) }
-                envReadEnds.removeAll()
-            }
+            if let pipe { close(pipe.writer) }
             throw Failure("cannot start dockless: \(String(cString: strerror(r)))")
         }
-        envSend(env, to: w)
+        if let pipe { Engine.sendEnvironment(env, to: pipe.writer) }
         if ignoreSignals {  // the container's main process: signals for dockless go to it, and its end ends the container
             signal(SIGINT, SIG_IGN)
             signal(SIGTERM, SIG_IGN)
