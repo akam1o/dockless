@@ -171,7 +171,7 @@ int64_t vm_mmap(mm_t *m, uint64_t addr, uint64_t len, int prot, int lflags, int 
   if (fixed && ((addr & (PG - 1)) || addr >= VA_SIZE || len > VA_SIZE - addr)) return -EINVAL;
   // a shared file's: the phase of its object, if it has one (any offset's mapping at an address its chunks line up
   // with: its pages in 16 KB chunks the other mappings of the object share), else the offset's own
-  uint64_t lead = 0;
+  uint64_t lead = 0, requested = len;
   if ((lflags & 3) == MAP_SHARED && !fixed && !anon) {
     int64_t ph = sobj_phase(fd);
     if (ph >= 0) lead = (off - (uint64_t)ph) & (CH - 1);  // (any offset, below the phase too: sobj_base)
@@ -197,11 +197,15 @@ int64_t vm_mmap(mm_t *m, uint64_t addr, uint64_t len, int prot, int lflags, int 
     }
   }
   uint64_t filesz = 0;
+  sobj_t *o = NULL;
   if (!anon) {
     struct stat st;
     if (sys_fd_fstat(fd, &st)) return -sys_lerr(errno);
     filesz = (uint64_t)st.st_size > off ? st.st_size - off : 0;
     if (filesz > len) filesz = len;
+    int e = gpu_mmap_obj(fd, addr, requested, &off, (lflags & 3) == MAP_SHARED ? &o : NULL);
+    if (e) return e;
+    if (o) len = requested;  // a blob: only placement needs whole chunks
   }
   if (anon && (lflags & 3) == MAP_SHARED && !(addr & (CH - 1)) && !(len & (CH - 1))) {
     // shared anonymous memory: an object, so pages first touched after a fork are still the same pages
@@ -215,7 +219,7 @@ int64_t vm_mmap(mm_t *m, uint64_t addr, uint64_t len, int prot, int lflags, int 
     // chunks (its phase, from a chunk's start or placed so here) shares them whole, window and all; any other is
     // a skew area, each page the object's own 4 KB page (vma_t), the same memory still
     uint64_t phase = (off - addr) & (CH - 1);
-    sobj_t *o = sobj_file(fd, phase);
+    if (!o) o = sobj_file(fd, phase);
     if (o) {
       // (whole chunks of its own: one fixed over part of a chunk could share it with a private neighbour's pages)
       int lined = phase == o->phase && ((!(addr & (CH - 1)) && !(len & (CH - 1))) || (lead && (addr & (CH - 1)) == lead));

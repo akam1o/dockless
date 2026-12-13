@@ -508,9 +508,8 @@ mm_t *mm_fork(mm_t *p) {
 #define FLUSH_RUN() do { if (run_end > run_start) { \
       mach_vm_protect(mach_task_self(), WA(p, run_start), run_end - run_start, FALSE, VM_PROT_READ); \
       win_ro_mark(p, run_start, run_end, 1); \
-      mach_vm_address_t t = WA(c, run_start); vm_prot_t cp_, mp_; \
-      kern_return_t kr_ = mach_vm_remap(mach_task_self(), &t, run_end - run_start, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), \
-                                        (mach_vm_address_t)WA(p, run_start), FALSE, &cp_, &mp_, VM_INHERIT_NONE); \
+      void *dst_ = (void *)WA(c, run_start); \
+      int kr_ = host_remap(dst_, (void *)WA(p, run_start), run_end - run_start); \
       if (kr_) DIE("window remap (fork): %d", kr_); \
       win_ro_mark(c, run_start, run_end, 1); /* (read-only as the parent's it was remapped from; its slot made by WA) */ \
     } run_start = run_end = 0; } while (0)

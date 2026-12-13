@@ -376,7 +376,7 @@ static int ov_dev(const char *d) {  // the devices the engine gives itself (sys/
   return !strncmp(d, "fd/", 3) && d[3] && strspn(d + 3, "0123456789") == strlen(d + 3);
 }
 static int ov_special(const char *g) {  // (as sys/path.c's resolve_at sees them)
-  return !strcmp(g, "/proc") || !strncmp(g, "/proc/", 6) || (!strncmp(g, "/dev/", 5) && ov_dev(g + 5)) || !strncmp(g, "/sys/devices/system/cpu/", 24) ||
+  return !strcmp(g, "/proc") || !strncmp(g, "/proc/", 6) || (!strncmp(g, "/dev/", 5) && ov_dev(g + 5)) || !strncmp(g, "/sys/devices/system/cpu/", 24) || gpu_path(g, NULL) ||
          (net_dir[0] && !strcmp(g, "/etc/hosts")) || !strcmp(g, "/etc/resolv.conf");
 }
 // "." components and repeated slashes out (a trailing slash kept: it asks for a directory)
@@ -541,6 +541,9 @@ int ov_resolve(const char *guest, int follow, struct ovr *o) {
   char vok[4096];  // in a mount: the directories this lookup found no link already (after a link, walked
   size_t vl = 0;   // again from the root: not asked again)
 restart:;
+  int clean = gpu_clean(path, o->canon, follow);
+  if (clean < 0) return clean;
+  if (clean) strlcpy(path, o->canon, sizeof path);
   ov_tidy(path);  // (/dev//fd/3 is /dev/fd/3)
   int df = ov_dev_fd(path, follow, o);  // (a link's target too)
   if (df) return df < 0 ? df : df == 1 ? 0 : 1;

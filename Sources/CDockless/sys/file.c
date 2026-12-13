@@ -83,6 +83,7 @@ int64_t do_getdents64(int fd, char *buf, size_t n) {
   dirstream_t *ds = dir_take(fd, 1, &err);
   if (!ds) return err;
   DIR *dp = ds->dp;
+  ino_t node = gpu_node_ino(ds->dev, ds->ino);
   size_t off = 0;
   for (;;) {
     long pos = telldir(dp);
@@ -96,7 +97,7 @@ int64_t do_getdents64(int fd, char *buf, size_t n) {
     *(uint64_t *)r = e->d_ino;
     *(int64_t *)(r + 8) = telldir(dp);
     *(uint16_t *)(r + 16) = rec;
-    r[18] = e->d_type;
+    r[18] = node && e->d_ino == node ? DT_CHR : e->d_type;
     memcpy(r + 19, e->d_name, nl + 1);
     off += rec;
   }

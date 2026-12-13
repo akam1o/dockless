@@ -312,10 +312,10 @@ static int prefault_args(mm_t *m, int nr, const uint64_t *a) {
 static __thread struct iovec io_iov[1024];
 // the chunks of object pages in io_iov, held through the mapping update (io_unpin): another thread's munmap
 // meanwhile frees none under the host's reads and writes (the array itself freed after each call)
-static __thread uint64_t *io_pins;
+static __thread obj_pin_t *io_pins;
 static __thread int io_npins, io_cap_pins;
 static void io_unpin(void) {
-  while (io_npins) chunk_put(io_pins[--io_npins]);
+  while (io_npins) obj_unpin(io_pins[--io_npins]);
   free(io_pins);
   io_pins = NULL;
   io_cap_pins = 0;
@@ -369,13 +369,13 @@ static int io_plan(mm_t *m, int nr, const uint64_t *a, uint8_t **src) {
       if (ready && rd) ready = !fault_in(m, pg, 1);
       else if (ready) { uint64_t *e = pte_walk(m, m->root, pg, 0); ready = (e && (*e & PTE_VALID)) || !fault_in(m, pg, 0); }
       if (!ready) { hole = 1; break; }
-      uint64_t pin;
+      obj_pin_t pin;
       char *hp = (char *)obj_pin(m, p, &pin);  // (an object page: its frame even if lined)
-      if (pin) {
+      if (pin.pa) {
         if (io_npins == io_cap_pins) {
           int nc = io_cap_pins ? 2 * io_cap_pins : 64;
-          uint64_t *np = realloc(io_pins, (size_t)nc * sizeof *np);
-          if (!np) { chunk_put(pin); hole = 1; break; }  // (short there, as at a hole)
+          obj_pin_t *np = realloc(io_pins, (size_t)nc * sizeof *np);
+          if (!np) { obj_unpin(pin); hole = 1; break; }  // (short there, as at a hole)
           io_pins = np;
           io_cap_pins = nc;
         }
@@ -996,6 +996,7 @@ int vm_syscall(vtask_t *t) {
       r = 0; break;
     }
     case 29: {  // ioctl: a terminal's (vm/tty.c); FIONREAD on an inotify fd is the size of its queued records
+      if (gpu_ioctl(t, (int)a[0], a[1], a[2], &r)) break;  // the GPU's node, a sync file (vm/gpu.c)
       if (a[1] == 0x8912) {  // SIOCGIFCONF on a socket: lo and eth0 as sys/file.c answers for them, a 40-byte struct ifreq
                              // each; struct ifconf {int len; char *buf} read once, the buffer checked as it is used
         pthread_mutex_lock(&proc_lock);

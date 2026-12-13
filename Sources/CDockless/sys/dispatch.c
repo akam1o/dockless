@@ -206,6 +206,18 @@ static int64_t sys_prctl(const uint64_t *x) {
 #undef PTR
 }
 
+// A followed /proc/self/fd/N or /dev/fd/N names a host dup. Darwin's devfs gives it its own inode.
+static int stat_host(int fd, const char *path, struct stat *st) {
+  if (!path) {
+    if (fstat(fd, st)) return -1;
+    gpu_pipe_st(st);
+    return 0;
+  }
+  if (!strncmp(path, "/dev/fd/", 8) && path[8] && strspn(path + 8, "0123456789") == strlen(path + 8) &&
+      !fstat(atoi(path + 8), st) && gpu_pipe_st(st)) return 0;
+  return fstatat(AT_FDCWD, path, st, NFA);
+}
+
 // newfstatat's answer (flags: AT_SYMLINK_NOFOLLOW, AT_EMPTY_PATH), the guest's view of the file into out: 0
 // or -errno. special (if given) is set for what is none of the container's files, the root's or a mount's
 // (dockless's /proc, the host's devices): no guest's permission applies to it (sys/perm.c)
@@ -229,11 +241,11 @@ int sys_stat_at(int dirfd, const char *gp, int flags, struct lstat *out, int *sp
     if (ir == 0) { ov_upper_lstat(&o, out); return 0; }
   }
   if (!gp[0] && (flags & 0x1000)) {
-    rr = fstat(dirfd, &s);
+    rr = stat_host(dirfd, NULL, &s);
     if (!rr && special && fcntl(dirfd, F_GETPATH, p1) >= 0) *special = !sys_host_ours(p1);
   } else {
     if (!walked && (r = at_path(dirfd, gp, p1, !(flags & 0x100)))) return r;
-    rr = fstatat(AT_FDCWD, p1, &s, NFA);  // (a followed link is resolved already)
+    rr = stat_host(-1, p1, &s);  // (a followed link is resolved already)
     if (special) *special = !sys_host_ours(p1);
   }
   if (rr < 0) return -lerr(errno);
@@ -310,7 +322,7 @@ void sys_dispatch(ctx_t *c) {
         case 8: r = R(fcntl(fd, F_SETOWN, (int)A2)); break;   // F_SETOWN
         case 9: r = R(fcntl(fd, F_GETOWN)); break;            // F_GETOWN
         case 2: r = R(fcntl(fd, F_SETFD, (int)A2)); break;
-        case 3: r = fcntl(fd, F_GETFL); r = r < 0 ? R(-1) : oflags_d2l((int)r & ~sys_fd_marks(fd)) | largefile(fd); break;  // (a place's mark: not the guest's)
+        case 3: r = sys_fd_getfl(fd); r = r < 0 ? R(-1) : oflags_d2l((int)r & ~sys_fd_marks(fd)) | largefile(fd); break;  // (a place's mark: not the guest's)
         case 4: r = R(sys_fd_setfl(fd, oflags_l2d((int)A2) & (O_APPEND | O_NONBLOCK))); break;  // (a place's mark kept)
         case 5: case 6: case 7: case 36: case 37: case 38: {  // record locks; open-file-description ones as POSIX ones
           // Linux: short type, short whence, off_t start, off_t len, pid_t pid; types RD 0, WR 1, UN 2
@@ -514,6 +526,7 @@ void sys_dispatch(ctx_t *c) {
       } else if ((r = at_path((int)A0, PTR(A1), p1, !(A2 & 0100000)))) break;
       if (!place[0] && !sys_ov_on() && sys_mount_aliased(p1) && !sys_resolved_place(p1, place, sizeof place)) place[0] = 0;  // (without the layers: the place reached)
       if (!dkl_tty_path() && !strcmp(p1, "/dev/tty")) { r = -6; break; }  // no controlling terminal: ENXIO (sys/path.c)
+      if (gpu_node(p1)) { r = gpu_open((int)A2); break; }  // the GPU's render node (vm/gpu.c)
       // /proc/self/fd/N (or /dev/fd/N) of a host file or directory: the host's /dev/fd/N is a duplicate (its
       // offset the descriptor's, writable only if the descriptor is), where Linux opens the file anew (an
       // offset of its own; whatever the descriptor's mode, the file's own permissions, its mount's). The file
@@ -526,8 +539,10 @@ void sys_dispatch(ctx_t *c) {
       if (!strncmp(p1, "/dev/fd/", 8) && p1[8] && strspn(p1 + 8, "0123456789") == strlen(p1 + 8)) {
         hn = atoi(p1 + 8);
         char real[PATH_MAX];
-        if (!fstat(hn, &via_st) && S_ISSOCK(via_st.st_mode)) { r = -6; break; }
-        if (!fstat(hn, &via_st) && (S_ISREG(via_st.st_mode) || S_ISDIR(via_st.st_mode)) && fcntl(hn, F_GETPATH, real) >= 0) {
+        int have = !fstat(hn, &via_st);
+        if (have && gpu_pipe_st(&via_st)) { r = gpu_open((int)A2); break; }
+        if (have && S_ISSOCK(via_st.st_mode)) { r = -6; break; }
+        if (have && (S_ISREG(via_st.st_mode) || S_ISDIR(via_st.st_mode)) && fcntl(hn, F_GETPATH, real) >= 0) {
           strlcpy(via_dev, p1, sizeof via_dev);
           strlcpy(p1, real, sizeof p1);
           via_fd = 1;
@@ -766,7 +781,7 @@ void sys_dispatch(ctx_t *c) {
       r = gp ? sys_stat_at((int)A0, gp, (int)A3, PTR(A2), NULL) : -14;
       break;
     }
-    case 80: { struct stat s; if (fstat((int)A0, &s) < 0) { r = R(-1); break; } stat_d2l(&s, PTR(A1), NULL, (int)A0); r = 0; break; }
+    case 80: { struct stat s; if (stat_host((int)A0, NULL, &s) < 0) { r = R(-1); break; } stat_d2l(&s, PTR(A1), NULL, (int)A0); r = 0; break; }
     case 82: case 83: r = R(fsync((int)A0)); break;
     case 84: r = R(fsync((int)A0)); break;  // sync_file_range: the whole file (macOS has no range)
     case 223: r = fcntl((int)A0, F_GETFD) < 0 ? -9 : 0; break;  // fadvise64: advice only, taken as read
@@ -1096,8 +1111,8 @@ void sys_dispatch(ctx_t *c) {
         if (ir == 0 && o.where == 2) { struct lstat l; idx_stat(o.e, &l); statx_lstat(PTR(A4), &l); r = 0; break; }
         if (ir == 0) { struct lstat l; ov_upper_lstat(&o, &l); statx_lstat(PTR(A4), &l); r = 0; break; }
       }
-      if (byfd) rr = fstat((int)A0, &st);
-      else { if (!walked && (r = at_path((int)A0, gp, p1, !(A2 & 0x100)))) break; rr = fstatat(AT_FDCWD, p1, &st, NFA); }
+      if (!byfd && !walked && (r = at_path((int)A0, gp, p1, !(A2 & 0x100)))) break;
+      rr = stat_host((int)A0, byfd ? NULL : p1, &st);
       if (rr < 0) { r = R(-1); break; }
       struct lstat l;
       if (stat_ns(&st, &l, byfd ? NULL : p1, byfd ? (int)A0 : -1)) {
@@ -1116,6 +1131,7 @@ void sys_dispatch(ctx_t *c) {
       struct timespec ts[4] = {st.st_atimespec, st.st_birthtimespec, st.st_ctimespec, st.st_mtimespec};
       for (int k = 0; k < 4; k++) { *(int64_t *)(o + 64 + 16 * k) = ts[k].tv_sec; *(uint32_t *)(o + 72 + 16 * k) = (uint32_t)ts[k].tv_nsec; }
       rdev_d2l(st.st_rdev, (uint32_t *)(o + 128), (uint32_t *)(o + 132));
+      if (gpu_node_st(&st)) { *(uint16_t *)(o + 28) = GPU_NODE_MODE; *(uint32_t *)(o + 128) = GPU_NODE_MAJOR; *(uint32_t *)(o + 132) = GPU_NODE_MINOR; }
       *(uint32_t *)(o + 136) = major(st.st_dev); *(uint32_t *)(o + 140) = minor(st.st_dev);
       r = 0; break;
     }

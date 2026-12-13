@@ -40,6 +40,21 @@ void dkl_test_index_close(void);
 int64_t dkl_test_syscall(int nr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
 
 int64_t dkl_test_syscall_fds(int nr, uint8_t mask, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
+// ---- vm/gpu.c: serialized tests, reset after releasing the guest's files and mappings
+enum dkl_test_gpu_op {
+  DKL_GPU_CONTEXT_CREATE, DKL_GPU_CONTEXT_DESTROY, DKL_GPU_DETACH, DKL_GPU_SUBMIT,
+  DKL_GPU_CREATE_BLOB, DKL_GPU_MAP, DKL_GPU_UNMAP, DKL_GPU_UNREF, DKL_GPU_CREATE_FENCE,
+  DKL_GPU_GET_CAP_SET, DKL_GPU_FILL_CAPS, DKL_GPU_VM_UNMAP, DKL_GPU_VM_MAP, DKL_GPU_REMAP, DKL_GPU_CHUNK, DKL_GPU_NOPS
+};
+int dkl_test_gpu_install(int on);  // 0: force off regardless of DOCKLESS_GPU
+void dkl_test_gpu_reset(void);
+int dkl_test_gpu_calls(enum dkl_test_gpu_op op);
+void dkl_test_gpu_fail(enum dkl_test_gpu_op op, int nth);  // nth subsequent call, -n fails the next n calls, 0 cancels
+int dkl_test_gpu_contexts(void);
+int dkl_test_gpu_resources(void);
+uint64_t dkl_test_chunks_in_use(void);
+uint8_t *dkl_test_gpu_buffer(uint32_t res);  // borrowed until unref
+int dkl_test_gpu_signal(uint64_t id);  // 1 if recorded
 
 // ---- sys/path.c
 void sys_init(const char *root, const char *self);

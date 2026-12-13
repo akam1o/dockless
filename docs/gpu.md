@@ -1,0 +1,302 @@
+# GPU
+
+How a container uses the Mac's GPU (prototype on branch gpu-0-4-0). Items are marked
+**Implemented** (works on this branch) or **Planned**.
+The prototype runs only when `DOCKLESS_GPU` names the directory holding the host components.
+
+## Overview
+
+```
+Container (arm64 or x86-64 under FEX)
+  App    ─ OpenGL ─ Zink(Mesa) ─┐
+  App    ─ Vulkan ─────────────┴─ Mesa's gfxstream driver (libvulkan_gfxstream.so)
+                                     │ ioctl, mmap
+                                /dev/dri/renderD128 (virtio-gpu render node)
+───────────────────────────────────┼──────────────── dockless (the Linux kernel's role)
+                                vm/gpu.c ─ vm/gpu_renderer.c ─ gfxstream renderer (libgfxstream_backend.dylib)
+                                                │ replay Vulkan commands
+                                           KosmicKrisp (Mesa's Vulkan on Metal, libvulkan_kosmickrisp.dylib)
+                                                │
+                                              Metal
+```
+
+With the KosmicKrisp patches for polygon mode, transform feedback and RGB32 texel buffers,
+Zink exposes OpenGL 4.6 in the container.
+
+## The render node (implemented)
+
+- To expose `/dev/dri/renderD128`, dockless builds a tree in a private directory
+  (`sys_private_dir()/gpu`) and points `/dev/dri`, `/sys/dev` and `/sys/bus` there (`gpu_path`
+  in vm/gpu_node.c, sys/path.c, sys/overlay.c).
+  - stat reports character device 226:128, mode 020666 (sys/identity.c, statx).
+  - libdrm's `drmGetDevices2` finds `/sys/dev/char/226:128/device` as a platform device. Its
+    uevent contains `DRIVER=virtio_gpu`, `OF_FULLNAME` and `OF_COMPATIBLE_0=virtio,gpu`.
+- On open, dockless creates the read end of a pipe and records it as the node (`gpu_open`,
+  sys/dispatch.c). Close-on-exec follows the guest's O_CLOEXEC so the fd can survive exec.
+  - fstat, newfstatat and statx on the fd and stat on `/proc/self/fd/N` report the same node as
+    stat on the path. The pipe's dev and ino identify it. libdrm functions that take an fd use
+    fstat. As on Linux, `/proc/<pid>/fd/N` points to `/dev/dri/renderD128`.
+- On close, dockless discards the context, resources and fences (`gpu_closed`, vm/process.c).
+- Changes to existing files are hooks of 1–2 lines each (ioctl in vm/syscall.c, mmap in
+  vm/task.c, sobj_put in vm/memory.c, fd link targets in vm/procfs.c and the paths, stat and
+  fstat above).
+- Lock order is `proc_lock`, the mm lock, `gpu_lock`, `fence_lock`. mmap arrives holding the mm
+  lock, so ioctl never reads or writes guest memory while holding `gpu_lock` (concurrent mmap
+  and ioctl from Zink threads deadlocked). The renderer's fence callback takes only
+  `fence_lock`.
+
+### ioctl
+
+dockless answers as Linux's virtio_gpu driver does. Mesa's `src/gfxstream/guest/platform/drm`
+determines which calls the guest driver uses.
+
+| ioctl | Meaning | Status |
+|---|---|---|
+| DRM_IOCTL_VERSION | Driver name `virtio_gpu`, major 0 | Implemented |
+| DRM_IOCTL_GET_CAP | Return EINVAL (PRIME unsupported) | Implemented (PRIME planned) |
+| DRM_IOCTL_GEM_CLOSE | Detach the resource from the context (`stream_renderer_ctx_detach_resource`, as in Linux's `virtio_gpu_gem_object_close`) and drop the reference (`stream_renderer_resource_unref`). Defer the drop until fences for submitted work complete, as fences hold the object on Linux. gfxstream cleans up the RenderThread when the ring blob detaches | Implemented |
+| VIRTGPU_GETPARAM | 1 for 3D, capset query, resource blob, host visible and context init. 0 for cross device, guest handle and the rest. The only supported capset is gfxstream-vulkan (3) | Implemented |
+| VIRTGPU_GET_CAPS | Contents of capset 3 from the renderer | Implemented |
+| VIRTGPU_CONTEXT_INIT | Take capset and ring count parameters and create a renderer context | Implemented |
+| VIRTGPU_RESOURCE_CREATE_BLOB | Blob in host memory (`VIRTGPU_BLOB_MEM_HOST3D`). Submit any accompanying command. The guest driver's ring also uses this kind of blob | Implemented (HOST3D only) |
+| VIRTGPU_RESOURCE_INFO | res handle and size | Implemented |
+| VIRTGPU_MAP | Return the mmap offset (res<<32) | Implemented |
+| VIRTGPU_EXECBUFFER | Send commands to the renderer. Supports ring index, FENCE_FD_IN (wait for a sync file issued here) and FENCE_FD_OUT (return a sync file) | Implemented |
+| VIRTGPU_WAIT | Wait for the BO's last fence (supports NOWAIT too) | Implemented |
+| VIRTGPU_RESOURCE_CREATE, TRANSFER_TO/FROM_HOST | Resources using guest memory (guest handle) | Planned |
+| PRIME_HANDLE_TO_FD / FD_TO_HANDLE | dma-bufs for DRI3 and GBM on the X side | Planned |
+| DRM_IOCTL_SYNCOBJ_* | syncobj | Planned |
+| Node read/poll | DRM events | Planned |
+
+- The structs contain only u32 and u64 and have the same layout on arm64 and x86-64.
+
+## Blob mmap and the guest address space (implemented)
+
+- Guest RAM is one shared host region (RAM_IPA, 16 GB) divided into 16 KB chunks. Mapping a blob
+  replaces the contents of these chunks.
+  - For every 16 KB of the blob, dockless takes a RAM chunk, removes it from the guest map
+    (`vcpu_vm_unmap`), replaces the host pages with the blob's pages (mach_vm_remap, shared) and
+    maps it back (`vcpu_vm_map`). The interface is in vm/vcpu.h and the HVF implementation in
+    vm/vcpu_hvf.c.
+  - The resulting sequence of chunks forms a MAP_SHARED object (sobj). The existing code handles
+    faults, each mm's host window, fork and munmap unchanged.
+  - When the last reference goes away, the new `release` field in sobj_t restores the chunks to
+    ordinary memory and removes the renderer's mapping (`blob_release`).
+- Checks
+  - In a standalone test, unmapping just 16 KB of a 16 GB hv_vm_map, replacing it and mapping it
+    back lets guest reads and writes reach the blob.
+  - In the prototype, `DOCKLESS_GPU_TRACE=1` shows that the guest and gfxstream see each other's
+    writes.
+- Planned. Move the renderer to a separate process, receive blobs as Mach memory entries and map
+  them with mach_vm_map. Placement in chunks stays the same.
+
+## Fences and syncobjs
+
+- **Implemented.** Fences are numbered per timeline (context and ring) and requested with
+  `stream_renderer_create_fence`.
+  - The renderer callback advances the completed number on that timeline.
+  - EXECBUFFER's FENCE_FD_OUT returns the read end of a pipe as a sync file. Completion writes 1
+    byte and closes the pipe, so poll and `SYNC_IOC_FILE_INFO` (status) can wait for it.
+  - Each BO records its last fence. VIRTGPU_WAIT waits for it.
+- **Planned.** syncobjs (`DRM_IOCTL_SYNCOBJ_*`), merging sync files (`SYNC_IOC_MERGE`) and
+  accepting sync files from other processes.
+
+## x86-64(FEX)
+
+- **Tested.** This works unchanged in a `--platform linux/amd64` container. The ioctl structs
+  have the same layout as on arm64, so FEX's syscall translation needs no additions.
+- Install the x86-64 build of Mesa's gfxstream driver inside the container.
+- An arm64 container still refuses an exec of an x86-64 program.
+
+## Host components
+
+| Component | Source | License | Size |
+|---|---|---|---|
+| libgfxstream_backend.dylib (renderer) | google/gfxstream cf47bd2 with local patches, abseil and protobuf linked statically | Apache-2.0 (abseil also Apache-2.0, protobuf BSD-3-Clause) | 11 MB |
+| libvulkan_kosmickrisp.dylib | Mesa fda2a4b, 3 KosmicKrisp patches | MIT (Mesa) | 8.6 MB |
+
+- **Planned (distribution).** Put both dylibs and the guest driver beside `dockless` in
+  dockless.zip. Put the licenses (gfxstream, protobuf, abseil, mesa) in `LICENSES/` as for FEX
+  and the rest.
+  Expect the zip to grow by a dozen or so MB. Include each license in the build output.
+- **What goes in the container.** Vulkan alone needs no additions. Ubuntu's Mesa
+  (`mesa-vulkan-drivers`, 25.2.8) includes the gfxstream Vulkan driver. It works unchanged on
+  arm64 and x86-64 under FEX (tested with vulkaninfo and vkcube, selected with
+  `VK_DRIVER_FILES`). Like Linux's `drm_ioctl`, the node accepts differences in struct size.
+  - OpenGL (Zink) needs a newer gfxstream guest driver. Ubuntu's
+    driver omits robustness2's `nullDescriptor`, so Zink fails to start. Stippled and wide lines
+    also need Zink patches.
+  - dockless only supplies the node (planned options to enable it are `--gpus` or
+    `--device /dev/dri`). The image or the app embedding dockless decides whether to replace the
+    driver or Mesa. dockless leaves the container's files alone.
+- **Planned (separate process).** The prototype uses dlopen to load the renderer into the
+  dockless process. This requires disabling the engine sandbox (`DOCKLESS_NO_SANDBOX=1`).
+  For production, run the renderer in a separate process (`dkl-gpu`) and use Metal only there.
+
+## Test results
+
+Measurements use Xvfb and `MESA_VK_WSI_DEBUG=sw,noshm` in an ubuntu:24.04 container on an Apple
+M4.
+
+| | arm64 | x86-64(FEX) |
+|---|---|---|
+| `vulkaninfo` | `Virtio-GPU GFXStream (Apple M4)`, Vulkan 1.3.368 | Same (driverName `gfxstream (KosmicKrisp)`) |
+| `glxinfo -B`(Zink) | OpenGL 4.6 core | OpenGL 4.6 core |
+| `vkcube --c 300` | About 280 fps including startup | About 220 fps |
+| `glxgears` (Zink, 300x300) | About 380 fps | About 390 fps |
+| `glxgears` (Zink, 1600x1000) | 2.6–3.1 fps on a busy host (llvmpipe 10–14 fps) | Unmeasured |
+
+- Large windows are slow because the display path reads back GPU memory, copies it on the CPU
+  and sends it over the X11 socket. Rendering itself is fast.
+- **Vulkan CTS** (deqp-vk from VK-GL-CTS vulkan-cts-1.4.7.2, built in an arm64 container)
+  compares 54,254 cases on dockless and on KosmicKrisp directly on the Mac.
+  - The selection covers all of memory and all of api except copy_and_blit and image_clearing
+    (too large) and external (no PRIME). For synchronization and synchronization2 it covers the
+    basics including basic, smoke, implicit and timeline_semaphore (excluding external
+    semaphores such as cross_instance), plus 1/4 of synchronization2.op. It covers 1/2 of
+    compute.pipeline.
+  - Directly on the Mac, 26,969 Pass and 0 Fail. On dockless, 26,369 Pass, 1 Fail and 2 Crash.
+  - Most differences are NotSupported results for extensions gfxstream omits (1,525 cases, 1,428
+    for `workgroup_memory_explicit_layout`, the rest for Metal WSI and buffer_marker).
+    Conversely, 968 cases run only on gfxstream.
+  - As on the Mac, synchronization(2) and compute have no failures. The 1 Fail and 2 Crash
+    results all come from host-side gfxstream bugs (see "Open issues" below). A fix in dockless
+    detaches the resource from the context on GEM_CLOSE. Tests also turned up fstat reporting
+    the node as a FIFO, close-on-exec always set on the node and a node limit of 64. All three
+    are fixed.
+  - Run `.build/gpu-test/cts-run.sh` inside the container. It records a crashed case as Crash
+    and continues with the rest. If the engine crashes too, `cts-dkl.sh` recreates the container
+    and continues.
+- **Tests specific to dockless** (`.build/gpu-test/stress`). All 7 pass, covering 200
+  computations on 1M elements, 8 threads × 100 iterations, fork, creating and freeing 200 blobs
+  (a leak would exceed the limit of 4096), large allocations up to 256 MiB and 2 concurrent
+  processes.
+- This branch fixes 3 general bugs unrelated to the GPU (ec1893b7, a candidate for 0.3.3). They
+  concern slow sched_yield on macOS, write prefaulting and futex deadline overflow.
+- Trying it
+
+```
+make && mkdir -p .build/gpu-test/lib
+# Put libgfxstream_backend.dylib and libvulkan_kosmickrisp.dylib in .build/gpu-test/lib/
+# Use a separate DOCKLESS_HOME (the default ~/.dockless conflicts with the launchd server)
+DOCKLESS_HOME=/tmp/gpu-home DOCKLESS_NO_SANDBOX=1 DOCKLESS_GPU=$PWD/.build/gpu-test/lib bin/dockless serve --socket /tmp/dkl-gpu.sock
+# Image: ubuntu:24.04 + libvulkan1 vulkan-tools mesa-utils xvfb, /usr/lib/<arch>-linux-gnu/libvulkan_gfxstream.so,
+#   /usr/share/vulkan/icd.d/gfxstream_vk_icd.json({"ICD":{"library_path":"libvulkan_gfxstream.so","api_version":"1.3.0"}})
+DOCKER_HOST=unix:///tmp/dkl-gpu.sock docker run --rm <image> vulkaninfo --summary
+# OpenGL: Xvfb :1 & DISPLAY=:1 MESA_LOADER_DRIVER_OVERRIDE=zink LIBGL_KOPPER_DRI2=1 MESA_VK_WSI_DEBUG=sw,noshm glxinfo -B
+```
+
+- Two things to watch for with Xvfb
+  - Without DRI3, Zink needs `LIBGL_KOPPER_DRI2=1`.
+  - Without a CRTC, Present gets a simulated vblank once a second.
+- dockless build makes only arm64 images. For x86-64, install and test inside a
+  `--platform linux/amd64` container.
+- Put the FEX that matches the branch's kernel at `bin/dkl-amd64`.
+
+## Open issues
+
+- **Display over VNC (no Mac window).** A window would take focus, so Xvnc in the container owns
+  the screen and the user connects a VNC viewer to the port published with `-p`.
+  - The GPU renders through Zink and gfxstream. Zink's software WSI copies to Xvnc's screen.
+    This needs no KMS, PRIME, input devices or API to pass IOSurfaces.
+  - Copy speed remains an issue. With `MESA_VK_WSI_DEBUG=sw,noshm` each frame goes over the X11
+    socket, giving about 3 fps at 1600x1000. Work remains to get MIT-SHM (SysV shared memory)
+    running (the hang with shm is still uninvestigated) and reduce copying and prefault costs.
+    Estimate several days to 1 week.
+- **Suspend.** dockless has no container checkpoints yet (docker pause works because the
+  renderer keeps its state). Keep GPU state restorable.
+  - Run the renderer in a separate process with `ANDROID_GFXSTREAM_CAPTURE_VK_SNAPSHOT=1` and
+    use `stream_renderer_snapshot` and `restore`.
+  - dockless keeps the resource table (res, ctx and chunks holding blobs) and timeline fence
+    values. On restore, have the renderer export the blobs again and put them back in the same
+    chunks.
+  - Save timeline semaphore values across restores. Reuse fences to avoid exhausting
+    `MTLSharedEvent` objects.
+- **Stippled lines.** KosmicKrisp lacks Vulkan line stippling (`stippledBresenhamLines` and the
+  like). Zink (25.2.8) emulates it with geometry and fragment shaders (`no_linestipple` in
+  `zink_screen.c`, `lower_line_stipple_gs` and `_fs` in `zink_compiler.c`).
+  - The geometry shader outputs the position along the line as `__stipple`. The fragment shader
+    reads it with `interpolateAtSample` and discards pixels with the sample mask.
+  - **A Zink bug breaks this emulation.** The two `__stipple` variables get different SPIR-V
+    Locations (1 in the geometry shader, 0 in the fragment shader, confirmed with
+    `ZINK_DEBUG=spirv`).
+    After `zink_compiler_assign_io` matches the shaders' inputs and outputs, the two shaders
+    take their numbers from `num_outputs++` and `num_inputs++` respectively
+    (`zink_compiler.c:641`, `679`).
+  - When linking shaders, KosmicKrisp removes both as an unmatched output and input
+    (`remove_dead_varyings` in `nir_opt_varyings`). The specification allows this. The undefined
+    value the fragment shader reads becomes 0, so only the low bit of the pattern matters (0F0F
+    gives a solid line, F0F0, AAAA and 0000 draw nothing). The output and input are both absent
+    from the Metal shaders KosmicKrisp emits (`MESA_KK_DEBUG=msl`).
+  - **A Zink patch fixes this in tests.** In `zink_compiler_assign_io`, set `num_outputs` and
+    `num_inputs` for the geometry and fragment shader pair to the number after the linked
+    outputs (`io.reserved`). Use the same count for smooth line emulation (`__line_coord`). The
+    patch touches only `zink_compiler.c`, about 20 lines.
+    With `LD_LIBRARY_PATH` selecting the patched Mesa 25.2.8 (Zink only, about 4 minutes to
+    build in an arm64 container), 0F0F, F0F0, AAAA, 00FF and 0000 all render as in llvmpipe.
+  - Zink comes from the container's Mesa (Ubuntu's), so production use needs a patched Mesa in
+    the container or an upstream fix.
+- **Wide lines.** KosmicKrisp reports `wideLines` as false (Metal lacks it). Zink (25.2.8) has
+  no wide line emulation and reports a width range of 1..1. `glLineWidth` gives 1 pixel without
+  a GL error.
+  - **A Zink patch emulates wide lines in tests** (on top of the stipple patch, about 170 lines
+    in 7 Zink files).
+    - On devices with geometry shaders but no `wideLines`, set `no_widelines` and report a width
+      range of 1..255.
+    - For widths over 1 the geometry shader expands the line into a quad (triangle strip). As
+      for aliased GL lines, lines longer along x expand vertically and those longer along y
+      expand horizontally. This shares the smooth line emulation code and passes width through
+      the same push constant.
+    - For a stippled wide line, copy the stipple position (`__stipple`) to the quad's vertices
+      too. The fragment shader's stipple test works unchanged.
+  - All 4 test lines match llvmpipe pixel for pixel (stippled, 5 pixels wide, stippled and 3
+    pixels wide, steep and 3 pixels wide). glxgears and GL 4.6 still work.
+  - Neither `zink-line-emulation-location.patch` nor `zink-wide-lines.patch` has gone
+    upstream yet.
+- Both patches apply to the container's Mesa (Zink). Production use needs a patched Mesa in the
+  container or an upstream fix.
+- **Renderer failures take the engine down too.** The prototype runs the renderer in the same
+  process, so if gfxstream or KosmicKrisp crashes or hangs, the container's engine crashes or
+  hangs with it.
+  - `gpu_closed` calls `context_destroy` while holding `proc_lock` and `gpu_lock`. gfxstream
+    waits for RenderThread to exit. If RenderThread stalls (the looping fault below), a process
+    exit hangs the whole engine. Killing the container clears it.
+  - With a separate process, the engine need only kill that process and return an error on the
+    node in either case. This is essential before production use.
+- **Host-side gfxstream bugs found by CTS.** These bugs are outside dockless but crash the
+  engine for the reason above.
+  - For `memory.requirements.create_info.image.regular_tiling_linear`,
+    `on_vkGetDeviceImageMemoryRequirements` (vk_decoder_global_state.cpp:3393) passes the
+    original ASTC format and linear tiling to KosmicKrisp before checking whether ASTC needs
+    emulation. KosmicKrisp calls `minimumLinearTextureAlignmentForPixelFormat` to compute the
+    linear layout and a Metal assertion crashes the process.
+    KosmicKrisp does not expose linear ASTC, so gfxstream always emulates ASTC even though the
+    Apple GPU supports it (`needEmulatedAstc`).
+  - For `memory.requirements.multiplane_image.regular_linear`,
+    `on_vkCreateImageWithRequirementsGOOGLE` calls `vkGetImageMemoryRequirements` without a
+    plane for a disjoint multiplanar image. The specification forbids this. KosmicKrisp
+    dereferences the NULL plane pointer and crashes.
+  - For programs that omit `VkApplicationInfo` (expecting Vulkan 1.0), a call downstream of
+    `on_vkGetPhysicalDeviceProperties2` goes through a NULL function pointer (PC is 0 in the
+    sample, the function's identity is a guess). Passing `VkApplicationInfo` works for both 1.0
+    and 1.3.
+  - **What should crash appears to spin at 100% CPU.** gfxstream blocks all signals when
+    creating a RenderThread (`Thread::maskAllSignals`, `sigfillset`). On macOS a faulting thread
+    with SIGSEGV blocked repeats the same instruction instead of dying. When moving to a
+    separate process, unblock SIGSEGV, SIGBUS and SIGILL on RenderThread so crashes are visible.
+  - In `api.info.get_physical_device_properties2.properties.basic`, gfxstream exposes
+    `VK_EXT_pci_bus_info` but leaves `VkPhysicalDevicePCIBusInfoPropertiesEXT` unfilled.
+- **The guest driver leaves the node open.** Each pair of vkCreateInstance and vkDestroyInstance
+  calls adds one fd (the gfxstream guest driver is the suspected cause). Open nodes keep their
+  contexts, so gfxstream's RenderThread count keeps growing too. This accounts for the "High
+  number of active render threads" warning in CTS.
+  - With room for only 64 open nodes (`MAXGPUFD`), dockless stopped finding a VkPhysicalDevice
+    around iteration 64. With the limit raised to 1024, 150 iterations pass. The leak itself is
+    in the guest driver. A long-running process eventually hits even a higher limit.
+- gfxstream crashed once at exit (`BoxedHandleManager::eraseReverseMappingLocked`, when vkcube
+  aborted).
+- Limits on resource count and total blob size, and poll on the node.
+- For 0.4.0, the estimate is 2–3 weeks for headless Vulkan and OpenGL (offscreen rendering and
+  compute) under an experimental `--gpus`.
+  Allow 1 week for a separate process, 1 week for the remaining ioctls and 1 day to enable the
+  node with `--gpus`.

@@ -293,6 +293,8 @@ static void proc_owned(const char *dir, int pid, const char *out, uint32_t u, ui
   ids_set_owner_path(d, u, g);
   if (out && !strncmp(out, d, (size_t)l) && out[l] == '/') ids_set_owner_path(out, dumpable ? u : 0, dumpable ? g : 0);
 }
+// gpu_pipe_st replaces the pipe's stat with the node's, so pass a copy.
+static int proc_gpu_pipe(struct stat st) { return gpu_pipe_st(&st); }
 int vm_proc(const char *guest, char *out, int follow, const char *dir) {
   proc_root = dir;  // (known from any lookup: a relative open from /proc/sys's directories too)
   if (!strcmp(guest, "/proc")) {  // the directory: one entry per live process
@@ -449,7 +451,11 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
       else if (vsfd_of(h) >= 0) strlcpy(target, "anon_inode:[signalfd]", sizeof target);
       else if (vino_of(h) >= 0) strlcpy(target, "anon_inode:inotify", sizeof target);
       else if (sys_fd_guest(h, target, sizeof target) >= 0) {}
-      else snprintf(target, sizeof target, "%s:[%d]", !fstat(h, &st) && S_ISSOCK(st.st_mode) ? "socket" : "pipe", h);
+      else {
+        int ok = !fstat(h, &st);
+        if (ok && proc_gpu_pipe(st)) strlcpy(target, GPU_NODE_PATH, sizeof target);
+        else snprintf(target, sizeof target, "%s:[%d]", ok && S_ISSOCK(st.st_mode) ? "socket" : "pipe", h);
+      }
       snprintf(x, sizeof x, "%s/%d", d, g);
       if (symlink(target, x)) {}
     }

@@ -77,6 +77,19 @@ void efd_after_close(int i) {
   pthread_mutex_unlock(&efd_lock);
 }
 
+// The read end represents a guest file. The caller owns both ends on success.
+// As for eventfd, setting close-on-exec is best effort.
+int sys_pipe_obj(int fds[2], int flags, struct stat *st) {
+  if (pipe(fds)) return -lerr(errno);
+  if ((st && fstat(fds[0], st)) || ((flags & 04000) && fcntl(fds[0], F_SETFL, O_NONBLOCK))) {
+    int e = lerr(errno);
+    close(fds[0]); close(fds[1]);
+    return -e;
+  }
+  if (flags & 02000000) fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+  fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+  return 0;
+}
 
 int64_t do_eventfd(unsigned init, int flags) {
   int p[2];
@@ -85,10 +98,10 @@ int64_t do_eventfd(unsigned init, int flags) {
   pthread_mutex_lock(&efd_lock);
   for (int k = 0; k < nefd; k++) if (efds[k].wfd >= 0 && !efds[k].refs && readers_gone(efds[k].wfd)) efd_free(k);
   pthread_mutex_unlock(&efd_lock);
-  if (pipe(p) < 0) return R(-1);
+  int e = sys_pipe_obj(p, flags & 02000000, NULL);
+  if (e) return e;
+  // Both ends are always nonblocking here. The counter implements guest blocking.
   fcntl(p[0], F_SETFL, O_NONBLOCK); fcntl(p[1], F_SETFL, O_NONBLOCK);
-  fcntl(p[1], F_SETFD, FD_CLOEXEC);
-  if (flags & 02000000) fcntl(p[0], F_SETFD, FD_CLOEXEC);
   pthread_mutex_lock(&efd_lock);
   int i = -1;
   for (int k = 0; k < nefd; k++) if (efds[k].wfd < 0) { i = k; break; }

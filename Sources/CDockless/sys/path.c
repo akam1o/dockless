@@ -175,11 +175,19 @@ int resolve_at(const char *base_host, const char *guest, char *out, int follow, 
   if (depth > 40) return -40;
   if (follow < 0) follow = 0;  // (OV_ENTRY: the last link not followed, as here a trailing slash never follows one)
   if (!guest[0]) return -2;  // ENOENT: an empty path names nothing (AT_EMPTY_PATH is the caller's to handle)
+  char buf[4096], cur[4096];
+  const char *gpu = guest[0] == '/' ? NULL : gpu_guest(base_host);
+  if (gpu) {
+    if (snprintf(cur, sizeof cur, "%s/%s", gpu, guest) >= (int)sizeof cur) return -36;
+    return resolve_at(root, cur, out, follow, depth);
+  }
+  int clean = gpu_clean(guest, buf, follow);
+  if (clean < 0) return clean;
+  if (clean) guest = buf;
   if (!strncmp(guest, "/dev/fd/", 8) || !strncmp(guest, "/proc/self/fd/", 14)) {  // /dev/fd/N/name
     int r = resolve_fd_dir(base_host, guest, out, follow, depth);
     if (r != 1) return r;
   }
-  char cur[4096];
   if (guest[0] == '/') { memcpy(cur, root, rootlen + 1); }
   else strlcpy(cur, base_host, sizeof cur);
   // special host passthroughs
@@ -187,6 +195,7 @@ int resolve_at(const char *base_host, const char *guest, char *out, int follow, 
   if (!strcmp(guest, "/etc/resolv.conf")) return resolv_path(out);  // as Docker provides it
   if (guest[0] == '/' && (!strncmp(guest, "/proc/", 6) || !strcmp(guest, "/proc"))) return proc_path(guest, out, follow);
   if (!strncmp(guest, "/sys/devices/system/cpu/", 24)) return sys_cpu_path(guest + 24, out);
+  if (gpu_path(guest, out)) return 0;
   if (guest[0] == '/' && !strncmp(guest, "/dev/", 5)) {  // a fixed set of host devices; the rest of /dev is the image's
     static const char *pass[] = {"null", "zero", "full", "random", "urandom", NULL};
     const char *d = guest + 5;
@@ -205,8 +214,7 @@ int resolve_at(const char *base_host, const char *guest, char *out, int follow, 
     if (!strncmp(d, "fd/", 3) && d[3] && strspn(d + 3, "0123456789") == strlen(d + 3)) { snprintf(out, 4096, "/dev/fd/%d", host_fd(atoi(d + 3))); return 0; }
     if (!strcmp(d, "fd")) { strlcpy(out, "/dev/fd", 4096); return 0; }
   }
-  char buf[4096];
-  strlcpy(buf, guest, sizeof buf);
+  if (guest != buf) strlcpy(buf, guest, sizeof buf);
   char *save, *p = strtok_r(buf, "/", &save);
   // the mount the walk went into (a directory mounted twice: its own place to leave by, and the place it
   // ends at); a relative link's walk goes on in the one its walk was in
@@ -737,6 +745,8 @@ int at_path_w(int dirfd, const char *guest, char *out, int follow) {
 
 // guest view of a host path (strip root; a name store's host object: a path its inode has there)
 void host_to_guest(const char *host, char *out, size_t n) {
+  const char *gpu = gpu_guest(host);
+  if (gpu) { strlcpy(out, gpu, n); return; }
   int t = sys_ns_on() && ov_ntrees ? ov_tree_of_host(host, NULL) : 0;
   size_t hl = t ? strlen(ov_tree_host(t, NULL)) : rootlen;
   if (sys_ns_on() && (t || !strncmp(host, root, rootlen)) && !strncmp(host + hl, "/data/", 6)) {

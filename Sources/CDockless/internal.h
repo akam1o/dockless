@@ -92,6 +92,23 @@ void sys_set_caps(uint64_t bnd);  // the bounding set (Docker's default, CapAdd'
 const char *sys_private_dir(void);
 void memfd_cleanup(void);
 void memfd_copy(int from, int to);
+#define GPU_NODE_MAJOR 226
+#define GPU_NODE_MINOR 128
+#define GPU_NODE_MODE 020666
+#define GPU_NODE_PATH "/dev/dri/renderD128"
+
+// vm/gpu.c: the GPU's render node (DOCKLESS_GPU): its tree in place of the image's (/dev/dri, /sys/dev, /sys/bus;
+// out NULL: only whether), the node's host file (opened as the node; stat a character device 226:128)
+struct stat;
+int gpu_clean(const char *guest, char *buf, int follow);
+int gpu_getfl(int h, int fl);
+const char *gpu_guest(const char *host);
+int gpu_path(const char *guest, char *out);
+int gpu_node(const char *host);
+uint64_t gpu_node_ino(dev_t dev, uint64_t dir);
+int gpu_node_st(const struct stat *s);
+int gpu_pipe_st(struct stat *s);
+int gpu_open(int flags);
 const char *sys_root_path(void);  // the container's root (host path), once sys_init has it
 void sys_set_private_dir(const char *d);  // per-user scratch directory, made before sandboxing
 const char *sys_net_dir(void);
@@ -114,6 +131,7 @@ int sys_fd_dup(int h);
 int sys_fd_close(int h);
 ssize_t sys_fd_pread(int h, void *buf, size_t n, off_t off);
 int sys_fd_layer(int h, int *fd, uint64_t *data, uint64_t *size);
+int sys_pipe_obj(int fds[2], int flags, struct stat *st);  // Linux open flags, optional read-end stat
 int sys_fd_fstat(int h, struct stat *st);
 int sys_fd_getfl(int h);
 int sys_fd_cloexec(int h);

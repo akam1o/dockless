@@ -31,6 +31,7 @@ void drop_ignored_locked(vtask_t *t) {
 uint64_t deliverable(vtask_t *t) { return sig_unignored(t->proc, pending_now(t)) | (t->proc->stopped && !t->in_stop ? SIGBIT(64) : 0); }
 
 void wake_waiters(void) {
+  gpu_wake();
   pthread_cond_broadcast(&proc_cond);
   for (int b = 0; b < FBUCKETS; b++) { pthread_mutex_lock(&fq[b].lock); for (fwaiter_t *w = fq[b].head; w; w = w->next) pthread_cond_signal(&w->cond); pthread_mutex_unlock(&fq[b].lock); }
 }
@@ -60,6 +61,7 @@ static void rekick(int tid, uint64_t serial, int round) {
 }
 // proc_lock held; the signal (or dead) is already set
 void kick(vtask_t *t) {
+  if (t->dead || t->proc->stopped) gpu_wake();
   if (t->host && !pthread_equal(t->host, pthread_self())) {
     if (t->has_vcpu) vcpu_kick(&t->vcpu);
     pthread_kill(t->host, SIGEMT);  // a host system call returns EINTR

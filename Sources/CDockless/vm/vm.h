@@ -85,6 +85,7 @@ typedef struct sobj {
   uint64_t phase;           // the file offsets its chunks start at, modulo 16 KB: the first mapping's. One object a
                             // file: a mapping at another phase is a skew area of it (vma_t), its pages the same memory
   uint64_t *chunks; size_t nchunks;
+  void (*release)(struct sobj *o);  // a device's memory (vm/gpu.c): its chunks given back by it, not chunk_put
   struct sobj *next;
 } sobj_t;
 // the file offset chunk 0 starts at: the phase's 16 KB before it (0 for phase 0), so every offset of the file, those
@@ -333,12 +334,15 @@ struct fq_entry { pthread_mutex_t lock; fwaiter_t *head; };
 extern struct fq_entry fq[FBUCKETS];
 extern vtimer_t vtimers[MAXVTIMERS];
 extern proc_t *init_proc;
+uint64_t chunk_try_alloc(void);  // 0 if exhausted
 uint64_t chunk_alloc(void);
 void chunk_put(uint64_t pa);
 sobj_t *sobj_file(int fd, uint64_t phase);  // the file's object (made with this phase if it has none yet)
 int64_t sobj_phase(int fd);  // the phase of the file's object, or -1 for none
+sobj_t *sobj_try_anon(void);
 sobj_t *sobj_anon(void);
 void sobj_get(sobj_t *o);
+int sobj_tryget(sobj_t *o);
 void sobj_put(sobj_t *o);
 uint64_t sobj_chunk(sobj_t *o, size_t i);
 void sobj_io(int hfd, uint64_t fileoff, uint64_t va, uint64_t len, const uint8_t *src);
@@ -353,6 +357,8 @@ uint64_t table_alloc(mm_t *m);
 uint64_t *pte_walk(mm_t *m, uint64_t root, uint64_t va, int alloc);
 uint64_t pte_skip(mm_t *m, uint64_t va);
 uint64_t pte_bits(int prot, int cow);
+// Share src's pages at the fixed address dst in this task for len bytes. Returns 0 or the Mach error code.
+int host_remap(void *dst, const void *src, uint64_t len);
 void win_protect(mm_t *m, uint64_t va16, int ro);
 void win_map(mm_t *m, uint64_t va16, uint64_t pa16, int ro);
 void win_unmap(mm_t *m, uint64_t va16);
@@ -368,7 +374,9 @@ void vma_cut(mm_t *m, uint64_t start, uint64_t end);
 void vma_add(mm_t *m, uint64_t start, uint64_t end, int prot, int flags, int fd, uint64_t off, uint64_t filesz);
 // host code's address of guest va (present): the window's, or a skew area page's frame's (good to its page's end)
 uint64_t vm_gh(mm_t *m, uint64_t va);
-uint64_t obj_pin(mm_t *m, uint64_t va, uint64_t *pin);  // an object page's frame, its chunk held (chunk_put *pin after)
+typedef struct { uint64_t pa; sobj_t *blob; } obj_pin_t;
+uint64_t obj_pin(mm_t *m, uint64_t va, obj_pin_t *pin);
+void obj_unpin(obj_pin_t pin);
 // the same for a shared object's area (o at obj_off, skew as vma_t's): the object set before any page of it is given one
 void vma_add_obj(mm_t *m, uint64_t start, uint64_t end, int prot, sobj_t *o, uint64_t obj_off, int skew);
 uint64_t vma_gap(mm_t *m, uint64_t len);
@@ -394,6 +402,11 @@ void park_keep(vtask_t *t);
 void vcpu_yield(vtask_t *t);
 void unpark(vtask_t *t);
 int64_t vm_mmap(mm_t *m, uint64_t addr, uint64_t len, int prot, int lflags, int fd, uint64_t off);
+// the GPU's render node (vm/gpu.c, DOCKLESS_GPU)
+int gpu_mmap_obj(int h, uint64_t addr, uint64_t len, uint64_t *off, sobj_t **obj);  // 0 and no object for ordinary files
+int gpu_ioctl(vtask_t *t, int g, uint64_t req, uint64_t arg, int64_t *r);  // the node's ioctls, a sync file's (1: answered)
+void gpu_wake(void);  // signals and task exit
+void gpu_closed(int h);  // a host fd's last reference gone
 int64_t vm_mremap(mm_t *m, uint64_t old, uint64_t olen, uint64_t nlen, int flags, uint64_t naddr);
 int64_t vm_mprotect(mm_t *m, uint64_t addr, uint64_t len, int prot);
 int va_range_ok(uint64_t va, uint64_t len);

@@ -576,6 +576,7 @@ void stat_d2l(const struct stat *s, struct lstat *l, const char *path, int fd) {
   l->dev = dev_d2l(s->st_dev); l->ino = s->st_ino; l->mode = guest_mode_m(s, path, fd, have); l->nlink = s->st_nlink;
   guest_owner_m(s, path, fd, &l->uid, &l->gid, have); l->rdev = rdev_d2l64(s->st_rdev); l->size = s->st_size;
   l->blksize = s->st_blksize; l->blocks = s->st_blocks;
+  if (gpu_node_st(s)) { l->mode = GPU_NODE_MODE; l->rdev = (GPU_NODE_MAJOR << 8) | GPU_NODE_MINOR; }  // the GPU's render node (vm/gpu.c)
   l->atime = s->st_atimespec.tv_sec; l->atime_ns = s->st_atimespec.tv_nsec;
   l->mtime = s->st_mtimespec.tv_sec; l->mtime_ns = s->st_mtimespec.tv_nsec;
   l->ctime = s->st_ctimespec.tv_sec; l->ctime_ns = s->st_ctimespec.tv_nsec;

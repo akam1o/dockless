@@ -13,6 +13,9 @@ typedef struct {
 
 void vcpu_vm_init(void);  // RAM allocated
 int vcpu_vm_map_layer(void *base, uint64_t ipa, uint64_t len);  // read and execute, 0 on success
+// guest RAM given other host pages (a device's memory, vm/gpu.c): the range unmapped, its host pages replaced, mapped again
+int vcpu_vm_unmap(uint64_t ipa, uint64_t len);  // 0 on success
+int vcpu_vm_map(void *host, uint64_t ipa, uint64_t len, int exec);  // read and write, execute too if exec, 0 on success
 void vcpu_create(vcpu_t *cpu, mm_t *m, int tso);
 void vcpu_destroy(vcpu_t *cpu);
 void vcpu_switch_mm(vcpu_t *cpu, mm_t *m);

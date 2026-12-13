@@ -2,6 +2,7 @@
 // shared objects (MAP_SHARED files, shared anonymous memory, SysV segments) and the host window each
 // address space is mirrored at.
 #include "vm.h"
+#include <dockless_testing.h>
 
 __thread struct mm *dkl_mm;  // the address space this thread's system calls work on
 
@@ -15,12 +16,23 @@ static size_t nfree, cap_free;
 uint32_t *chunk_refs = 0;  // address spaces mapping each chunk
 static pthread_mutex_t ram_lock = PTHREAD_MUTEX_INITIALIZER;
 
+uint64_t dkl_test_chunks_in_use(void) {
+  pthread_mutex_lock(&ram_lock);
+  uint64_t used = ram_next / CH - 1 - nfree;
+  pthread_mutex_unlock(&ram_lock);
+  return used;
+}
 uint64_t chunk_alloc(void) {
+  uint64_t pa = chunk_try_alloc();
+  if (!pa) DIE("guest memory exhausted");
+  return pa;
+}
+uint64_t chunk_try_alloc(void) {
   pthread_mutex_lock(&ram_lock);
   uint64_t pa;
   if (nfree) pa = free_chunks[--nfree];
   else {
-    if (ram_next + CH > RAM_SIZE) DIE("guest memory exhausted");
+    if (ram_next + CH > RAM_SIZE) { pthread_mutex_unlock(&ram_lock); return 0; }
     pa = RAM_IPA + ram_next;
     ram_next += CH;
   }
@@ -94,7 +106,7 @@ sobj_t *sobj_file(int fd, uint64_t phase) {
   sobj_t *o;
   for (o = sobjs; o; o = o->next) if (o->ino && o->dev == (uint64_t)st.st_dev && o->ino == st.st_ino) break;  // (any phase: one a file)
   if (o) {
-    o->refs++;
+    sobj_get(o);
     // writeback needs a writable fd: a read-only one that made the object gives way to one that can
     int acc = sys_fd_getfl(fd) & O_ACCMODE, have = o->fd >= 0 ? sys_fd_getfl(o->fd) & O_ACCMODE : -1;
     if (acc != O_RDONLY && have == O_RDONLY && o->fd_old < 0) { int d = sys_fd_dup(fd); if (d >= 0) { o->fd_old = o->fd; __atomic_store_n(&o->fd, d, __ATOMIC_RELEASE); } }
@@ -112,19 +124,34 @@ int64_t sobj_phase(int fd) {
   return r;
 }
 sobj_t *sobj_anon(void) {
+  sobj_t *o = sobj_try_anon();
+  if (!o) DIE("shared object allocation failed");
+  return o;
+}
+sobj_t *sobj_try_anon(void) {
   sobj_t *o = calloc(1, sizeof *o);
+  if (!o) return NULL;
   o->refs = 1; o->fd = -1; o->fd_old = -1;
   pthread_mutex_lock(&sobj_lock); o->next = sobjs; sobjs = o; pthread_mutex_unlock(&sobj_lock);
   return o;
 }
 void sobj_get(sobj_t *o) { if (o) __atomic_add_fetch(&o->refs, 1, __ATOMIC_SEQ_CST); }
+// The caller keeps o alive through release, but its last reference may be gone.
+int sobj_tryget(sobj_t *o) {
+  pthread_mutex_lock(&sobj_lock);
+  int live = __atomic_load_n(&o->refs, __ATOMIC_SEQ_CST) != 0;
+  if (live) sobj_get(o);
+  pthread_mutex_unlock(&sobj_lock);
+  return live;
+}
 void sobj_put(sobj_t *o) {
   if (!o) return;
   pthread_mutex_lock(&sobj_lock);
-  if (--o->refs) { pthread_mutex_unlock(&sobj_lock); return; }
+  if (__atomic_sub_fetch(&o->refs, 1, __ATOMIC_SEQ_CST)) { pthread_mutex_unlock(&sobj_lock); return; }
   for (sobj_t **pp = &sobjs; *pp; pp = &(*pp)->next) if (*pp == o) { *pp = o->next; break; }
   if (o->ino) __atomic_sub_fetch(&nfile_sobjs, 1, __ATOMIC_RELAXED);
   pthread_mutex_unlock(&sobj_lock);
+  if (o->release) { o->release(o); free(o->chunks); free(o); return; }
   for (size_t k = 0; k < o->nchunks; k++) if (o->chunks[k]) chunk_put(o->chunks[k]);
   if (o->fd >= 0) sys_fd_close(o->fd);
   if (o->fd_old >= 0) sys_fd_close(o->fd_old);
@@ -280,24 +307,30 @@ static uint64_t skew_host(mm_t *m, uint64_t va) {
   uint64_t *e = pte_walk(m, m->root, va, 0);
   return e && (*e & PTE_SKEW) && has_frame(*e) ? (uint64_t)pa_host(*e & PTE_ADDR) + (va & (PG - 1)) : 0;
 }
-// an object page's frame held through the host call (chunk_put *pin after), or 0 with *pin 0.
+// an object page's frame held through the host call (obj_unpin after), or 0.
 // Even a lined area can lose its window meanwhile (chunk_unline).
-uint64_t obj_pin(mm_t *m, uint64_t va, uint64_t *pin) {
-  *pin = 0;
+uint64_t obj_pin(mm_t *m, uint64_t va, obj_pin_t *pin) {
+  *pin = (obj_pin_t){0};
   if (va >= VA_SIZE || (!__atomic_load_n(&m->objs, __ATOMIC_ACQUIRE) && !__atomic_load_n(&m->skews, __ATOMIC_ACQUIRE))) return 0;
   pthread_mutex_lock(&m->lock);
   uint64_t *e = pte_walk(m, m->root, va, 0), h = 0;
   if (e && has_frame(*e)) {
     uint64_t frame = *e & PTE_ADDR;
-    vma_t *v = (*e & PTE_SKEW) ? NULL : vma_find(m, va);
+    vma_t *v = vma_find(m, va);
     if (!is_lay(frame) && ((*e & PTE_SKEW) || (v && v->obj))) {
-      *pin = CH_TRUNC(frame);
-      __atomic_add_fetch(refs(*pin), 1, __ATOMIC_SEQ_CST);
+      pin->pa = CH_TRUNC(frame);
+      __atomic_add_fetch(refs(pin->pa), 1, __ATOMIC_SEQ_CST);
+      // A blob's release replaces the backing even of a held chunk.
+      if (v && v->obj && v->obj->release) { pin->blob = v->obj; sobj_get(pin->blob); }
       h = (uint64_t)pa_host(frame) + (va & (PG - 1));
     }
   }
   pthread_mutex_unlock(&m->lock);
   return h;
+}
+void obj_unpin(obj_pin_t pin) {
+  chunk_put(pin.pa);
+  sobj_put(pin.blob);
 }
 uint64_t vm_gh(mm_t *m, uint64_t va) {
   uint64_t s = skew_host(m, va);
@@ -395,11 +428,14 @@ void win_protect(mm_t *m, uint64_t va16, int ro) {
   mach_vm_protect(mach_task_self(), WA(m, va16), CH, FALSE, ro ? VM_PROT_READ : VM_PROT_READ | VM_PROT_WRITE);
   if (w) *w = ro ? *w | bit : *w & ~bit;
 }
-void win_map(mm_t *m, uint64_t va16, uint64_t pa16, int ro) {
-  mach_vm_address_t t = WA(m, va16);
+int host_remap(void *dst, const void *src, uint64_t len) {
+  mach_vm_address_t t = (mach_vm_address_t)dst;
   vm_prot_t cp, mp;
-  kern_return_t kr = mach_vm_remap(mach_task_self(), &t, CH, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(),
-                                   (mach_vm_address_t)pa_host(pa16), FALSE, &cp, &mp, VM_INHERIT_NONE);
+  return mach_vm_remap(mach_task_self(), &t, len, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(),
+                       (mach_vm_address_t)src, FALSE, &cp, &mp, VM_INHERIT_NONE);
+}
+void win_map(mm_t *m, uint64_t va16, uint64_t pa16, int ro) {
+  int kr = host_remap((void *)WA(m, va16), pa_host(pa16), CH);
   if (kr) DIE("window remap: %d", kr);
   win_ro_mark(m, va16, va16 + CH, 0);
   if (ro) win_protect(m, va16, 1);
