@@ -1,0 +1,34 @@
+// One task's EL0 execution. Only kick may run on another thread.
+#pragma once
+#include <stdint.h>
+
+typedef struct mm mm_t;
+struct ctx;
+typedef struct regs { uint64_t x[31], sp, pc, pstate, tpidr, tpidrro, fpcr, fpsr; uint8_t q[32][16]; } regs_t;
+typedef struct { uint64_t id; void *state; } vcpu_t;  // backend private, lives with the task
+typedef struct {
+  enum { VCPU_EXCEPTION, VCPU_KICK, VCPU_RETRY } kind;
+  uint64_t esr, far, pc;  // exception only: faulting instruction, or after svc
+} vcpu_exit_t;
+
+void vcpu_vm_init(void);  // RAM allocated
+int vcpu_vm_map_layer(void *base, uint64_t ipa, uint64_t len);  // read and execute, 0 on success
+void vcpu_create(vcpu_t *cpu, mm_t *m, int tso);
+void vcpu_destroy(vcpu_t *cpu);
+void vcpu_switch_mm(vcpu_t *cpu, mm_t *m);
+int vcpu_set_tso(vcpu_t *cpu, int tso);  // 0 on success
+vcpu_exit_t vcpu_run(vcpu_t *cpu);  // retry: run again before delivering signals
+void vcpu_kick(vcpu_t *cpu);
+void vcpu_flush(vcpu_t *cpu);  // invalidate translations before resuming EL0
+
+void vcpu_get_regs(vcpu_t *cpu, regs_t *r);
+void vcpu_set_regs(vcpu_t *cpu, const regs_t *r);
+void vcpu_get_call(vcpu_t *cpu, struct ctx *ctx);  // x0-x8, fp, lr, sp, pc
+void vcpu_set_x(vcpu_t *cpu, int k, uint64_t x);
+uint64_t vcpu_sp(vcpu_t *cpu);
+void vcpu_set_sp(vcpu_t *cpu, uint64_t sp);
+uint64_t vcpu_pc(vcpu_t *cpu);
+void vcpu_set_pc(vcpu_t *cpu, uint64_t pc);
+void vcpu_set_pstate(vcpu_t *cpu, uint64_t pstate);
+void vcpu_set_fp(vcpu_t *cpu, uint64_t fpcr, uint64_t fpsr, const uint8_t q[32][16]);
+uint64_t vcpu_read_id(vcpu_t *cpu, int crm, int op2);  // MRS S3_0_C0_Cm_op2, 0 if unavailable

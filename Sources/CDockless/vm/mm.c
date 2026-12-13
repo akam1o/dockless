@@ -396,9 +396,9 @@ static int lay_chunk(mm_t *m, vma_t *v, uint64_t va16) {
   if (!base || data + fo + CH > len) return 0;  // (a data file shorter than its table says: read, zeros where it ends)
   uint64_t pa16 = base + data + fo, *e = pte_walk(m, m->root, va16, 1);
   // the page read in by the host first: a guest's first touch of a layer page not in the page cache
-  // could come back from hv_vcpu_run as an exit of no known reason (3, seen on grafana's cold start).
+  // could come back from vcpu_run as an exit of no known reason (3, seen on grafana's cold start).
   // Why Hypervisor.framework fails there is not known: a lone vCPU, outside the sandbox, reading such
-  // pages (kicked by hv_vcpus_exit meanwhile or not) never did.
+  // pages (kicked meanwhile or not) never did.
   (void)*(volatile uint8_t *)pa_host(pa16);
   win_map(m, va16, pa16, 1);
   if (v->prot & PROT_EXEC) sys_icache_invalidate(pa_host(pa16), CH);
@@ -717,16 +717,4 @@ int64_t vm_madvise(mm_t *m, uint64_t addr, uint64_t len, int advice) {
     memset(pa_host(*e & PTE_ADDR), 0, PG);
   }
   return 0;
-}
-
-void regs_get(hv_vcpu_t c, regs_t *r) {
-  for (int k = 0; k < 31; k++) hv_vcpu_get_reg(c, HV_REG_X0 + k, &r->x[k]);
-  hv_vcpu_get_sys_reg(c, HV_SYS_REG_SP_EL0, &r->sp);
-  hv_vcpu_get_sys_reg(c, HV_SYS_REG_ELR_EL1, &r->pc);
-  hv_vcpu_get_sys_reg(c, HV_SYS_REG_SPSR_EL1, &r->pstate);
-  hv_vcpu_get_sys_reg(c, HV_SYS_REG_TPIDR_EL0, &r->tpidr);
-  hv_vcpu_get_sys_reg(c, HV_SYS_REG_TPIDRRO_EL0, &r->tpidrro);
-  hv_vcpu_get_reg(c, HV_REG_FPCR, &r->fpcr);
-  hv_vcpu_get_reg(c, HV_REG_FPSR, &r->fpsr);
-  for (int k = 0; k < 32; k++) { hv_simd_fp_uchar16_t v; hv_vcpu_get_simd_fp_reg(c, HV_SIMD_FP_REG_Q0 + k, &v); memcpy(r->q[k], &v, 16); }
 }

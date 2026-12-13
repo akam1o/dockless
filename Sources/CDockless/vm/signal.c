@@ -48,7 +48,7 @@ static void rekick(int tid, uint64_t serial, int round) {
     if (procs[i]) for (vtask_t *o = procs[i]->tasks; o; o = o->next) if (o->tid == tid && o->serial == serial) { t = o; break; }
   int again = t && t->host && (t->dead || deliverable(t));
   if (again) {
-    if (t->has_vcpu) hv_vcpus_exit(&t->vcpu, 1);  // (back in the guest: the exit delivers it)
+    if (t->has_vcpu) vcpu_kick(&t->vcpu);  // (back in the guest: the exit delivers it)
     pthread_kill(t->host, SIGEMT);
   }
   else if (t) __atomic_store_n(&t->rekicking, 0, __ATOMIC_SEQ_CST);
@@ -61,7 +61,7 @@ static void rekick(int tid, uint64_t serial, int round) {
 // proc_lock held; the signal (or dead) is already set
 void kick(vtask_t *t) {
   if (t->host && !pthread_equal(t->host, pthread_self())) {
-    if (t->has_vcpu) hv_vcpus_exit(&t->vcpu, 1);
+    if (t->has_vcpu) vcpu_kick(&t->vcpu);
     pthread_kill(t->host, SIGEMT);  // a host system call returns EINTR
     if (!__atomic_exchange_n(&t->rekicking, 1, __ATOMIC_SEQ_CST)) {
       int tid = t->tid;
@@ -105,7 +105,6 @@ int stop_wait(vtask_t *t) {
   if (!p->stopped || t->dead) { int d = t->dead; pthread_mutex_unlock(&proc_lock); return d; }
   t->in_stop = 1;
   pthread_mutex_unlock(&proc_lock);
-  if (t->has_vcpu) to_el1(t);  // park saves the EL0 state from ELR/SPSR: a task back from a wait is at EL0 itself
   park(t);
   pthread_mutex_lock(&proc_lock);
   while (p->stopped && !t->dead && !((t->pending | p->pending) & SIGBIT(9))) pthread_cond_wait(&proc_cond, &proc_lock);
@@ -268,18 +267,6 @@ void host_control(void) {
   dispatch_resume(src);
 }
 
-// the vCPU stopped at EL0 (an asynchronous exit): park it at EL1 so ELR/SPSR describe where EL0 resumes
-void to_el1(vtask_t *t) {
-  uint64_t cpsr;
-  hv_vcpu_get_reg(t->vcpu, HV_REG_CPSR, &cpsr);
-  if (cpsr & 0xF) return;
-  uint64_t pc;
-  hv_vcpu_get_reg(t->vcpu, HV_REG_PC, &pc);
-  hv_vcpu_set_sys_reg(t->vcpu, HV_SYS_REG_ELR_EL1, pc);
-  hv_vcpu_set_sys_reg(t->vcpu, HV_SYS_REG_SPSR_EL1, cpsr);
-  hv_vcpu_set_reg(t->vcpu, HV_REG_CPSR, 0x3c5);
-  hv_vcpu_set_reg(t->vcpu, HV_REG_PC, KERNEL_VA + ERET_STUB);
-}
 _Static_assert(__builtin_offsetof(struct sigframe, fault) - 128 == 176, "mcontext offset");
 _Static_assert(__builtin_offsetof(struct sigframe, fp) % 16 == 0, "fpsimd alignment");
 
@@ -348,9 +335,8 @@ again:
   t->blocked = old | amask | ((flags & 0x40000000) ? 0 : SIGBIT(sig));  // SA_NODEFER
   if (flags & 0x80000000) p->act[sig].handler = 0;                      // SA_RESETHAND
   pthread_mutex_unlock(&proc_lock);
-  to_el1(t);
   regs_t r;
-  regs_get(t->vcpu, &r);
+  vcpu_get_regs(&t->vcpu, &r);
   if (restart && (flags & 0x10000000)) { r.pc -= 4; r.x[0] = t->orig_x0; }  // SA_RESTART: the call runs again
   uint64_t base = r.sp;
   if ((flags & 0x08000000) && t->alt_size && !(r.sp > t->alt_sp && r.sp <= t->alt_sp + t->alt_size)) base = t->alt_sp + t->alt_size;
@@ -382,31 +368,28 @@ again:
     pthread_mutex_lock(&proc_lock); p->exiting = 1; proc_exit_locked(p, 11); pthread_mutex_unlock(&proc_lock);
     return 1;
   }
-  hv_vcpu_set_reg(t->vcpu, HV_REG_X0, sig);
-  hv_vcpu_set_reg(t->vcpu, HV_REG_X1, sp);
-  hv_vcpu_set_reg(t->vcpu, HV_REG_X2, sp + 128);
-  hv_vcpu_set_reg(t->vcpu, HV_REG_X3, (uint64_t)x86_restart);
-  hv_vcpu_set_reg(t->vcpu, HV_REG_X4, (uint64_t)x86_handled);
-  hv_vcpu_set_reg(t->vcpu, HV_REG_X30, (flags & 0x04000000) ? restorer : TRAMP_VA);
-  hv_vcpu_set_sys_reg(t->vcpu, HV_SYS_REG_SP_EL0, sp);
-  hv_vcpu_set_sys_reg(t->vcpu, HV_SYS_REG_ELR_EL1, handler);
-  hv_vcpu_set_sys_reg(t->vcpu, HV_SYS_REG_SPSR_EL1, r.pstate & ~0xFull);
+  vcpu_set_x(&t->vcpu, 0, sig);
+  vcpu_set_x(&t->vcpu, 1, sp);
+  vcpu_set_x(&t->vcpu, 2, sp + 128);
+  vcpu_set_x(&t->vcpu, 3, (uint64_t)x86_restart);
+  vcpu_set_x(&t->vcpu, 4, (uint64_t)x86_handled);
+  vcpu_set_x(&t->vcpu, 30, (flags & 0x04000000) ? restorer : TRAMP_VA);
+  vcpu_set_sp(&t->vcpu, sp);
+  vcpu_set_pc(&t->vcpu, handler);
+  vcpu_set_pstate(&t->vcpu, r.pstate);
   return 0;
 }
 
 void do_sigreturn(vtask_t *t) {
-  uint64_t sp;
-  hv_vcpu_get_sys_reg(t->vcpu, HV_SYS_REG_SP_EL0, &sp);
+  uint64_t sp = vcpu_sp(&t->vcpu);
   struct sigframe fr, *f = &fr;
   if (user_read(t->mm, sp, f, sizeof *f)) return;  // (through the page tables, as deliver wrote it)
-  for (int k = 0; k < 31; k++) hv_vcpu_set_reg(t->vcpu, HV_REG_X0 + k, f->regs[k]);
-  hv_vcpu_set_sys_reg(t->vcpu, HV_SYS_REG_SP_EL0, f->sp);
-  hv_vcpu_set_sys_reg(t->vcpu, HV_SYS_REG_ELR_EL1, f->pc);
-  hv_vcpu_set_sys_reg(t->vcpu, HV_SYS_REG_SPSR_EL1, f->pstate & 0xF0000000ull);
+  for (int k = 0; k < 31; k++) vcpu_set_x(&t->vcpu, k, f->regs[k]);
+  vcpu_set_sp(&t->vcpu, f->sp);
+  vcpu_set_pc(&t->vcpu, f->pc);
+  vcpu_set_pstate(&t->vcpu, f->pstate & 0xF0000000ull);
   if (f->fp.magic == 0x46508001) {
-    hv_vcpu_set_reg(t->vcpu, HV_REG_FPSR, f->fp.fpsr);
-    hv_vcpu_set_reg(t->vcpu, HV_REG_FPCR, f->fp.fpcr);
-    for (int k = 0; k < 32; k++) { hv_simd_fp_uchar16_t v; memcpy(&v, f->fp.v[k], 16); hv_vcpu_set_simd_fp_reg(t->vcpu, HV_SIMD_FP_REG_Q0 + k, v); }
+    vcpu_set_fp(&t->vcpu, f->fp.fpcr, f->fp.fpsr, f->fp.v);
   }
   pthread_mutex_lock(&proc_lock);
   t->blocked = f->uc_sigmask[0] & ~UNBLOCKABLE;

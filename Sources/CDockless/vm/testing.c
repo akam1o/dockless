@@ -5,7 +5,7 @@
 
 static void test_memory(void);
 
-// vm_init's guest memory, without hv_vm_create and hv_vm_map (which need the hypervisor entitlement)
+// vm_init's guest memory, without a backend (no hypervisor entitlement)
 static void test_memory(void) {
   ram = mmap(NULL, RAM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON | MAP_NORESERVE, -1, 0);
   chunk_refs = mmap(NULL, RAM_SIZE / CH * 4, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
@@ -34,7 +34,7 @@ uint64_t dkl_test_gx(mm_t *m, uint64_t a) {
   return h;
 }
 // a system call t makes, as task_run passes it to vm_syscall. vm_syscall reads the registers from the
-// vCPU first: with none (no VM, no entitlement) those reads fail and leave ctx as set here, and the
+// vCPU first: with none (no VM, no entitlement) it leaves ctx as set here, and the
 // result is left in ctx.x[0]. The task holds a "vCPU" (has_vcpu) so that nothing unparks it; a call
 // that would wait parks it, though, and a park needs a real one: tests make no such call.
 int64_t dkl_test_vm_syscall(vtask_t *t, int nr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, int *done) {
@@ -111,7 +111,7 @@ void dkl_test_proc_free(proc_t *p) {
 vtask_t *dkl_test_task_new(proc_t *p, int tid) {
   vtask_t *t = calloc(1, sizeof *t);
   t->tid = tid; t->proc = p; t->mm = p->mm;  // no host thread: kick() leaves it be
-  t->has_vcpu = 1;  // as while it runs guest code (its vCPU, 0, is no real one: every call on it fails)
+  t->has_vcpu = 1;  // as while it runs guest code (no backend state)
   pthread_mutex_lock(&proc_lock);
   t->next = p->tasks; p->tasks = t; p->ntasks++;
   pthread_mutex_unlock(&proc_lock);

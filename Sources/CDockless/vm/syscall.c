@@ -469,7 +469,7 @@ void fd_tables_init(void) {
 }
 
 // membarrier: a full barrier on every other thread of this address space (all = every process's) that runs
-// in the guest now. Linux interrupts them (an IPI); here each is made to leave its vCPU (hv_vcpus_exit) and
+// in the guest now. Linux interrupts them (an IPI); here each is made to leave its vCPU and
 // waited for until it has (an exit: what an interrupt is, a barrier and a context synchronization). One in a
 // host call or waiting has been out already. CoreCLR's FlushProcessWriteBuffers is this (its GC's suspension
 // of threads rests on it); without it, it fell back to mprotect, whose IPIs dockless has none of: no barrier
@@ -489,7 +489,7 @@ static int barrier_all(vtask_t *self_t, int all) {
         cap = ncap;
       }
       w[n++] = (struct want){o->tid, o->serial, __atomic_load_n(&o->guest_runs, __ATOMIC_SEQ_CST)};
-      hv_vcpus_exit(&o->vcpu, 1);
+      vcpu_kick(&o->vcpu);
     }
     if (short_of) break;
   }
@@ -508,7 +508,7 @@ static int barrier_all(vtask_t *self_t, int all) {
       if (!o || !__atomic_load_n(&o->in_guest, __ATOMIC_SEQ_CST) || __atomic_load_n(&o->guest_runs, __ATOMIC_SEQ_CST) != w[k].runs) w[k].tid = 0;
       else {
         left++;
-        if (round % 1000 == 999 && o->has_vcpu) hv_vcpus_exit(&o->vcpu, 1);  // (asked again, in case)
+        if (round % 1000 == 999 && o->has_vcpu) vcpu_kick(&o->vcpu);  // (asked again, in case)
       }
     }
     pthread_mutex_unlock(&proc_lock);
@@ -536,11 +536,7 @@ static int64_t do_membarrier(vtask_t *t, int cmd, unsigned flags) {
 // a guest system call; 1: this thread is done, 2: the whole process is
 int vm_syscall(vtask_t *t) {
   ctx_t *c = &t->ctx;
-  for (int k = 0; k < 9; k++) hv_vcpu_get_reg(t->vcpu, HV_REG_X0 + k, &c->x[k]);
-  hv_vcpu_get_reg(t->vcpu, HV_REG_X29, &c->x[29]);  // (the frame record: SIGINFO's dump of a thread waiting here)
-  hv_vcpu_get_reg(t->vcpu, HV_REG_X30, &c->x[30]);
-  hv_vcpu_get_sys_reg(t->vcpu, HV_SYS_REG_SP_EL0, &c->sp);
-  hv_vcpu_get_sys_reg(t->vcpu, HV_SYS_REG_ELR_EL1, &c->pc);
+  vcpu_get_call(&t->vcpu, c);
   mm_t *m = t->mm;
   proc_t *p = t->proc;
   uint64_t *a = c->x;
@@ -564,13 +560,13 @@ int vm_syscall(vtask_t *t) {
     }
     t->last_nr = -1;
     c->x[0] = (uint64_t)sr;
-    hv_vcpu_set_reg(t->vcpu, HV_REG_X0, (uint64_t)sr);
+    vcpu_set_x(&t->vcpu, 0, (uint64_t)sr);
     return 0;
   }
   if (is_x86 && x86_call(a, &x86) < 0) {  // an x86-64 program's (vm/x86.c)
     unsupported_note(U_AMD64_SYSCALL, (int64_t)x86_nr, 0);  // (one it has no answer for: recorded, sys/unsupported.c)
     t->last_nr = -1;
-    hv_vcpu_set_reg(t->vcpu, HV_REG_X0, (uint64_t)-38);  // ENOSYS (Linux's)
+    vcpu_set_x(&t->vcpu, 0, (uint64_t)-38);  // ENOSYS (Linux's)
     return 0;
   }
   int nr = (int)a[8];
@@ -702,7 +698,7 @@ int vm_syscall(vtask_t *t) {
       if (a[0] == 0x4d4d444c) {                         // PR_SET_MEM_MODEL
         if (a[1] > 1) { r = -EINVAL; break; }
         // (the task's only once the vCPU took it: a mode it lacks is neither reported nor set again later)
-        r = hv_vcpu_set_sys_reg(t->vcpu, HV_SYS_REG_ACTLR_EL1, a[1] ? 2 : 0) == HV_SUCCESS ? 0 : -EINVAL;
+        r = vcpu_set_tso(&t->vcpu, (int)a[1]) ? -EINVAL : 0;
         if (!r) t->tso = (int)a[1];
         break;
       }
@@ -960,7 +956,7 @@ int vm_syscall(vtask_t *t) {
       pthread_mutex_unlock(&proc_lock);
       unpark(t);
       r = -4;
-      hv_vcpu_set_reg(t->vcpu, HV_REG_X0, (uint64_t)r);
+      vcpu_set_x(&t->vcpu, 0, (uint64_t)r);
       return 0;  // no restart
     }
     case 137: {  // rt_sigtimedwait
@@ -1598,7 +1594,7 @@ call_done:
   if (vm_log && r == -14) fprintf(stderr, "[dockless] tid %d: call %d (%llx, %llx, %llx, %llx) -> EFAULT\n", t->tid, nr, c->x[0], c->x[1], c->x[2], c->x[3]);
   if (vm_log && r < 0 && (nr == 134 || nr == 132 || nr == 135)) fprintf(stderr, "[dockless] tid %d: call %d (%llx, %llx, %llx) -> %lld pc %llx lr %llx\n", t->tid, nr, a[0], a[1], a[2], r, c->pc, c->x[30]);
   if (x86) r = x86_post(x86, m, x86_orig, r);  // (x86-64's results and structures)
-  hv_vcpu_set_reg(t->vcpu, HV_REG_X0, (uint64_t)r);
+  vcpu_set_x(&t->vcpu, 0, (uint64_t)r);
   c->x[0] = (uint64_t)r;  // (read by nothing else: where tests, which have no vCPU, find the result)
   t->restartable = r != -4 || filtered ? 0 : never_restarted(nr, a) ? 2 : 1;  // (a filter's EINTR: never)
   // the first thread's ids changed (setuid and its kin, setgroups, prctl's): its process's as the others see them

@@ -69,7 +69,7 @@ uint64_t lay_ipa(int fd, uint64_t *len_out) {
   }
   void *p = mmap(lay + lay_next, len, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, 0);
   if (p == MAP_FAILED) goto out;
-  if (hv_vm_map(p, LAY_IPA + lay_next, len, HV_MEMORY_READ | HV_MEMORY_EXEC)) {
+  if (vcpu_vm_map_layer(p, LAY_IPA + lay_next, len)) {
     mmap(p, len, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED | MAP_NORESERVE, -1, 0);
     goto out;
   }

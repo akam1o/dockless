@@ -1,4 +1,4 @@
-// Tasks: one guest thread on one host thread and one vCPU; the VM and its EL1 side; the run loop
+// Tasks: one guest thread on one host thread and one vCPU; the run loop
 // that takes the guest's exits; host faults on the window; starting a container (vm_start).
 #include "vm.h"
 const char *dkl_workdir = 0;
@@ -7,7 +7,6 @@ static uint64_t now_ns(void);
 static void stats_print(void);
 static void host_fault(int sig, siginfo_t *si, void *ucv);
 static void vm_init(void);
-static void vcpu_setup(vtask_t *t);
 static void vcpu_take(vtask_t *t, const regs_t *r);
 static void vcpu_give(vtask_t *t);
 static void task_done(vtask_t *t);
@@ -79,29 +78,12 @@ static void host_fault(int sig, siginfo_t *si, void *ucv) {
   if (p->sa_flags & SA_SIGINFO) p->sa_sigaction(sig, si, ucv);
   else { signal(sig, SIG_DFL); raise(sig); }
 }
-static mm_t kernel_mm;
 
 static void vm_init(void) {
-  HV(hv_vm_create(NULL));
   ram = mmap(NULL, RAM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON | MAP_NORESERVE, -1, 0);
   if (ram == MAP_FAILED) DIE("guest memory: %s", strerror(errno));
   chunk_refs = mmap(NULL, RAM_SIZE / CH * 4, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
-  HV(hv_vm_map(ram, RAM_IPA, RAM_SIZE, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
-  // vector table: each of the 16 entries is hvc #index, then eret
-  vectors_pa = chunk_alloc();
-  uint32_t *v = pa_host(vectors_pa);
-  for (int k = 0; k < 16; k++) { v[k * 32] = 0xD4000002 | (k << 5); v[k * 32 + 1] = 0xD69F03E0; }
-  uint32_t *f = v + FLUSH_STUB / 4;
-  f[1] = 0xD5033B9F;  // dsb ish
-  f[2] = 0xD5033FDF;  // isb
-  f[3] = 0xD69F03E0;  // eret
-  v[ERET_STUB / 4] = 0xD69F03E0;
-  f[0] = 0xD508831F;  // tlbi vmalle1is (inner shareable: every vCPU)
-  sys_icache_invalidate(v, PG);
-  pthread_mutex_init(&kernel_mm.lock, NULL);
-  kernel_root = table_alloc(&kernel_mm);
-  uint64_t *e = pte_walk(&kernel_mm, kernel_root, KERNEL_VA, 1);
-  *e = vectors_pa | PTE_PAGE | PTE_AF | PTE_SH | PTE_UXN | PTE_AP_RO;  // EL1 read and execute only
+  vcpu_vm_init();
   struct sigaction sa = {0};
   sa.sa_sigaction = host_fault;
   sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
@@ -111,28 +93,6 @@ static void vm_init(void) {
   struct sigaction k = {0};
   k.sa_handler = kick_noop;  // no SA_RESTART: a blocked host call returns EINTR
   sigaction(SIGEMT, &k, NULL);
-}
-
-static void vcpu_setup(vtask_t *t) {
-  hv_vcpu_t c;
-  HV(hv_vcpu_create(&c, &t->exit, NULL));
-  t->vcpu = c;
-  HV(hv_vcpu_set_sys_reg(c, HV_SYS_REG_MAIR_EL1, 0x00FF));  // attr0 normal write-back, attr1 device
-  // T0SZ=T1SZ=16 (48-bit), 4 KB granules, inner-shareable write-back walks, 40-bit IPA, 16-bit ASIDs
-  uint64_t tcr = 16 | (1ull << 8) | (1ull << 10) | (3ull << 12) | (16ull << 16) | (1ull << 24) | (1ull << 26) | (3ull << 28) |
-                 (2ull << 30) | (2ull << 32) | (1ull << 36);
-  HV(hv_vcpu_set_sys_reg(c, HV_SYS_REG_TCR_EL1, tcr));
-  HV(hv_vcpu_set_sys_reg(c, HV_SYS_REG_TTBR0_EL1, t->mm->root | ((uint64_t)t->mm->asid << 48)));
-  HV(hv_vcpu_set_sys_reg(c, HV_SYS_REG_TTBR1_EL1, kernel_root));
-  HV(hv_vcpu_set_sys_reg(c, HV_SYS_REG_VBAR_EL1, KERNEL_VA));
-  HV(hv_vcpu_set_sys_reg(c, HV_SYS_REG_CPACR_EL1, 3ull << 20));  // FP and SIMD at EL0 and EL1
-  HV(hv_vcpu_set_sys_reg(c, HV_SYS_REG_CNTKCTL_EL1, 3));         // EL0 reads the counters
-  HV(hv_vcpu_set_vtimer_offset(c, 0));  // every vCPU's virtual counter mach_absolute_time (the runner's clock: DKLT)
-  // M, C, SA, SA0, I, DZE, UCT, nTWI, nTWE, UCI, plus the RES1 bits Linux sets
-  uint64_t sctlr = 1 | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 12) | (1 << 14) | (1 << 15) | (1 << 16) | (1 << 18) | (1 << 26) |
-                   (1 << 11) | (1 << 20) | (1 << 22) | (1 << 23) | (1 << 28) | (1 << 29);
-  HV(hv_vcpu_set_sys_reg(c, HV_SYS_REG_SCTLR_EL1, sctlr));
-  if (t->tso) HV(hv_vcpu_set_sys_reg(c, HV_SYS_REG_ACTLR_EL1, 2));
 }
 
 // A VM has at most 64 vCPUs, and one runs only on the thread that made it, so a task gives its vCPU
@@ -159,14 +119,14 @@ static void vcpu_take(vtask_t *t, const regs_t *r) {
   vcpu_free--;
   if (vcpu_free > 0) __atomic_store_n(&vcpu_demand, 0, __ATOMIC_RELEASE);
   pthread_mutex_unlock(&vcpu_lock);
-  vcpu_setup(t);
-  regs_set(t->vcpu, r);
+  vcpu_create(&t->vcpu, t->mm, t->tso);
+  vcpu_set_regs(&t->vcpu, r);
   t->has_vcpu = 1;
 }
 static void vcpu_give(vtask_t *t) {
   if (!t->has_vcpu) return;
   t->has_vcpu = 0;
-  hv_vcpu_destroy(t->vcpu);
+  vcpu_destroy(&t->vcpu);
   pthread_mutex_lock(&vcpu_lock);
   vcpu_free++;
   pthread_cond_signal(&vcpu_cond);
@@ -179,7 +139,7 @@ static void vcpu_give(vtask_t *t) {
 void park(vtask_t *t) {
   if (!t || !t->has_vcpu) return;
   uint64_t t0 = vm_stats ? now_ns() : 0;
-  regs_get(t->vcpu, &t->parked);
+  vcpu_get_regs(&t->vcpu, &t->parked);
   vcpu_give(t);
   ST_ADD(st_npark, 1); ST_ADD(st_park, now_ns() - t0);
 }
@@ -265,18 +225,6 @@ int64_t vm_mmap(mm_t *m, uint64_t addr, uint64_t len, int prot, int lflags, int 
   if ((lflags & 3) == MAP_SHARED) unsupported_note(U_MMAP_SHARED, anon != 0, 0);
   vma_add(m, addr, addr + len, prot & 7, lflags & 3, anon ? -1 : fd, off, filesz);
   return addr;
-}
-// start (or restart) at EL0 with this state
-void regs_set(hv_vcpu_t c, const regs_t *r) {
-  for (int k = 0; k < 31; k++) hv_vcpu_set_reg(c, HV_REG_X0 + k, r->x[k]);
-  hv_vcpu_set_sys_reg(c, HV_SYS_REG_SP_EL0, r->sp);
-  hv_vcpu_set_reg(c, HV_REG_PC, r->pc);
-  hv_vcpu_set_reg(c, HV_REG_CPSR, r->pstate & ~0xFull);  // EL0t
-  hv_vcpu_set_sys_reg(c, HV_SYS_REG_TPIDR_EL0, r->tpidr);
-  hv_vcpu_set_sys_reg(c, HV_SYS_REG_TPIDRRO_EL0, r->tpidrro);
-  hv_vcpu_set_reg(c, HV_REG_FPCR, r->fpcr);
-  hv_vcpu_set_reg(c, HV_REG_FPSR, r->fpsr);
-  for (int k = 0; k < 32; k++) { hv_simd_fp_uchar16_t v; memcpy(&v, r->q[k], 16); hv_vcpu_set_simd_fp_reg(c, HV_SIMD_FP_REG_Q0 + k, v); }
 }
 
 vtask_t *task_new(proc_t *p, mm_t *m, regs_t *start) {
@@ -423,34 +371,19 @@ static void task_run(vtask_t *t) {
     if (t->dead) return;
     uint64_t g0 = vm_stats ? now_ns() : 0;
     __atomic_store_n(&t->in_guest, 1, __ATOMIC_SEQ_CST);
-    HV(hv_vcpu_run(t->vcpu));
+    vcpu_exit_t ex = vcpu_run(&t->vcpu);
     __atomic_store_n(&t->in_guest, 0, __ATOMIC_SEQ_CST);
     __atomic_add_fetch(&t->guest_runs, 1, __ATOMIC_SEQ_CST);
     uint64_t g1 = vm_stats ? now_ns() : 0;
     ST_ADD(st_guest, g1 - g0);
-    hv_vcpu_exit_t *ex = t->exit;
     t->restartable = 0;
-    if (ex->reason == HV_EXIT_REASON_CANCELED) {
+    if (ex.kind != VCPU_EXCEPTION) {
       ST_ADD(st_ncancel, 1);
-      // stopped on a vector entry: an exception from EL0 is under way, its hvc not yet run. Let it
-      // reach us first, or a signal set up now would have the call run with the handler's registers.
-      uint64_t cpsr, pc;
-      hv_vcpu_get_reg(t->vcpu, HV_REG_CPSR, &cpsr);
-      hv_vcpu_get_reg(t->vcpu, HV_REG_PC, &pc);
-      if ((cpsr & 0xF) && pc >= KERNEL_VA && pc < KERNEL_VA + 0x800 && !((pc - KERNEL_VA) & 0x7F)) continue;
+      if (ex.kind == VCPU_RETRY) continue;
       goto resume;
     }
-    if (ex->reason != HV_EXIT_REASON_EXCEPTION || (ex->exception.syndrome >> 26) != 0x16) {
-      uint64_t pc; hv_vcpu_get_reg(t->vcpu, HV_REG_PC, &pc);
-      DIE("vm: exit %d syndrome %#llx at %#llx", ex->reason, ex->exception.syndrome, pc);
-    }
-    int vec = ex->exception.syndrome & 0xffff;
-    uint64_t esr, far, elr;
-    hv_vcpu_get_sys_reg(t->vcpu, HV_SYS_REG_ESR_EL1, &esr);
-    hv_vcpu_get_sys_reg(t->vcpu, HV_SYS_REG_FAR_EL1, &far);
-    hv_vcpu_get_sys_reg(t->vcpu, HV_SYS_REG_ELR_EL1, &elr);
+    uint64_t esr = ex.esr, far = ex.far, pc = ex.pc;
     int ec = (int)(esr >> 26), kill_sig = 0;
-    if (vec != 8) DIE("vm: exception vector %d (esr %#llx far %#llx elr %#llx)", vec, esr, far, elr);
     if (ec == 0x15) {  // svc
       int done = vm_syscall(t);
       if (vm_stats) {
@@ -471,23 +404,24 @@ static void task_run(vtask_t *t) {
         pthread_mutex_unlock(&t->mm->lock);
         kill_sig = 11;
         t->fault_sig = 11; t->fault_code = fv ? 2 : 1; t->fault_addr = far;  // SEGV_ACCERR, SEGV_MAPERR
-        if (vm_log || (t->proc->act[11].handler <= 1 && !t->proc->x86_upcall)) fprintf(stderr, "dockless: pid %d: segmentation fault at %#llx (pc %#llx, esr %#llx)\n", t->proc->pid, far, elr, esr);
+        if (vm_log || (t->proc->act[11].handler <= 1 && !t->proc->x86_upcall))
+          fprintf(stderr, "dockless: pid %d: segmentation fault at %#llx (pc %#llx, esr %#llx)\n", t->proc->pid, far, pc, esr);
       }
     } else if (ec == 0x18 && (esr & 1) && ((esr >> 20) & 3) == 3 && !((esr >> 14) & 7) && !((esr >> 10) & 15)) {
       // MRS of an ID register, which Linux emulates for EL0: the vCPU's own value
       int op2 = (esr >> 17) & 7, crm = (esr >> 1) & 15, rt = (esr >> 5) & 31;
-      uint64_t v = 0;
-      if (hv_vcpu_get_sys_reg(t->vcpu, (hv_sys_reg_t)((3 << 14) | (crm << 3) | op2), &v)) v = 0;
-      if (rt != 31) hv_vcpu_set_reg(t->vcpu, HV_REG_X0 + rt, v);
-      hv_vcpu_set_sys_reg(t->vcpu, HV_SYS_REG_ELR_EL1, elr + 4);
-    } else if (ec == 0x3C) { kill_sig = 5; t->fault_sig = 5; t->fault_code = 1; t->fault_addr = elr; }  // brk: SIGTRAP
-    else if (ec == 0x22 || ec == 0x26) { kill_sig = 7; t->fault_sig = 7; t->fault_code = 1; t->fault_addr = ec == 0x22 ? elr : far; }  // misaligned pc or sp: SIGBUS
+      uint64_t v = vcpu_read_id(&t->vcpu, crm, op2);
+      if (rt != 31) vcpu_set_x(&t->vcpu, rt, v);
+      vcpu_set_pc(&t->vcpu, pc + 4);
+    } else if (ec == 0x3C) { kill_sig = 5; t->fault_sig = 5; t->fault_code = 1; t->fault_addr = pc; }  // brk: SIGTRAP
+    else if (ec == 0x22 || ec == 0x26) { kill_sig = 7; t->fault_sig = 7; t->fault_code = 1; t->fault_addr = ec == 0x22 ? pc : far; }  // misaligned pc or sp: SIGBUS
     else {
       uint32_t insn = 0;
-      if (user_read(t->mm, elr, &insn, 4)) insn = 0;
+      if (user_read(t->mm, pc, &insn, 4)) insn = 0;
       kill_sig = 4;
-      t->fault_sig = 4; t->fault_code = 1; t->fault_addr = elr;  // ILL_ILLOPC
-      if (vm_log || (t->proc->act[4].handler <= 1 && !t->proc->x86_upcall)) fprintf(stderr, "dockless: pid %d: exception class %#x at %#llx (esr %#llx, instruction %08x)\n", t->proc->pid, ec, elr, esr, insn);
+      t->fault_sig = 4; t->fault_code = 1; t->fault_addr = pc;  // ILL_ILLOPC
+      if (vm_log || (t->proc->act[4].handler <= 1 && !t->proc->x86_upcall))
+        fprintf(stderr, "dockless: pid %d: exception class %#x at %#llx (esr %#llx, instruction %08x)\n", t->proc->pid, ec, pc, esr, insn);
     }
     if (kill_sig) {  // a synchronous signal: to its handler if there is one, else the process ends
       pthread_mutex_lock(&proc_lock);
@@ -511,11 +445,8 @@ static void task_run(vtask_t *t) {
     // EINTR, no signal behind it: given the EINTR after a thousand runs in a row, not run for ever.)
     if (t->restartable && !deliverable(t) && ++t->reruns > 1000) t->restartable = 0;
     if (t->restartable && !deliverable(t)) {
-      to_el1(t);  // a call that waited came back on a new vCPU, already at EL0
-      uint64_t elr;
-      hv_vcpu_get_sys_reg(t->vcpu, HV_SYS_REG_ELR_EL1, &elr);
-      hv_vcpu_set_sys_reg(t->vcpu, HV_SYS_REG_ELR_EL1, elr - 4);
-      hv_vcpu_set_reg(t->vcpu, HV_REG_X0, t->orig_x0);
+      vcpu_set_pc(&t->vcpu, vcpu_pc(&t->vcpu) - 4);
+      vcpu_set_x(&t->vcpu, 0, t->orig_x0);
       t->restartable = 0;
     }
     int dv = deliver(t, t->restartable == 1);  // (2: one a handler ends, SA_RESTART or not)
@@ -524,8 +455,7 @@ static void task_run(vtask_t *t) {
     // (its own changes, after the last of them; the mm's from a thread not a task's)
     if (t->tlb_flush | __atomic_exchange_n(&t->mm->tlb_dirty, 0, __ATOMIC_ACQ_REL)) {
       t->tlb_flush = 0;
-      to_el1(t);
-      hv_vcpu_set_reg(t->vcpu, HV_REG_PC, KERNEL_VA + FLUSH_STUB);
+      vcpu_flush(&t->vcpu);
     }
   }
 }

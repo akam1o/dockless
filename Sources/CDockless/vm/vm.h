@@ -1,9 +1,5 @@
-// The VM side of libdockless: each container's processes run in one Hypervisor.framework VM whose
-// kernel is this process. What the files of vm/ share; the rest stays static to each.
-//
-// Containers in a VM: Hypervisor.framework runs Linux code natively at EL0, and this host process is
-// its kernel. The guest's EL1 holds nothing but a vector table that hands every exception to the host
-// (hvc), so page tables, faults, scheduling and system calls are all host code.
+// One container's processes share a VM. The host is their kernel: page tables, faults, scheduling
+// and system calls are host code. vcpu.h supplies EL0 execution.
 //
 // Memory. Guest physical memory is one shared host region mapped at RAM_IPA, handed out in 16 KB
 // chunks (the host's page size) although the guest's pages are 4 KB. Each address space (mm) also has
@@ -14,9 +10,9 @@
 // A window page the guest has not touched yet faults in from the host side too (host_fault).
 #pragma once
 #include "../internal.h"
+#include "vcpu.h"
 #include <dockless.h>
 #include <CoreServices/CoreServices.h>
-#include <Hypervisor/Hypervisor.h>
 #include <dispatch/dispatch.h>
 #include <dirent.h>
 #include <errno.h>
@@ -46,8 +42,6 @@
 #define WIN_SLOTS 512                        // a 512 GB window per address space
 #define WIN_SIZE ((uint64_t)WIN_SLOTS << REGION_BITS)
 #define NREGIONS (1u << (VA_BITS - REGION_BITS))
-#define KERNEL_VA 0xFFFFFFFFFFE00000ull  // the vector page, through TTBR1
-#define HV(x) do { hv_return_t r_ = (x); if (r_) DIE("%s: %#x", #x, r_); } while (0)
 #define PTE_VALID 1ull
 #define PTE_TABLE 3ull
 #define PTE_PAGE 3ull
@@ -63,8 +57,6 @@
 #define PTE_SKEW (1ull << 57) // software: a page of a shared object's area not lined up with its chunks (vma_t skew), on
                               // its own: its frame one 4 KB page of an object's chunk, counted per page, no window
 #define PTE_ADDR 0x0000FFFFFFFFF000ull
-
-typedef struct mm mm_t;
 
 typedef struct vma {
   uint64_t start, end;
@@ -133,26 +125,24 @@ typedef struct proc proc_t;
 struct sinfo { int32_t code, pid, uid, status; uint64_t value; };
 // a real-time signal's instances after the first (pending with si[sig]), each its own, as Linux queues them
 struct rtq { struct sinfo *v; int n, cap; };
-typedef struct regs { uint64_t x[31], sp, pc, pstate, tpidr, tpidrro, fpcr, fpsr; uint8_t q[32][16]; } regs_t;
 typedef struct vtask {
   int tid;
   uint64_t guest_sent;  // pid 1's threads': as its process's guest_sent, for what is pending on the thread
   proc_t *proc;
   mm_t *mm;
-  hv_vcpu_t vcpu;
-  hv_vcpu_exit_t *exit;
+  vcpu_t vcpu;
   ctx_t ctx;           // what sys/ sees of a system call
   uint64_t clear_tid;  // CLONE_CHILD_CLEARTID / set_tid_address
   int dead;            // its process exited: stop at the next exit
   regs_t *start;       // the EL0 state a new task begins with
-  int tso;             // PR_SET_MEM_MODEL: x86's memory order (ACTLR_EL1.EnTSO), for FEX
+  int tso;             // PR_SET_MEM_MODEL: x86's memory order, for FEX
   uint32_t persona;    // personality(2): the task's, inherited on clone
   char comm[16];       // PR_SET_NAME's, a thread but its process's first (that one's is its process's name); "" none
   struct sinfo si[65]; // what each signal pending on it carries (the first, while it stays pending; proc_lock)
   struct rtq rtq[33];  // its real-time signals' (32 to 64) further instances
   int pdeath_sig;      // PR_SET_PDEATHSIG: sent to the process when the thread that made it ends (0: none; never inherited; proc_lock)
   uint32_t pdeath_gen; // the ids' generation it was set under: one changed since (setuid and its kin) has it gone
-  int has_vcpu;        // a vCPU is held only while the task runs guest code or a call that does not wait
+  _Atomic int has_vcpu;  // a vCPU is held only while the task runs guest code or a call that does not wait
   regs_t parked;       // the EL0 state while it is not
   struct vtask *next;  // in its process
   struct dkl_caps caps;  // its capabilities (sys/identity.c), its own as Linux's (a new one its creator's)
@@ -166,8 +156,8 @@ typedef struct vtask {
   uint64_t alt_sp, alt_size;     // sigaltstack
   uint64_t orig_x0;              // for restarting an interrupted call
   int tlb_flush;                 // entries this thread changed: flushed before it goes back in (tlb_changed)
-  int in_guest;                  // in hv_vcpu_run now (membarrier: a barrier asked of it there)
-  uint64_t guest_runs;           // times hv_vcpu_run returned (membarrier: it has been out since)
+  int in_guest;                  // in vcpu_run now (membarrier: a barrier asked of it there)
+  uint64_t guest_runs;           // times vcpu_run returned (membarrier: it has been out since)
   int restartable;               // the last call returned EINTR: 1, SA_RESTART runs it again; 2, not (vm/syscall.c)
   int reruns;                    // the same call run again in a row for an EINTR no signal came with (vm/task.c)
   int last_nr, in_call;          // for the SIGINFO dump
@@ -193,8 +183,6 @@ typedef struct { uint64_t bias, entry, phdr; int phnum; } image_t;
 #define STACK_TOP 0xFFFFFFFFF000ull
 #define TRAMP_VA STACK_TOP  // where a handler without SA_RESTORER returns (Linux's vDSO sigreturn)
 #define STACK_SIZE (8ull << 20)
-#define FLUSH_STUB 0x800  // in the vector page: tlbi, then eret
-#define ERET_STUB 0x900   // eret alone: resume EL0 at ELR_EL1
 #define VCPU_SLOTS 60
 #define VCPU_RESERVE 16
 
@@ -323,14 +311,13 @@ extern __thread vtask_t *self;
 // a valid entry of m changed or taken away: the TLBs flushed before the thread that did it goes back in. Its
 // own flag, not the mm's: a flag another thread took down while entries were still being changed, or before its
 // flush had run, let this one back in with the old ones (FEX's watch on its code relies on a write to a page made
-// read-only faulting). The flush (tlbi vmalle1is) is every vCPU's.
+// read-only faulting). The flush is every vCPU's.
 static inline void tlb_changed(mm_t *m) {
   if (self) self->tlb_flush = 1;
   else __atomic_store_n(&m->tlb_dirty, 1, __ATOMIC_RELEASE);
 }
 extern int vm_log;
 extern int vm_stats;
-extern uint64_t kernel_root, vectors_pa;
 extern int vcpu_demand;
 extern int hrefs[HREF_MAX];
 extern uint64_t hwino[HREF_MAX];
@@ -413,8 +400,6 @@ int va_range_ok(uint64_t va, uint64_t len);
 int64_t vm_brk(mm_t *m, uint64_t want);
 int64_t vm_brk_prot(mm_t *m, uint64_t want, int prot);
 int64_t vm_madvise(mm_t *m, uint64_t addr, uint64_t len, int advice);
-void regs_get(hv_vcpu_t c, regs_t *r);
-void regs_set(hv_vcpu_t c, const regs_t *r);
 int vsfd_of(int h);
 int vino_of(int h);
 void proc_set_args(proc_t *p, const char *exe, char **av, char **ev);
@@ -481,7 +466,6 @@ void kick_noop(int sig);
 void host_signals(int tty);
 void host_control(void);
 void control_signal(int sig);
-void to_el1(vtask_t *t);
 int deliver(vtask_t *t, int restart);
 int stop_wait(vtask_t *t);
 int vm_tty_ioctl(vtask_t *t, int h, unsigned long req, uint64_t arg, int64_t *r);

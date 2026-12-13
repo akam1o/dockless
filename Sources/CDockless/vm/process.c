@@ -208,7 +208,7 @@ void files_put(files_t *f) {
 
 int64_t do_clone(vtask_t *t, uint64_t flags, uint64_t newsp, uint64_t ptid, uint64_t tls, uint64_t ctid) {
   regs_t *r = malloc(sizeof *r);
-  regs_get(t->vcpu, r);
+  vcpu_get_regs(&t->vcpu, r);
   r->x[0] = 0;
   if (newsp) r->sp = newsp;
   if (flags & 0x80000) r->tpidr = tls;  // CLONE_SETTLS
@@ -385,15 +385,15 @@ int64_t do_execve_path(vtask_t *t, const char *gp, uint64_t gargv, uint64_t genv
   p->x86 = exec_ran_runner();
   t->alt_sp = t->alt_size = 0;
   pthread_mutex_unlock(&proc_lock);
-  if (t->tso) { t->tso = 0; hv_vcpu_set_sys_reg(t->vcpu, HV_SYS_REG_ACTLR_EL1, 0); }  // a new program starts in Arm's order
+  if (t->tso) { t->tso = 0; vcpu_set_tso(&t->vcpu, 0); }  // a new program starts in Arm's order
   t->clear_tid = 0;
   dkl_mm = m;
   mm_put(old);
   if (old_p) mm_put(old_p);
   regs_t z = {0};
   z.sp = sp; z.pc = entry;
-  regs_set(t->vcpu, &z);
-  hv_vcpu_set_sys_reg(t->vcpu, HV_SYS_REG_TTBR0_EL1, m->root | ((uint64_t)m->asid << 48));
+  vcpu_set_regs(&t->vcpu, &z);
+  vcpu_switch_mm(&t->vcpu, m);
   return 0;
 }
 
