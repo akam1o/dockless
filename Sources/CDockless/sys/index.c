@@ -1987,8 +1987,9 @@ static int tw_write(struct tw *w, uint64_t ino, const struct ns_attr *a, const s
       char h[1200];
       ns_data_path(w->s, a->data, h, sizeof h);
       in = open(h, O_RDONLY | O_CLOEXEC);
+      if (in < 0) return -1;
       struct stat st;
-      if (in >= 0 && !fstat(in, &st)) size = (uint64_t)st.st_size;
+      if (!fstat(in, &st)) size = (uint64_t)st.st_size;
     }
     int r = tw_hdr(w, name, '0', m, uid, gid, size, mt, NULL, 0) || tw_body(w, in, a ? NULL : e, size) ? -1 : 0;
     if (in >= 0) close(in);

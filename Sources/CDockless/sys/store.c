@@ -150,6 +150,13 @@ void ns_close(nstore *s) {
 
 // ---- host objects: data/xx/<16 hex>
 void ns_data_path(nstore *s, uint64_t id, char *out, size_t n) { snprintf(out, n, "%s/data/%02llx/%016llx", s->dir, (unsigned long long)(id >> 56), (unsigned long long)id); }
+// a data/xx directory 0.4.0 made under the guest's umask (0777: 0000), its user's to search no more: its
+// user's again; 1 when mended
+static int data_dir_mend(const char *d) {
+  struct stat st;
+  if (lstat(d, &st) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 0700) == 0700) return 0;
+  return !fchmodat(AT_FDCWD, d, 0700, AT_SYMLINK_NOFOLLOW_ANY);
+}
 // a new id and its host path (its directory made): the caller makes the object there (open O_EXCL, mkfifo,
 // bind), then names it (ns_make with data=id); removes it if that fails
 int ns_data_new(nstore *s, uint64_t *id, char *out, size_t n) {
@@ -158,7 +165,7 @@ int ns_data_new(nstore *s, uint64_t *id, char *out, size_t n) {
   *id = v;
   char d[1100];
   snprintf(d, sizeof d, "%s/data/%02llx", s->dir, (unsigned long long)(v >> 56));
-  if (mkdir(d, 0700) && errno != EEXIST) return -lerr(errno);
+  if (mkdir(d, 0700)) { if (errno != EEXIST) return -lerr(errno); data_dir_mend(d); }
   ns_data_path(s, v, out, n);
   return 0;
 }
@@ -215,7 +222,19 @@ static int t_getattr(nstore *s, uint64_t ino, struct ns_attr *a) {
   char h[1200];
   struct stat st;
   ns_data_path(s, a->data, h, sizeof h);
-  if (stat(h, &st)) return 0;  // (gone: the inode a descriptor still had, its size from fstat)
+  if (stat(h, &st)) {  // (gone: the inode a descriptor still had, its size from fstat)
+    if (errno != EACCES) return 0;
+    char d[1200];
+    strlcpy(d, h, sizeof d);
+    char *sl = strrchr(d, '/');
+    if (sl) *sl = 0;
+    data_dir_mend(d);  // (its directory 0.4.0 left 0000; mended by another meanwhile, as well)
+    if (stat(h, &st)) return 0;
+  }
+  // 0.4.0 made data files under the guest's umask (0777: 0000, 0377: 0400), its user's to open no more.
+  // The store knows the inode even where the Mac refused its attribute (the guest's mode stays the store's).
+  if ((st.st_mode & 0600) != 0600 && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
+      !fchmodat(AT_FDCWD, h, 0600, AT_SYMLINK_NOFOLLOW_ANY)) ns_mark(h, ino);
   a->size = (uint64_t)st.st_size;
   a->blocks = (uint64_t)st.st_blocks;
   a->mtime = (int64_t)st.st_mtimespec.tv_sec * 1000000000 + st.st_mtimespec.tv_nsec;

@@ -75,9 +75,39 @@ extension Engine {
             #expect(box.stat("/build/d")?.mode == UInt32(S_IFDIR))
             #expect(sys(166, 0o77) == 0o777)
             let g = box.open("/build/g", rdwr | creat, 0o666)
-            #expect(g >= 0)
-            if g >= 0 { sys_close(g) }
+            try #require(g >= 0)
+            var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+            let got = fcntl(g, F_GETPATH, &path)
+            #expect(sys(64, reg(g), box.c("kept"), 4) == 4)
+            sys_close(g)
+            try #require(got == 0)
             #expect(box.stat("/build/g")?.mode == UInt32(S_IFREG) | 0o600)
+
+            // a store's file 0.4.0 left 0000 on the Mac (its own umask the guest's then)
+            let data = str(path)
+            let ino = "dev.tnayuki.dockless.ino"
+            try #require(removexattr(data, ino, XATTR_NOFOLLOW) == 0)  // (the Mac could refuse it at creation)
+            try #require(chmod(data, 0) == 0)
+            try #require(chmod((data as NSString).deletingLastPathComponent, 0) == 0)  // (its directory as 0.4.0 left it)
+            let again = box.open("/build/g")
+            try #require(again >= 0)
+            let buf = box.buf(5)
+            #expect(sys(63, reg(again), addr(buf), 4) == 4 && cstring(buf) == "kept")
+            sys_close(again)
+            #expect(getxattr(data, ino, nil, 0, 0, XATTR_NOFOLLOW) > 0)
+
+            // archived without a guest open to mend it first, its directory 0000 too
+            try #require(chmod(data, 0) == 0)
+            let bucket = (data as NSString).deletingLastPathComponent
+            try #require(chmod(bucket, 0) == 0)
+            let out = box.base + "/out.tar"
+            let tar = open(out, O_WRONLY | O_CREAT, 0o600)
+            try #require(tar >= 0)
+            let result = dkl_store_tar(lower, box.base + "/store", "/build", "build", tar)
+            close(tar)
+            #expect(result == 0)
+            let archive = try Data(contentsOf: URL(fileURLWithPath: out))
+            #expect(archive.range(of: Data("kept".utf8)) != nil)
         }
 
         @Test func guestUmaskOnMacFiles() {
