@@ -417,6 +417,7 @@ static int fd_waits(int h, short ev) {
   if (h < HREF_MAX && !hkind[h]) {
     struct stat st;
     int never = fstat(h, &st) || S_ISREG(st.st_mode) || S_ISDIR(st.st_mode) || (S_ISCHR(st.st_mode) && !isatty(h));
+    if (!never && S_ISFIFO(st.st_mode) && (gpu_dma_size(h) >= 0 || gpu_sync_fd(h))) never = 1;  // dma-buf, sync file I/O fails immediately
     hkind[h] = never ? 1 : 2;
   }
   if (h < HREF_MAX && hkind[h] == 1) return 0;
@@ -756,12 +757,19 @@ int vm_syscall(vtask_t *t) {
     }
     case 222: {
       int fd = (int)a[4];
-      if (!(a[3] & 0x20)) { pthread_mutex_lock(&proc_lock); fd = fd_host(p, fd); pthread_mutex_unlock(&proc_lock); if (fd < 0) { r = -9; break; } }
+      int file = !(a[3] & 0x20);
+      if (file) {  // keep the file (including a PRIME reader) pinned until the VMA owns its backing
+        pthread_mutex_lock(&proc_lock);
+        fd = fd_host(p, fd);
+        href_get(fd);
+        pthread_mutex_unlock(&proc_lock);
+        if (fd < 0) { r = -9; break; }
+      }
       if ((t->persona & 0x0400000) && (a[2] & PROT_READ)) a[2] |= PROT_EXEC;  // personality's READ_IMPLIES_EXEC
       // locked as it is mapped (MAP_LOCKED, or MCL_FUTURE's): within RLIMIT_MEMLOCK, as Linux's mlock_future_ok
       int lockit = (a[3] & 0x2000) != 0;  // MAP_LOCKED
       uint64_t lim = lockit ? lock_limit(t) : 0;
-      if (lockit && !lim) { r = -EPERM; break; }
+      if (lockit && !lim) { r = -EPERM; goto mmap_done; }
       lim = lock_with_limit(t, m, lockit, lim);
       if (a[1] && a[1] < VA_SIZE && (lockit || m->lock_future) && !lock_room(m, lim, PG_ROUND(a[1]))) r = -11;  // (EAGAIN)
       else {
@@ -770,6 +778,8 @@ int vm_syscall(vtask_t *t) {
         DBG("  mmap fd %d (host %d) off %llx -> %llx\n", (int)a[4], fd, (unsigned long long)a[5], (unsigned long long)r);
       }
       pthread_mutex_unlock(&m->lock);
+    mmap_done:
+      if (file) { pthread_mutex_lock(&proc_lock); href_put(fd); pthread_mutex_unlock(&proc_lock); }
       break;
     }
     case 215:
@@ -1254,6 +1264,11 @@ int vm_syscall(vtask_t *t) {
       int nfds = (int)a[0];
       if (nfds < 0 || nfds > 1024) { r = -EINVAL; break; }
       uint64_t *sets[3] = {a[1] ? (uint64_t *)gx(a[1]) : NULL, a[2] ? (uint64_t *)gx(a[2]) : NULL, a[3] ? (uint64_t *)gx(a[3]) : NULL};
+      int64_t ts[2] = {0, 0};
+      if (a[4]) {
+        if (user_read(m, a[4], ts, sizeof ts)) { r = -EFAULT; break; }
+        if (ts[0] < 0 || ts[1] < 0 || ts[1] >= 1000000000) { r = -EINVAL; break; }
+      }
       struct pollfd pf[1024]; int gfd[1024], n = 0;
       pthread_mutex_lock(&proc_lock);
       int bad = 0;
@@ -1267,13 +1282,9 @@ int vm_syscall(vtask_t *t) {
         if (h < 0) { bad = 1; break; }
         pf[n].fd = h; pf[n].events = ev; pf[n].revents = 0; gfd[n++] = g;
       }
+      if (!bad) for (int i = 0; i < n; i++) href_get(pf[i].fd);
       pthread_mutex_unlock(&proc_lock);
       if (bad) { r = -9; break; }
-      int64_t ts[2] = {0, 0};
-      if (a[4]) {
-        if (user_read(m, a[4], ts, sizeof ts)) { r = -EFAULT; break; }
-        if (ts[0] < 0 || ts[1] < 0 || ts[1] >= 1000000000) { r = -EINVAL; break; }
-      }
       int ms = a[4] && !ts[0] && !ts[1] ? 0 : -1;
       // a signal pending as it starts (its mask's in force): a look at the fds, then EINTR if none is ready,
       // as Linux's do_select
@@ -1284,13 +1295,16 @@ int vm_syscall(vtask_t *t) {
       if (pend) ms = 0;
       uint64_t t0 = mono_ns();
       if (ms) park(t);
-      int got = sys_poll_until(pf, n, pend ? zero : a[4] ? ts : NULL);
+      int got = sys_poll_each(pf, n, !ms, pend ? zero : a[4] ? ts : NULL);
+      int e = errno;
+      pthread_mutex_lock(&proc_lock);
+      for (int i = 0; i < n; i++) href_put(pf[i].fd);
+      pthread_mutex_unlock(&proc_lock);
       if (pend && got == 0) {
         if (a[4]) timeout_left(m, a[4], ts, 0, 0);
         r = -4;
         break;
       }
-      int e = errno;
       uint64_t t1 = mono_ns();  // (before unpark, which may wait for a vCPU: not the call's time)
       if (ms) unpark(t);
       if (a[4]) timeout_left(m, a[4], ts, t1 - t0, got == 0);

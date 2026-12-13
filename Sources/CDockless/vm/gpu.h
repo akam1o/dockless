@@ -10,6 +10,7 @@ struct gpu_renderer {
   void (*fill_caps)(uint32_t id, uint32_t version, void *buf);
   int (*context_create)(uint32_t ctx, uint32_t name_len, const char *name, uint32_t capset);
   void (*context_destroy)(uint32_t ctx);
+  void (*ctx_attach_resource)(uint32_t ctx, uint32_t res);
   void (*ctx_detach_resource)(uint32_t ctx, uint32_t res);
   int (*submit_cmd)(uint32_t ctx, const void *cmd, uint32_t size);
   int (*create_blob)(uint32_t ctx, uint32_t res, uint32_t mem, uint32_t flags, uint64_t blob_id, uint64_t size);
@@ -31,14 +32,19 @@ int gpu_is_pipe(dev_t dev, ino_t ino);
 
 #define MAXGPUFD 1024
 struct point { uint32_t ctx, ring; uint64_t id; int slot; };  // slot only for unfenced global work, else -1
-// a resource (a blob): who made it, its size, its chunks once mapped
+struct point_set {
+  struct point *points;
+  int n, cap;
+};
+// Shared by every GEM handle and dma-buf alias.
 struct res {
-  int used, owner, gem;
+  int used, handles;
+  struct { int files, access; } dma;  // shared export state, access mode + 1
   void *mapped;  // renderer mapping held until res_drop, across guest munmaps
   uint64_t size, serial;
   struct sobj *obj;
-  struct point *busy;  // latest fence on each timeline
-  int nbusy, cap, next;
+  struct point_set writers, readers;  // latest fence per timeline
+  int next;
 };
 
 // Lock order: proc_lock, mm, gpu_lock, fence_lock. Renderer callbacks take only fence_lock.
@@ -53,11 +59,19 @@ extern struct gpu_device {
 int gfd_of(int h);
 int gpu_context(int slot);
 int gpu_context_create(int slot, const char *name, uint32_t capset);
-int gem_live(int h, uint64_t r);
+int gem_resource(int slot, uint32_t handle);
+int gem_install(int slot, int r, int imported);
+int gem_close(int slot, uint32_t handle);
+int dma_resource(int h);
+struct proc;
+int dma_export(struct proc *p, int r, unsigned flags);
+void dma_reap(void);  // gpu_lock held
 void res_drop(int r);
 void res_reap(void);
 void res_prune(struct res *r);
-int res_prepare(struct res *r, uint32_t ctx, uint32_t ring);
+int points_reserve(struct point_set *set, int count);
+void points_add(struct point_set *set, struct point f);
+void dma_poll_update(struct res *r);  // fence_lock held
 
 struct gpu_request {
   struct vtask *t;
@@ -67,19 +81,48 @@ struct gpu_request {
   uint64_t arg;
   size_t out;
   int skip_out;
+  unsigned nr;
   _Alignas(uint64_t) uint8_t a[128];
 };
+#define MAX_SYNC_POINTS 64
+// Merge into a MAX_SYNC_POINTS buffer. Return the new count or -ENOMEM.
+int point_union(struct point *unique, unsigned n, const struct point *points, size_t count);
+// proc_lock held through fd copyout. Returns a guest fd or -errno.
+int sync_file_create(struct proc *p, const struct point *points, size_t count, const char *name, int cloexec);
+// Keep h pinned. Copies up to MAX_SYNC_POINTS and returns the count or -ENOENT.
+int sync_file_points(int h, struct point *out);
 int sync_file_info(struct gpu_request *q);
 int sync_file_slot(int h);
 void sync_file_close(int h);
+int sync_file_reap(void);
 int sync_file_wait(struct vtask *t, int fd);
 void fence_retire(int slot, uint32_t ctx);
 int fence_wait(struct vtask *t, struct point p);
 void fence_cancel(void);
 void fence_set_slot(int h, int slot);
 // fence_lock held
+extern pthread_cond_t gpu_cond;
+struct syncobj;
+void syncobj_get(struct syncobj *obj);
+void syncobj_put(struct syncobj *obj);
+struct syncobj *syncobj_from_fd(int h);
 int point_done(struct point p);
-int fence_reserve(struct point *p, int sync, int wfd, int *added);
+int fence_reserve(struct point *p, int *added);
+
+// Syncobj descriptors share the sync file pipe registry. Creation takes its own reference.
+int syncobj_fd_create(struct proc *p, struct syncobj *obj);
+int sync_copy_out(struct gpu_request *q, int fd, int32_t *result, int e);
+void syncobj_close(int slot);
+int syncobj_ioctl(struct gpu_request *q);
+enum {
+  SO_CREATE = 0xbf, SO_DESTROY, SO_HANDLE_TO_FD, SO_FD_TO_HANDLE, SO_WAIT, SO_RESET, SO_SIGNAL,
+  SO_TIMELINE_WAIT = 0xca, SO_QUERY, SO_TRANSFER, SO_TIMELINE_SIGNAL
+};
+#define MAX_SYNCOBJ_ARRAY 1024
+struct sync_exec;
+int syncobj_prepare(struct gpu_request *q, struct sync_exec **out, uint32_t stride,
+                    uint32_t ni, uint32_t no, uint64_t in, uint64_t dst);
+void syncobj_finish(struct sync_exec *s, const struct point *submitted);
 
 // Test SPI
 void gpu_fence_reset(void);

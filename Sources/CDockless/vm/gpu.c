@@ -9,7 +9,14 @@ static int gpu_state;  // 0 not looked at, 1 on, -1 off
 int gpu_state_load(void) { return __atomic_load_n(&gpu_state, __ATOMIC_ACQUIRE); }
 
 // an open node: its host fd (a pipe's read end: never readable, no events are asked for) and its context
-static struct gpufd { int h, wfd, ctx; dev_t dev; ino_t ino; } gfds[MAXGPUFD];
+#define MAXGEM 4095
+static struct gpufd {
+  int h, wfd, ctx;
+  dev_t dev;
+  ino_t ino;
+} gfds[MAXGPUFD];
+// Keep the frequently scanned fd table compact. Handle and resource zero are invalid.
+static uint16_t gems[MAXGPUFD][MAXGEM + 1];
 static uint8_t gpu_acc[MAXHOSTFD];  // access mode + 1: gpu_getfl runs under sobj_lock, cannot take gpu_lock
 static int ctx_next = 1;
 
@@ -65,43 +72,106 @@ int gpu_context_create(int slot, const char *name, uint32_t capset) {
   int id = ctx_next++;
   if (gpu.renderer.context_create((uint32_t)id, (uint32_t)strlen(name), name, capset)) return -EINVAL;
   gfds[slot].ctx = id;
+  for (int i = 1; i <= MAXGEM; i++) if (gems[slot][i])
+    gpu.renderer.ctx_attach_resource(id, gems[slot][i]);
   return 0;
 }
 // F_GETFL: the pipe itself is always read-only.
 int gpu_getfl(int h, int fl) {
   if (fl < 0 || (unsigned)h >= MAXHOSTFD) return fl;
   int acc = __atomic_load_n(&gpu_acc[h], __ATOMIC_RELAXED);
+  int r = dma_resource(h);
+  if (r) acc = gpu.res[r].dma.access;
   return acc ? (fl & ~O_ACCMODE) | (acc - 1) : fl;
 }
 
-int gem_live(int h, uint64_t r) {
-  return r && r < MAXRES && gpu.res[r].used && gpu.res[r].owner == h && gpu.res[r].gem;
+int gem_resource(int slot, uint32_t handle) {
+  return handle <= MAXGEM ? gems[slot][handle] : 0;
+}
+
+// One handle per resource per open. create_blob already attached the creator.
+int gem_install(int slot, int r, int imported) {
+  struct gpufd *g = &gfds[slot];
+  int hd = 0;
+  for (int i = 1; i <= MAXGEM; i++) {
+    if (gems[slot][i] == r) return i;
+    if (!gems[slot][i] && !hd) {
+      hd = i;
+      if (!imported) break;
+    }
+  }
+  if (!hd) return -ENOMEM;
+  gems[slot][hd] = r;
+  gpu.res[r].handles++;
+  if (imported && g->ctx) gpu.renderer.ctx_attach_resource(g->ctx, r);
+  return hd;
+}
+
+int gem_close(int slot, uint32_t handle) {
+  int r = gem_resource(slot, handle);
+  if (!r) return -EINVAL;
+  gems[slot][handle] = 0;
+  if (gfds[slot].ctx) gpu.renderer.ctx_detach_resource(gfds[slot].ctx, r);
+  gpu.res[r].handles--;
+  res_drop(r);
+  return 0;
 }
 
 // gpu_lock and fence_lock held. Keep every unfinished timeline.
+static void points_prune(struct point_set *set) {
+  for (int i = set->n - 1; i >= 0; i--)
+    if (point_done(set->points[i])) set->points[i] = set->points[--set->n];
+}
 void res_prune(struct res *r) {
-  for (int i = r->nbusy - 1; i >= 0; i--) {
-    struct point f = r->busy[i];
-    if (point_done(f)) r->busy[i] = r->busy[--r->nbusy];
+  points_prune(&r->writers);
+  points_prune(&r->readers);
+}
+
+// Reserve the entire import (or submission) before publishing any of it.
+int points_reserve(struct point_set *set, int count) {
+  if (set->n + count > set->cap) points_prune(set);
+  if (set->n + count <= set->cap) return 0;
+  int n = set->cap ? 2 * set->cap : 4;
+  if (n < set->n + count) n = set->n + count;
+  struct point *more = realloc(set->points, n * sizeof *more);
+  if (!more) return -ENOMEM;
+  set->points = more;
+  set->cap = n;
+  return 0;
+}
+void points_add(struct point_set *set, struct point f) {
+  if (point_done(f)) return;
+  for (int i = 0; i < set->n; i++) {
+    struct point *old = &set->points[i];
+    if (old->ctx != f.ctx || old->ring != f.ring || old->slot != f.slot) continue;  // a submitter slot retires on its own
+    if (old->id < f.id || point_done(*old)) *old = f;
+    return;
   }
+  set->points[set->n++] = f;
+}
+
+static void res_free_points(struct res *r) {
+  free(r->writers.points);
+  free(r->readers.points);
 }
 static int pending;
 // the blob's chunks back to ordinary memory, and the blob to the renderer once nothing holds it
 void res_drop(int r) {
-  if (!gpu.res[r].used || gpu.res[r].gem || gpu.res[r].obj) return;
-  if (gpu.res[r].nbusy) {
+  if (!gpu.res[r].used || gpu.res[r].handles || gpu.res[r].dma.files || gpu.res[r].obj) return;
+  if (gpu.res[r].writers.n || gpu.res[r].readers.n) {
     pthread_mutex_lock(&fence_lock);
     res_prune(&gpu.res[r]);
     pthread_mutex_unlock(&fence_lock);
-    if (gpu.res[r].nbusy) { gpu.res[r].next = pending; pending = r; return; }
+    if (gpu.res[r].writers.n || gpu.res[r].readers.n) { gpu.res[r].next = pending; pending = r; return; }
   }
   if (gpu.res[r].mapped) gpu.renderer.resource_unmap((uint32_t)r);
   gpu.renderer.resource_unref((uint32_t)r);
-  free(gpu.res[r].busy);
+  res_free_points(&gpu.res[r]);
   memset(&gpu.res[r], 0, sizeof gpu.res[r]);
 }
 // Retry on the guest thread. The renderer may call gpu_fence_done inside a renderer call.
 void res_reap(void) {
+  dma_reap();
   int r = pending;
   pending = 0;
   while (r) {
@@ -176,14 +246,16 @@ fail:
   if (!gpu.res[r].mapped) gpu.renderer.resource_unmap((uint32_t)r);
   return NULL;
 }
-// vm_mmap: the node mapped at MAP's offset (resource << 32): the blob's object, and its offset in it
+// vm_mmap: node offsets encode the local handle in the high word. dma-buf offsets are plain bytes.
 int gpu_mmap_obj(int h, uint64_t addr, uint64_t len, uint64_t *off, sobj_t **obj) {
   if (gpu_state_load() <= 0) return 0;
   pthread_mutex_lock(&gpu_lock);
   int e = 0;
-  if (gfd_of(h) >= 0) {
-    uint64_t r = *off >> 32, at = *off & 0xffffffffull;
-    if (!obj || ((addr | at) & (CH - 1)) || !gem_live(h, r) ||
+  int slot = gfd_of(h);
+  int r = slot >= 0 ? gem_resource(slot, *off >> 32) : dma_resource(h);
+  if (slot >= 0 || r) {
+    uint64_t at = slot >= 0 ? (uint32_t)*off : *off;
+    if (!obj || ((addr | at) & (CH - 1)) || !r ||
         at >= gpu.res[r].size || len > PG_ROUND(gpu.res[r].size) - at) e = -EINVAL;
     else if (!(*obj = blob_obj((int)r))) e = -ENOMEM;
     else *off = at;
@@ -200,36 +272,18 @@ void gpu_closed(int h) {
   if (k >= 0) {
     if ((unsigned)h < MAXHOSTFD) __atomic_store_n(&gpu_acc[h], 0, __ATOMIC_RELAXED);
     uint32_t ctx = (uint32_t)gfds[k].ctx;
+    for (int i = 1; i <= MAXGEM; i++) if (gems[k][i]) gem_close(k, i);
     if (ctx) {
       gpu.renderer.context_destroy(ctx);
       fence_retire(k, ctx);
     }
     res_reap();
-    for (int r = 1; r < MAXRES; r++) if (gem_live(h, r)) { gpu.res[r].gem = 0; res_drop(r); }
+    syncobj_close(k);
     close(gfds[k].wfd);
     memset(&gfds[k], 0, sizeof gfds[k]);
   }
   pthread_mutex_unlock(&gpu_lock);
   sync_file_close(h);
-}
-
-// Leave this timeline last. Keep its old id until submit succeeds.
-int res_prepare(struct res *r, uint32_t ctx, uint32_t ring) {
-  struct point f = {ctx, ring, 0, -1};
-  for (int i = 0; i < r->nbusy; i++) if (r->busy[i].ctx == ctx && r->busy[i].ring == ring) {
-    f = r->busy[i];
-    r->busy[i] = r->busy[--r->nbusy];
-    break;
-  }
-  if (r->nbusy == r->cap) res_prune(r);
-  if (r->nbusy == r->cap) {
-    int n = r->cap ? 2 * r->cap : 4;
-    struct point *more = realloc(r->busy, n * sizeof *more);
-    if (!more) return -1;
-    r->busy = more; r->cap = n;
-  }
-  r->busy[r->nbusy++] = f;
-  return 0;
 }
 
 // Test SPI: engine tests run one at a time.
@@ -247,11 +301,13 @@ void gpu_reset(void) {
   gpu.renderer = (struct gpu_renderer){0};
   for (int i = 0; i < MAXGPUFD; i++) if (gfds[i].h) close(gfds[i].wfd);
   memset(gfds, 0, sizeof gfds);
+  memset(gems, 0, sizeof gems);
   memset(gpu_acc, 0, sizeof gpu_acc);
   gpu_fence_reset();
+  for (int i = 0; i < MAXGPUFD; i++) syncobj_close(i);
   gpu_ioctl_reset();
   gpu.trace = 0;
-  for (int i = 1; i < MAXRES; i++) free(gpu.res[i].busy);
+  for (int i = 1; i < MAXRES; i++) res_free_points(&gpu.res[i]);
   memset(gpu.res, 0, sizeof gpu.res);
   pending = 0; ctx_next = 1; gpu.res_next = 1;
 }

@@ -2,7 +2,6 @@
 #include "vm.h"
 
 static void fd_grow(files_t *f, int n);
-static files_t *files_dup(files_t *o);
 static int64_t do_wait(vtask_t *t, int kind, int id, int *status, int options, int exits);
 
 int hrefs[HREF_MAX] = {0};
@@ -189,15 +188,21 @@ int fd_adopt(proc_t *p, int h, int min) {
   if (h < 0) return -9;
   int g = h >= MAXHOSTFD && !(h >= VFD_BASE && h < HREF_MAX) ? -24 : fd_install(p, h, min, sys_fd_cloexec(h));
   if (g < 0) { gpu_closed(h); sys_close(h); return g; }
+  gpu_dma_adopt(h);
   hrefs[h] = 1;
   return g;
 }
-static files_t *files_dup(files_t *o) {
+files_t *files_dup(files_t *o) {
   files_t *f = calloc(1, sizeof *f);
   f->users = 1;
   fd_grow(f, o->n);
   for (int k = 0; k < o->n; k++) { f->host[k] = o->host[k]; f->cloexec[k] = o->cloexec[k]; href_get(o->host[k]); }
   return f;
+}
+void files_exec(proc_t *p) {
+  // close-on-exec descriptors go
+  if (p->files->users > 1) { files_t *f = files_dup(p->files); p->files->users--; p->files = f; }
+  for (int g = 0; g < p->files->n; g++) if (p->files->host[g] >= 0 && p->files->cloexec[g]) fd_drop(p, g);
 }
 void files_put(files_t *f) {
   if (--f->users) return;
@@ -376,9 +381,7 @@ int64_t do_execve_path(vtask_t *t, const char *gp, uint64_t gargv, uint64_t genv
   __atomic_add_fetch(&m->users, 1, __ATOMIC_SEQ_CST);  // m's first reference is the process's, this one the task's
   t->mm = m;
   p->mm = m;
-  // close-on-exec descriptors go
-  if (p->files->users > 1) { files_t *f = files_dup(p->files); p->files->users--; p->files = f; }
-  for (int g = 0; g < p->files->n; g++) if (p->files->host[g] >= 0 && p->files->cloexec[g]) fd_drop(p, g);
+  files_exec(p);
   exec_pass_fd(p, m);
   if (p->vfork_waiting) { p->vfork_waiting = 0; pthread_cond_broadcast(&proc_cond); }
   for (int k = 1; k <= 64; k++) if (p->act[k].handler != 1) memset(&p->act[k], 0, sizeof p->act[k]);

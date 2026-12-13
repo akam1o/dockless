@@ -25,6 +25,7 @@ static struct {
   void (*fill_caps)(uint32_t, uint32_t, void *);
   int (*context_create)(uint32_t, uint32_t, const char *, uint32_t);
   void (*context_destroy)(uint32_t);
+  void (*ctx_attach_resource)(int ctx_id, int res_handle);
   void (*ctx_detach_resource)(int ctx_id, int res_handle);
   int (*submit_cmd)(struct sr_command *);
   int (*create_blob)(uint32_t, uint32_t, const struct sr_blob *, const struct iovec *, uint32_t, const void *);
@@ -42,6 +43,7 @@ static void fence_cb(void *u, struct sr_fence *f) {
 }
 static void debug_cb(void *u, struct sr_debug *d) { (void)u; if (debug_log || d->debug_type <= 2) fprintf(stderr, "[dockless gpu] %s\n", d->message); }
 
+static void attach(uint32_t ctx, uint32_t res) { sr.ctx_attach_resource((int)ctx, (int)res); }
 static void detach(uint32_t ctx, uint32_t res) { sr.ctx_detach_resource((int)ctx, (int)res); }
 static int submit(uint32_t ctx, const void *cmd, uint32_t size) {
   struct sr_command c = {ctx, size, (uint8_t *)cmd, 0, NULL};
@@ -63,7 +65,7 @@ int gpu_renderer_load(const char *dir, int verbose, gpu_done_fn done, struct gpu
   if (!h) { fprintf(stderr, "[dockless gpu] %s\n", dlerror()); return 0; }
 #define SYM(f) (*(void **)&sr.f = dlsym(h, "stream_renderer_" #f))
   if (!(SYM(init) && SYM(get_cap_set) && SYM(fill_caps) && SYM(context_create) && SYM(context_destroy) &&
-        SYM(ctx_detach_resource) && SYM(submit_cmd) && SYM(create_blob) && SYM(resource_map) &&
+        SYM(ctx_attach_resource) && SYM(ctx_detach_resource) && SYM(submit_cmd) && SYM(create_blob) && SYM(resource_map) &&
         SYM(resource_unmap) && SYM(resource_unref) && SYM(create_fence))) return 0;
 #undef SYM
   snprintf(p, sizeof p, "%s/libvulkan_kosmickrisp.dylib", dir);
@@ -82,7 +84,7 @@ int gpu_renderer_load(const char *dir, int verbose, gpu_done_fn done, struct gpu
   }
   *out = (struct gpu_renderer){
     .get_cap_set = sr.get_cap_set, .fill_caps = sr.fill_caps, .context_create = sr.context_create,
-    .context_destroy = sr.context_destroy, .ctx_detach_resource = detach, .submit_cmd = submit,
+    .context_destroy = sr.context_destroy, .ctx_attach_resource = attach, .ctx_detach_resource = detach, .submit_cmd = submit,
     .create_blob = create_blob, .resource_map = sr.resource_map, .resource_unmap = sr.resource_unmap,
     .resource_unref = sr.resource_unref, .create_fence = create_fence};
   return 1;

@@ -406,6 +406,7 @@ int64_t vm_mmap(mm_t *m, uint64_t addr, uint64_t len, int prot, int lflags, int 
 int gpu_mmap_obj(int h, uint64_t addr, uint64_t len, uint64_t *off, sobj_t **obj);  // 0 and no object for ordinary files
 int gpu_ioctl(vtask_t *t, int g, uint64_t req, uint64_t arg, int64_t *r);  // the node's ioctls, a sync file's (1: answered)
 void gpu_wake(void);  // signals and task exit
+void gpu_dma_adopt(int h);  // identify a received pipe before publishing the descriptor
 void gpu_closed(int h);  // a host fd's last reference gone
 int64_t vm_mremap(mm_t *m, uint64_t old, uint64_t olen, uint64_t nlen, int flags, uint64_t naddr);
 int64_t vm_mprotect(mm_t *m, uint64_t addr, uint64_t len, int prot);
@@ -458,6 +459,8 @@ int fd_install(proc_t *p, int h, int min, int cloexec);
 int fd_install_at(proc_t *p, int h, int g, int cloexec);
 void fd_drop(proc_t *p, int g);
 int fd_adopt(proc_t *p, int h, int min);
+files_t *files_dup(files_t *o);
+void files_exec(proc_t *p);
 void files_put(files_t *f);
 void futex_init(void);
 int64_t futex_wake(mm_t *m, uint64_t va, int n, int shared, uint32_t bits);

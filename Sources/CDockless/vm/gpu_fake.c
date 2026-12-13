@@ -19,6 +19,13 @@ static int fake_call(enum dkl_test_gpu_op op) {
 int dkl_test_gpu_calls(enum dkl_test_gpu_op op) { return fake.calls[op]; }
 void dkl_test_gpu_fail(enum dkl_test_gpu_op op, int nth) { fake.fail[op] = nth; }
 int dkl_test_gpu_contexts(void) { return fake.contexts; }
+int dkl_test_gpu_fences(void) { return sync_file_reap(); }
+int dkl_test_gpu_empty_sync_file(proc_t *p) {
+  pthread_mutex_lock(&proc_lock);
+  int fd = sync_file_create(p, NULL, 0, NULL, 0);
+  pthread_mutex_unlock(&proc_lock);
+  return fd;
+}
 int dkl_test_gpu_resources(void) { return fake.resources; }
 uint8_t *dkl_test_gpu_buffer(uint32_t r) { return r < MAXRES ? fake.blob[r].base : NULL; }
 
@@ -35,6 +42,7 @@ static int fake_create(uint32_t ctx, uint32_t len, const char *name, uint32_t ca
   return 0;
 }
 static void fake_destroy(uint32_t ctx) { if (!fake_call(DKL_GPU_CONTEXT_DESTROY)) fake.contexts--; }
+static void fake_attach(uint32_t ctx, uint32_t r) { fake_call(DKL_GPU_ATTACH); }
 static void fake_detach(uint32_t ctx, uint32_t r) { fake_call(DKL_GPU_DETACH); }
 static int fake_submit(uint32_t ctx, const void *cmd, uint32_t size) { return fake_call(DKL_GPU_SUBMIT); }
 static int fake_blob(uint32_t ctx, uint32_t r, uint32_t mem, uint32_t flags, uint64_t id, uint64_t size) {
@@ -92,7 +100,7 @@ int dkl_test_gpu_install(int on) {
     if (!priv || !gpu_make_tree(priv, 0)) return -1;
     static const struct gpu_renderer renderer = {
       .get_cap_set = fake_cap_set, .fill_caps = fake_caps, .context_create = fake_create,
-      .context_destroy = fake_destroy, .ctx_detach_resource = fake_detach, .submit_cmd = fake_submit,
+      .context_destroy = fake_destroy, .ctx_attach_resource = fake_attach, .ctx_detach_resource = fake_detach, .submit_cmd = fake_submit,
       .create_blob = fake_blob, .resource_map = fake_map, .resource_unmap = fake_unmap,
       .resource_unref = fake_unref, .create_fence = fake_fence};
     gpu_vm_unmap = fake_vm_unmap;

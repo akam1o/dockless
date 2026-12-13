@@ -453,7 +453,9 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
       else if (sys_fd_guest(h, target, sizeof target) >= 0) {}
       else {
         int ok = !fstat(h, &st);
+        const char *anon;
         if (ok && proc_gpu_pipe(st)) strlcpy(target, GPU_NODE_PATH, sizeof target);
+        else if (ok && (anon = gpu_anon_inode(&st))) strlcpy(target, anon, sizeof target);
         else snprintf(target, sizeof target, "%s:[%d]", ok && S_ISSOCK(st.st_mode) ? "socket" : "pipe", h);
       }
       snprintf(x, sizeof x, "%s/%d", d, g);

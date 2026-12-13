@@ -30,7 +30,7 @@ __thread int64_t sys_poll_ts[2];
 // poll until ts (seconds, nanoseconds; none: NULL) is up, the timeout's end on the monotonic clock and
 // waited for a day at most at a time, so one longer than the host's int of milliseconds holds (some 24.9
 // days, up to a timespec's) still ends when it should; its milliseconds rounded up, as Linux rounds a sleep
-int sys_poll_until(struct pollfd *pf, unsigned int n, const int64_t *ts) {
+static int sys_poll_until(struct pollfd *pf, unsigned int n, const int64_t *ts) {
   if (!ts) return poll(pf, n, -1);
   struct timespec now;
   clock_gettime(CLOCK_MONOTONIC, &now);
@@ -95,11 +95,14 @@ static int never_ready(void) {
 // leaving the others 0, where Linux answers each. One entry each, then, asking for all its entries ask
 // for, and each entry given what it asked for of that (and what is always told: an error, a hangup, a
 // descriptor not open); the count, of the entries answered, as Linux counts. -1 and errno as poll's.
-static int poll_each(struct pollfd *pf, nfds_t n, int now, const int64_t *to) {
-  int dup = 0;
-  for (nfds_t k = 1; !dup && k < n; k++)
-    for (nfds_t j = 0; !dup && j < k; j++) dup = pf[k].fd >= 0 && pf[j].fd == pf[k].fd;
-  if (!dup) return now ? poll(pf, n, 0) : sys_poll_until(pf, (unsigned)n, to);
+// Use the same copy for dma-buf readiness sockets, keeping the pinned fds intact.
+int sys_poll_each(struct pollfd *pf, unsigned int n, int now, const int64_t *to) {
+  int copy = 0;
+  for (nfds_t k = 0; !copy && k < n; k++) {
+    copy = gpu_dma_size(pf[k].fd) >= 0;
+    for (nfds_t j = 0; !copy && j < k; j++) copy = pf[k].fd >= 0 && pf[j].fd == pf[k].fd;
+  }
+  if (!copy) return now ? poll(pf, n, 0) : sys_poll_until(pf, n, to);
   struct pollfd *u = malloc(n * sizeof *u);
   int *at = malloc(n * sizeof *at);
   if (!u || !at) { free(u); free(at); errno = ENOMEM; return -1; }
@@ -110,6 +113,11 @@ static int poll_each(struct pollfd *pf, nfds_t n, int now, const int64_t *to) {
     if (j == nu) u[nu++] = (struct pollfd){pf[k].fd, 0, 0};
     u[j].events |= pf[k].events;
     at[k] = (int)j;
+  }
+  for (nfds_t k = 0; k < nu; k++) {
+    int fd = gpu_dma_poll_fd(u[k].fd);
+    if (fd < 0 && u[k].fd >= 0) { free(u); free(at); errno = ENOMEM; return -1; }
+    u[k].fd = fd;
   }
   int r = now ? poll(u, nu, 0) : sys_poll_until(u, (unsigned)nu, to);
   if (r >= 0) {
@@ -206,15 +214,20 @@ static int64_t sys_prctl(const uint64_t *x) {
 #undef PTR
 }
 
+static int gpu_stat(struct stat *st) {
+  if (gpu_pipe_st(st)) return 1;
+  return gpu_anon_inode(st) != NULL;
+}
+
 // A followed /proc/self/fd/N or /dev/fd/N names a host dup. Darwin's devfs gives it its own inode.
 static int stat_host(int fd, const char *path, struct stat *st) {
   if (!path) {
     if (fstat(fd, st)) return -1;
-    gpu_pipe_st(st);
+    gpu_stat(st);
     return 0;
   }
   if (!strncmp(path, "/dev/fd/", 8) && path[8] && strspn(path + 8, "0123456789") == strlen(path + 8) &&
-      !fstat(atoi(path + 8), st) && gpu_pipe_st(st)) return 0;
+      !fstat(atoi(path + 8), st) && gpu_stat(st)) return 0;
   return fstatat(AT_FDCWD, path, st, NFA);
 }
 
@@ -294,6 +307,20 @@ void sys_dispatch(ctx_t *c) {
     sun_done();
     x[0] = (uint64_t)r;
     return;
+  }
+  if ((nr >= 62 && nr <= 70) || nr == 286 || nr == 287) {
+    int64_t size = gpu_dma_size((int)A0);
+    if (size >= 0) {
+      r = nr == 62 && !A1 && (A2 == SEEK_SET || A2 == SEEK_END) ? (A2 == SEEK_END ? size : 0) : -EINVAL;
+      sun_done();
+      x[0] = (uint64_t)r;
+      return;
+    }
+    if (nr != 62 && gpu_sync_fd((int)A0)) {
+      sun_done();
+      x[0] = (uint64_t)-EINVAL;
+      return;
+    }
   }
   switch (nr) {
     case 59: { int fds[2]; r = R(pipe(fds)); if (!r) { if (A1 & 02000000) { fcntl(fds[0], F_SETFD, FD_CLOEXEC); fcntl(fds[1], F_SETFD, FD_CLOEXEC); }
@@ -746,7 +773,7 @@ void sys_dispatch(ctx_t *c) {
         struct pollfd w = {nv_fd, POLLIN, 0};
         r = R(sys_poll_until(&w, 1, to));
         if (r > 0) r = 0;
-      } else r = R(poll_each(pf, (nfds_t)A1, ms == 0, to));
+      } else r = R(sys_poll_each(pf, (nfds_t)A1, ms == 0, to));
       // a device the Mac does not poll (/dev/null, /dev/zero: POLLNVAL, an open fd all the same) is always
       // ready, as Linux has one without a poll of its own (Erlang's tty takes POLLNVAL on its stdin, a
       // container's /dev/null, for "Bad input fd")
@@ -772,6 +799,7 @@ void sys_dispatch(ctx_t *c) {
         size_t n = strlen(tgt); if (n > A3) n = A3; memcpy(PTR(A2), tgt, n); r = n; break;
       }
       r = sys_readlink_at((int)A0, PTR(A1), p2, sizeof p2);
+      if (r == -2 && gpu_sys_parent(PTR(A1))) r = -22;  // implicit directory, unless the image supplied it
       if (r < 0) break;
       if ((uint64_t)r > A3) r = (int64_t)A3;
       memcpy(PTR(A2), p2, (size_t)r); break;

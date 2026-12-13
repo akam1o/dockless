@@ -3,23 +3,38 @@
 #include "gpu.h"
 #include <removefile.h>
 
-static const char subsystem[] = "/sys/dev/char/226:128/device/subsystem";
-static char gpu_dir[1024];  // the node's tree: dev/dri, sys/dev/char/226:128, sys/bus/platform
+#define SLOT "0000:00:02.0"
+#define PCI_ROOT "/sys/devices/pci0000:00"
+#define PCI PCI_ROOT "/" SLOT
+#define VIRTIO PCI "/virtio0"
+#define RENDER VIRTIO "/drm/renderD128"
+#define CHAR_NODE "/sys/dev/char/226:128"
+
+// readlink returns the relative spelling. Path lookup needs the resolved guest name before any ..
+static const struct { const char *path, *relative, *target; } links[] = {
+  {CHAR_NODE, "../../devices/pci0000:00/" SLOT "/virtio0/drm/renderD128", RENDER},
+  {RENDER "/device", "../..", VIRTIO},
+  {VIRTIO "/subsystem", "../../../../bus/virtio", "/sys/bus/virtio"},
+  {PCI "/subsystem", "../../../bus/pci", "/sys/bus/pci"},
+  {"/sys/bus/pci/devices/" SLOT, "../../../devices/pci0000:00/" SLOT, PCI},
+  {"/sys/bus/virtio/devices/virtio0", "../../../devices/pci0000:00/" SLOT "/virtio0", VIRTIO},
+};
+static char gpu_dir[1024];
 static struct stat node_st, dri_st;
 
 static void gpu_cleanup(void) { removefile(gpu_dir, NULL, REMOVEFILE_RECURSIVE); }
-static int mkfile(const char *rel, const char *text) {
+static int mkfile(const char *path, const char *text) {
   char p[1200];
-  snprintf(p, sizeof p, "%s/%s", gpu_dir, rel);
+  snprintf(p, sizeof p, "%s%s", gpu_dir, path);
   FILE *f = fopen(p, "w");
   if (!f) return -1;
   fputs(text, f);
   fclose(f);
   return 0;
 }
-static void mkdirs(const char *rel) {
+static void mkdirs(const char *path) {
   char p[1200];
-  snprintf(p, sizeof p, "%s/%s", gpu_dir, rel);
+  snprintf(p, sizeof p, "%s%s", gpu_dir, path);
   for (char *s = p + strlen(gpu_dir) + 1; *s; s++) if (*s == '/') { *s = 0; mkdir(p, 0755); *s = '/'; }
   mkdir(p, 0755);
 }
@@ -29,16 +44,24 @@ int gpu_make_tree(const char *priv, int cleanup) {
   snprintf(gpu_dir, sizeof gpu_dir, "%s/gpu-XXXXXX", priv);
   if (!mkdtemp(gpu_dir)) return 0;
   if (cleanup) atexit(gpu_cleanup);
-  mkdirs("dev/dri");
-  mkdirs("sys/dev/char/226:128/device/drm/renderD128");
-  mkdirs("sys/bus/platform");
-  char sub[1200];
-  snprintf(sub, sizeof sub, "%s%s", gpu_dir, subsystem);
-  if (symlink("../../../../bus/platform", sub)) ok = 0;
-  // libdrm's platform device: its OF_FULLNAME and compatible strings (drmParseOFBusInfo, drmParseOFDeviceInfo)
-  if (mkfile("sys/dev/char/226:128/device/uevent", "DRIVER=virtio_gpu\nOF_NAME=gpu\nOF_FULLNAME=/dockless/gpu\nOF_COMPATIBLE_0=virtio,gpu\nOF_COMPATIBLE_N=1\n") ||
-      mkfile("sys/dev/char/226:128/dev", "226:128\n") || mkfile("sys/dev/char/226:128/device/drm/renderD128/dev", "226:128\n") ||
-      mkfile(&GPU_NODE_PATH[1], "")) ok = 0;
+  mkdirs("/dev/dri");
+  mkdirs("/sys/dev/char");
+  mkdirs(RENDER);
+  mkdirs("/sys/bus/pci/devices");
+  mkdirs("/sys/bus/virtio/devices");
+  for (size_t i = 0; i < sizeof links / sizeof links[0]; i++) {
+    char path[1200];
+    snprintf(path, sizeof path, "%s%s", gpu_dir, links[i].path);
+    if (symlink(links[i].relative, path)) ok = 0;
+  }
+  if (mkfile(PCI "/vendor", "0x1af4\n") || mkfile(PCI "/device", "0x1050\n") ||
+      mkfile(PCI "/subsystem_vendor", "0x1af4\n") || mkfile(PCI "/subsystem_device", "0x1100\n") ||
+      mkfile(PCI "/class", "0x038000\n") || mkfile(PCI "/revision", "0x01\n") ||
+      mkfile(PCI "/uevent", "DRIVER=virtio-pci\nPCI_CLASS=38000\nPCI_ID=1AF4:1050\nPCI_SUBSYS_ID=1AF4:1100\n"
+                            "PCI_SLOT_NAME=" SLOT "\nMODALIAS=pci:v00001AF4d00001050sv00001AF4sd00001100bc03sc80i00\n") ||
+      mkfile(VIRTIO "/uevent", "DRIVER=virtio_gpu\nMODALIAS=virtio:d00000010v00001AF4\n") ||
+      mkfile(RENDER "/dev", "226:128\n") || mkfile(RENDER "/uevent", "MAJOR=226\nMINOR=128\nDEVNAME=dri/renderD128\n") ||
+      mkfile(GPU_NODE_PATH, "")) ok = 0;
   char node[1200];
   snprintf(node, sizeof node, "%s/dev/dri", gpu_dir);
   if (stat(node, &dri_st)) ok = 0;
@@ -48,10 +71,19 @@ int gpu_make_tree(const char *priv, int cleanup) {
   return ok;
 }
 
+// libc realpath probes every ancestor with readlink. An image may have an empty /sys.
+int gpu_sys_parent(const char *g) {
+  return (!strcmp(g, "/sys") || !strcmp(g, "/sys/dev") || !strcmp(g, "/sys/dev/char") ||
+          !strcmp(g, "/sys/devices") || !strcmp(g, "/sys/bus")) && gpu_on();
+}
+
 static int gpu_tree(const char *g) {
-  static const char *roots[] = {"/dev/dri", "/sys/dev/char/226:128", "/sys/bus/platform"};
+  static const char *roots[] = {"/dev/dri", CHAR_NODE, PCI_ROOT, "/sys/bus/pci", "/sys/bus/virtio"};
+  // The roots' parents, exactly: realpath reads each one (the rest of /sys/devices stays the guest's).
+  static const char *parents[] = {"/sys/dev", "/sys/dev/char", "/sys/devices", "/sys/bus"};
   if (*g != '/') return 0;
-  for (int i = 0; i < 3; i++) {
+  for (size_t i = 0; i < sizeof parents / sizeof parents[0]; i++) if (!strcmp(g, parents[i])) return 1;
+  for (size_t i = 0; i < sizeof roots / sizeof roots[0]; i++) {
     size_t n = strlen(roots[i]);
     if (!strncmp(g, roots[i], n) && (!g[n] || g[n] == '/')) return 1;
   }
@@ -60,7 +92,9 @@ static int gpu_tree(const char *g) {
 // A .. leaving the tree goes back through the guest's lookup (e.g. /dev/dri/../null).
 int gpu_clean(const char *guest, char *buf, int follow) {
   if (strncmp(guest, "/dev/", 5) && strncmp(guest, "/sys/", 5)) return 0;
-  if ((!strstr(guest, "/.") && !strstr(guest, "//") && !strstr(guest, "/subsystem")) || strlen(guest) >= 4096) return 0;
+  int inside = gpu_tree(guest);
+  if (!inside && !strstr(guest, "/.") && !strstr(guest, "//")) return 0;
+  if (strlen(guest) >= 4096 || (inside && !gpu_on())) return 0;
   const char *g = guest;
   char *w = buf;
   while (*g) {
@@ -78,18 +112,29 @@ int gpu_clean(const char *guest, char *buf, int follow) {
       }
       if (n == 2) while (w > buf && *--w != '/') {}
     } else {
+      if (w - buf + 1 + n >= 4096) return -36;
       *w++ = '/';
       memcpy(w, g, n);
       w += n;
-      // Follow the tree's one link before any .. in the rest of the path.
-      if ((follow > 0 || g[n]) && w - buf == sizeof subsystem - 1 && !memcmp(buf, subsystem, sizeof subsystem - 1) && gpu_on())
-        w = buf + strlcpy(buf, "/sys/bus/platform", 4096);
+      *w = 0;
+      if (follow > 0 || g[n]) {
+        for (size_t i = 0; i < sizeof links / sizeof links[0]; i++) {
+          if (!strcmp(buf, links[i].path) && gpu_on()) {
+            w = buf + strlcpy(buf, links[i].target, 4096);
+            inside = 1;
+            break;
+          }
+        }
+      }
     }
     g += n;
   }
-  if (w == buf || g[-1] == '/') *w++ = '/';
+  if (w == buf || g[-1] == '/') {
+    if (w - buf >= 4095) return -36;
+    *w++ = '/';
+  }
   *w = 0;
-  return (gpu_tree(guest) || gpu_tree(buf)) && gpu_on();
+  return inside || (gpu_tree(buf) && gpu_on());
 }
 // sys/: the node's tree in place of the image's (out NULL: only whether)
 int gpu_path(const char *g, char *out) {

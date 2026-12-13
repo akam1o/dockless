@@ -42,7 +42,7 @@ int64_t dkl_test_syscall(int nr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t
 int64_t dkl_test_syscall_fds(int nr, uint8_t mask, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
 // ---- vm/gpu.c: serialized tests, reset after releasing the guest's files and mappings
 enum dkl_test_gpu_op {
-  DKL_GPU_CONTEXT_CREATE, DKL_GPU_CONTEXT_DESTROY, DKL_GPU_DETACH, DKL_GPU_SUBMIT,
+  DKL_GPU_CONTEXT_CREATE, DKL_GPU_CONTEXT_DESTROY, DKL_GPU_ATTACH, DKL_GPU_DETACH, DKL_GPU_SUBMIT,
   DKL_GPU_CREATE_BLOB, DKL_GPU_MAP, DKL_GPU_UNMAP, DKL_GPU_UNREF, DKL_GPU_CREATE_FENCE,
   DKL_GPU_GET_CAP_SET, DKL_GPU_FILL_CAPS, DKL_GPU_VM_UNMAP, DKL_GPU_VM_MAP, DKL_GPU_REMAP, DKL_GPU_CHUNK, DKL_GPU_NOPS
 };
@@ -52,6 +52,9 @@ int dkl_test_gpu_calls(enum dkl_test_gpu_op op);
 void dkl_test_gpu_fail(enum dkl_test_gpu_op op, int nth);  // nth subsequent call, -n fails the next n calls, 0 cancels
 int dkl_test_gpu_contexts(void);
 int dkl_test_gpu_resources(void);
+int dkl_test_gpu_fences(void);
+int dkl_test_gpu_syncobjs(void);
+int dkl_test_gpu_empty_sync_file(struct proc *p);
 uint64_t dkl_test_chunks_in_use(void);
 uint8_t *dkl_test_gpu_buffer(uint32_t res);  // borrowed until unref
 int dkl_test_gpu_signal(uint64_t id);  // 1 if recorded
@@ -180,6 +183,8 @@ int dkl_test_pte(struct mm *m, uint64_t va, uint32_t *refs, int *valid, int *wri
 
 // ---- vm/process.c, vm/signal.c, vm/procfs.c, vm/shm.c, vm/futex.c: processes and tasks without
 // threads or vCPUs (a task here never runs: it is what calls are made for)
+void dkl_test_files_fork(struct proc *child, struct proc *parent);
+void dkl_test_files_exec(struct proc *p);
 struct proc *dkl_test_proc_new(int pid, int pgid, int sid, struct proc *parent, struct mm *m);  // in the process table
 void dkl_test_proc_free(struct proc *p);  // out of it, its fds dropped (its mm stays the caller's)
 struct vtask *dkl_test_task_new(struct proc *p, int tid);

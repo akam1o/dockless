@@ -1,4 +1,4 @@
-// Render node and sync file ioctls.
+// Render node, dma-buf and sync file ioctls.
 #include "vm.h"
 #include "gpu.h"
 
@@ -10,6 +10,11 @@
 
 #define DRM_VERSION DRM_RW(0x00, 64)
 #define DRM_GET_CAP DRM_RW(0x0c, 16)
+#define PRIME_HANDLE_TO_FD DRM_RW(0x2d, 12)
+#define PRIME_FD_TO_HANDLE DRM_RW(0x2e, 12)
+#define DMA_BUF_IOCTL_SYNC LIOC(1, 'b', 0, 8)
+#define DMA_BUF_IOCTL_EXPORT_SYNC_FILE LIOC(3, 'b', 2, 8)
+#define DMA_BUF_IOCTL_IMPORT_SYNC_FILE LIOC(1, 'b', 3, 8)
 #define DRM_GEM_CLOSE DRM_W(0x09, 8)
 #define VGPU_GETPARAM VGPU(0x03, 16)
 #define VGPU_GET_CAPS VGPU(0x09, 24)
@@ -20,6 +25,7 @@
 #define VGPU_EXECBUFFER VGPU(0x02, 64)
 #define VGPU_WAIT VGPU(0x08, 8)
 
+#define SYNC_IOC_MERGE LIOC(3, '>', 3, 48)
 #define SYNC_IOC_FILE_INFO LIOC(3, '>', 4, 56)
 
 // (DOCKLESS_GPU_TRACE) each request's count and time, said every five seconds
@@ -70,17 +76,82 @@ static int io_version(struct gpu_request *q) {
 }
 
 static int io_get_cap(struct gpu_request *q) {
-  (void)q;
-  return -EINVAL;  // DRM_IOCTL_GET_CAP: none
+  uint64_t *cap = (void *)q->a;
+  if (*cap == 5) { cap[1] = 3; return 0; }  // PRIME import and export
+  if (*cap != 6 && *cap != 0x13 && *cap != 0x14) return -EINVAL;
+  cap[1] = 1;  // TIMESTAMP_MONOTONIC, SYNCOBJ, SYNCOBJ_TIMELINE
+  return 0;
 }
 
 static int io_gem_close(struct gpu_request *q) {
-  uint32_t hd = *(uint32_t *)q->a;
-  if (!gem_live(q->h, hd)) return -EINVAL;
-  gpu.res[hd].gem = 0;
-  if (q->ctx) gpu.renderer.ctx_detach_resource((uint32_t)q->ctx, hd);  // mmaps keep the blob, not its attachment
-  res_drop((int)hd);
-  return 0;
+  return gem_close(q->slot, *(uint32_t *)q->a);
+}
+
+static int io_prime(struct gpu_request *q) {
+  struct { uint32_t handle, flags; int32_t fd; } *a = (void *)q->a;
+  int exporting = q->nr == (PRIME_HANDLE_TO_FD & 0xff);
+  if (exporting && (a->flags & ~(02000000u | 2u))) return -EINVAL;
+  pthread_mutex_unlock(&gpu_lock);
+  pthread_mutex_lock(&proc_lock);
+  pthread_mutex_lock(&gpu_lock);
+  int e = 0, fd = -1;
+  if (exporting) {
+    int r = gem_resource(q->slot, a->handle);
+    fd = r ? dma_export(q->p, r, a->flags) : -ENOENT;
+    if (fd < 0) e = fd;
+  } else {
+    int h = fd_host(q->p, a->fd);
+    int r = h < 0 ? 0 : dma_resource(h);
+    int hd = r ? gem_install(q->slot, r, 1) : h < 0 ? -EBADF : -EINVAL;
+    if (hd < 0) e = hd;
+    else a->handle = hd;
+  }
+  pthread_mutex_unlock(&gpu_lock);
+  if (fd >= 0) e = sync_copy_out(q, fd, &a->fd, 0);
+  pthread_mutex_unlock(&proc_lock);
+  pthread_mutex_lock(&gpu_lock);
+  return e;
+}
+
+static int io_dma_sync(struct gpu_request *q) {
+  uint64_t flags = *(uint64_t *)q->a;
+  return (flags & ~7ull) || !(flags & 3) ? -EINVAL : 0;  // coherent START/END, READ and/or WRITE
+}
+
+static int io_dma_file(struct gpu_request *q) {
+  struct { uint32_t flags; int32_t fd; } *a = (void *)q->a;
+  if (!a->flags || a->flags > 3) return -EINVAL;
+  int writing = a->flags & 2;
+  int importing = q->nr == (DMA_BUF_IOCTL_IMPORT_SYNC_FILE & 0xff);
+  struct res *bo = &gpu.res[dma_resource(q->h)];
+  struct point points[MAX_SYNC_POINTS];
+  pthread_mutex_unlock(&gpu_lock);
+  pthread_mutex_lock(&proc_lock);
+  int n = importing ? sync_file_points(fd_host(q->p, a->fd), points) : 0;
+  pthread_mutex_lock(&gpu_lock);
+  pthread_mutex_lock(&fence_lock);
+  int e = 0;
+  if (importing) {
+    struct point_set *set = writing ? &bo->writers : &bo->readers;
+    e = n < 0 ? -EINVAL : points_reserve(set, n);
+    if (!e) {
+      for (int i = 0; i < n; i++) points_add(set, points[i]);
+      dma_poll_update(bo);
+    }
+  } else {
+    res_prune(bo);
+    n = point_union(points, 0, bo->writers.points, bo->writers.n);
+    if (writing && n >= 0) n = point_union(points, n, bo->readers.points, bo->readers.n);
+  }
+  pthread_mutex_unlock(&fence_lock);
+  pthread_mutex_unlock(&gpu_lock);
+  if (!importing) {
+    int fd = n < 0 ? n : sync_file_create(q->p, points, n, NULL, 1);
+    e = fd < 0 ? fd : sync_copy_out(q, fd, &a->fd, 0);
+  }
+  pthread_mutex_unlock(&proc_lock);
+  pthread_mutex_lock(&gpu_lock);
+  return e;
 }
 
 static int io_getparam(struct gpu_request *q) {
@@ -129,7 +200,7 @@ static int io_context_init(struct gpu_request *q) {
 
 static int io_create_blob(struct gpu_request *q) {
   struct { uint32_t mem, flags, bo, res; uint64_t size; uint32_t pad, cmd_size; uint64_t cmd, blob_id; uint32_t hints, pad2; } *b = (void *)q->a;
-  if (b->mem != 2) return -EINVAL;  // HOST3D only (no guest handles offered)
+  if (b->mem != 2 || (b->flags & ~7u)) return -EINVAL;  // HOST3D only (no guest handles offered)
   if (b->size > (1ull << 32)) return -EINVAL;  // MAP leaves 32 bits for the offset in the blob
   if (b->cmd_size) {
     pthread_mutex_unlock(&gpu_lock);  // guest command
@@ -144,37 +215,42 @@ static int io_create_blob(struct gpu_request *q) {
   for (r = 1; r < MAXRES && gpu.res[r].used; r++) {}
   if (r == MAXRES) return -ENOMEM;
   if (gpu.renderer.create_blob((uint32_t)q->ctx, (uint32_t)r, b->mem, b->flags, b->blob_id, b->size)) return -EINVAL;
-  gpu.res[r] = (struct res){.used = 1, .owner = q->h, .gem = 1, .size = b->size, .serial = gpu.res_next++};
-  b->bo = b->res = (uint32_t)r;
+  gpu.res[r] = (struct res){.used = 1, .size = b->size, .serial = gpu.res_next++};
+  int hd = gem_install(q->slot, r, 0);
+  if (hd < 0) { res_drop(r); return hd; }
+  b->bo = hd;
+  b->res = r;
   return 0;
 }
 
 static int io_resource_info(struct gpu_request *q) {
   uint32_t *ri = (void *)q->a;
-  if (!gem_live(q->h, ri[0])) return -ENOENT;
-  ri[1] = ri[0]; ri[2] = (uint32_t)gpu.res[ri[0]].size; ri[3] = 2;
+  int r = gem_resource(q->slot, ri[0]);
+  if (!r) return -ENOENT;
+  ri[1] = r; ri[2] = (uint32_t)gpu.res[r].size; ri[3] = 2;
   return 0;
 }
 
 static int io_map(struct gpu_request *q) {
   uint32_t hd = *(uint32_t *)(q->a + 8);
-  if (!gem_live(q->h, hd)) return -ENOENT;
+  if (!gem_resource(q->slot, hd)) return -ENOENT;
   *(uint64_t *)q->a = (uint64_t)hd << 32;  // the offset mmap takes
   return 0;
 }
 
 static int io_wait(struct gpu_request *q) {
   uint32_t hd = ((uint32_t *)q->a)[0], fl = ((uint32_t *)q->a)[1];
-  if (!gem_live(q->h, hd)) return -ENOENT;
-  struct res *bo = &gpu.res[hd];
+  int r = gem_resource(q->slot, hd);
+  if (!r) return -ENOENT;
+  struct res *bo = &gpu.res[r];
   uint64_t serial = bo->serial;
   while (bo->serial == serial) {  // recheck all rings after sleeping, including later submissions
     pthread_mutex_lock(&fence_lock);
     res_prune(bo);
     pthread_mutex_unlock(&fence_lock);
-    if (!bo->nbusy) break;
+    if (!bo->writers.n && !bo->readers.n) break;
     if (fl & 1) return -EBUSY;
-    struct point f = bo->busy[0];
+    struct point f = bo->writers.n ? bo->writers.points[0] : bo->readers.points[0];
     pthread_mutex_unlock(&gpu_lock);
     int e = fence_wait(q->t, f);
     pthread_mutex_lock(&gpu_lock);
@@ -194,8 +270,8 @@ struct exec_args {
 struct submission {
   struct exec_args *x;
   uint8_t *cmd;
-  uint32_t *bos, prepared;
-  int pp[2], fd, ringed, added_timeline;
+  uint32_t *bos;
+  int fd, ringed, added_timeline;
   struct point f;
 };
 
@@ -214,41 +290,49 @@ static int copy_out(struct gpu_request *q) {
 }
 
 // proc_lock keeps the fd private through copyout.
-static int exec_open(struct gpu_request *q, struct submission *s) {
-  int e = sys_pipe_obj(s->pp, 02000000, NULL);
-  if (e) return e;
-  pthread_mutex_lock(&proc_lock);
-  s->fd = fd_adopt(q->p, s->pp[0], 0);
-  if (s->fd >= 0) return 0;
-  close(s->pp[1]);
-  pthread_mutex_unlock(&proc_lock);
-  return s->fd;
-}
-static int exec_install(struct gpu_request *q, struct submission *s, int e) {
-  if (s->pp[1] >= 0) close(s->pp[1]);
+int sync_copy_out(struct gpu_request *q, int fd, int32_t *result, int e) {
   if (!e) {
-    s->x->fence_fd = s->fd;
+    *result = fd;
     e = copy_out(q);
   }
   q->skip_out = 1;
-  if (e) fd_drop(q->p, s->fd);  // gpu_closed drops the fence too
+  if (e) fd_drop(q->p, fd);
+  return e;
+}
+
+static int io_merge(struct gpu_request *q) {
+  struct { char name[32]; int32_t fd2, fence; uint32_t flags, pad; } *m = (void *)q->a;
+  if (m->flags || m->pad) return -EINVAL;
+  m->name[sizeof m->name - 1] = 0;
+  struct point points[2 * MAX_SYNC_POINTS];
+  pthread_mutex_unlock(&gpu_lock);
+  pthread_mutex_lock(&proc_lock);
+  int n = sync_file_points(q->h, points);
+  int n2 = n < 0 ? n : sync_file_points(fd_host(q->p, m->fd2), points + n);
+  int fd = n2 < 0 ? n2 : sync_file_create(q->p, points, n + n2, m->name, 1);
+  int e = fd < 0 ? fd : sync_copy_out(q, fd, &m->fence, 0);
   pthread_mutex_unlock(&proc_lock);
+  pthread_mutex_lock(&gpu_lock);
   return e;
 }
 
 static int exec_reserve(struct gpu_request *q, struct submission *s) {
-  if (s->fd < 0 && !s->x->nbos) return 0;
+  if (!(s->x->flags & 2) && !s->x->nbos && !s->x->n_out) return 0;
   int e = 0;
   pthread_mutex_lock(&fence_lock);
   for (uint32_t i = 0; i < s->x->nbos; i++) {
-    uint32_t hd = s->bos[i];
-    if (!gem_live(q->h, hd)) { e = -ENOENT; break; }
-    if (res_prepare(&gpu.res[hd], s->f.ctx, s->f.ring) < 0) { e = -ENOMEM; break; }
-    s->prepared++;
+    int r = gem_resource(q->slot, s->bos[i]);
+    if (!r) { e = -ENOENT; break; }
+    s->bos[i] = r;
+    e = points_reserve(&gpu.res[r].writers, 1);
+    if (e) break;
   }
-  if (!e) e = fence_reserve(&s->f, s->pp[0], s->pp[1], &s->added_timeline);
-  if (!e) s->pp[1] = -1;  // the fence owns it
+  if (!e) e = fence_reserve(&s->f, &s->added_timeline);
   pthread_mutex_unlock(&fence_lock);
+  if (!e && (s->x->flags & 2)) {
+    s->fd = sync_file_create(q->p, &s->f, 1, NULL, 1);
+    if (s->fd < 0) e = s->fd;
+  }
   return e;
 }
 
@@ -264,46 +348,46 @@ static int exec_submit(struct gpu_request *q, struct submission *s) {
     warned = 1;
     if (!s->ringed) {
       f->slot = q->slot;
-      if (s->fd >= 0) fence_set_slot(s->pp[0], q->slot);
+      if (s->fd >= 0) fence_set_slot(fd_host(q->p, s->fd), q->slot);
     }
   }
   return 0;
 }
 
-static void exec_rollback(struct submission *s) {
-  // Undo new placeholders, including duplicate handles. Existing points kept their ids.
-  for (uint32_t i = 0; i < s->prepared; i++) {
-    struct res *bo = &gpu.res[s->bos[i]];
-    if (bo->nbusy && !bo->busy[bo->nbusy - 1].id) bo->nbusy--;
-  }
-  if (s->added_timeline) fence_cancel();
-}
 static void exec_commit(struct submission *s) {
-  for (uint32_t i = 0; i < s->prepared; i++) {
+  pthread_mutex_lock(&fence_lock);
+  for (uint32_t i = 0; i < s->x->nbos; i++) {
     struct res *bo = &gpu.res[s->bos[i]];
-    bo->busy[bo->nbusy - 1] = s->f;
+    points_add(&bo->writers, s->f);
+    if (bo->dma.files) dma_poll_update(bo);
   }
+  pthread_mutex_unlock(&fence_lock);
 }
 
 static int io_execbuffer(struct gpu_request *q) {
   struct exec_args *x = (void *)q->a;
   if (x->nbos > MAXRES || ((x->flags & 4) && x->ring > UINT8_MAX)) return -EINVAL;
-  if (x->flags & ~7u || x->n_in || x->n_out) return -EINVAL;
-  struct submission s = {.x = x, .pp = {-1, -1}, .fd = -1, .ringed = !!(x->flags & 4)};
+  if (x->flags & ~7u || x->n_in > MAX_SYNCOBJ_ARRAY || x->n_out > MAX_SYNCOBJ_ARRAY) return -EINVAL;
+  struct submission s = {.x = x, .fd = -1, .ringed = !!(x->flags & 4)};
   s.f = (struct point){s.ringed ? (uint32_t)q->ctx : 0, s.ringed ? x->ring : 0, 0, -1};
 
   pthread_mutex_unlock(&gpu_lock);  // wait, guest copies and fd table
   int e = x->flags & 1 ? sync_file_wait(q->t, x->fence_fd) : 0;
+  struct sync_exec *deps = NULL;
   if (!e) e = exec_copy(q, &s);
-  if (!e && (x->flags & 2)) e = exec_open(q, &s);
+  if (!e && (x->n_in || x->n_out))
+    e = syncobj_prepare(q, &deps, x->so_stride, x->n_in, x->n_out, x->in, x->out);
   if (!e) {
+    if (x->flags & 2) pthread_mutex_lock(&proc_lock);
     pthread_mutex_lock(&gpu_lock);
     e = exec_reserve(q, &s);
     if (!e) e = exec_submit(q, &s);
-    if (e) exec_rollback(&s);
-    else exec_commit(&s);
+    if (!e) exec_commit(&s);
+    else if (s.added_timeline) fence_cancel();
+    if (deps) syncobj_finish(deps, e ? NULL : &s.f);
     pthread_mutex_unlock(&gpu_lock);
-    if (s.fd >= 0) e = exec_install(q, &s, e);
+    if (s.fd >= 0) e = sync_copy_out(q, s.fd, &x->fence_fd, e);
+    if (x->flags & 2) pthread_mutex_unlock(&proc_lock);
   }
   free(s.bos); free(s.cmd);
   pthread_mutex_lock(&gpu_lock);
@@ -320,6 +404,19 @@ struct gpu_cmd {
 enum { NEED_CTX = 1 };
 #define ENTRY(cmd, fn, flags) [(cmd) & 0xff] = {cmd, fn, flags}
 static const struct gpu_cmd drm_cmd[256] = {
+  ENTRY(DRM_RW(SO_CREATE, 8), syncobj_ioctl, 0),
+  ENTRY(DRM_RW(SO_DESTROY, 8), syncobj_ioctl, 0),
+  ENTRY(DRM_RW(SO_HANDLE_TO_FD, 16), syncobj_ioctl, 0),
+  ENTRY(DRM_RW(SO_FD_TO_HANDLE, 16), syncobj_ioctl, 0),
+  ENTRY(DRM_RW(SO_WAIT, 40), syncobj_ioctl, 0),
+  ENTRY(DRM_RW(SO_RESET, 16), syncobj_ioctl, 0),
+  ENTRY(DRM_RW(SO_SIGNAL, 16), syncobj_ioctl, 0),
+  ENTRY(DRM_RW(SO_TIMELINE_WAIT, 48), syncobj_ioctl, 0),
+  ENTRY(DRM_RW(SO_QUERY, 24), syncobj_ioctl, 0),
+  ENTRY(DRM_RW(SO_TRANSFER, 32), syncobj_ioctl, 0),
+  ENTRY(DRM_RW(SO_TIMELINE_SIGNAL, 24), syncobj_ioctl, 0),
+  ENTRY(PRIME_HANDLE_TO_FD, io_prime, 0),
+  ENTRY(PRIME_FD_TO_HANDLE, io_prime, 0),
   ENTRY(DRM_VERSION, io_version, 0),
   ENTRY(DRM_GET_CAP, io_get_cap, 0),
   ENTRY(DRM_GEM_CLOSE, io_gem_close, 0),
@@ -333,7 +430,14 @@ static const struct gpu_cmd drm_cmd[256] = {
   ENTRY(VGPU_WAIT, io_wait, 0)
 };
 static const struct gpu_cmd sync_cmd[] = {
+  ENTRY(SYNC_IOC_MERGE, io_merge, 0),
   ENTRY(SYNC_IOC_FILE_INFO, sync_file_info, 0)
+};
+
+static const struct gpu_cmd dma_cmd[] = {
+  ENTRY(DMA_BUF_IOCTL_SYNC, io_dma_sync, 0),
+  ENTRY(DMA_BUF_IOCTL_EXPORT_SYNC_FILE, io_dma_file, 0),
+  ENTRY(DMA_BUF_IOCTL_IMPORT_SYNC_FILE, io_dma_file, 0)
 };
 
 // DRM structs grow at the tail. A 48-byte CREATE_BLOB supplies zero hints to the 56-byte handler.
@@ -341,6 +445,8 @@ static const struct gpu_cmd sync_cmd[] = {
 static const struct gpu_cmd *lookup(uint64_t req) {
   unsigned nr = req & 0xff;
   if (((req >> 8) & 0xff) == 'd') return drm_cmd[nr].handler ? &drm_cmd[nr] : NULL;
+  if (((req >> 8) & 0xff) == 'b')
+    return nr < sizeof dma_cmd / sizeof *dma_cmd && dma_cmd[nr].cmd == req ? &dma_cmd[nr] : NULL;
   return nr < sizeof sync_cmd / sizeof *sync_cmd && sync_cmd[nr].cmd == req ? &sync_cmd[nr] : NULL;
 }
 
@@ -360,9 +466,9 @@ static int copy_in(struct gpu_request *q, uint64_t req, const struct gpu_cmd *cm
 // vm/syscall.c's ioctl: 1 if answered, *r the result.
 int gpu_ioctl(vtask_t *t, int g, uint64_t req, uint64_t arg, int64_t *r) {
   unsigned type = (req >> 8) & 0xff;
-  if (gpu_state_load() <= 0 || (type != 'd' && type != '>')) return 0;
+  if (gpu_state_load() <= 0 || (type != 'd' && type != '>' && type != 'b')) return 0;
   uint64_t t0 = gpu.trace ? mono_ns() : 0;
-  struct gpu_request q = {.t = t, .p = t->proc, .m = t->mm, .arg = arg};
+  struct gpu_request q = {.t = t, .p = t->proc, .m = t->mm, .arg = arg, .nr = req & 0xff};
   pthread_mutex_lock(&proc_lock);
   q.h = fd_host(q.p, g);
   href_get(q.h);  // keep the node (and its context) or sync file alive across guest copies
@@ -376,11 +482,12 @@ int gpu_ioctl(vtask_t *t, int g, uint64_t req, uint64_t arg, int64_t *r) {
   res_reap();
   q.slot = gfd_of(q.h);
   int node = q.slot >= 0;
-  if (!node) q.slot = sync_file_slot(q.h);
+  int dma = !node && dma_resource(q.h);
+  if (!node) q.slot = dma ? 0 : sync_file_slot(q.h);
   int handled = q.slot >= 0;
   if (handled && !e) {
     if (node) q.ctx = gpu_context(q.slot);
-    if (!cmd || type != (node ? 'd' : '>')) {
+    if (!cmd || type != (node ? 'd' : dma ? 'b' : '>')) {
       if (node) unsupported_note(U_IOCTL, (int64_t)req, 0);
       e = -ENOTTY;
     } else if ((cmd->flags & NEED_CTX) && !q.ctx) e = -EINVAL;

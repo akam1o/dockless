@@ -25,18 +25,26 @@ Zink exposes OpenGL 4.6 in the container.
 
 ## The render node (implemented)
 
-- To expose `/dev/dri/renderD128`, dockless builds a tree in a private directory
-  (`sys_private_dir()/gpu`) and points `/dev/dri`, `/sys/dev` and `/sys/bus` there (`gpu_path`
-  in vm/gpu_node.c, sys/path.c, sys/overlay.c).
+- To expose `/dev/dri/renderD128`, dockless builds a tree in a private directory and points
+  `/dev/dri`, `/sys/dev/char/226:128`, `/sys/devices/pci0000:00`, `/sys/bus/pci` and
+  `/sys/bus/virtio` there (`gpu_path` in vm/gpu_node.c, sys/path.c, sys/overlay.c).
   - stat reports character device 226:128, mode 020666 (sys/identity.c, statx).
-  - libdrm's `drmGetDevices2` finds `/sys/dev/char/226:128/device` as a platform device. Its
-    uevent contains `DRIVER=virtio_gpu`, `OF_FULLNAME` and `OF_COMPATIBLE_0=virtio,gpu`.
+  - `/sys/dev/char/226:128` links to
+    `/sys/devices/pci0000:00/0000:00:02.0/virtio0/drm/renderD128`. Under it, `device` points to
+    `virtio0` through `../..`. Their uevent files contain `DEVNAME=dri/renderD128` and
+    `DRIVER=virtio_gpu` respectively.
+  - Since `device/subsystem` is virtio, libdrm's `drmGetDevice2` and `drmGetDevices2` look at
+    the parent PCI device. They identify virtio-gpu (`1af4:1050`) from
+    `PCI_SLOT_NAME=0000:00:02.0` in the parent's uevent and files such as vendor and device.
+    Mesa's X11 WSI compares this PCI address with the one gfxstream reports to see whether the
+    DRI3 fd refers to the same GPU.
 - On open, dockless creates the read end of a pipe and records it as the node (`gpu_open`,
   sys/dispatch.c). Close-on-exec follows the guest's O_CLOEXEC so the fd can survive exec.
   - fstat, newfstatat and statx on the fd and stat on `/proc/self/fd/N` report the same node as
     stat on the path. The pipe's dev and ino identify it. libdrm functions that take an fd use
     fstat. As on Linux, `/proc/<pid>/fd/N` points to `/dev/dri/renderD128`.
-- On close, dockless discards the context, resources and fences (`gpu_closed`, vm/process.c).
+- On close, dockless destroys the context and drops resource references (`gpu_closed`,
+  vm/process.c).
 - Changes to existing files are hooks of 1–2 lines each (ioctl in vm/syscall.c, mmap in
   vm/task.c, sobj_put in vm/memory.c, fd link targets in vm/procfs.c and the paths, stat and
   fstat above).
@@ -53,22 +61,48 @@ determines which calls the guest driver uses.
 | ioctl | Meaning | Status |
 |---|---|---|
 | DRM_IOCTL_VERSION | Driver name `virtio_gpu`, major 0 | Implemented |
-| DRM_IOCTL_GET_CAP | Return EINVAL (PRIME unsupported) | Implemented (PRIME planned) |
+| DRM_IOCTL_GET_CAP | 3 for PRIME (IMPORT and EXPORT), 1 for TIMESTAMP_MONOTONIC, SYNCOBJ and SYNCOBJ_TIMELINE, otherwise EINVAL | Implemented |
 | DRM_IOCTL_GEM_CLOSE | Detach the resource from the context (`stream_renderer_ctx_detach_resource`, as in Linux's `virtio_gpu_gem_object_close`) and drop the reference (`stream_renderer_resource_unref`). Defer the drop until fences for submitted work complete, as fences hold the object on Linux. gfxstream cleans up the RenderThread when the ring blob detaches | Implemented |
 | VIRTGPU_GETPARAM | 1 for 3D, capset query, resource blob, host visible and context init. 0 for cross device, guest handle and the rest. The only supported capset is gfxstream-vulkan (3) | Implemented |
 | VIRTGPU_GET_CAPS | Contents of capset 3 from the renderer | Implemented |
 | VIRTGPU_CONTEXT_INIT | Take capset and ring count parameters and create a renderer context | Implemented |
 | VIRTGPU_RESOURCE_CREATE_BLOB | Blob in host memory (`VIRTGPU_BLOB_MEM_HOST3D`). Submit any accompanying command. The guest driver's ring also uses this kind of blob | Implemented (HOST3D only) |
-| VIRTGPU_RESOURCE_INFO | res handle and size | Implemented |
-| VIRTGPU_MAP | Return the mmap offset (res<<32) | Implemented |
-| VIRTGPU_EXECBUFFER | Send commands to the renderer. Supports ring index, FENCE_FD_IN (wait for a sync file issued here) and FENCE_FD_OUT (return a sync file) | Implemented |
-| VIRTGPU_WAIT | Wait for the BO's last fence (supports NOWAIT too) | Implemented |
+| VIRTGPU_RESOURCE_INFO | Return the renderer's resource ID (res_handle), size and blob_mem for a GEM handle | Implemented |
+| VIRTGPU_MAP | Return the mmap offset (GEM handle<<32) | Implemented |
+| VIRTGPU_EXECBUFFER | Send commands to the renderer. Supports ring index, FENCE_FD_IN (wait for a sync file issued here), FENCE_FD_OUT (return a sync file) and input and output syncobj arrays | Implemented |
+| VIRTGPU_WAIT | Wait for all read and write fences on the BO (supports NOWAIT too) | Implemented |
 | VIRTGPU_RESOURCE_CREATE, TRANSFER_TO/FROM_HOST | Resources using guest memory (guest handle) | Planned |
-| PRIME_HANDLE_TO_FD / FD_TO_HANDLE | dma-bufs for DRI3 and GBM on the X side | Planned |
-| DRM_IOCTL_SYNCOBJ_* | syncobj | Planned |
+| DRM_IOCTL_PRIME_HANDLE_TO_FD | Turn a GEM handle into a dma-buf fd (CLOEXEC, RDWR) | Implemented |
+| DRM_IOCTL_PRIME_FD_TO_HANDLE | Import a dma-buf from the same renderer and return a GEM handle | Implemented |
+| DMA_BUF_IOCTL_SYNC | Check READ, WRITE, START and END. Shared memory is coherent so no cache operations are needed | Implemented |
+| DMA_BUF_IOCTL_EXPORT_SYNC_FILE, IMPORT_SYNC_FILE | Exchange dma-buf read and write fences through sync files | Implemented |
+| DRM_IOCTL_SYNCOBJ_* | Binary and timeline syncobjs | Implemented (except EVENTFD) |
 | Node read/poll | DRM events | Planned |
 
 - The structs contain only u32 and u64 and have the same layout on arm64 and x86-64.
+
+### PRIME (within one renderer)
+
+- Each open of the node allocates GEM handles from 1 up (at most 4095). Importing the same
+  resource again returns the same handle. Import attaches the resource to the context. If there
+  is no context yet, CONTEXT_INIT attaches it.
+- Resource IDs are global. A resource lives until all handles across all nodes, dma-buf fds,
+  mmaps and pending fences are gone. Pipes track fds as for sync files and keep them alive while
+  an SCM_RIGHTS message awaits receipt.
+- A dma-buf mmap uses byte offsets from the start of the blob and shares the node mmap's sobj.
+  Offset and address are 16 KB aligned. The link points to `/dmabuf:`. SET_NAME is unsupported
+  (ENOTTY).
+- All handles and fds for a resource share reader and writer fences. Each set keeps the latest
+  point per timeline. EXECBUFFER registers as a writer on every BO supplied. IMPORT_SYNC_FILE
+  registers a reader for READ and a writer for WRITE or RW, leaving the original fd open.
+- EXPORT_SYNC_FILE returns a sync file combining pending points for writers on READ and for both
+  readers and writers on WRITE or RW (CLOEXEC, at most 64 timelines). An empty set is complete.
+- poll returns POLLIN once writers finish and POLLOUT once readers finish too. Each host fd
+  watched by ppoll, pselect6 or epoll gets an internal socketpair on first use. Registering and
+  completing fences adjusts the buffers in both directions to wake host poll and kqueue.
+- CREATE_BLOB passes MAPPABLE, SHAREABLE and CROSS_DEVICE to the renderer. Unlike Linux,
+  dockless accepts the CROSS_DEVICE flag gfxstream sets for sharing within one renderer even
+  though GETPARAM returns 0 for CROSS_DEVICE. It assigns no UUID for another device.
 
 ## Blob mmap and the guest address space (implemented)
 
@@ -81,7 +115,8 @@ determines which calls the guest driver uses.
   - The resulting sequence of chunks forms a MAP_SHARED object (sobj). The existing code handles
     faults, each mm's host window, fork and munmap unchanged.
   - When the last reference goes away, the new `release` field in sobj_t restores the chunks to
-    ordinary memory and removes the renderer's mapping (`blob_release`).
+    ordinary memory (`blob_release`). The renderer's mapping goes away when the resource is
+    freed.
 - Checks
   - In a standalone test, unmapping just 16 KB of a 16 GB hv_vm_map, replacing it and mapping it
     back lets guest reads and writes reach the blob.
@@ -96,10 +131,31 @@ determines which calls the guest driver uses.
   `stream_renderer_create_fence`.
   - The renderer callback advances the completed number on that timeline.
   - EXECBUFFER's FENCE_FD_OUT returns the read end of a pipe as a sync file. Completion writes 1
-    byte and closes the pipe, so poll and `SYNC_IOC_FILE_INFO` (status) can wait for it.
-  - Each BO records its last fence. VIRTGPU_WAIT waits for it.
-- **Planned.** syncobjs (`DRM_IOCTL_SYNCOBJ_*`), merging sync files (`SYNC_IOC_MERGE`) and
-  accepting sync files from other processes.
+    byte. poll and `SYNC_IOC_FILE_INFO` (status) show completion.
+  - `SYNC_IOC_MERGE` combines 2 sync files and returns a new close-on-exec fd. It keeps only the
+    latest number per timeline (up to 64 timelines). Once all complete, poll reports the file
+    readable and FENCE_FD_IN stops waiting. `SYNC_IOC_FILE_INFO` also reports each fence's
+    status.
+  - The read end's dev and ino identify the sync file. It refers to the same fence across dup,
+    fork, exec (except close-on-exec) and SCM_RIGHTS within the container. `/proc/<pid>/fd/N`
+    points to `anon_inode:sync_file`.
+  - The write end stays open after completion. Before creating another sync file, dockless uses
+    poll to find and clean up pipes whose read ends have no references left. The kernel holds
+    the read end between send and receipt over SCM_RIGHTS.
+  - VIRTGPU_WAIT also waits for reader and writer fences imported through PRIME.
+- **Implemented.** Each open of the node gets a separate syncobj handle table
+  (vm/gpu_syncobj.c). Passing a syncobj fd lets another table refer to the same object. dockless
+  tracks these fds as it does sync files.
+  - A binary syncobj distinguishes no fence from an empty (completed) fence. On a timeline each
+    point also waits for earlier fences. QUERY returns the completed point and LAST_SUBMITTED
+    the submitted point.
+  - EXPORT_SYNC_FILE exports the current fence. To export a particular point, first copy it to
+    another syncobj with TRANSFER.
+  - EXECBUFFER waits on the CPU for input fences. After a successful submit it clears inputs
+    marked RESET and attaches fences to outputs. Waits and updates use the same `fence_lock` and
+    condition variable as renderer completion notifications.
+  - Limits are 4096 objects overall, 4096 handles per node and 1024 entries per array. EVENTFD
+    is unsupported.
 
 ## x86-64(FEX)
 

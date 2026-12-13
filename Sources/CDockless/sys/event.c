@@ -246,6 +246,9 @@ int64_t do_timerfd_gettime(int fd, int64_t *cur) {
 
 int64_t do_epoll_ctl(int ep, int op, int fd, struct lepoll_event *ev) {
   if (vfd_is(fd)) return -1;  // EPERM: a virtual file or directory cannot be watched
+  int watch = gpu_dma_poll_fd(fd);
+  if (watch < 0 && fd >= 0) return -ENOMEM;
+  fd = watch;
   struct kevent k[2];
   int n = 0;
   if (op == 2) {  // DEL

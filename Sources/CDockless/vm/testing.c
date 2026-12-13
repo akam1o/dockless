@@ -97,6 +97,17 @@ proc_t *dkl_test_proc_new(int pid, int pgid, int sid, proc_t *parent, mm_t *m) {
   pthread_mutex_unlock(&proc_lock);
   return p;
 }
+void dkl_test_files_fork(proc_t *child, proc_t *parent) {
+  pthread_mutex_lock(&proc_lock);
+  files_put(child->files);
+  child->files = files_dup(parent->files);
+  pthread_mutex_unlock(&proc_lock);
+}
+void dkl_test_files_exec(proc_t *p) {
+  pthread_mutex_lock(&proc_lock);
+  files_exec(p);
+  pthread_mutex_unlock(&proc_lock);
+}
 void dkl_test_proc_free(proc_t *p) {
   pthread_mutex_lock(&proc_lock);
   for (int i = 0; i < MAXVTIMERS; i++) if (vtimers[i].used && vtimers[i].p == p) vtimer_free(i);  // (they would fire at it)

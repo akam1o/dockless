@@ -44,7 +44,7 @@ int64_t vfd_left(int h, int64_t at);  // an image's file: what is left of it pas
 extern __thread int sys_poll_now;            // vm/: ppoll and epoll_pwait look without waiting (a signal pending)
 extern __thread int sys_poll_timed;          // vm/: ppoll's timeout read already: 1 none, 2 sys_poll_ts (0: not read)
 extern __thread int64_t sys_poll_ts[2];
-int sys_poll_until(struct pollfd *pf, unsigned int n, const int64_t *ts);  // poll until a timeout (sec, nsec) is up
+int sys_poll_each(struct pollfd *pf, unsigned int n, int now, const int64_t *to);
 static inline uint64_t gx(uint64_t a) { return a ? vm_gx(a) : 0; }
 
 // vm/tty.c: the caller's terminal as the container's (-t), opened before the sandbox; and execs' (-t)
@@ -97,9 +97,10 @@ void memfd_copy(int from, int to);
 #define GPU_NODE_MODE 020666
 #define GPU_NODE_PATH "/dev/dri/renderD128"
 
-// vm/gpu.c: the GPU's render node (DOCKLESS_GPU): its tree in place of the image's (/dev/dri, /sys/dev, /sys/bus;
+// vm/gpu.c: the GPU's render node (DOCKLESS_GPU): its tree in place of the image's (/dev/dri and parts of /sys;
 // out NULL: only whether), the node's host file (opened as the node; stat a character device 226:128)
 struct stat;
+int gpu_sys_parent(const char *guest);
 int gpu_clean(const char *guest, char *buf, int follow);
 int gpu_getfl(int h, int fl);
 const char *gpu_guest(const char *host);
@@ -108,6 +109,11 @@ int gpu_node(const char *host);
 uint64_t gpu_node_ino(dev_t dev, uint64_t dir);
 int gpu_node_st(const struct stat *s);
 int gpu_pipe_st(struct stat *s);
+const char *gpu_anon_inode(struct stat *st);
+int64_t gpu_dma_size(int h);
+int gpu_sync_fd(int h);  // a sync file or syncobj fd: no read or write
+int gpu_dma_poll_fd(int h);  // pinned h or its dma-buf readiness socket, -1 on error
+void gpu_dma_after_close(void);
 int gpu_open(int flags);
 const char *sys_root_path(void);  // the container's root (host path), once sys_init has it
 void sys_set_private_dir(const char *d);  // per-user scratch directory, made before sandboxing
