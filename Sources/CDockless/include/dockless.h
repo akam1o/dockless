@@ -25,15 +25,15 @@ typedef struct dkl_options {
 // with its status. Returns only on failure, with a negative Linux errno.
 __attribute__((visibility("default"))) int dkl_exec(const dkl_options *o, const char *path, char *const argv[]);
 
-// Entry for `run [-t] [--ids U:U:U:G:G:G] [--env-fd N] [--path-cache 1] [--shared-pids | --join-pids] [--lower CHAIN]
+// Entry for `run [-t] [--ids U:U:U:G:G:G] [--env-fd N] [--path-cache 1] [--lower CHAIN]
 // [--net DIR --ip IP [--hosts FILE]] [-p G:H]... [-e K=V]... [-v HOST:GUEST[:ro]]... ROOT PATH [ARGS...]`: argv[0] is the
 // program name and argv[1] is "run". --lower: ROOT holds only what the container changed, over an
 // image's chain (sys/overlay.c). -t: stdin is a terminal the container takes as its own; --env-fd
 // reads NUL-separated -e entries from an inherited fd (off the command line); --path-cache is for a
 // root only dockless changes; --hosts names the file of DIR that is /etc/hosts (DIR/hosts otherwise);
 // --hostname is the name uname gives (the Mac's otherwise); --control-fd: an inherited fd a server writes
-// Linux signal numbers to, a line each, for the container's first process; --shared-pids: a pid namespace
-// for ROOT, its process pid 1, that engines run --join-pids on ROOT join (a container's execs).
+// Linux signal numbers to, a line each, for the container's first process. --accept-execs: the engine makes
+// docker exec's processes (vm/exec.c); --exec: PATH run in ROOT's engine instead, as its client (client.c).
 __attribute__((visibility("default"))) int dkl_main(int argc, char **argv);
 
 // 1 when the calling process is in a sandbox already (an app's App Sandbox): an engine it starts inherits

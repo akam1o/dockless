@@ -116,31 +116,32 @@ enum Wire {
     }
     func remove(_ name: String) { _ = Wire.call("DELETE", "/containers/\(name)?force=1&v=1") }
 
-    // a container's engine makes its pid namespace, an exec and a healthcheck join it: not the namespace of
-    // a container whose running engine did not make one (started by a dockless before it, the server since upgraded)
-    @Test func execsJoinThePidNamespaceTheirContainerMade() throws {
-        _ = create("unit-pidns", ["Cmd": ["true"]])
-        defer { remove("unit-pidns") }
+    // a container's engine takes its execs (--accept-execs), an exec's and a healthcheck's client hands its process
+    // to it (--exec) with only what is the process's own; an exec in a container whose running engine takes none
+    // (an older dockless's, the server since upgraded) refused: it is to be restarted
+    @Test func execsAreMadeInTheContainersEngine() throws {
+        _ = create("unit-execs", ["Cmd": ["true"], "User": "1:2", "HostConfig": ["Binds": ["/tmp:/data"]]])
+        defer { remove("unit-execs") }
         API.lock.lock()
         defer { API.lock.unlock() }
-        let c = try #require(API.container("unit-pidns"))
+        let c = try #require(API.container("unit-execs"))
         func args(_ e: Exec?) throws -> [String] { try API.launch(c, exec: e).args }
         func running(_ a: [String]) throws {
             try JSONEncoder().encode(MonitorSpec(args: a, env: [], cwd: "/", log: "", state: "", socket: "")).write(to: URL(fileURLWithPath: c.specPath))
         }
-        #expect(try args(nil).contains("--shared-pids"))
-        let exec = Exec(id: "e1", ctr: c.id, body: ["Cmd": ["true"]])
+        #expect(try args(nil).contains("--accept-execs"))
+        let exec = Exec(id: "e1", ctr: c.id, body: ["Cmd": ["sh", "-c", "id"], "User": "3:4"])
         let probe = Exec(id: "", ctr: c.id, body: ["Cmd": ["true"]])
         try running(try args(nil))
-        #expect(try args(exec).contains("--join-pids") && !args(exec).contains("--shared-pids"))
-        try running(["--path-cache", "1"])  // an engine of a dockless before the namespace
-        #expect(try !args(exec).contains("--join-pids"))
-        try running(["--path-cache", "1", c.rootfs, "sh", "--shared-pids"])  // (the guest's argument, not the engine's option)
-        #expect(try !args(exec).contains("--join-pids"))
-        #expect(try args(probe).contains("--join-pids"))  // (made with the run it is for: a new one's)
+        #expect(try args(exec) == ["--exec", "--ids", "3:3:3:4:4:4", "--groups", "4", c.rootfs, "sh", "-c", "id"])
+        try running(["--path-cache", "1"])  // an engine of a dockless before execs in it
+        #expect(throws: APIError.self) { try args(exec) }
+        try running(["--path-cache", "1", c.rootfs, "sh", "--accept-execs"])  // (the guest's argument, not the engine's option)
+        #expect(throws: APIError.self) { try args(exec) }
+        #expect(try args(probe).starts(with: ["--exec"]))  // (made with the run it is for: a new engine's)
     }
 
-    // HostConfig.Ulimits as the engine's --ulimit, a container's and an exec's (-1 unlimited); a name Docker has
+    // HostConfig.Ulimits as the engine's --ulimit (its execs', made in it, too; -1 unlimited); a name Docker has
     // not, or a soft limit above its hard one, refused at the start
     @Test func ulimitsGoToTheEngine() throws {
         let ul: [[String: Any]] = [["Name": "nofile", "Soft": 2048, "Hard": 8192], ["Name": "memlock", "Soft": -1, "Hard": -1]]
@@ -151,8 +152,6 @@ enum Wire {
         let c = try #require(API.container("unit-ulimits"))
         let want = ["--ulimit", "nofile=2048:8192", "--ulimit", "memlock=-1:-1"]
         #expect(try API.launch(c).args.joined(separator: " ").contains(want.joined(separator: " ")))
-        let exec = Exec(id: "e1", ctr: c.id, body: ["Cmd": ["true"]])
-        #expect(try API.launch(c, exec: exec).args.joined(separator: " ").contains(want.joined(separator: " ")))
         #expect(throws: APIError.self) { try API.ulimits(["Ulimits": [["Name": "files", "Soft": 1, "Hard": 1]]]) }
         #expect(throws: APIError.self) { try API.ulimits(["Ulimits": [["Name": "nofile", "Soft": 9, "Hard": 8]]]) }
         #expect(try API.ulimits(["Ulimits": [["Name": "nofile", "Soft": 8, "Hard": -1]]]) == ["--ulimit", "nofile=8:-1"])
@@ -502,6 +501,22 @@ enum Wire {
         #expect(API.healthTest(["Test": ["NONE"]]) == nil && API.healthTest(["Test": ["CMD"]]) == nil && API.healthTest("x") == nil)
         remove("unit-health")
         remove("unit-sick")
+        // past its timeout a failure, as Docker's, even if the probe then exits 0 (here on its SIGTERM; what it
+        // left holding its output not waited for)
+        _ = create(
+            "unit-slow",
+            [
+                "Cmd": ["sh", "-c", "sleep 30"],
+                "Healthcheck": ["Test": ["CMD-SHELL", "trap 'exit 0' TERM; sleep 5 & wait"], "Interval": ns, "Timeout": ns, "Retries": 1],
+            ])
+        #expect(Wire.call("POST", "/containers/unit-slow/start").status == 204)
+        #expect(TestEnv.eventually { health("unit-slow") == "unhealthy" })
+        let h = (Wire.call("GET", "/containers/unit-slow/json").json["State"] as? [String: Any])?["Health"] as? [String: Any]
+        let last = (h?["Log"] as? [[String: Any]])?.last
+        #expect(last?["ExitCode"] as? Int == -1 && last?["Output"] as? String == "Health check exceeded timeout (100ms)", "\(String(describing: last))")
+        remove("unit-slow")
+        #expect(Monitor.goDuration(30) == "30s" && Monitor.goDuration(90) == "1m30s" && Monitor.goDuration(3600) == "1h0m0s")
+        #expect(Monitor.goDuration(1.5) == "1.5s" && Monitor.goDuration(0.25) == "250ms" && Monitor.goDuration(0) == "0s")
     }
 
     @Test func archivesInAndOut() throws {

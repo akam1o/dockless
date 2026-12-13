@@ -43,8 +43,13 @@ static void groups_sort(uint32_t *g, uint32_t n) {
 }
 // the supplementary groups, "g1,g2,..." (as Docker gives a container's first process: its user's from
 // /etc/group, and --group-add's)
-void sys_set_groups(const char *list) {
-  struct dkl_ids *id = IDS;
+void sys_set_groups(const char *list) { ids_set_groups(IDS, list); }
+// an exec's (vm/exec.c): --ids's and --groups's forms into id, the rest of it as it was
+void ids_set(struct dkl_ids *id, const char *spec) {
+  sscanf(spec, "%u:%u:%u:%u:%u:%u", &id->r_uid, &id->e_uid, &id->s_uid, &id->r_gid, &id->e_gid, &id->s_gid);
+  id->fs_uid = id->e_uid; id->fs_gid = id->e_gid;
+}
+void ids_set_groups(struct dkl_ids *id, const char *list) {
   id->ngroups = 0;
   for (const char *p = list; *p && id->ngroups < DKL_NGROUPS;) {
     char *end;

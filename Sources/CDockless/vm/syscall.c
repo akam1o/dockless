@@ -728,7 +728,7 @@ int vm_syscall(vtask_t *t) {
           if (!(n[k] = *(char *)gx(a[1] + k))) break;
         }
         pthread_mutex_lock(&proc_lock);
-        if (t->tid == p->pid) { strlcpy(p->name, n, sizeof p->name); t->comm[0] = 0; peer_publish(p); }
+        if (t->tid == p->pid) { strlcpy(p->name, n, sizeof p->name); t->comm[0] = 0; }
         else memcpy(t->comm, n, sizeof t->comm);
         pthread_mutex_unlock(&proc_lock);
         r = 0;
@@ -827,8 +827,6 @@ int vm_syscall(vtask_t *t) {
         if (none && p->leader_gone && (int)hp[1] == p->pid) { none = 0; ids_caps(&p->leader_caps, &e, &q, &i); }
         else if (!none) ids_caps(o ? &o->caps : &t->caps, &e, &q, &i);
         pthread_mutex_unlock(&proc_lock);
-        struct thread_state ts;  // (another engine's on the root: asked of it, vm/peers.c; ESRCH if none comes)
-        if (none && !peer_state((int)hp[1], &ts, 1)) { none = 0; e = ts.cap_eff; q = ts.cap_prm; i = ts.cap_inh; }
         if (none) { r = -ESRCH; break; }
         for (int k = 0; k < n; k++) { d[3 * k] = (uint32_t)(e >> 32 * k); d[3 * k + 1] = (uint32_t)(q >> 32 * k); d[3 * k + 2] = (uint32_t)(i >> 32 * k); }
         r = !a[1] ? 0 : user_write(m, a[1], d, 12 * (size_t)n) ? -EFAULT : 0;
@@ -851,13 +849,11 @@ int vm_syscall(vtask_t *t) {
     case 277: r = do_seccomp(t, (unsigned)a[0], (unsigned)a[1], a[2]); break;  // seccomp (vm/seccomp.c)
     case 178: r = t->tid; break;
     case 173: pthread_mutex_lock(&proc_lock); r = p->parent ? p->parent->pid : 0; pthread_mutex_unlock(&proc_lock); break;
-    case 155: case 156: {  // getpgid, getsid: of another engine's process on the root too, as it published them (vm/peers.c)
+    case 155: case 156: {  // getpgid, getsid
       pthread_mutex_lock(&proc_lock); proc_t *q = a[0] ? proc_by_pid((int)a[0]) : p; r = !q ? -3 : nr == 155 ? q->pgid : q->sid; pthread_mutex_unlock(&proc_lock);
-      struct peer_view v;
-      if (r == -3 && peer_find((int)a[0], &v)) r = nr == 155 ? v.pgid : v.sid;
       break;
     }
-    case 154: {  // setpgid: the caller or a child of its, into a group of its session (so a group is one engine's, its session's)
+    case 154: {  // setpgid: the caller or a child of its, into a group of its session
       int who = (int)a[0], pg = (int)a[1];
       if (who < 0 || pg < 0) { r = -EINVAL; break; }
       pthread_mutex_lock(&proc_lock);
@@ -1591,13 +1587,6 @@ call_done:
     pthread_mutex_unlock(&proc_lock);
   }
   t->in_call = 0;
-  // what the other engines on the root show of the process: its group, session and ids (vm/peers.c)
-  if (peers_on && r >= 0 && (nr == 154 || nr == 157 || (nr >= 143 && nr <= 152))) {
-    pthread_mutex_lock(&proc_lock);
-    proc_t *q = nr == 154 && a[0] ? proc_by_pid((int)a[0]) : p;
-    if (q) peer_publish(q);
-    pthread_mutex_unlock(&proc_lock);
-  }
   call_fds_close();
   if (r < 0) DBG("vm sys %d tid %d -> %lld\n", nr, t->tid, r);
   if (vm_log && r == -14) fprintf(stderr, "[dockless] tid %d: call %d (%llx, %llx, %llx, %llx) -> EFAULT\n", t->tid, nr, c->x[0], c->x[1], c->x[2], c->x[3]);
@@ -1609,7 +1598,6 @@ call_done:
   // the first thread's ids changed (setuid and its kin, setgroups, prctl's): its process's as the others see them
   if (t->tid == p->pid && ((nr >= 143 && nr <= 152) || nr == 159 || nr == 167)) {
     pthread_mutex_lock(&dkl_ids_mu); p->ids = t->ids; pthread_mutex_unlock(&dkl_ids_mu);
-    if (peers_on && nr != 167) { pthread_mutex_lock(&proc_lock); peer_publish(p); pthread_mutex_unlock(&proc_lock); }
   }
   if (r != -4) t->reruns = 0;
   return 0;

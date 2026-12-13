@@ -44,15 +44,14 @@ struct MonitorSpec: Codable {
 struct MonitorState: Codable {
     var state = "created"  // running, restarting, exited
     var monitor: Int32 = 0
-    var pid: Int32 = 0  // the engine's
-    var probe: Int32 = 0  // a running health probe's engine
+    var pid: Int32 = 0  // the engine's (an exec's: its client's)
+    var probe: Int32 = 0  // a running health probe's client
     var exitCode = 0
     var startedAt = 0.0
     var finishedAt = 0.0
     var restartCount = 0
     var paused = false
     var generation = 0
-    var cpu: UInt64 = 0  // ns: health probes that ended (stats counts them)
     var health: Health?
     struct Health: Codable {
         var status = "starting"
@@ -164,6 +163,7 @@ final class Monitor: @unchecked Sendable {
             st.state = "running"
             st.pid = ch.pid
             st.generation += 1
+            st.probe = 0
             st.startedAt = Date().timeIntervalSince1970
             st.exitCode = 0
             if spec.probe != nil { st.health = MonitorState.Health() }
@@ -190,9 +190,22 @@ final class Monitor: @unchecked Sendable {
             for a in attached { a.conn.stopWaiting() }
             for c in replaying { c.stopWaiting() }  // (one still reading the log: its rest queued, not waited for)
             cond.unlock()
-            g.wait()
-            if !spec.exec && !spec.rootfs.isEmpty { Run.stopContainerProcesses(spec.rootfs) }  // what the container left (its execs' engines)
             code = (status & 0x7f) == 0 ? (status >> 8) & 0xff : 128 + (status & 0x7f)
+            if spec.exec {
+                // as Docker's: the exec over when its process is (its exit code, not running), its output waited for
+                // 2 s more, then ended (a process it left, the container's now, may hold its pipes or terminal)
+                cond.lock()
+                st.state = "exited"
+                st.pid = 0
+                st.exitCode = Int(code)
+                st.finishedAt = Date().timeIntervalSince1970
+                save()
+                cond.unlock()
+                _ = g.wait(timeout: .now() + 2)
+            } else {
+                g.wait()
+                if !spec.rootfs.isEmpty { Run.stopContainerProcesses(spec.rootfs) }  // what the container left (its execs' clients)
+            }
             cond.lock()
             if let s = child?.stdin, s >= 0 { close(s) }  // (StdinOnce may have closed it already)
             if ch.control >= 0 { close(ch.control) }
@@ -247,10 +260,9 @@ final class Monitor: @unchecked Sendable {
         cond.broadcast()
         cond.unlock()
         if !spec.removeOnExit.isEmpty {
-            // what its engines shared outside its directory too, as Store.removeContainer takes it
+            // what its engine left outside its directory too, as Store.removeContainer takes it
             if !spec.rootfs.isEmpty {
                 Store.dropPathCache(root: spec.rootfs)
-                Store.dropSharedPids(root: spec.rootfs)
             }
             if let u = spec.unsupported, u.count == 3 { Unsupported.archive(u[0], image: u[1], container: u[2]) }
             for p in spec.removeOnExit { Store.rmrf(p) }
@@ -484,8 +496,7 @@ final class Monitor: @unchecked Sendable {
     func pause(_ on: Bool) {
         guard let ch = child else { return }
         let sig = on ? SIGSTOP : SIGCONT
-        kill(-ch.pid, sig)
-        if st.probe > 0 { kill(-st.probe, sig) }
+        kill(-ch.pid, sig)  // (a health check's process with it: the engine's)
         st.paused = on
         save()
         tell(on ? "pause" : "unpause")
@@ -533,7 +544,24 @@ final class Monitor: @unchecked Sendable {
         cond.unlock()
     }
 
-    // ---- the healthcheck: the probe as an engine on the container, its result in the state
+    // seconds as Go writes a duration (Docker's messages): 30s, 1m30s, 1h0m0s, 1.5s, 500ms
+    static func goDuration(_ t: Double) -> String {
+        let ms = Int64((t * 1000).rounded())
+        if ms == 0 { return "0s" }
+        if ms < 1000 { return "\(ms)ms" }
+        let h = ms / 3_600_000
+        let m = ms / 60000 % 60
+        let sms = ms % 60000
+        var sec = "\(sms / 1000)"
+        if sms % 1000 != 0 {
+            var f = String(String(sms % 1000 + 1000).dropFirst())
+            while f.hasSuffix("0") { f.removeLast() }
+            sec += "." + f
+        }
+        return h > 0 ? "\(h)h\(m)m\(sec)s" : m > 0 ? "\(m)m\(sec)s" : "\(sec)s"
+    }
+
+    // ---- the healthcheck: the probe as an exec in the container, its result in the state
     func healthLoop(_ gen: Int) {
         guard let p = spec.probe else { return }
         let began = Date()
@@ -554,21 +582,29 @@ final class Monitor: @unchecked Sendable {
                 continue
             }
             // started under the lock: a pause either comes first or sees it
-            let ch = try? API.spawn(API.Launch(args: p.args, env: p.env, cwd: p.cwd), tty: false, stdin: false)
+            let args = ["--engine-pid", String(st.pid)] + p.args
+            let ch = try? API.spawn(API.Launch(args: args, env: p.env, cwd: p.cwd), tty: false, stdin: false)
             st.probe = ch?.pid ?? 0
             cond.unlock()
             let start = Date()
             var code = -1
             let out = OutBox()
+            let olock = NSLock()  // (its readers may outlast the probe: out read under it)
             if let ch {
                 let g = DispatchGroup()
-                let olock = NSLock()
                 for o in ch.out {
                     g.enter()
                     Thread.detachNewThread {
                         var b = [UInt8](repeating: 0, count: 4096)
+                        var pf = pollfd(fd: o.fd, events: Int16(POLLIN), revents: 0)
                         while true {
+                            olock.lock()
+                            let stop = out.stop
+                            olock.unlock()
+                            if stop { break }
+                            if poll(&pf, 1, 100) == 0 { continue }  // (looked at again for stop)
                             let n = read(o.fd, &b, b.count)
+                            if n < 0 && errno == EINTR { continue }
                             if n <= 0 { break }
                             olock.lock()
                             if out.d.count < 4096 { out.d += b[0..<n] }
@@ -578,17 +614,35 @@ final class Monitor: @unchecked Sendable {
                         g.leave()
                     }
                 }
-                let killer = DispatchWorkItem { kill(-ch.pid, SIGKILL) }
-                DispatchQueue.global().asyncAfter(deadline: .now() + p.timeout, execute: killer)
+                // past its timeout, as Docker's: SIGTERM for the probe's process, SIGKILL 10 s later if it is still
+                // there (its client passes on SIGTERM, and takes SIGUSR1 for the SIGKILL); the client itself last.
+                // A failure from then on, whatever its process exits with
+                let killers = [(p.timeout, SIGTERM), (p.timeout + 10, SIGUSR1), (p.timeout + 15, SIGKILL)].map { at, sig in
+                    let w = DispatchWorkItem {
+                        if sig == SIGTERM {
+                            olock.lock()
+                            out.timedOut = true
+                            olock.unlock()
+                        }
+                        kill(ch.pid, sig)
+                    }
+                    DispatchQueue.global().asyncAfter(deadline: .now() + at, execute: w)
+                    return w
+                }
                 var s: Int32 = 0
-                var ru = rusage()
-                while wait4(ch.pid, &s, 0, &ru) < 0 && errno == EINTR {}
-                killer.cancel()
-                g.wait()
-                code = (s & 0x7f) == 0 ? Int((s >> 8) & 0xff) : -1
+                while waitpid(ch.pid, &s, 0) < 0 && errno == EINTR {}
+                for w in killers { w.cancel() }
+                // its output once its process is over: what a process it left still writes is not waited for (its
+                // readers stopped then, what they have kept)
+                _ = g.wait(timeout: .now() + 2)
+                olock.lock()
+                out.stop = true
+                let timedOut = out.timedOut
+                if timedOut { out.d = Data("Health check exceeded timeout (\(Monitor.goDuration(p.timeout)))".utf8) }
+                olock.unlock()
+                code = (s & 0x7f) == 0 && !timedOut ? Int((s >> 8) & 0xff) : -1
                 cond.lock()
-                st.probe = 0
-                st.cpu += API.cpuNS(ru)
+                if st.generation == gen { st.probe = 0 }
                 cond.unlock()
             }
             cond.lock()
@@ -600,7 +654,10 @@ final class Monitor: @unchecked Sendable {
                 cond.unlock()
                 continue
             }
-            h.log.append(.init(start: API.iso(start), end: API.now(), exitCode: code, output: String(decoding: out.d, as: UTF8.self)))
+            olock.lock()
+            let output = String(decoding: out.d, as: UTF8.self)
+            olock.unlock()
+            h.log.append(.init(start: API.iso(start), end: API.now(), exitCode: code, output: output))
             h.log = Array(h.log.suffix(5))
             let before = h.status
             if code == 0 {

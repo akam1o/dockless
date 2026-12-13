@@ -149,10 +149,12 @@ int resolve_at(const char *base_host, const char *guest, char *out, int follow, 
     const char *d = guest + 5;
     // the terminal (-t), by its own names. Without one, /dev/tty is still there (the Mac's, which
     // openat refuses with ENXIO, as for a process with no controlling terminal); the others, ENXIO
-    if (!strcmp(d, "tty") || !strcmp(d, "pts/0") || !strcmp(d, "console")) {
-      if (!dkl_tty_path() && d[0] == 't') { strlcpy(out, "/dev/tty", 4096); return 0; }
-      if (!dkl_tty_path()) return -6;
-      strlcpy(out, dkl_tty_path(), 4096);
+    // An exec's (-t) is /dev/pts/1 on, as devpts numbers them; /dev/tty the caller's own; /dev/console the container's
+    if (!strcmp(d, "tty") || !strcmp(d, "console") || (!strncmp(d, "pts/", 4) && d[4] && strspn(d + 4, "0123456789") == strlen(d + 4))) {
+      const char *t = d[0] == 't' ? dkl_tty_path() : d[0] == 'c' ? dkl_tty_by_index(0) : dkl_tty_by_index(atoi(d + 4));
+      if (!t && d[0] == 't') { strlcpy(out, "/dev/tty", 4096); return 0; }
+      if (!t) return d[0] == 'p' && d[4] != '0' ? -2 : -6;
+      strlcpy(out, t, 4096);
       return 0;
     }
     for (int k = 0; pass[k]; k++) if (!strcmp(d, pass[k])) { snprintf(out, 4096, "/dev/%s", d); return 0; }
@@ -578,7 +580,10 @@ void host_to_guest(const char *host, char *out, size_t n) {
 }
 
 void sys_host_to_guest(const char *host, char *out, size_t n) {
-  if (dkl_tty_path() && !strcmp(host, dkl_tty_path())) { strlcpy(out, "/dev/pts/0", n); return; }  // the terminal's name inside, as Docker's
+  if (!strncmp(host, "/dev/", 5)) {  // a terminal's name inside, as Docker's
+    int k = dkl_tty_index(host, 0);
+    if (k >= 0) { snprintf(out, n, "/dev/pts/%d", k); return; }
+  }
   host_to_guest(host, out, n);
 }
 

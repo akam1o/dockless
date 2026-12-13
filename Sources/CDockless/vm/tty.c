@@ -1,40 +1,68 @@
-// The terminal a container gets with -t: the caller's own, with dockless in its foreground. Darwin's line
-// discipline does the work (echo, line editing, ^C); what Linux programs see of it is kept here: the
-// foreground process group and session as guest ids, termios in Linux's layout, and the signals the
-// line discipline sends dockless (^C, ^\, ^Z, a resize) passed on to the guest's foreground group. Without
-// -t the guest has no terminal: terminal ioctls answer ENOTTY, as on Docker's pipes.
+// The terminals of a container's processes: the one it gets with -t (the caller's own, with dockless in its
+// foreground), and each docker exec -t's (a pty its client holds as its own controlling terminal: vm/exec.c).
+// Darwin's line discipline does the work (echo, line editing, ^C); what Linux programs see of it is kept here:
+// each terminal's foreground process group and session as guest ids, termios in Linux's layout, and the
+// signals the line discipline sends (^C, ^\, ^Z, a resize) passed on to the guest's foreground group: dockless's
+// own for its terminal, an exec's client's, which it hands on, for that one's. Without one the guest has no
+// terminal: terminal ioctls answer ENOTTY, as on Docker's pipes.
 #include "vm.h"
 #include <termios.h>
 #include <sys/ioctl.h>
 #include <dockless_testing.h>
 
-static int tty_on;
-static int fg_pgrp, tty_sid;  // guest ids; 0 until the container's first process exists
+// [0] the engine's own (-t), named /dev/pts/0 inside as on Docker; the others execs', /dev/pts/1 on. Their
+// sessions and groups under proc_lock; an entry made or let go under term_mu too (dkl_tty_path reads it so)
+#define MAXTERM 64
+static struct term {
+  int used, index;
+  dev_t rdev;
+  int sid, fg;  // guest ids; 0 until a session has it (the engine's: the container's first process's)
+  char path[1024];
+} terms[MAXTERM];
+static pthread_mutex_t term_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct termios saved;
-static char tty_path[1024];
 static dispatch_source_t sources[4];
 
 static void restore(void) { tcsetattr(0, TCSANOW, &saved); }
 
+// the terminal host fd h is (proc_lock held), or NULL
+static struct term *term_fd(int h) {
+  struct stat st;
+  if (h < 0 || !isatty(h) || fstat(h, &st)) return NULL;
+  for (int k = 0; k < MAXTERM; k++) if (terms[k].used && terms[k].rdev == st.st_rdev) return &terms[k];
+  return NULL;
+}
 // proc_lock held
-static int fg_locked(void) {
-  if (!tty_sid && init_proc) { tty_sid = init_proc->sid; fg_pgrp = init_proc->pgid; }
-  return fg_pgrp;
+static int fg_locked(struct term *tm) {
+  if (tm == &terms[0] && !tm->sid && init_proc) { tm->sid = init_proc->sid; tm->fg = init_proc->pgid; }
+  return tm->fg;
+}
+
+// proc_lock held
+static void signal_group_locked(int g, int sig) {
+  struct sinfo si = {0x80, 0, 0, 0, 0};  // SI_KERNEL: the terminal's
+  for (int i = 0; g && i < MAXPROC; i++)
+    if (procs[i] && !procs[i]->zombie && procs[i]->pgid == g && !init_shields_tty_locked(procs[i], sig)) signal_proc_from(procs[i], sig, &si);
 }
 
 static void forward(int sig) {
   pthread_mutex_lock(&proc_lock);
-  int g = fg_locked();
-  struct sinfo si = {0x80, 0, 0, 0, 0};  // SI_KERNEL: the terminal's
-  for (int i = 0; g && i < MAXPROC; i++) if (procs[i] && !procs[i]->zombie && procs[i]->pgid == g) signal_proc_from(procs[i], sig, &si);
+  signal_group_locked(fg_locked(&terms[0]), sig);
   pthread_mutex_unlock(&proc_lock);
 }
 
 // before the sandbox: stdin must be a terminal; it is put back as it was when dockless ends
 int dkl_tty_open(void) {
   if (!isatty(0) || tcgetattr(0, &saved)) return -1;
-  tty_on = 1;
-  if (ttyname_r(0, tty_path, sizeof tty_path)) strlcpy(tty_path, "/dev/tty", sizeof tty_path);
+  // the terminal this process's controlling one, for its line discipline's signals to come here: a monitor's
+  // posix_spawn makes it a session's leader with the terminal open, which takes none by itself (taken
+  // otherwise only by a host open of it, a guest's of /dev/tty, which not every program makes)
+  if (tcgetpgrp(0) < 0) ioctl(0, TIOCSCTTY, 0);
+  struct term *tm = &terms[0];
+  if (ttyname_r(0, tm->path, sizeof tm->path)) strlcpy(tm->path, "/dev/tty", sizeof tm->path);
+  struct stat st;
+  if (!fstat(0, &st)) tm->rdev = st.st_rdev;
+  tm->used = 1;
   atexit(restore);
   // Darwin's own status line (^T) and delayed suspend (^Y) are not Linux's
   struct termios t = saved;
@@ -54,7 +82,85 @@ int dkl_tty_open(void) {
   signal(SIGTTIN, SIG_IGN);
   return 0;
 }
-const char *dkl_tty_path(void) { return tty_on ? tty_path : NULL; }
+
+// The calling process's controlling terminal (host path), or NULL; off a task, the engine's own
+const char *dkl_tty_path(void) {
+  int sid = self && self->proc ? self->proc->sid : 0;
+  const char *r = NULL;
+  pthread_mutex_lock(&term_mu);
+  if (sid) {
+    for (int k = 0; k < MAXTERM && !r; k++) if (terms[k].used && terms[k].sid == sid) r = terms[k].path;
+    if (!r && terms[0].used && !terms[0].sid && (!init_proc || init_proc->sid == sid)) r = terms[0].path;  // (not yet claimed: the first process's)
+  } else if (terms[0].used) r = terms[0].path;
+  pthread_mutex_unlock(&term_mu);
+  return r;
+}
+// a terminal's host path by its number inside (/dev/pts/N), or NULL
+const char *dkl_tty_by_index(int n) {
+  const char *r = NULL;
+  pthread_mutex_lock(&term_mu);
+  for (int k = 0; k < MAXTERM && !r; k++) if (terms[k].used && terms[k].index == n) r = terms[k].path;
+  pthread_mutex_unlock(&term_mu);
+  return r;
+}
+// a terminal's number inside by its host path or device (path NULL: by rdev); -1 for none
+int dkl_tty_index(const char *path, dev_t rdev) {
+  int r = -1;
+  pthread_mutex_lock(&term_mu);
+  for (int k = 0; k < MAXTERM && r < 0; k++)
+    if (terms[k].used && (path ? !strcmp(terms[k].path, path) : terms[k].rdev == rdev)) r = terms[k].index;
+  pthread_mutex_unlock(&term_mu);
+  return r;
+}
+
+// An exec's terminal (vm/exec.c): host fd h, the session of its new process sid (its group too) taking it
+// (proc_lock held). The entry for a pty whose last session ended is taken again; -1 when none is left
+int vm_tty_attach(int h, int sid) {
+  struct stat st;
+  if (!isatty(h) || fstat(h, &st)) return -1;
+  pthread_mutex_lock(&term_mu);
+  int at = -1;
+  for (int k = 1; k < MAXTERM && at < 0; k++) if (terms[k].used && terms[k].rdev == st.st_rdev) at = k;
+  for (int k = 1; k < MAXTERM && at < 0; k++) if (!terms[k].used) at = k;
+  if (at < 0) { pthread_mutex_unlock(&term_mu); return -1; }
+  struct term *tm = &terms[at];
+  if (!tm->used) {  // the lowest number free, as devpts gives them
+    int n = 1;
+    for (int busy = 1; busy; n += busy) { busy = 0; for (int k = 0; k < MAXTERM; k++) if (terms[k].used && terms[k].index == n) busy = 1; }
+    tm->index = n;
+  }
+  tm->rdev = st.st_rdev;
+  char p[MAXPATHLEN];  // (its name as the host gives it for the fd: ttyname_r looks in /dev, which the sandbox keeps from it)
+  if (fcntl(h, F_GETPATH, p) < 0 && ttyname_r(h, p, sizeof p)) p[0] = 0;
+  strlcpy(tm->path, p, sizeof tm->path);
+  tm->sid = tm->fg = sid;
+  tm->used = 1;
+  pthread_mutex_unlock(&term_mu);
+  return at;
+}
+// the exec's done with it (proc_lock held): let go unless a process of its session is still there
+void vm_tty_detach(int at) {
+  if (at <= 0 || at >= MAXTERM || !terms[at].used) return;
+  for (int i = 0; i < MAXPROC; i++) if (procs[i] && !procs[i]->zombie && procs[i]->sid == terms[at].sid) return;
+  pthread_mutex_lock(&term_mu);
+  terms[at].used = 0;
+  pthread_mutex_unlock(&term_mu);
+}
+void vm_tty_session_ended(int sid) {
+  for (int k = 1; k < MAXTERM; k++) if (terms[k].used && terms[k].sid == sid) vm_tty_detach(k);
+}
+// what an exec's client hands on (proc_lock held): a signal the line discipline sent it for the terminal's
+// foreground group, or its hangup (the pty's other end closed): SIGHUP and SIGCONT to the session's
+// leader, SIGHUP to the foreground group, as Linux's tty_vhangup sends them
+void vm_tty_signal(int at, int sig, int hangup) {
+  if (at <= 0 || at >= MAXTERM || !terms[at].used) return;
+  struct term *tm = &terms[at];
+  if (!hangup) { signal_group_locked(tm->fg, sig); return; }
+  struct sinfo si = {0x80, 0, 0, 0, 0};
+  proc_t *lead = proc_by_pid(tm->sid);
+  if (lead && !lead->zombie && lead->sid == tm->sid) { signal_proc_from(lead, 1, &si); signal_proc_from(lead, 18, &si); }
+  if (tm->fg != tm->sid) signal_group_locked(tm->fg, 1);
+}
 
 // ---- termios: Linux's arm64 layout (4 flag words, c_line, 19 control characters; termios2 adds the
 // speeds) against Darwin's
@@ -139,7 +245,10 @@ int vm_tty_ioctl(vtask_t *t, int h, unsigned long req, uint64_t arg, int64_t *r)
       break;
     default: return 0;
   }
-  if (!tty_on || !isatty(h)) { *r = -25; return 1; }  // ENOTTY
+  pthread_mutex_lock(&proc_lock);
+  int known = term_fd(h) != NULL;
+  pthread_mutex_unlock(&proc_lock);
+  if (!known) { *r = -25; return 1; }  // ENOTTY: not one of the container's terminals
   proc_t *p = t->proc;
   int two = (req >> 16) == 0x802c || (req >> 16) == 0x402c;
   size_t lsz = two ? 44 : 36;
@@ -186,29 +295,31 @@ int vm_tty_ioctl(vtask_t *t, int h, unsigned long req, uint64_t arg, int64_t *r)
   // the guest's job control: which group is in the foreground, of which session
   if (req != 0x540E && req != 0x5422 && user_ok(p->mm, arg, 4)) { *r = -EFAULT; return 1; }
   pthread_mutex_lock(&proc_lock);
-  int fg = fg_locked();
+  struct term *tm = term_fd(h);
+  if (!tm) { pthread_mutex_unlock(&proc_lock); *r = -25; return 1; }  // (a terminal none of the container's is)
+  int fg = fg_locked(tm);
   switch (req) {
     case 0x540F: *(int32_t *)gx(arg) = fg; *r = 0; break;
-    case 0x5429: *(int32_t *)gx(arg) = tty_sid; *r = 0; break;
+    case 0x5429: *(int32_t *)gx(arg) = tm->sid; *r = 0; break;
     case 0x5410: {
       int g = *(int32_t *)gx(arg);
       int found = 0;
       for (int i = 0; i < MAXPROC && !found; i++) if (procs[i] && !procs[i]->zombie && procs[i]->pgid == g && procs[i]->sid == p->sid) found = 1;
       if (g <= 0) *r = -EINVAL;
-      else if (p->sid != tty_sid) *r = -25;
+      else if (p->sid != tm->sid) *r = -25;
       else if (!found) *r = -1;  // EPERM
       else if (p->pgid != fg && !(t->blocked & SIGBIT(22)) && !dropped(p, 22)) {
         // a background group taking the terminal stops, unless SIGTTOU is blocked or ignored (as shells do)
         for (int i = 0; i < MAXPROC; i++) if (procs[i] && !procs[i]->zombie && procs[i]->pgid == p->pgid) signal_proc_locked(procs[i], 22);
         *r = -4;
-      } else { fg_pgrp = g; *r = 0; }
+      } else { tm->fg = g; *r = 0; }
       break;
     }
     case 0x540E:  // TIOCSCTTY: a session leader takes the terminal
       if (p->sid != p->pid) *r = -1;
-      else { tty_sid = p->sid; fg_pgrp = p->pgid; *r = 0; }
+      else { tm->sid = p->sid; tm->fg = p->pgid; *r = 0; }
       break;
-    case 0x5422: *r = p->sid == tty_sid ? 0 : -25; break;  // TIOCNOTTY: the terminal stays (no SIGHUP to send)
+    case 0x5422: *r = p->sid == tm->sid ? 0 : -25; break;  // TIOCNOTTY: the terminal stays (no SIGHUP to send)
   }
   pthread_mutex_unlock(&proc_lock);
   return 1;
@@ -217,12 +328,14 @@ int vm_tty_ioctl(vtask_t *t, int h, unsigned long req, uint64_t arg, int64_t *r)
 // a read of the terminal by a process outside the foreground group: SIGTTIN to its group, as Linux's
 // line discipline does (EIO when that signal is blocked or ignored, or the group is orphaned)
 int64_t vm_tty_read_check(vtask_t *t, int g) {
-  if (!tty_on) return 0;
   proc_t *p = t->proc;
+  int h = fd_host(p, g);
+  if (h < 0 || h >= MAXHOSTFD || !isatty(h)) return 0;
   pthread_mutex_lock(&proc_lock);
-  int fg = fg_locked();
+  struct term *tm = term_fd(h);
+  int fg = tm ? fg_locked(tm) : 0;
   int64_t r = 0;
-  if (p->sid == tty_sid && p->pgid != fg && isatty(fd_host(p, g))) {
+  if (tm && p->sid == tm->sid && p->pgid != fg) {
     if ((t->blocked & SIGBIT(21)) || dropped(p, 21) || pgrp_orphaned(p->pgid)) r = -5;
     else {
       for (int i = 0; i < MAXPROC; i++) if (procs[i] && !procs[i]->zombie && procs[i]->pgid == p->pgid) signal_proc_locked(procs[i], 21);

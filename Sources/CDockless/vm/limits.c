@@ -8,7 +8,6 @@
 // EPERM, a hard one raised without CAP_SYS_RESOURCE EPERM; another process's only for one whose uids and
 // gids are all the caller's real ones, or with CAP_SYS_RESOURCE. RLIMIT_NOFILE is what descriptors meet (vm/process.c:
 // EMFILE, dup2's EBADF, F_DUPFD's EINVAL) and RLIMIT_MEMLOCK what locking does; the others are kept and answered only.
-// Another engine's process (docker exec's, --shared-pids): the container's first limits read, none set (EPERM).
 //
 // Locking: mlock, mlock2, munlock, mlockall and munlockall mark areas locked (VM_LOCKED) and count them (VmLck),
 // as Linux checks them against RLIMIT_MEMLOCK (CAP_IPC_LOCK: no limit); the memory is never swapped out here
@@ -69,7 +68,7 @@ int rlim_nofile(proc_t *p) { return p->rlim[7][0] < FD_MAX ? (int)p->rlim[7][0] 
 
 // the thread tid names (0: t), as prlimit64 takes it, and whether t may touch its process's limits: its uids
 // and gids all t's real ones, or CAP_SYS_RESOURCE (Linux's check_prlimit_permission); proc_lock held.
-// 1: this engine's (*q its process), 2: another engine's process, -ESRCH, -EPERM
+// 1 (*q its process), -ESRCH, -EPERM
 static int target(vtask_t *t, int tid, proc_t **q) {
   if (tid < 0) return -ESRCH;
   vtask_t *o = !tid || tid == t->tid ? t : NULL;
@@ -78,25 +77,18 @@ static int target(vtask_t *t, int tid, proc_t **q) {
     if (!c || c->reaped) continue;
     for (vtask_t *u = c->tasks; u; u = u->next) if (u->tid == tid && !u->dead) { o = u; break; }
   }
+  if (!o) return -ESRCH;
+  *q = o->proc;
+  if (o == t) return 1;
   uint32_t uid[3], gid[3];
-  struct peer_view v;
-  if (o) {
-    *q = o->proc;
-    if (o == t) return 1;
-    pthread_mutex_lock(&dkl_ids_mu);
-    uid[0] = o->ids.r_uid; uid[1] = o->ids.e_uid; uid[2] = o->ids.s_uid;
-    gid[0] = o->ids.r_gid; gid[1] = o->ids.e_gid; gid[2] = o->ids.s_gid;
-    pthread_mutex_unlock(&dkl_ids_mu);
-  } else if (tid > 0 && peer_find(tid, &v)) {
-    *q = NULL;
-    memcpy(uid, v.uid, sizeof uid); memcpy(gid, v.gid, sizeof gid);
-  } else return -ESRCH;
   pthread_mutex_lock(&dkl_ids_mu);
+  uid[0] = o->ids.r_uid; uid[1] = o->ids.e_uid; uid[2] = o->ids.s_uid;
+  gid[0] = o->ids.r_gid; gid[1] = o->ids.e_gid; gid[2] = o->ids.s_gid;
   uint32_t ru = t->ids.r_uid, rg = t->ids.r_gid;
   pthread_mutex_unlock(&dkl_ids_mu);
   int same = uid[0] == ru && uid[1] == ru && uid[2] == ru && gid[0] == rg && gid[1] == rg && gid[2] == rg;
   if (!same && !dkl_cap(&t->caps, CAP_SYS_RESOURCE)) return -EPERM;
-  return o ? 1 : 2;
+  return 1;
 }
 
 int64_t do_rlimit(vtask_t *t, int nr, const uint64_t *a) {
@@ -112,12 +104,10 @@ int64_t do_rlimit(vtask_t *t, int nr, const uint64_t *a) {
   if (!r && want_new) {
     if (nl[0] > nl[1]) r = -EINVAL;
     else if (res == 7 && nl[1] > NR_OPEN) r = -EPERM;
-    else if (there == 2) r = -EPERM;  // (another engine's: its limits are that engine's)
     else if (nl[1] > q->rlim[res][1] && !dkl_cap(&t->caps, CAP_SYS_RESOURCE)) r = -EPERM;
   }
   if (!r) {
-    if (there == 2) { uint64_t l[16][2]; first_limits(l); ol[0] = l[res][0]; ol[1] = l[res][1]; }
-    else { ol[0] = q->rlim[res][0]; ol[1] = q->rlim[res][1]; }
+    ol[0] = q->rlim[res][0]; ol[1] = q->rlim[res][1];
     if (want_new) { q->rlim[res][0] = nl[0]; q->rlim[res][1] = nl[1]; }
   }
   pthread_mutex_unlock(&proc_lock);
@@ -230,8 +220,7 @@ void limits_lines(FILE *f, proc_t *p) {
   static const char *units[16] = {"seconds", "bytes", "bytes", "bytes", "bytes", "bytes", "processes", "files",
                                   "bytes", "bytes", "locks", "signals", "bytes", NULL, NULL, "us"};
   uint64_t l[16][2];
-  if (p) memcpy(l, p->rlim, sizeof l);
-  else first_limits(l);
+  memcpy(l, p->rlim, sizeof l);
   fprintf(f, "%-25s %-20s %-20s %-10s\n", "Limit", "Soft Limit", "Hard Limit", "Units");
   for (int k = 0; k < 16; k++) {
     fprintf(f, "%-25s ", names[k]);

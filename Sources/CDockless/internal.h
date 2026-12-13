@@ -35,20 +35,6 @@ extern __thread struct mm *dkl_mm;
 int user_write(struct mm *m, uint64_t va, const void *in, size_t n);  // n bytes into guest memory, -EFAULT where not writable
 int user_read(struct mm *m, uint64_t va, void *out, size_t n);  // guest memory copied out, -EFAULT where not readable
 extern __thread struct pollfd *sys_pollfds;  // vm/: a ppoll's host copy
-// eventfds between engines on a root (vm/peers.c sets these; NULL: none shared): an eventfd's counter moved into
-// the root's shared table as one of them is sent (its slot, or -1), found by its pipe's inode where it arrives,
-// the table locked around a change of one, and the engine whose pipe it is asked to write its readiness byte
-struct efd_share {
-  int (*export)(uint64_t ino, uint64_t count, int sem, int nonblock);
-  int (*find)(uint64_t ino);
-  uint64_t *(*count)(int slot);
-  int *(*flags)(int slot);  // its sem (1) and nonblock (2)
-  void (*lock)(void), (*unlock)(void);
-  void (*poke)(int slot);
-  void (*release)(int slot);
-};
-extern struct efd_share *dkl_efd_share;
-void efd_poked(int slot);  // (another engine's ask: the readiness byte of the shared eventfd slot, if it is this engine's)
 
 // vm/: a read's or write's buffers as host iovecs, what of them is ready (vm/syscall.c, io_plan); sys/ hands
 // the host these and nothing else of the guest's buffers (NULL: none planned, the guest's as they are)
@@ -61,14 +47,29 @@ extern __thread int64_t sys_poll_ts[2];
 int sys_poll_until(struct pollfd *pf, unsigned int n, const int64_t *ts);  // poll until a timeout (sec, nsec) is up
 static inline uint64_t gx(uint64_t a) { return a ? vm_gx(a) : 0; }
 
-// vm/tty.c: the caller's terminal as the container's (-t), opened before the sandbox
+// vm/tty.c: the caller's terminal as the container's (-t), opened before the sandbox; and execs' (-t)
 int dkl_tty_open(void);
-const char *dkl_tty_path(void);
+const char *dkl_tty_path(void);                   // the calling process's controlling terminal (host path), or NULL
+const char *dkl_tty_by_index(int n);              // the container's terminal /dev/pts/n (host path), or NULL
+int dkl_tty_index(const char *path, dev_t rdev);  // a terminal's n in /dev/pts/n, by host path (rdev: path NULL); -1 none
 
 extern int dkl_control_fd;  // vm/signal.c: a server's control fd (--control-fd), or -1
+extern int dkl_accept_execs;  // vm/exec.c: --accept-execs, docker exec's processes made in this engine
+int dkl_exec_socket_path(const char *root, char *out, size_t n);  // vm/exec.c: the socket of root's engine (0, or -1)
+// what a client and the engine say (vm/exec.c): the header (then len bytes of NUL-separated fields, stdin, stdout and
+// stderr with it), then records both ways. DKL_EXEC_PROTO changes with any of it: an engine that speaks another answers 'v'
+#define DKL_EXEC_MAGIC 0x786c6b64u  // "dklx"
+#define DKL_EXEC_PROTO 1
+struct dkl_xhdr { uint32_t magic, proto, len, pad; };
+struct dkl_xrec { char op, pad[3]; int32_t v; };
+int vm_exec_listen(void);  // vm/exec.c: before the sandbox, with --accept-execs: the socket bound (-1: said, no execs)
+const char *vm_exec_socket(void);  // its path, NULL for none (the sandbox lets it be listened on)
+int vm_find_program(const char *name, char **envp, const char *cwd, char *found, size_t n);  // vm/exec.c: a bare command in envp's PATH (0, or -2)
+// client.c (`dockless run --exec`): argv run in ROOT's engine, with these ids and groups (--ids's, --groups's forms),
+// environment, a terminal or not (its stdin), this process's stdio and working directory; its exit code a shell's
+int dkl_exec_client(pid_t engine, const char *root, const char *ids, const char *groups, int tty, char **envp, char *const argv[]);
 int seccomp_load(const char *path);  // vm/seccomp.c: --seccomp's file, a classic BPF program, the first process's filter (0, or -1 said)
 int rlim_option(const char *spec);  // vm/limits.c: --ulimit NAME=SOFT:HARD (-1 unlimited), a limit the container starts with (0, or -1 said)
-extern int dkl_shared_pids;  // vm/peers.c: a container's engines in one pid namespace: 1 its first process's (--shared-pids), 2 an exec's (--join-pids)
 
 // sys/unsupported.c: what the container asked for that dockless lacks, recorded (--unsupported FILE)
 enum { U_SYSCALL, U_IOCTL, U_FCNTL, U_PRCTL, U_SOCKOPT, U_MMAP_SHARED, U_AMD64_SYSCALL, U_SOCKOPT_KEPT, U_KINDS };
@@ -159,6 +160,8 @@ static inline int dkl_cap(const struct dkl_caps *c, int cap) { return (int)(((CA
 // calling thread's: 0, or -EPERM); setuid and its kin, the calling thread's (moved: the uids before and after, r,
 // e, s and fs)
 void ids_exec_caps(const struct dkl_ids *id, struct dkl_caps *c);
+void ids_set(struct dkl_ids *id, const char *spec);         // --ids's form ("ruid:euid:suid:rgid:egid:sgid") into id
+void ids_set_groups(struct dkl_ids *id, const char *list);  // --groups's ("g1,g2,...")
 struct dkl_caps *sys_caps(void);  // the container's first process's (its bounding set: sys_set_caps)
 // (sys/perm.c) exec's permission to run a program (path: each directory on the way searched; NULL for a
 // descriptor's) and chdir's (a path) or fchdir's (fd): 0, or -EACCES

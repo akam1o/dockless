@@ -1,7 +1,7 @@
 // Running an API container: the engine (`dockless run [options] ROOTFS ARGV`) as a child of the server,
 // its own session, its output read here into the container's log and to whoever is attached, its end
-// waited for here (and the restart policy applied). An exec is the same engine on the container's
-// files, network and mounts.
+// waited for here (and the restart policy applied). An exec (a health check's probe too) is a process the
+// container's engine makes: its client (`dockless run --exec`) runs here in an engine's place.
 import Darwin
 import DocklessKit
 import Foundation
@@ -45,43 +45,37 @@ extension API {
             add: c.hostConfig["CapAdd"] as? [String] ?? [], drop: c.hostConfig["CapDrop"] as? [String] ?? [],
             privileged: c.hostConfig["Privileged"] as? Bool ?? false)
         var a: [String] = (e?.tty ?? c.tty) ? ["-t"] : []
-        // its pid namespace: the container's engine makes it, an exec joins it; a healthcheck (an Exec of no id,
-        // made with the run it is for) too. Not a container whose engine did not make one: one started by a
-        // dockless before the namespace, still running after the server's upgrade (its exec is on its own, as then).
-        var runningOptions: ArraySlice<String>?
+        // an exec: a process the container's engine makes (vm/exec.c), as the container's like the rest; its client
+        // needs only what is its own (the container's mounts, network, limits and the rest are the engine's). A
+        // health check's probe (an Exec of no id, made with the run it is for) too. Not an engine that makes none:
+        // one an older dockless started, still running after the server's upgrade (restarted, it does)
         if let e = e {
             let running = (try? Data(contentsOf: URL(fileURLWithPath: c.specPath))).flatMap { try? JSONDecoder().decode(MonitorSpec.self, from: $0) }
             let options = running?.args.prefix { $0 != c.rootfs }  // (the engine's: the guest's command comes after the root)
-            runningOptions = options
-            if e.id.isEmpty || options?.contains("--shared-pids") == true { a.append("--join-pids") }
-        } else {
-            a.append("--shared-pids")
+            guard e.id.isEmpty || options?.contains("--accept-execs") == true else {
+                throw APIError(409, "Container \(c.id) was started by an older dockless, which does not run execs in its container: restart it to exec in it")
+            }
+            l.args = a + ["--exec", "--ids", "\(uid):\(uid):\(uid):\(gid):\(gid):\(gid)", "--groups", groups, c.rootfs] + e.cmd
+            return l
         }
+        a.append("--accept-execs")
         a += [
             "--path-cache", "1", "--ids", "\(uid):\(uid):\(uid):\(gid):\(gid):\(gid)", "--groups", groups, "--caps", String(caps, radix: 16),
             "--net", netDir, "--ip", c.ip, "--hosts", "hosts.\(c.short)", "--hostname", c.config["Hostname"] as? String ?? c.short,
         ]
         a += ["--unsupported", Unsupported.file(c.cdir)]  // what it lacks, the container's and its execs' together
-        a += try ulimits(c.hostConfig)  // (an exec's too, as runc gives an exec the container's)
-        if e == nil { for p in c.ports where p.proto == "tcp" { a += ["-p", "\(p.guest):\(p.host)"] } }
+        a += try ulimits(c.hostConfig)  // (its execs' too, as runc gives an exec the container's)
+        for p in c.ports where p.proto == "tcp" { a += ["-p", "\(p.guest):\(p.host)"] }
         for m in try mounts(c) { a += ["-v", m] }
         // HostConfig.Init (--init): the container's first process docker-init (tini), read-only at /sbin/docker-init as
-        // Docker puts it there (an exec's engine too, which sees the container's mounts), the command its child (not an
-        // exec's: Docker's runs beside it, as here). A mount of the container's own there is the one seen, as on Docker.
-        // An exec's only if the container's engine has it: not one a dockless before --init started, running on (a health
-        // check's, made with the run it is for, as that run's); an exec's with none beside dockless now (one since removed)
-        // has none, rather than no exec at all
-        let initGiven =
-            c.hostConfig["Init"] as? Bool == true
-            && (e == nil || e?.id.isEmpty == true || runningOptions?.contains { $0.hasSuffix(":/sbin/docker-init:ro") } == true)
+        // Docker puts it there (its execs see it too), the command its child (not an exec's: Docker's runs beside it, as
+        // here). A mount of the container's own there is the one seen, as on Docker.
+        let initGiven = c.hostConfig["Init"] as? Bool == true
         if initGiven {
-            if let x = Store.initBinary {
-                a += ["-v", "\(x):/sbin/docker-init:ro"]
-            } else if e == nil || e?.id.isEmpty == true {
-                throw APIError(500, Store.noInit)
-            }
+            guard let x = Store.initBinary else { throw APIError(500, Store.noInit) }
+            a += ["-v", "\(x):/sbin/docker-init:ro"]
         }
-        // the x86-64 runner (make fex) for an amd64 container's engines only: an x86-64 program in an arm64
+        // the x86-64 runner (make fex) for an amd64 container's engine only: an x86-64 program in an arm64
         // one is ENOEXEC, as on an arm64 Linux host with no emulation registered (Docker Desktop's runs it, as
         // binfmt_misc is its whole VM's, not a container's)
         if c.hostConfig["DklArch"] as? String == "amd64" {
@@ -98,14 +92,9 @@ extension API {
             a += ["--seccomp", path]
         }
         a.append(c.rootfs)
-        if let e {
-            a += e.cmd
-        } else {
-            let argv = (c.config["Entrypoint"] as? [String] ?? []) + (c.config["Cmd"] as? [String] ?? [])
-            guard !argv.isEmpty else { throw APIError(400, "no command specified") }
-            a += (initGiven ? ["/sbin/docker-init", "--"] : []) + argv  // (e nil here: the container's first process)
-        }
-        l.args = a
+        let argv = (c.config["Entrypoint"] as? [String] ?? []) + (c.config["Cmd"] as? [String] ?? [])
+        guard !argv.isEmpty else { throw APIError(400, "no command specified") }
+        l.args = a + (initGiven ? ["/sbin/docker-init", "--"] : []) + argv
         return l
     }
 
@@ -466,15 +455,10 @@ extension API {
         return linuxSignals[n]
     }
 
-    // ---- pause: the engine stopped whole (every process of the container is a thread of it), and the
-    // container's execs with it
-    // whether its monitor did it (its execs' follow, as they can)
+    // ---- pause: the engine stopped whole (every process of the container is a thread of it, its execs' too);
+    // whether its monitor did it
     @discardableResult
-    static func pause(_ c: Ctr, _ on: Bool) -> Bool {
-        guard ask(c.socket, "pause \(on ? 1 : 0)") == "ok" else { return false }
-        for e in execs.values where e.ctr == c.id && e.running { ask(e.socket, "pause \(on ? 1 : 0)") }
-        return true
-    }
+    static func pause(_ c: Ctr, _ on: Bool) -> Bool { ask(c.socket, "pause \(on ? 1 : 0)") == "ok" }
 
     // remove: stopped first when force, its rootfs, log and record gone; anonymous volumes too with v
     // marked: the caller set removing itself, under the lock (a start that failed: no other start runs it since)

@@ -929,10 +929,13 @@ extension API {
             let attrs: [String: String]
             do {
                 guard !e.started else { throw APIError(409, "exec \(e.id) has already run") }
-                guard let c = containers[e.ctr], c.state == "running" else { throw APIError(409, "container \(e.ctr) is not running") }
-                if c.paused { throw APIError(409, "Container \(c.id) is paused, unpause the container before exec") }
+                guard let c = containers[e.ctr] else { throw APIError(409, "container \(e.ctr) is not running") }
+                let run = c.ms
+                guard run.state == "running", run.pid > 0 else { throw APIError(409, "container \(e.ctr) is not running") }
+                if run.paused { throw APIError(409, "Container \(c.id) is paused, unpause the container before exec") }
                 let l = try launch(c, exec: e)
-                var spec = MonitorSpec(args: l.args, env: l.env, cwd: l.cwd, log: "\(c.cdir)/exec-\(e.id).log", state: e.statePath, socket: e.socket)
+                let args = ["--engine-pid", String(run.pid)] + l.args
+                var spec = MonitorSpec(args: args, env: l.env, cwd: l.cwd, log: "\(c.cdir)/exec-\(e.id).log", state: e.statePath, socket: e.socket)
                 spec.exec = true
                 spec.tty = e.tty
                 spec.stdin = e.attachStdin && !detach

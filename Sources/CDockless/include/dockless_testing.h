@@ -116,6 +116,8 @@ speed_t dkl_test_dspeed(uint32_t c);
 
 // ---- vm/memory.c, vm/mm.c, vm/elf.c: address spaces without a VM. Guest memory is made as vm_init
 // makes it, minus the hypervisor's mapping of it: page tables and the host window work alike.
+int dkl_test_exec_watch(void);
+int vm_exec_cwd(int err, const char *cwd, char *host, char *guest);
 void dkl_test_vm_memory(void);  // once; every call below needs it
 struct mm *mm_new(void);
 void mm_put(struct mm *m);

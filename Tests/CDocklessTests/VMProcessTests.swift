@@ -21,6 +21,8 @@ extension Engine {
     @Suite struct VMProcessTests {
         init() { dkl_test_vm_memory() }
 
+        @Test func execWatchReleasedOnEOF() { #expect(dkl_test_exec_watch() == 0) }
+
         @Test func fdTablesShareHostFds() {
             let p = dkl_test_proc_new(9001, 9001, 9001, nil, nil)!
             let (r, w) = pipePair()

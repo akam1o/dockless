@@ -49,7 +49,12 @@ extension API {
     }
 }
 
-final class OutBox: @unchecked Sendable { var d = Data() }  // a probe's output, from its reader threads
+// a probe's output, from its reader threads (under its lock); stop: their reading over, timedOut: past its timeout
+final class OutBox: @unchecked Sendable {
+    var d = Data()
+    var stop = false
+    var timedOut = false
+}
 
 // ---- healthchecks, run by the server while a container runs: its Healthcheck's test as an exec
 extension API {

@@ -120,7 +120,7 @@ static void abs_drop(struct abs_ent *a) {
   a->lock = -1;
 }
 
-// the engine ending (exit: the container, or an exec's engine, done): its holds go, the files too where
+// the engine ending (exit: the container done): its holds go, the files too where
 // nobody else holds them (a socket sent on and not received yet holds its own), as a name goes with its
 // sockets on Linux (a container's root, and so its names' files, being new each time, they would
 // otherwise pile up)
@@ -323,7 +323,7 @@ static socklen_t abs_name(const char *path, uint8_t *la) {
     }
   pthread_mutex_unlock(&abs_lock);
   if (n) return n;
-  // another engine's (docker exec's) name: its lock file says it (an abstract name's file only)
+  // another engine's name (two runs on one root): its lock file says it (an abstract name's file only)
   struct sockaddr_un u = {0};
   strlcpy(u.sun_path, path, sizeof u.sun_path);
   if (!sockaddr_abs_is(&u)) return 0;
@@ -562,7 +562,6 @@ int64_t do_msg(int fd, struct lmsghdr *lm, int flags, int send) {
       if (lv == 1 && ty == 1) {  // SCM_RIGHTS: guest numbers to host fds, in our copy only
         int *fds = (int *)CMSG_DATA(h);
         for (size_t k = 0; k < dlen / 4; k++) if ((fds[k] = host_fd(fds[k])) < 0) return -9;
-        efd_sending(fds, (int)(dlen / 4));  // (an eventfd's counter shared, for another engine it may reach: sys/event.c)
         // the abstract names' lock files with their sockets (theirs, held in flight too)
         int nf = sockaddr_abs_send(fds, (int)(dlen / 4), (int)((sizeof cbuf - o - CMSG_SPACE(0)) / 4));
         if (nf < 0) return -105;

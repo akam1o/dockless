@@ -292,6 +292,12 @@ the memory and the file sharing above come from. The command is `dockless`; the 
   takes attach, signals (passed to the guest's first process through the engine's control fd), stop,
   pause and resize. A server reads the files and asks the monitors, so it can end, and be started
   again, while containers run. The store, pulls and builds are there too.
+- **Execs** (`vm/exec.c`): `docker exec`'s process (a healthcheck's too) is one the container's engine
+  makes, as runc makes one in the container's namespaces: in its pid namespace, its sockets, eventfds and
+  futexes the other processes'. The exec's monitor runs a client in an engine's place (`dockless run --exec
+  ROOTFS PATH`), which hands the engine its stdin, stdout and stderr on a unix socket with the command, and
+  stands for the process until it ends (signals passed on, its exit code its own); with `-t`, a pty of its
+  own, `/dev/pts/1` on inside. A container a dockless before 0.4 started takes no execs: restarted, it does.
 
 ## Related work
 
@@ -338,9 +344,6 @@ Not yet:
   the other's offset.
 - A lock on an image's file open to read does not see a lock on the same file once a write copied
   it into the container. `COPY --from` a stage or an image writes that tree out once per build.
-- `/proc/<pid>/status` of a process another engine runs (`docker exec`'s, seen from the container's
-  main process, or the other way round) has no `Groups:` line: the processes they share do not carry
-  their supplementary groups.
 - In the API: BuildKit itself (`docker buildx`, compose's bake); network and block I/O numbers in
   stats; networks keep names apart, not addresses (a container that knows another's address
   reaches it); events only while a server runs.

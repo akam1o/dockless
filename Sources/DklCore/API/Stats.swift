@@ -1,6 +1,6 @@
 // GET /containers/{id}/stats: what a container uses, as Docker's cgroup numbers would say it. Every
 // process of a container is a thread of its engine, so the engine's own CPU time and memory (its
-// footprint, guest memory included) are the container's; its execs' engines are counted too.
+// footprint, guest memory included) are the container's, its execs' and health checks' included.
 import Darwin
 import Foundation
 
@@ -44,26 +44,17 @@ extension API {
         return ticks * UInt64(1_000_000_000 / max(1, sysconf(Int32(_SC_CLK_TCK))))
     }
 
-    // a reaped child's CPU time
-    static func cpuNS(_ ru: rusage) -> UInt64 {
-        UInt64(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) * 1_000_000_000 + UInt64(ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) * 1000
-    }
-
-    // lock held: the container's engines, its own and its execs'
+    // lock held: the container's engine (its execs and health checks are its processes too)
     static func pids(_ c: Ctr) -> [pid_t] {
         guard c.state == "running", c.pid > 0 else { return [] }
-        return [c.pid] + execs.values.filter { $0.ctr == c.id && $0.running && $0.pid > 0 }.map { $0.pid }
+        return [c.pid]
     }
 
     static func sample(_ c: Ctr) -> [String: Any] {
         lock.lock()
-        var ps = pids(c)
-        let m = c.ms
-        if m.probe > 0 { ps.append(m.probe) }
-        let done = m.cpu  // probes that ended: their time stays counted
+        let ps = pids(c)
         lock.unlock()
         var u = Usage()
-        u.cpu = done
         for p in ps {
             guard let x = usage(p) else { continue }
             u.cpu += x.cpu

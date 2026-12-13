@@ -155,7 +155,6 @@ typedef struct vtask {
   int has_vcpu;        // a vCPU is held only while the task runs guest code or a call that does not wait
   regs_t parked;       // the EL0 state while it is not
   struct vtask *next;  // in its process
-  int peer;            // a thread but its process's first: its slot in the root's shared table of them (vm/peers.c), +1
   struct dkl_caps caps;  // its capabilities (sys/identity.c), its own as Linux's (a new one its creator's)
   struct dkl_ids ids;    // its uids and gids, its own as Linux's: sys/'s while it runs (dkl_ids_cur); the first
                          // thread's are its process's too (proc_t's ids, kept the same: ids_sync)
@@ -252,7 +251,6 @@ struct proc {
   uint64_t start_ns;
   int stopped, stop_sig;  // job control: stopped by stop_sig until a SIGCONT
   uint64_t guest_sent;  // pid 1's: signals pending that its own processes sent, while it blocked them (vm/process.c)
-  int peer;             // its slot in the root's shared table (vm/peers.c), +1; 0: none
   int wait_event;       // a stop (1) or a continue (2) its parent has yet to see in wait (WUNTRACED, WCONTINUED)
   int subreaper;        // PR_SET_CHILD_SUBREAPER: its descendants' orphans come to it, not to init
   // its first thread ended (pthread_exit) while others run on: kept as Linux keeps it, a zombie counted among
@@ -440,6 +438,15 @@ void proc_set_args_cwd(proc_t *p, const char *cwd, const char *gcwd, const char 
 int alloc_pid(void);
 proc_t *proc_by_pid(int pid);
 int proc_add(proc_t *p);
+void proc_reap_locked(proc_t *c);  // a zombie with no thread left, waited for: gone
+int proc_launch(proc_t *p, const char *path, char **argv, char **envp);  // vm/task.c: a new process from outside, in procs with its pid, fds, cwd and ids: path loaded, its first thread started (0, or setup_exec's error)
+// docker exec (vm/exec.c, internal.h's too): processes the container's engine makes for its clients (`dockless run --exec`)
+void vm_exec_serve(void);  // once the first process runs: execs taken
+int vm_tty_attach(int h, int sid);       // vm/tty.c: an exec's terminal (host fd h) for its new session: its slot, -1 none
+void vm_tty_detach(int at);              // the exec over: the slot let go once its session has no process
+void vm_tty_session_ended(int sid);  // (proc_lock held) a process of session sid ended: its exec terminal let go if it was the last
+int init_shields_tty_locked(proc_t *q, int sig);  // vm/process.c: pid 1 drops sig from its terminal (proc_lock held)
+void vm_tty_signal(int at, int sig, int hangup);  // what the exec's client hands on: sig for the foreground group, or a hangup
 void href_get(int h);
 void href_put(int h);
 int fd_host(proc_t *p, int g);
@@ -525,9 +532,7 @@ extern int dkl_amd64_runner;  // the x86-64 runner (dkl-amd64), open on the Mac 
 int vm_proc(const char *guest, char *out, int follow, const char *dir);
 int vm_adopt(const int *h, int n, int *g);
 int vm_fd(int g);
-// the container's processes in the other engines on its root (docker exec's): vm/peers.c
-// a thread's state, as /proc/<pid>/status and capget show it and the priority calls answer it (vm/procfs.c),
-// another engine's too (vm/peers.c: asked of its engine)
+// a thread's state, as /proc/<pid>/status and capget show it and the priority calls answer it (vm/procfs.c)
 struct thread_state {
   uint64_t sigpnd, shdpnd, sigblk, sigign, sigcgt;
   int32_t sigq;
@@ -537,21 +542,6 @@ struct thread_state {
 };
 void thread_state_of(proc_t *p, vtask_t *t, struct thread_state *s);  // (proc_lock held)
 void status_sig_caps(FILE *f, const struct thread_state *s);           // its Sig* and Cap* lines
-int peer_state(int tid, struct thread_state *s, int live);
-int peer_ask(int tid, char op, const char *args, char *out, size_t n);  // another engine's answer (vm/peers.c): its length, or -1
-int peer_sigq(uint32_t uid);                                            // the others' pending signals of uid's processes
-int peer_answer_sigq(uint32_t uid);                                     // (vm/procfs.c) this engine's, for another
-void peer_answer_file(FILE *f, int pid, const char *name);              // (vm/procfs.c) a /proc file of this engine's process, for another
-int64_t peer_answer_priority(int pid, int nice, uint32_t ruid, uint32_t euid, int cap);  // (vm/sched.c) setpriority for another  // another engine's thread's (live: a thread there), fresh from it: 0, or -1 for none come
-struct peer_view { int pid, ppid, pgid, sid, nth, engine; uint32_t uid[3], gid[3]; char state, comm[16]; uint64_t start_ns; uint32_t cmdlen; char exe[1024]; char cmdline[1024]; };
-extern int peers_on;
-int peer_setup(void);
-int peer_alloc_pid(int (*used_here)(int));
-int peer_publish(proc_t *p);
-int peer_attached(void);
-void peer_ready(void);
-void peer_gone(proc_t *p);
-int peer_find(int pid, struct peer_view *v);
 int64_t do_sched(vtask_t *t, int nr, const uint64_t *a);   // the sched_* calls that name a thread (vm/sched.c)
 int64_t do_ioprio(vtask_t *t, int nr, const uint64_t *a);  // ioprio_set, ioprio_get
 void sched_fork(vtask_t *from, vtask_t *to);
@@ -572,17 +562,7 @@ int lock_room(mm_t *m, uint64_t limit, uint64_t len);
 // m->lock taken, with the limit lock_room needs if m's new areas are locked: limit itself if have (read already),
 // else lock_limit's, read when MCL_FUTURE is found set (another thread's mlockall meanwhile seen)
 uint64_t lock_with_limit(vtask_t *t, mm_t *m, int have, uint64_t limit);
-void limits_lines(FILE *f, proc_t *p);  // /proc/<pid>/limits (p NULL: another engine's process, the container's first limits)
-int peer_pids(int *out, int max);
-void peer_cred_put(uint32_t kind, uint64_t k1, uint64_t k2, int pid, uint32_t uid, uint32_t gid);
-void peer_cred_drop(uint32_t kind, uint64_t k1, uint64_t k2);
-int peer_cred_get(uint32_t kind, uint64_t k1, uint64_t k2, int *pid, uint32_t *uid, uint32_t *gid);
-int peer_cred_accept(uint64_t own, uint64_t conn, uint64_t lino, int *pid, uint32_t *uid, uint32_t *gid);
-void peer_cred_pending(uint64_t end, uint64_t mine, uint64_t lino, int pid, uint32_t uid, uint32_t gid);
-int64_t peer_kill(int pid, int sig, const struct dkl_ids *by, int kill, int thread, int tgid, int from);
-int peer_tid_add(int tid, int tgid);
-void peer_tid_gone(int slot);
-void kill_here(int pid, int tgid, int sig, int thread, uint32_t ruid, uint32_t euid, int kill, int from);
+void limits_lines(FILE *f, proc_t *p);  // /proc/<pid>/limits
 
 // Layers. Past RAM, guest physical memory holds the image's layer data files (sys/index.c), each
 // mapped whole and read-only as it is needed: a private mapping of an image's file can then have the

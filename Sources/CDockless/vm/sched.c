@@ -4,9 +4,8 @@
 // (SCHED_RESET_ON_FORK with it), real-time priority, nice, utilization clamps and I/O priority are its own,
 // kept and answered, a new one's its creator's (SCHED_RESET_ON_FORK's: a real-time policy back to SCHED_OTHER,
 // a nice below 0 back to 0, the clamps to their defaults); the host schedules every thread as it will. A pid
-// here is a thread's id, as Linux's: 0 the caller, one of this engine's threads or another's process on the
-// root (--shared-pids: at Linux's defaults, its owner as it published it), ESRCH for none. Another uid's is
-// changed only with CAP_SYS_NICE, as Linux's.
+// here is a thread's id, as Linux's: 0 the caller, or one of the container's threads, ESRCH for none. Another
+// uid's is changed only with CAP_SYS_NICE, as Linux's.
 #include "vm.h"
 
 #define POLICY_RESET_ON_FORK 0x40000000
@@ -16,11 +15,9 @@ static int realtime(int p) { return p == 1 || p == 2; }
 // a policy's priority: 1 to 99 for FIFO and RR, 0 for the others
 static int prio_ok(int policy, int prio) { return realtime(policy) ? prio >= 1 && prio <= 99 : prio == 0; }
 
-// a thread named by a call: this engine's (o), or another engine's process (there), and its real and effective
-// uids (as one state of them: dkl_ids_mu's)
+// a thread named by a call (o), and its real and effective uids (as one state of them: dkl_ids_mu's)
 struct target {
   vtask_t *o;
-  int there;
   uint32_t ruid, euid;
 };
 static void uids_of(proc_t *q, uint32_t *r, uint32_t *e) {
@@ -28,10 +25,8 @@ static void uids_of(proc_t *q, uint32_t *r, uint32_t *e) {
   *r = q->ids.r_uid; *e = q->ids.e_uid;
   pthread_mutex_unlock(&dkl_ids_mu);
 }
-// (proc_lock held) the thread tid (0: t itself); 0 for none. Another engine's process on the root only for a
-// call whose answer is no thread's own (peers: the affinity calls): what another engine's thread
-// has set, or is to be set to, is that engine's, so the others are ESRCH for one, as before.
-static int find(vtask_t *t, int tid, struct target *g, int peers) {
+// (proc_lock held) the thread tid (0: t itself); 0 for none
+static int find(vtask_t *t, int tid, struct target *g) {
   memset(g, 0, sizeof *g);
   if (!tid || tid == t->tid) g->o = t;
   for (int i = 0; i < MAXPROC && !g->o; i++) {
@@ -40,8 +35,6 @@ static int find(vtask_t *t, int tid, struct target *g, int peers) {
     for (vtask_t *o = q->tasks; o; o = o->next) if (o->tid == tid && !o->dead) { g->o = o; break; }
   }
   if (g->o) { uids_of(g->o->proc, &g->ruid, &g->euid); return 1; }
-  struct peer_view v;
-  if (peers && tid > 0 && peer_find(tid, &v)) { g->there = 1; g->ruid = v.uid[0]; g->euid = v.uid[1]; return 1; }
   return 0;
 }
 // whether t may change g's priorities: its effective uid g's real or effective one (sched_*, setpriority, as
@@ -94,13 +87,13 @@ static int64_t set_sched(vtask_t *t, int pid, struct sattr *s, int set_policy, i
   pthread_mutex_lock(&proc_lock);
   struct target g;
   int64_t r = 0;
-  if (!find(t, pid, &g, 0)) { pthread_mutex_unlock(&proc_lock); return -ESRCH; }
+  if (!find(t, pid, &g)) { pthread_mutex_unlock(&proc_lock); return -ESRCH; }
   vtask_t *o = g.o;
-  int cur = o ? o->sched_policy : 0, cur_nice = o ? o->nice : 0;
+  int cur = o->sched_policy, cur_nice = o->nice;
   int policy = set_policy && !(s->flags & FLAG_KEEP_POLICY) ? (int)s->policy : cur & ~POLICY_RESET_ON_FORK;
   int reset = set_policy && !(s->flags & FLAG_KEEP_POLICY) ? (s->flags & FLAG_RESET_ON_FORK) != 0 : (cur & POLICY_RESET_ON_FORK) != 0;
   int keep = !params || (s->flags & FLAG_KEEP_PARAMS);
-  int prio = keep ? (o ? o->sched_prio : 0) : (int)s->priority;
+  int prio = keep ? o->sched_prio : (int)s->priority;
   int nice = s->nice < -20 ? -20 : s->nice > 19 ? 19 : s->nice;
   if (params == 2 && keep) nice = cur_nice;  // (sched_setattr's own nice only when it sets params)
   int sets_nice = params == 2 && !keep && !realtime(policy);
@@ -113,11 +106,11 @@ static int64_t set_sched(vtask_t *t, int pid, struct sattr *s, int set_policy, i
     else if ((cur & POLICY_RESET_ON_FORK) && !reset) r = -EPERM;
     else if (sets_nice && nice < cur_nice && !may_lower(t)) r = -EPERM;
   }
-  int umin = o ? o->uclamp_min : 0, umax = o ? o->uclamp_max : 1024;
+  int umin = o->uclamp_min, umax = o->uclamp_max;
   if (!r && (s->flags & FLAG_UTIL_MIN)) { umin = (int)s->util_min; if ((uint32_t)umin + 1 > 1025) r = -EINVAL; }
   if (!r && (s->flags & FLAG_UTIL_MAX)) { umax = (int)s->util_max; if ((uint32_t)umax + 1 > 1025) r = -EINVAL; }
   if (!r && umin != -1 && umax != -1 && umin > umax) r = -EINVAL;
-  if (!r && o) {
+  if (!r) {
     o->sched_policy = policy | (reset ? POLICY_RESET_ON_FORK : 0);
     o->sched_prio = prio;
     if (sets_nice) o->nice = nice;
@@ -125,7 +118,7 @@ static int64_t set_sched(vtask_t *t, int pid, struct sattr *s, int set_policy, i
     if (s->flags & FLAG_UTIL_MAX) o->uclamp_max = umax == -1 ? 1024 : umax;
   }
   pthread_mutex_unlock(&proc_lock);
-  return r;  // (another engine's: checked, taken; its own engine schedules it)
+  return r;
 }
 
 // getpriority, setpriority: a thread (PRIO_PROCESS), a process group's threads or a user's (by real uid; who 0:
@@ -138,23 +131,11 @@ static int64_t priority(vtask_t *t, int nr, int which, int who, int value) {
   int64_t r = -ESRCH;
   struct target g;
   if (which == 0) {
-    if (find(t, who, &g, 0)) {
-      if (nr == 141) r = 20 - (g.o ? g.o->nice : 0);
+    if (find(t, who, &g)) {
+      if (nr == 141) r = 20 - g.o->nice;
       else if (!may_change(t, &g, 0)) r = -EPERM;
-      else if (g.o && nice < g.o->nice && !may_lower(t)) r = -EACCES;
-      else { if (g.o) g.o->nice = nice; r = 0; }
-    } else if (nr == 141 && who > 0) {  // another engine's (docker exec's): its nice, asked of it (vm/peers.c)
-      pthread_mutex_unlock(&proc_lock);
-      struct thread_state ts;
-      return peer_state(who, &ts, 1) ? -ESRCH : 20 - ts.nice;
-    } else if (who > 0) {  // its setpriority: done by its engine, as this caller may (vm/peers.c)
-      uint32_t mr, me;
-      uids_of(t->proc, &mr, &me);
-      int cap = dkl_cap(&t->caps, CAP_SYS_NICE);
-      pthread_mutex_unlock(&proc_lock);
-      char args[96], ans[32];
-      snprintf(args, sizeof args, "%d %u %u %d", nice, mr, me, cap);
-      return peer_ask(who, 'p', args, ans, sizeof ans) < 0 ? -ESRCH : atoi(ans);
+      else if (nice < g.o->nice && !may_lower(t)) r = -EACCES;
+      else { g.o->nice = nice; r = 0; }
     }
   } else {
     int pgid = who ? who : t->proc->pgid;
@@ -180,28 +161,6 @@ static int64_t priority(vtask_t *t, int nr, int which, int who, int value) {
   return r;
 }
 
-// setpriority of this engine's process pid (its every thread, as Linux's PRIO_PROCESS of a first thread: its own),
-// for another engine's caller of uids ruid and euid (cap: CAP_SYS_NICE)
-int64_t peer_answer_priority(int pid, int nice, uint32_t ruid, uint32_t euid, int cap) {
-  pthread_mutex_lock(&proc_lock);
-  int64_t r = -ESRCH;
-  for (int i = 0; i < MAXPROC && r == -ESRCH; i++) {
-    proc_t *q = procs[i];
-    if (!q || q->reaped) continue;
-    for (vtask_t *o = q->tasks; o; o = o->next) {
-      if (o->tid != pid || o->dead) continue;
-      uint32_t qr, qe;
-      uids_of(q, &qr, &qe);
-      if (!(euid == qe || euid == qr) && !cap) r = -EPERM;
-      else if (nice < o->nice && !cap) r = -EACCES;
-      else { o->nice = nice; r = 0; }
-      break;
-    }
-  }
-  pthread_mutex_unlock(&proc_lock);
-  return r;
-}
-
 int64_t do_sched(vtask_t *t, int nr, const uint64_t *a) {
   int pid = (int)a[0];
   switch (nr) {
@@ -216,7 +175,7 @@ int64_t do_sched(vtask_t *t, int nr, const uint64_t *a) {
       if (nr == 275 && (a[3] || a[2] < 48 || a[2] > PG)) return -EINVAL;
       pthread_mutex_lock(&proc_lock);
       struct target g;
-      int there = find(t, pid, &g, 0);
+      int there = find(t, pid, &g);
       vtask_t *o = g.o;
       int policy = o ? o->sched_policy : 0, prio = o ? o->sched_prio : 0, nice = o ? o->nice : 0;
       uint32_t umin = o ? (uint32_t)o->uclamp_min : 0, umax = o ? (uint32_t)o->uclamp_max : 1024;
@@ -276,7 +235,7 @@ int64_t do_sched(vtask_t *t, int nr, const uint64_t *a) {
       if (nr == 123 && (a[1] * 8 < (uint64_t)ncpu || (a[1] & 7))) return -EINVAL;
       pthread_mutex_lock(&proc_lock);
       struct target g;
-      int there = pid >= 0 && find(t, pid, &g, 1);  // (a negative one is none, as Linux's)
+      int there = pid >= 0 && find(t, pid, &g);  // (a negative one is none, as Linux's)
       pthread_mutex_unlock(&proc_lock);
       if (!there) return -ESRCH;
       if (nr == 123) return user_write(t->mm, a[2], &all, sizeof all) ? -EFAULT : 8;
@@ -300,7 +259,7 @@ static int io_effective(vtask_t *o) {
 // CAP_SYS_NICE; EPERM otherwise
 static int io_set(vtask_t *t, const struct target *g, int v) {
   if (!may_change(t, g, 1)) return -EPERM;
-  if (g->o) g->o->ioprio = v & 0xffff;
+  g->o->ioprio = v & 0xffff;
   return 0;
 }
 int64_t do_ioprio(vtask_t *t, int nr, const uint64_t *a) {
@@ -315,7 +274,7 @@ int64_t do_ioprio(vtask_t *t, int nr, const uint64_t *a) {
   int64_t r = -ESRCH;
   if (which == 1) {
     struct target g;
-    if (find(t, who, &g, 0)) r = nr == 31 ? (g.o ? g.o->ioprio : 0) : io_set(t, &g, v);
+    if (find(t, who, &g)) r = nr == 31 ? g.o->ioprio : io_set(t, &g, v);
   } else {  // a group's or a user's threads: the first refused ends the set, as Linux's (a user's by who as
     // it is: 0 root's, not the caller's, as Linux's ioprio calls take it)
     int pgid = who ? who : t->proc->pgid;

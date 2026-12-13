@@ -14,6 +14,22 @@ extension Engine {
             #expect(b.resolve("//etc/./") == (0, b.host("/etc")))
         }
 
+        @Test func execRequiresAWorkingDirectory() throws {
+            let b = Box()
+            b.file("/file")
+            var host = [CChar](repeating: 0, count: 4096)
+            var guest = host
+            let pipe = Pipe()
+            let fd = pipe.fileHandleForWriting.fileDescriptor
+            #expect(vm_exec_cwd(fd, "/missing", &host, &guest) == 127)
+            #expect(vm_exec_cwd(fd, "/file", &host, &guest) == 127)
+            #expect(vm_exec_cwd(fd, "/", &host, &guest) == 0)
+            try pipe.fileHandleForWriting.close()
+            let text = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            #expect(text.contains("chdir to cwd \"/missing\" failed: No such file or directory"))
+            #expect(text.contains("chdir to cwd \"/file\" failed: Not a directory"))
+        }
+
         @Test func dotDotStopsAtTheRoot() {
             let b = Box()
             b.dir("/etc")

@@ -38,8 +38,8 @@ public struct Configuration: Sendable {
 
     // the engine's arguments after `run` (and the --env-fd and --control-fd spawn adds)
     public var engineArguments: [String] {
-        // (no --shared-pids: its pids are its own, its first process pid 1. An exec into it is to come as the
-        // engine's own, a process it makes, rather than another engine joining it, as the server's do now.)
+        // (its pids its own, its first process pid 1. No --accept-execs yet: an exec into it is to come as the
+        // server's are, a process the engine makes (docs/exec.md).)
         var a: [String] = tty ? ["-t"] : []
         a += ["--ids", "\(uid):\(uid):\(uid):\(gid):\(gid):\(gid)"]
         if !groups.isEmpty { a += ["--groups", groups.map(String.init).joined(separator: ",")] }

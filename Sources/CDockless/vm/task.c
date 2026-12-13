@@ -289,7 +289,6 @@ vtask_t *task_new(proc_t *p, mm_t *m, regs_t *start) {
   t->next = p->tasks;
   p->tasks = t;
   p->ntasks++;
-  if (p->pid) peer_publish(p);  // (its thread count, as the other engines on the root show it)
   return t;
 }
 
@@ -367,10 +366,9 @@ void proc_exit_locked(proc_t *p, int status) {
       procs[i]->parent = reaper;
       if (reaper && procs[i]->zombie && !procs[i]->ntasks && !procs[i]->reaped && procs[i]->exit_signal) { struct sinfo si = child_si(procs[i]); signal_proc_from(reaper, procs[i]->exit_signal, &si); }  // (one already ended: its new parent told)
       procs[i]->parent_tid = procs[i]->parent && procs[i]->parent->tasks ? procs[i]->parent->tasks->tid : 0;  // (init's thread that took it)
-      peer_publish(procs[i]);
     }
   p->zombie = 1;
-  peer_publish(p);
+  vm_tty_session_ended(p->sid);  // (an exec's terminal let go with the last of its session)
   if (p->vfork_waiting) p->vfork_waiting = 0;
   if (!p->ntasks) parent_told(p);  // (else when its last thread has ended: task_done)
   if (p == init_proc) container_status = status;
@@ -391,7 +389,6 @@ static void task_done(vtask_t *t) {
   pthread_mutex_lock(&proc_lock);
   proc_t *p = t->proc;
   for (vtask_t **pp = &p->tasks; *pp; pp = &(*pp)->next) if (*pp == t) { *pp = t->next; break; }
-  peer_tid_gone(t->peer);  // (its tid free again, in every engine)
   if (p->ntasks == 1) {  // the last: its capabilities and mask, the zombie's, as Linux shows them till it is reaped
     pthread_mutex_lock(&dkl_ids_mu); p->leader_caps = t->caps; pthread_mutex_unlock(&dkl_ids_mu);
     p->leader_blocked = t->blocked;
@@ -404,7 +401,7 @@ static void task_done(vtask_t *t) {
   seccomp_drop(t);
   if (--p->ntasks == 0 && !p->zombie) proc_exit_locked(p, p->exiting ? p->status : 0);
   else if (!p->ntasks) parent_told(p);  // (a zombie already: now one to be waited for)
-  else if (!p->zombie) { pdeath_locked(p, t->tid); peer_publish(p); }  // (a thread's end: the children it made)
+  else if (!p->zombie) pdeath_locked(p, t->tid);  // (a thread's end: the children it made)
   pthread_cond_broadcast(&proc_cond);  // a waiter may have seen the zombie with this task still counted
   pthread_mutex_unlock(&proc_lock);
   vcpu_give(t);
@@ -576,6 +573,45 @@ static void vm_dump(int sig) {
   }
 }
 
+// The rest of a process made from outside, the container's first or an exec's (vm/exec.c): p in procs with its
+// pid, fds, working directory and ids; path loaded and its first thread started. 0, or setup_exec's error (p
+// with no address space then)
+int proc_launch(proc_t *p, const char *path, char **argv, char **envp) {
+  mm_t *m = mm_new();  // (the process's once loaded: till then no /proc reader walks it)
+  dkl_cwd = p->cwd;
+  dkl_gcwd = p->gcwd;
+  uint64_t entry, sp;
+  char ran[4096];  // what was loaded (for a script, its interpreter), whole until /proc normalizes it
+  int r = setup_exec(m, path, argv, envp, &entry, &sp, &p->ids, ran, sizeof ran);
+  if (r) { mm_put(m); return r; }
+  exe_canon(p->cwd, p->gcwd, ran, sizeof ran);
+  p->x86 = exec_ran_runner();
+  regs_t *start = calloc(1, sizeof *start);
+  start->sp = sp; start->pc = entry;
+  pthread_mutex_lock(&proc_lock);
+  p->mm = m;
+  proc_set_args_cwd(p, p->cwd, p->gcwd, ran, path, argv, envp);
+  exec_pass_fd(p, m);
+  p->start_ns = mono_ns();
+  vtask_t *t = task_new(p, m, start);  // m's first reference stays with the process
+  t->tid = p->pid;
+  t->ids = p->ids;
+  t->caps = *sys_caps();  // (its bounding set)
+  ids_exec_caps(&p->ids, &t->caps);  // (as an exec gives them)
+  sched_init(t);
+  seccomp_start(t);  // (its profile, before it runs)
+  pthread_mutex_unlock(&proc_lock);
+  if (task_start(t)) {  // no thread for it: ended as a process SIGKILL ended (its task gone, as its own end takes it)
+    pthread_mutex_lock(&proc_lock);
+    p->exiting = 1;
+    p->status = 9;
+    pthread_mutex_unlock(&proc_lock);
+    task_done(t);
+    return -11;
+  }
+  return 0;
+}
+
 // Runs path as the container's first process in a fresh VM, sys/ already set up (root, ids,
 // network); returns its exit status the way a shell reports it.
 int vm_start(const char *path, char **argv, char **envp) {
@@ -596,14 +632,8 @@ int vm_start(const char *path, char **argv, char **envp) {
   p->files = calloc(1, sizeof *p->files);
   p->files->users = 1;
   for (int k = 0; k < 3; k++) fd_adopt(p, dup(k), 0);
-  if (peer_setup()) return 126;  // pids shared with the other engines on the root (docker exec's): vm/peers.c
   pthread_mutex_lock(&proc_lock);
   p->pid = p->pgid = p->sid = alloc_pid();
-  if (p->pid < 0) {  // an exec's engine, its namespace gone meanwhile (the container started again)
-    pthread_mutex_unlock(&proc_lock);
-    fprintf(stderr, "dockless: --join-pids: the container's processes are not there to join\n");
-    return 126;
-  }
   proc_add(p);
   pthread_mutex_unlock(&proc_lock);
   // the working directory, through the mounts: a directory dockless made for a mount point is the mount
@@ -615,37 +645,9 @@ int vm_start(const char *path, char **argv, char **envp) {
   init_proc = p;
   host_signals(dkl_tty_path() != NULL);
   host_control();
-  mm_t *m = mm_new();
-  p->mm = m;
-  dkl_cwd = p->cwd;
-  dkl_gcwd = p->gcwd;
-  uint64_t entry, sp;
-  char ran[4096];  // what was loaded (for a script, its interpreter), whole until /proc normalizes it
-  int r = setup_exec(m, path, argv, envp, &entry, &sp, &p->ids, ran, sizeof ran);
+  int r = proc_launch(p, path, argv, envp);
   if (r) { fprintf(stderr, "dockless: %s: %s\n", path, strerror(r == -2 ? ENOENT : r == -13 ? EACCES : r == -8 ? ENOEXEC : r == -40 ? ELOOP : -r)); return 127; }
-  exe_canon(p->cwd, p->gcwd, ran, sizeof ran);
-  p->x86 = exec_ran_runner();
-  regs_t *start = calloc(1, sizeof *start);
-  start->sp = sp; start->pc = entry;
-  pthread_mutex_lock(&proc_lock);
-  proc_set_args_cwd(p, p->cwd, p->gcwd, ran, path, argv, envp);
-  exec_pass_fd(p, m);
-  p->start_ns = mono_ns();
-  vtask_t *t = task_new(p, m, start);  // m's first reference stays with the process
-  t->tid = p->pid;
-  t->ids = p->ids;
-  t->caps = *sys_caps();  // (its bounding set)
-  ids_exec_caps(&p->ids, &t->caps);  // (as an exec gives them)
-  sched_init(t);
-  seccomp_start(t);  // (its profile, before it runs)
-  if (peer_publish(p)) {  // the container's table of processes full: an exec as a fork would be, refused (vm/peers.c)
-    pthread_mutex_unlock(&proc_lock);
-    fprintf(stderr, "dockless: --join-pids: the container has as many processes as it can\n");
-    return 126;
-  }
-  pthread_mutex_unlock(&proc_lock);
-  peer_ready();  // (the container's first engine: its execs join from here)
-  task_start(t);
+  vm_exec_serve();  // (docker exec's: vm/exec.c)
   pthread_mutex_lock(&proc_lock);
   while (container_status < 0) pthread_cond_wait(&proc_cond, &proc_lock);
   int st = container_status;

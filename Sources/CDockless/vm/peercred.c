@@ -89,10 +89,7 @@ static void sweep(void) {
     // for it too. (A carrier waiting to be accepted has no fd yet: alive while its listener is.)
     if (!open) open = notes[k].nvia > 0;  // (its carriers alive, just above)
     if (open) notes[kept++] = notes[k];
-    else {
-      if (notes[k].h >= 0 && notes[k].has_file) peer_cred_drop(2, (uint64_t)notes[k].dev, (uint64_t)notes[k].ino);  // (a listener closed)
-      free(notes[k].via);
-    }
+    else free(notes[k].via);
   }
   nnotes = kept;
   free(live);
@@ -196,13 +193,10 @@ void peercred_listening(int h, proc_t *p) {
   cred_note *n = note_for(own);
   if (!n) n = note_new(own, cred_of(p));
   if (n) { n->own = cred_of(p); if (n->has_file) n->h = h; }
-  // (for the other engines on the root too, docker exec's connections to it, vm/peers.c: before the listen, as
-  // here, so a connect from one as soon as it listens finds it; gone again if the listen fails)
-  if (n && n->has_file) peer_cred_put(2, (uint64_t)n->dev, (uint64_t)n->ino, n->own.pid, n->own.uid, n->own.gid);
   pthread_mutex_unlock(&cred_lock);
 }
 // DKL_PEERCRED_LISTEN_PAUSE=ms (tests): that long between a listen and its note here, while the socket takes
-// connections already (another engine's connect in that gap finds the listener all the same)
+// connections already (a connect in that gap finds the listener all the same)
 static void listen_pause(void) {
   static int ms = -1;
   if (ms < 0) { const char *v = getenv("DKL_PEERCRED_LISTEN_PAUSE"); ms = v ? atoi(v) : 0; }
@@ -216,7 +210,6 @@ void peercred_listened(int h, int ok) {
   cred_note *n = note_for(own);
   if (n && ok) { n->peer = n->own; n->has_peer = 1; }
   else if (n) n->h = -1;  // the listen failed: no listener for a connect to find
-  if (n && !ok && n->has_file) peer_cred_drop(2, (uint64_t)n->dev, (uint64_t)n->ino);
   pthread_mutex_unlock(&cred_lock);
 }
 
@@ -239,7 +232,6 @@ void peercred_connecting(int h, proc_t *p, const void *addr, uint64_t len) {
     n = note_new(own, cred_of(p));
     if (n && has_file) { n->has_file = 1; n->dev = dev; n->ino = ino; }
     if (n && named) { n->has_target = 1; n->tdev = st.st_dev; n->tino = st.st_ino; strlcpy(n->tpath, ((struct sockaddr_un *)&ss)->sun_path, sizeof n->tpath); }
-    if (n) peer_cred_put(1, own, 0, n->own.pid, n->own.uid, n->own.gid);  // (for another engine's listener on the root)
   }
   pthread_mutex_unlock(&cred_lock);
 }
@@ -262,15 +254,8 @@ void peercred_connected(int h, proc_t *p) {
   if (same) ln = listener_at(n->tdev, n->tino);  // the same file: its listener
   // else (the name swapped meanwhile) not known till the accept, which names its connection's client by PCB
   cred_t listener = ln ? ln->own : outside;
-  // the same file and no listener of this engine's at it: another engine's on the root (vm/peers.c: the
-  // container's, for docker exec's), if one listens there (not for a name swapped: not known which)
-  int theirs = 0;
-  if (!ln && same) {
-    int pid; uint32_t uid, gid;
-    if ((theirs = peer_cred_get(2, (uint64_t)n->tdev, (uint64_t)n->tino, &pid, &uid, &gid))) listener = (cred_t){pid, uid, gid};
-  }
-  int unknown = !ln && !theirs && n && n->has_target && now;  // (one of ours may have it: the accept says)
-  uint64_t lpcb = ln ? ln->pcb : 0, lino = n ? (uint64_t)n->tino : 0;  // (copied: making a note may move the table)
+  int unknown = !ln && n && n->has_target && now;  // (one of ours may have it: the accept says)
+  uint64_t lpcb = ln ? ln->pcb : 0;  // (copied: making a note may move the table)
   if (n) {
     cred_note *a = conn ? note_for(conn) : NULL;
     if (unknown && a && a->accepted) { listener = a->own; unknown = 0; }  // accepted already, on another vCPU: its listener's
@@ -278,11 +263,6 @@ void peercred_connected(int h, proc_t *p) {
     cred_t mine = n->own;
     cred_note *w = conn && !(a && a->accepted) ? note_new(conn, listener) : NULL;  // (an accept that came first has it already)
     if (w) { w->peer = mine; w->has_peer = 1; w->waiting = 1; w->lpcb = lpcb; }
-    // another engine's listener: the end it is to accept noted there too, by that end's PCB, so its accept
-    // finds this process even once this end is closed (the host forgets the link then)
-    // (with this end's PCB and that listener's inode: an accept takes only this connection's, not one a reused
-    // PCB had, nor one noted for another listener)
-    if (theirs && conn) peer_cred_pending(conn, own, lino, mine.pid, mine.uid, mine.gid);  // (not after that accept)
   }
   pthread_mutex_unlock(&cred_lock);
 }
@@ -302,10 +282,6 @@ void peercred_accepted(int listener, int h) {
     return;
   }
   cred_t mine = l ? l->own : outside, theirs = c ? c->own : outside;
-  // another engine's connect on the root: noted by this end (kind 3), or by its own while it is open (kind 1);
-  // taken, their accept done with them
-  cred_t e;
-  if (peer_cred_accept(own, conn, l && l->has_file ? (uint64_t)l->ino : 0, &e.pid, &e.uid, &e.gid) && !c) theirs = e;
   cred_note *n = note_new(own, mine);
   if (n) { n->peer = theirs; n->has_peer = 1; n->accepted = 1; }
   pthread_mutex_unlock(&cred_lock);
@@ -337,10 +313,6 @@ void peercred_rights(int via, const char *to, const int *h, int n, int sent) {
     int v = 0;
     while (v < note->nvia && note->via[v].pcb != carrier) v++;
     if (sent == 1) {
-      // (for another engine on the root it may reach: its own and its peer's credentials, by its PCB, in the
-      // shared table: kind 1 its own, kind 4 its peer's)
-      peer_cred_put(1, own, 0, note->own.pid, note->own.uid, note->own.gid);
-      if (note->has_peer) peer_cred_put(4, own, 0, note->peer.pid, note->peer.uid, note->peer.gid);
       if (v == note->nvia) {  // a carrier of its own (out of memory: counted with those not known)
         struct carrier *more = realloc(note->via, (size_t)(note->nvia + 1) * sizeof *more);
         if (more) { note->via = more; note->via[note->nvia].pcb = carrier; note->via[note->nvia++].n = 0; }
@@ -366,13 +338,10 @@ int peercred_get(int h, int32_t out[3]) {
   pthread_mutex_lock(&cred_lock);
   cred_note *n = note_for(own);
   cred_t c = {0, (uint32_t)-1, (uint32_t)-1};
-  int pid4; uint32_t uid4, gid4;
   if (n && n->has_peer) c = n->peer;
-  else if (!n && peer_cred_get(4, own, 0, &pid4, &uid4, &gid4)) c = (cred_t){pid4, uid4, gid4};  // (sent here by another engine)
-  else if (conn && stream(h)) {  // a socket dockless did not see made: another engine's on the root, or outside
+  else if (conn && stream(h)) {  // a socket dockless did not see made: its peer's process, or outside
     cred_note *pn = note_for(conn);
-    int pid; uint32_t uid, gid;
-    c = pn ? pn->own : peer_cred_get(1, conn, 0, &pid, &uid, &gid) ? (cred_t){pid, uid, gid} : outside;
+    c = pn ? pn->own : outside;
   }
   pthread_mutex_unlock(&cred_lock);
   out[0] = c.pid; out[1] = (int32_t)c.uid; out[2] = (int32_t)c.gid;

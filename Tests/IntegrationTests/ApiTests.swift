@@ -212,6 +212,11 @@ import Testing
         let fromMac = Fixture.run("/usr/bin/nc", ["127.0.0.1", "\(port)"], timeout: 10)
         #expect(Fixture.words(fromMac.stdout) == "hello-web")
 
+        // A client still starting when another engine takes the same root.
+        let root = try #require(((inspect["GraphDriver"] as? [String: Any])?["Data"] as? [String: String])?["MergedDir"])
+        let stale = Fixture.run(Fixture.binary, ["run", "--engine-pid", String(getpid()), "--exec", root, "/bin/true"], timeout: 10, env: ["DOCKLESS_HOME": Self.home])
+        #expect(stale.status == 137)
+
         // exec: stdin in, stdout and stderr apart, the exit code
         let eid =
             try Self.json("POST", "/containers/web/exec", ["Cmd": ["sh", "-c", "cat; echo oops >&2; exit 5"], "AttachStdin": true, "AttachStdout": true, "AttachStderr": true])[

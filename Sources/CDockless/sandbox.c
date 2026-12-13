@@ -103,6 +103,13 @@ void enter_sandbox(const char *root, const char *self) {
     snprintf(rule, sizeof rule, "(allow file-read* file-write* file-ioctl (literal %s))", q);
     if (strlcat(prof, rule, sizeof prof) >= sizeof prof) sandbox_fail("profile too long");
   }
+  if (vm_exec_socket()) {  // docker exec's (vm/exec.c): its socket listened on; an exec's terminal, a pty its client holds
+    // (only the container's terminals have a name inside: vm/tty.c)
+    char q[2100], rule[2400];
+    sbpl_quote(q, sizeof q, vm_exec_socket());
+    snprintf(rule, sizeof rule, "(allow network* (local unix-socket (literal %s)))(allow file-read* file-write* file-ioctl (regex #\"^/dev/ttys[0-9]+$\"))", q);
+    if (strlcat(prof, rule, sizeof prof) >= sizeof prof) sandbox_fail("profile too long");
+  }
   for (int fd = 0; fd < 3; fd++) {
     char path[PATH_MAX], q[2100], rule[2300];
     struct stat st;

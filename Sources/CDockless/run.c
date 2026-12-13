@@ -32,6 +32,20 @@ static int mkdirs(const char *path) {
   }
 }
 
+// the guest's environment: the options', else Linux's defaults and the caller's TERM and LANG
+static char **env_or_default(const dkl_options *o) {
+  static char *defenv[8];
+  static char term[256], lang[128];
+  if (o->envp) return (char **)o->envp;
+  int k = 0;
+  defenv[k++] = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+  defenv[k++] = "HOME=/root";
+  if (getenv("TERM")) { snprintf(term, sizeof term, "TERM=%s", getenv("TERM")); defenv[k++] = term; }
+  if (getenv("LANG")) { snprintf(lang, sizeof lang, "LANG=%s", getenv("LANG")); defenv[k++] = lang; }
+  defenv[k] = NULL;
+  return defenv;
+}
+
 int dkl_exec(const dkl_options *o, const char *path, char *const argv[]) {
   if (getenv("DOCKLESS_DEBUG")) dkl_debug = 1;
   char self[1024], selfreal[1024], rootbuf[1024];
@@ -102,35 +116,15 @@ int dkl_exec(const dkl_options *o, const char *path, char *const argv[]) {
   if (!getcwd(cwd, sizeof cwd) || strncmp(cwd, rootbuf, strlen(rootbuf))) chdir(rootbuf);
   if (o->tty && dkl_tty_open()) { fprintf(stderr, "dockless: -t: the input device is not a TTY\n"); exit(125); }
   if (sandbox_check(getpid(), NULL, 0) != 1) sys_prepare_resolv();
+  vm_exec_listen();  // --accept-execs: docker exec's socket (vm/exec.c), bound before the sandbox (one not had: said, no execs)
   enter_sandbox(rootbuf, selfreal);
 
-  static char *defenv[8];
-  static char term[256], lang[128];
-  char **genv = (char **)o->envp;
-  if (!genv) {
-    int k = 0;
-    defenv[k++] = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-    defenv[k++] = "HOME=/root";
-    if (getenv("TERM")) { snprintf(term, sizeof term, "TERM=%s", getenv("TERM")); defenv[k++] = term; }
-    if (getenv("LANG")) { snprintf(lang, sizeof lang, "LANG=%s", getenv("LANG")); defenv[k++] = lang; }
-    defenv[k] = NULL;
-    genv = defenv;
-  }
+  char **genv = env_or_default(o);
   // a bare command name is looked up in the guest's PATH
   char found[4096];
   if (!strchr(path, '/')) {
-    const char *pv = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-    for (char **e = genv; *e; e++) if (!strncmp(*e, "PATH=", 5)) pv = *e + 5;
-    char dirs[4096];
-    strlcpy(dirs, pv, sizeof dirs);
-    char *save, *d;
-    for (d = strtok_r(dirs, ":", &save); d; d = strtok_r(NULL, ":", &save)) {
-      char guest[4096], host[4096];
-      snprintf(guest, sizeof guest, "%s/%s", d, path);
-      struct stat xst;
-      if (!sys_resolve(guest, host, 1) && !stat(host, &xst) && S_ISREG(xst.st_mode) && (xst.st_mode & 0111)) { strlcpy(found, guest, sizeof found); path = found; break; }
-    }
-    if (!d) return -2;
+    if (vm_find_program(path, genv, NULL, found, sizeof found)) return -2;
+    path = found;
   }
   extern char dkl_exe_guest[];
   strlcpy(dkl_exe_guest, path, 4096);
@@ -147,18 +141,22 @@ int dkl_main(int argc, char **argv) {
   static const char *pubs[32], *mnts[64];  // (mnts: sys.h's MAXMNT)
   static char *envs[4096];  // an image's environment and every -e: none is dropped
   int nenv = 0;
+  int exec_client = 0;
+  pid_t engine = 0;
+  const char *ids = "0:0:0:0:0:0", *groups = "";  // (as given: an exec's client hands them on)
   for (;;) {
     if (i + 1 >= argc) break;
     const char *a = argv[i], *v = argv[i + 1];
     if (!strcmp(a, "-t") || !strcmp(a, "--tty") || !strcmp(a, "-it") || !strcmp(a, "-ti")) { o.tty = 1; i++; continue; }
     if (!strcmp(a, "-i") || !strcmp(a, "--interactive")) { i++; continue; }  // stdin is the caller's either way
-    if (!strcmp(a, "--ids")) { sys_set_ids(v); i += 2; continue; }
+    if (!strcmp(a, "--ids")) { sys_set_ids(ids = v); i += 2; continue; }
     if (!strcmp(a, "--caps")) { sys_set_caps(strtoull(v, NULL, 16)); i += 2; continue; }  // the bounding set, in hex
-    if (!strcmp(a, "--groups")) { sys_set_groups(v); i += 2; continue; }  // the supplementary ones, "g1,g2,..."
+    if (!strcmp(a, "--groups")) { sys_set_groups(groups = v); i += 2; continue; }  // the supplementary ones, "g1,g2,..."
+    if (!strcmp(a, "--accept-execs")) { dkl_accept_execs = 1; i++; continue; }  // docker exec's processes made in this engine (vm/exec.c)
+    if (!strcmp(a, "--engine-pid")) { engine = atoi(v); i += 2; continue; }
+    if (!strcmp(a, "--exec")) { exec_client = 1; i++; continue; }  // a process in ROOT's engine (--accept-execs) instead (client.c)
     if (!strcmp(a, "--hostname")) { sys_set_hostname(v); i += 2; continue; }
     if (!strcmp(a, "--control-fd")) { dkl_control_fd = atoi(v); i += 2; continue; }
-    if (!strcmp(a, "--shared-pids")) { dkl_shared_pids = 1; i++; continue; }  // a pid namespace the root's other engines join (vm/peers.c)
-    if (!strcmp(a, "--join-pids")) { dkl_shared_pids = 2; i++; continue; }  // the one the container's first engine made (an exec)
     if (!strcmp(a, "--path-cache")) { sys_path_cache(atoi(v)); i += 2; continue; }  // a root only dockless changes (see sys/path.c)
     if (!strcmp(a, "--ulimit")) { if (rlim_option(v)) return 2; i += 2; continue; }  // a limit the container starts with (vm/limits.c)
     if (!strcmp(a, "--seccomp")) { if (seccomp_load(v)) return 2; i += 2; continue; }  // a seccomp filter on the first process (vm/seccomp.c), read before the sandbox
@@ -217,6 +215,8 @@ int dkl_main(int argc, char **argv) {
     merged[k] = NULL;
     o.envp = merged;
   }
+  // the engine's other options are the container's, its engine's already: not the client's
+  if (exec_client) return dkl_exec_client(engine, o.root, ids, groups, o.tty, env_or_default(&o), &argv[i + 1]);
   int r = dkl_exec(&o, argv[i + 1], &argv[i + 1]);
   fprintf(stderr, "dockless: %s: cannot execute (errno %d)\n", argv[i + 1], -r);
   return r == -2 ? 127 : 126;  // as a shell (and Docker) tells them apart: not found, or not runnable
