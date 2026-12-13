@@ -22,6 +22,7 @@ enum Wire {
         _ = TestEnv.home
         var fds: [Int32] = [0, 0]
         socketpair(AF_UNIX, SOCK_STREAM, 0, &fds)
+        _ = fcntl(fds[1], F_SETFD, FD_CLOEXEC)
         let server = Conn(fds[0])
         Thread.detachNewThread { API.serveConnection(server) }
         return fds[1]
@@ -536,6 +537,67 @@ enum Wire {
         remove("unit-slow")
         #expect(Monitor.goDuration(30) == "30s" && Monitor.goDuration(90) == "1m30s" && Monitor.goDuration(3600) == "1h0m0s")
         #expect(Monitor.goDuration(1.5) == "1.5s" && Monitor.goDuration(0.25) == "250ms" && Monitor.goDuration(0) == "0s")
+    }
+
+    @Test func archiveCompletion() throws {
+        func response(_ success: Bool, _ send: (Conn) throws -> Bool) throws -> Data {
+            var fds: [Int32] = [0, 0]
+            try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0)
+            let client = fds[1]
+            func startResponse() throws -> Thread.Result<Data> {
+                let conn = Conn(fds[0])
+                #expect(fcntl(conn.fd, F_GETFD) == FD_CLOEXEC)
+                let reader = Thread.detached {
+                    defer { close(client) }
+                    return Wire.readAll(client)
+                }
+                let reusable = try send(conn)
+                #expect(reusable == success)
+                return reader
+            }
+            #expect(fcntl(client, F_SETFD, FD_CLOEXEC) == 0)
+            let reader = try startResponse()  // Conn closes the writer before the wait
+            try #require(reader.done.wait(timeout: .now() + 5) == .success)
+            let raw = try #require(reader.value)
+            #expect((raw.suffix(5) == Data("0\r\n\r\n".utf8)) == success)
+            return Wire.parse(raw).body
+        }
+        let src = TestEnv.dir("archive")
+        try "ok".write(toFile: src + "/file", atomically: true, encoding: .utf8)
+        for success in [false, true] {
+            let body = try response(success) { conn in
+                try API.streamArchive(conn, stat: "") { fd in
+                    #expect(fcntl(fd, F_GETFD) == FD_CLOEXEC)
+                    Wire.send(fd, Data("part".utf8))
+                    return success
+                }
+            }
+            #expect(body == Data("part".utf8))
+            let tar = Process()
+            tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+            tar.arguments = ["-cf", "-", "-C", src, "file"] + (success ? [] : ["missing"])
+            let archive = try response(success) { try API.streamArchive($0, stat: "", process: tar) }
+            #expect(!archive.isEmpty)
+        }
+        _ = try response(false) { $0.archiveChunks(from: -1, stat: "") }
+    }
+
+    @Test func archiveDisconnect() throws {
+        var fds: [Int32] = [0, 0]
+        try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0)
+        close(fds[1])
+        let conn = Conn(fds[0])
+        let reusable = try API.streamArchive(conn, stat: "") { fd in
+            let bytes = [UInt8](repeating: 1, count: 65536)
+            while write(fd, bytes, bytes.count) > 0 {}
+            return false
+        }
+        #expect(!reusable)
+        let tar = Process()
+        tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+        tar.arguments = ["-cf", "-", "-C", TestEnv.dir("disconnect"), "."]
+        #expect(try !API.streamArchive(conn, stat: "", process: tar))
+        #expect(!tar.isRunning)
     }
 
     @Test func layerlessArchives() throws {

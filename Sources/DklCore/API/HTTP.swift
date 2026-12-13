@@ -108,6 +108,7 @@ final class Conn: @unchecked Sendable {
 
     init(_ fd: Int32) {
         self.fd = fd
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
         var on: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
     }
@@ -255,6 +256,19 @@ final class Conn: @unchecked Sendable {
         return chunk(d + Data("\n".utf8))
     }
     func endChunked() { write(Data("0\r\n\r\n".utf8)) }
+
+    // The caller ends the response only after the producer has succeeded too.
+    func archiveChunks(from fd: Int32, stat: String) -> Bool {
+        startChunked(type: "application/x-tar", headers: ["X-Docker-Container-Path-Stat": stat])
+        var buf = [UInt8](repeating: 0, count: 1 << 16)
+        while !closed {
+            let k = read(fd, &buf, buf.count)
+            if k < 0 && errno == EINTR { continue }
+            if k <= 0 { return k == 0 }
+            if !chunk(Data(buf[0..<k])) { return false }
+        }
+        return false
+    }
 
     // attach and exec start: the connection is the stream from here on (101 when the client asked to
     // upgrade, else 200 as older clients expect)

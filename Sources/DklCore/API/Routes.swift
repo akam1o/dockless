@@ -3,6 +3,7 @@
 import Darwin
 import DocklessKit
 import Foundation
+import Synchronization
 
 extension API {
     // ---- networks
@@ -347,21 +348,24 @@ extension API {
         }
         if let pl = r.q("platform"), !pl.isEmpty { args += ["--platform", pl] }
         args.append(ctx)
-        conn.startChunked()
         var p: [Int32] = [0, 0]
-        pipe(&p)
+        guard pipe(&p) == 0 else { throw APIError(500, "pipe: \(String(cString: strerror(errno)))") }
+        conn.startChunked()
         var fa: posix_spawn_file_actions_t? = nil
         posix_spawn_file_actions_init(&fa)
         defer { posix_spawn_file_actions_destroy(&fa) }
         posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0)
         posix_spawn_file_actions_adddup2(&fa, p[1], 1)
         posix_spawn_file_actions_adddup2(&fa, p[1], 2)
-        posix_spawn_file_actions_addclose(&fa, p[0])
+        var attr: posix_spawnattr_t? = nil
+        posix_spawnattr_init(&attr)
+        defer { posix_spawnattr_destroy(&attr) }
+        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT))
         let path = Run.selfPath
         let argv = ([path] + args).map { strdup($0) } + [nil]
         defer { argv.forEach { free($0) } }
         var pid: pid_t = 0
-        let rc = posix_spawn(&pid, path, &fa, nil, argv, environ)
+        let rc = posix_spawn(&pid, path, &fa, &attr, argv, environ)
         close(p[1])
         var last = ""
         if rc == 0 {
@@ -489,28 +493,31 @@ extension API {
             conn.respond(200, Data(), type: "application/x-tar", headers: ["X-Docker-Container-Path-Stat": st])
             return true
         }
+        let upper = c.rootfs
+        return try streamArchive(conn, stat: st) { fd in Layers.tar(lower: lw, upper: upper, path, top: top, to: fd) }
+    }
+
+    static func streamArchive(_ conn: Conn, stat: String, write: @escaping @Sendable (Int32) -> Bool) throws -> Bool {
         var p: [Int32] = [0, 0]
         guard pipe(&p) == 0 else { throw APIError(500, "pipe: \(String(cString: strerror(errno)))") }
-        let rd = p[0]
+        for fd in p { _ = fcntl(fd, F_SETFD, FD_CLOEXEC) }
         let wr = p[1]
-        let upper = c.rootfs
-        let t = Thread {
-            _ = Layers.tar(lower: lw, upper: upper, path, top: top, to: wr)
+        let success = Mutex(false)
+        let done = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            let ok = write(wr)
             close(wr)
+            success.withLock { $0 = ok }
+            done.signal()
         }
-        t.start()
-        conn.startChunked(type: "application/x-tar", headers: ["X-Docker-Container-Path-Stat": st])
-        var buf = [UInt8](repeating: 0, count: 1 << 16)
-        while true {
-            let k = read(rd, &buf, buf.count)
-            if k < 0 && errno == EINTR { continue }
-            if k <= 0 { break }
-            if !conn.chunk(Data(buf[0..<k])) { break }  // (the client went: closing the read end stops the writer)
-        }
-        close(rd)
+        let complete = conn.archiveChunks(from: p[0], stat: stat)
+        close(p[0])  // a disconnected client's writer gets EPIPE
+        done.wait()
+        guard complete, success.withLock({ $0 }) else { return false }
         conn.endChunked()
         return true
     }
+
     static func getArchive(_ r: Request, _ conn: Conn, _ ref: String) throws -> Bool {
         lock.lock()
         let c: Ctr
@@ -546,21 +553,20 @@ extension API {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
         p.arguments = ["--no-xattrs", "--no-mac-metadata", "-cf", "-", "-C", parent, base]  // (Docker's archives carry no Mac attributes: the client would try to set them)
+        return try streamArchive(conn, stat: st, process: p)
+    }
+
+    static func streamArchive(_ conn: Conn, stat: String, process p: Process) throws -> Bool {
         let pipe = Pipe()
+        for end in [pipe.fileHandleForReading, pipe.fileHandleForWriting] { _ = fcntl(end.fileDescriptor, F_SETFD, FD_CLOEXEC) }
         p.standardOutput = pipe
         p.standardError = FileHandle.nullDevice
         try p.run()
-        conn.startChunked(type: "application/x-tar", headers: ["X-Docker-Container-Path-Stat": st])
-        while true {
-            let d = pipe.fileHandleForReading.availableData
-            if d.isEmpty { break }
-            if !conn.chunk(d) {  // the client went: tar is not left blocked on a full pipe
-                p.terminate()
-                try? pipe.fileHandleForReading.close()
-                break
-            }
-        }
+        let complete = conn.archiveChunks(from: pipe.fileHandleForReading.fileDescriptor, stat: stat)
+        try? pipe.fileHandleForReading.close()
+        if !complete && p.isRunning { p.terminate() }
         p.waitUntilExit()
+        guard complete, p.terminationReason == .exit, p.terminationStatus == 0 else { return false }
         conn.endChunked()
         return true
     }
