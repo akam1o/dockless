@@ -272,6 +272,27 @@ extension Engine {
             for fd in [s, c, a, s6, u] { sys_close(fd) }
         }
 
+        @Test func credentialsAloneAreSent() throws {  // (PulseAudio's clients: SCM_CREDENTIALS and nothing else)
+            let b = Box()
+            let sv = b.buf(8)
+            #expect(sys(199, 1, 1, 0, addr(sv)) == 0)
+            let (x, y) = (sv.load(as: Int32.self), sv.load(fromByteOffset: 4, as: Int32.self))
+            defer {
+                sys_close(x)
+                sys_close(y)
+            }
+            let d = b.buf(8)
+            d.storeBytes(of: UInt8(65), as: UInt8.self)
+            let m = b.msghdr(d, 1, control: 32)
+            let c = UnsafeMutableRawPointer(bitPattern: UInt(m.load(fromByteOffset: 32, as: UInt64.self)))!
+            c.storeBytes(of: UInt64(28), as: UInt64.self)  // cmsg_len: struct ucred
+            c.storeBytes(of: Int32(1), toByteOffset: 8, as: Int32.self)  // SOL_SOCKET
+            c.storeBytes(of: Int32(2), toByteOffset: 12, as: Int32.self)  // SCM_CREDENTIALS
+            c.storeBytes(of: UInt32(getpid()), toByteOffset: 16, as: UInt32.self)
+            try #require(sys(211, reg(x), addr(m), 0) == 1)  // (failed: no receive to wait on)
+            #expect(sys(207, reg(y), addr(b.buf(8)), 8, 0x40, 0, 0) == 1)  // MSG_DONTWAIT
+        }
+
         @Test func netlinkSocketsClosedFreeTheirSlots() {
             for _ in 0..<40 {  // more than the table holds, one at a time
                 let nl = socketFd(16, 3)

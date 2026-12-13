@@ -583,7 +583,7 @@ int64_t do_msg(int fd, struct lmsghdr *lm, int flags, int send) {
       o += CMSG_SPACE(dlen);
       p += (len + 7) & ~7ull;
     }
-    m.msg_control = cbuf; m.msg_controllen = (socklen_t)o;
+    if (o) { m.msg_control = cbuf; m.msg_controllen = (socklen_t)o; }  // (none left, SCM_CREDENTIALS alone: no control at all, as Darwin refuses an empty one)
   } else if (!send) { m.msg_control = cbuf; m.msg_controllen = sizeof cbuf; }  // (none asked for: what comes is dropped here)
   const char *to = send && m.msg_name && ((struct sockaddr *)m.msg_name)->sa_family == AF_UNIX ? sun_host(&ss) : NULL;  // (a datagram's destination)
   if (send && m.msg_controllen) rights_sending(fd, to, &m, 1);
