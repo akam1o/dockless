@@ -152,7 +152,20 @@ public enum Run {
         return CommandLine.arguments[0]
     }
 
-    // this program with args, in dir; its exit status the way a shell reports it
+    // A shell's exit code, and whether the child died by signal (a failed health probe).
+    static func waitChild(_ pid: pid_t, wait: (pid_t, UnsafeMutablePointer<Int32>?, Int32) -> pid_t = waitpid) throws -> (code: Int32, signaled: Bool) {
+        var status: Int32 = 0
+        while true {
+            let r = wait(pid, &status, 0)
+            if r == pid { break }
+            let e = errno
+            if r < 0 && e == EINTR { continue }
+            throw Failure("waitpid(\(pid)): \(String(cString: strerror(e)))")
+        }
+        let sig = status & 0x7f
+        return sig == 0 ? ((status >> 8) & 0xff, false) : (128 + sig, true)
+    }
+
     // this program with args, in dir; env goes as `--env-fd 3` (the option is put first), never on the
     // command line, where every process listing would show the values for the container's whole life
     // stdin: false gives the child /dev/null; tty: the terminal is the child's (its settings put back after)
@@ -192,9 +205,7 @@ public enum Run {
             signal(SIGQUIT, SIG_IGN)
             if tty { signal(SIGTSTP, SIG_IGN) }  // ^Z is for the container's foreground job
         }
-        var st: Int32 = 0
-        while waitpid(pid, &st, 0) < 0 && errno == EINTR {}
-        return (st & 0x7f) == 0 ? (st >> 8) & 0xff : 128 + (st & 0x7f)
+        return try waitChild(pid).code
     }
 
     // the working directory, inside the container: made component by component, refusing ".." and any

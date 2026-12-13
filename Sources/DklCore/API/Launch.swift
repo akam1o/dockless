@@ -298,8 +298,7 @@ extension API {
         if posix_spawn(&pid, path, &fa, &attr, argv, environ) == 0 {
             let child = pid
             Thread.detachNewThread {  // the server reaps it if it is still around when the monitor ends
-                var st: Int32 = 0
-                while waitpid(child, &st, 0) < 0 && errno == EINTR {}
+                do { _ = try Run.waitChild(child) } catch { warn("dockless: \(error)") }
             }
         }
     }

@@ -181,8 +181,12 @@ final class Monitor: @unchecked Sendable {
                 }
             }
             if spec.probe != nil { Thread.detachNewThread { self.healthLoop(gen) } }
-            var status: Int32 = 0
-            while waitpid(ch.pid, &status, 0) < 0 && errno == EINTR {}
+            do {
+                code = try Run.waitChild(ch.pid).code
+            } catch {
+                appendErr("\(error)")
+                code = 125
+            }
             // the engine gone (ended, or killed: docker stop): what is left in its pipes goes to the
             // attached without waiting for them, so that the run's end is not held up by a client that
             // does not read (a pipe's worth at most; while it runs, its output waits for them)
@@ -190,7 +194,6 @@ final class Monitor: @unchecked Sendable {
             for a in attached { a.conn.stopWaiting() }
             for c in replaying { c.stopWaiting() }  // (one still reading the log: its rest queued, not waited for)
             cond.unlock()
-            code = (status & 0x7f) == 0 ? (status >> 8) & 0xff : 128 + (status & 0x7f)
             if spec.exec {
                 // as Docker's: the exec over when its process is (its exit code, not running), its output waited for
                 // 2 s more, then ended (a process it left, the container's now, may hold its pipes or terminal)
@@ -628,8 +631,7 @@ final class Monitor: @unchecked Sendable {
                     DispatchQueue.global().asyncAfter(deadline: .now() + at, execute: w)
                     return w
                 }
-                var s: Int32 = 0
-                while waitpid(ch.pid, &s, 0) < 0 && errno == EINTR {}
+                let result = Result { try Run.waitChild(ch.pid) }
                 for w in killers { w.cancel() }
                 // its output once its process is over: what a process it left still writes is not waited for (its
                 // readers stopped then, what they have kept)
@@ -637,9 +639,15 @@ final class Monitor: @unchecked Sendable {
                 olock.lock()
                 out.stop = true
                 let timedOut = out.timedOut
-                if timedOut { out.d = Data("Health check exceeded timeout (\(Monitor.goDuration(p.timeout)))".utf8) }
+                if timedOut {
+                    out.d = Data("Health check exceeded timeout (\(Monitor.goDuration(p.timeout)))".utf8)
+                } else {
+                    switch result {
+                    case .success(let status): if !status.signaled { code = Int(status.code) }
+                    case .failure(let error): out.d = Data("\(error)".utf8)
+                    }
+                }
                 olock.unlock()
-                code = (s & 0x7f) == 0 && !timedOut ? Int((s >> 8) & 0xff) : -1
                 cond.lock()
                 if st.generation == gen { st.probe = 0 }
                 cond.unlock()

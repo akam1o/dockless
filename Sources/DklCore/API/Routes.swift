@@ -384,9 +384,11 @@ extension API {
             }
         }
         close(p[0])
-        var st: Int32 = 0
-        if rc == 0 { while waitpid(pid, &st, 0) < 0 && errno == EINTR {} }
-        if rc != 0 || st != 0 {
+        var built = false
+        if rc == 0 {
+            do { built = try Run.waitChild(pid).code == 0 } catch { last = "\(error)" }
+        }
+        if !built {
             conn.chunkJSON(["errorDetail": ["message": last.isEmpty ? "build failed" : last], "error": last.isEmpty ? "build failed" : last])
         } else if let id = imageID(tags.first(where: { !$0.isEmpty }) ?? last.trimmingCharacters(in: .whitespaces)) {
             conn.chunkJSON(["aux": ["ID": "sha256:\(id)"]])

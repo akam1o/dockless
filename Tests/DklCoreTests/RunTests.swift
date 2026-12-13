@@ -10,6 +10,31 @@ import Testing
 @Suite(.serialized) struct RunHelperTests {
     init() { _ = TestEnv.home }
 
+    @Test func childStatus() throws {
+        var calls = 0
+        let exited = try Run.waitChild(42) { pid, status, _ in
+            calls += 1
+            if calls == 1 {
+                errno = EINTR
+                return -1
+            }
+            status?.pointee = 7 << 8
+            return pid
+        }
+        #expect(calls == 2 && exited.code == 7 && !exited.signaled)
+        let killed = try Run.waitChild(42) { pid, status, _ in
+            status?.pointee = SIGKILL
+            return pid
+        }
+        #expect(killed.code == 137 && killed.signaled)
+        #expect(throws: Failure.self) {
+            try Run.waitChild(42) { _, _, _ in
+                errno = ECHILD
+                return -1
+            }
+        }
+    }
+
     @Test func spawnEnvironments() {
         let dir = TestEnv.dir("spawn")
         let payload = String(repeating: "a", count: 90000)
