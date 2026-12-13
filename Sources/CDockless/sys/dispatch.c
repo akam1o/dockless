@@ -303,8 +303,10 @@ void sys_dispatch(ctx_t *c) {
     case 25: { // fcntl
       int fd = (int)A0, cmd = (int)A1;
       switch (cmd) {
-        case 0: r = R(fcntl(fd, F_DUPFD, (int)A2)); if (r >= 0) so_copy(fd, (int)r); break;
-        case 1030: r = R(fcntl(fd, F_DUPFD_CLOEXEC, (int)A2)); if (r >= 0) so_copy(fd, (int)r); break;
+        case 0: case 1030:
+          r = R(fcntl(fd, cmd ? F_DUPFD_CLOEXEC : F_DUPFD, (int)A2));
+          if (r >= 0) { so_copy(fd, (int)r); memfd_copy(fd, (int)r); }
+          break;
         case 1: r = R(fcntl(fd, F_GETFD)); break;
         case 8: r = R(fcntl(fd, F_SETOWN, (int)A2)); break;   // F_SETOWN
         case 9: r = R(fcntl(fd, F_GETOWN)); break;            // F_GETOWN
@@ -520,10 +522,10 @@ void sys_dispatch(ctx_t *c) {
       // once open to be the same file; a file no longer there (removed, another put there) the duplicate
       // still. A socket's: ENXIO, as Linux's (none opens one)
       struct stat via_st;
-      int via_fd = 0;
+      int via_fd = 0, hn = -1;
       char via_dev[24] = "";
       if (!strncmp(p1, "/dev/fd/", 8) && p1[8] && strspn(p1 + 8, "0123456789") == strlen(p1 + 8)) {
-        int hn = atoi(p1 + 8);
+        hn = atoi(p1 + 8);
         char real[PATH_MAX];
         if (!fstat(hn, &via_st) && S_ISSOCK(via_st.st_mode)) { r = -6; break; }
         if (!fstat(hn, &via_st) && (S_ISREG(via_st.st_mode) || S_ISDIR(via_st.st_mode)) && fcntl(hn, F_GETPATH, real) >= 0) {
@@ -619,6 +621,7 @@ void sys_dispatch(ctx_t *c) {
       }
       if (r >= 0) {
         fd_closed((int)r);
+        if (hn >= 0) memfd_copy(hn, (int)r);
         if (place[0]) sys_fd_place_note((int)r, p1, place);
         if (created) { created_set_id((int)r, (mode_t)A3); owned_by_creator_asked(NULL, (int)r, (int)(A3 & 07777)); }
         else if ((A2 & 3) || trunc) setid_opened((int)r, (A2 & 01000) != 0);  // (O_RDONLY|O_TRUNC, truncated above, too)
@@ -813,13 +816,14 @@ void sys_dispatch(ctx_t *c) {
     case 85: r = do_timerfd_create((int)A0, (int)A1); break;
     case 86: r = do_timerfd_settime((int)A0, (int)A1, PTR(A2), A3 ? PTR(A3) : NULL); break;
     case 87: r = do_timerfd_gettime((int)A0, PTR(A1)); break;
-    case 279: {  // memfd_create: a file in dockless's private directory, unlinked as the fd that made it closes
-      // (till then at a path, so /proc/self/fd/N opens it anew, as Linux's does: sys/path.c memfd_made)
+    case 279: {  // memfd_create: a file in dockless's private directory (memfd.<pid>.XXXXXX: memfd_sweep), unlinked as
+      // its last reference goes (till then at a path, so /proc/self/fd/N opens it anew, as Linux's does: sys/path.c memfd_made)
       char path[1100];
-      snprintf(path, sizeof path, "%s/memfd.XXXXXX", sys_private_dir());
+      snprintf(path, sizeof path, "%s/memfd.%d.XXXXXX", sys_private_dir(), getpid());
       int fd = mkstemp(path);
       if (fd < 0) { r = R(-1); break; }
-      memfd_made(fd);
+      r = memfd_made(fd, path);
+      if (r < 0) { close(fd); unlink(path); break; }
       memfd_named(fd, dkl_call_name_set ? dkl_call_name : PTR(A0));  // (its name, as /proc shows it: path.c; the VM's copy)
       dkl_call_name_set = 0;
       if (A1 & 1) fcntl(fd, F_SETFD, FD_CLOEXEC);  // MFD_CLOEXEC

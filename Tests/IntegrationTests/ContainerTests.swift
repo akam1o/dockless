@@ -1305,6 +1305,20 @@ import Testing
                 + "socket No such device or address\n")
     }
 
+    // a memfd's host file, in dockless's private directory, gone as it closes and as the engine exits with it open
+    // (unlinked inside the sandbox too)
+    @Test(arguments: ["close", "exit"])
+    func memfdCleanup(_ mode: String) throws {
+        var tmp = [CChar](repeating: 0, count: Int(PATH_MAX))
+        try #require(confstr(_CS_DARWIN_USER_TEMP_DIR, &tmp, tmp.count) > 0)
+        let base = String(decoding: tmp.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        let dir = URL(fileURLWithPath: base).appendingPathComponent("dockless").resolvingSymlinksInPath()
+        let r = try F.dockless(["/tmp/dockless-tests/memfd", mode])
+        try F.check(r, "memfd \(mode)")
+        let files = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        #expect(files.filter { $0.hasPrefix("memfd.\(r.pid).") }.isEmpty)
+    }
+
     // what a process of uid and gid 1000 makes is its own, by each way of making it, with the mode Linux gives
     // (Docker's, the same): a symlink too (0777), a FIFO made set-group-ID (the Mac refuses it the bit), a
     // socket bound by a relative path

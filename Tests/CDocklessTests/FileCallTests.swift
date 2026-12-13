@@ -618,18 +618,138 @@ extension Engine {
             sys_close(d)
         }
 
-        // a memfd: a file in dockless's private directory while the fd that made it is open (so /proc/self/fd
+        // a memfd: a file in dockless's private directory while any descriptor is open (so /proc/self/fd
         // opens it anew), unlinked as it closes
         @Test func memfdUnlinkedAsItCloses() {
             let b = Box()
+            sys_set_private_dir(b.priv + "/.")
+            #expect(String(cString: sys_private_dir()) == b.priv)
             let fd = Int32(sys(279, b.c("buf"), 1))
             #expect(fd >= 0)
             #expect(fcntl(fd, F_GETFD) & FD_CLOEXEC != 0)
             #expect(sys(64, reg(fd), b.c("xyz"), 3) == 3)
             var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
             #expect(fcntl(fd, F_GETPATH, &path) == 0 && FileManager.default.fileExists(atPath: str(path)))
+            #expect(str(path).hasPrefix("\(b.priv)/memfd.\(getpid())."))
             sys_close(fd)
             #expect(!FileManager.default.fileExists(atPath: str(path)))
+        }
+
+        @Test(arguments: ["open", "dup", "cloexec", "rights", "queued", "unread", "failed"])
+        func memfdSurvivesCreator(_ how: String) throws {
+            let b = Box()
+            let unrelated = Int32(sys(279, b.c("shared"), 0))
+            defer { sys_close(unrelated) }
+            let fd = Int32(sys(279, b.c("shared"), 0))
+            var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+            try #require(fcntl(fd, F_GETPATH, &path) == 0)
+            let other: Int32
+            switch how {
+            case "open": other = b.open("/proc/self/fd/\(fd)", rdwr)
+            case "rights", "queued", "unread", "failed":
+                let sv = b.buf(8)
+                try #require(sys(199, 1, 2, 0, addr(sv)) == 0)
+                let (x, y) = (sv.load(as: Int32.self), sv.load(fromByteOffset: 4, as: Int32.self))
+                defer {
+                    sys_close(x)
+                    sys_close(y)
+                }
+                let m = b.msghdr(b.buf(1), 1, control: 24)
+                let cm = UnsafeMutableRawPointer(bitPattern: UInt(m.load(fromByteOffset: 32, as: UInt64.self)))!
+                cm.storeBytes(of: UInt64(20), as: UInt64.self)
+                cm.storeBytes(of: Int32(1), toByteOffset: 8, as: Int32.self)  // SOL_SOCKET
+                cm.storeBytes(of: Int32(1), toByteOffset: 12, as: Int32.self)  // SCM_RIGHTS
+                cm.storeBytes(of: fd, toByteOffset: 16, as: Int32.self)
+                if how == "failed" {
+                    #expect(sys(211, reg(fd), addr(m), 0) < 0)
+                    sys_close(fd)
+                    #expect(!FileManager.default.fileExists(atPath: str(path)))
+                    return
+                }
+                try #require(sys(211, reg(x), addr(m), 0) == 1)
+                if how == "queued" { try #require(sys(211, reg(x), addr(m), 0) == 1) }
+                if how == "queued" || how == "unread" {
+                    sys_close(fd)
+                    #expect(FileManager.default.fileExists(atPath: str(path)))
+                    if how == "unread" {
+                        memfd_cleanup()
+                        #expect(!FileManager.default.fileExists(atPath: str(path)))
+                        return
+                    }
+                }
+                if how == "queued" {
+                    // A plain read drops the first right. The second still holds the file.
+                    try #require(sys(63, reg(y), addr(b.buf(1)), 1) == 1)
+                    #expect(FileManager.default.fileExists(atPath: str(path)))
+                }
+                cm.storeBytes(of: Int32(-1), toByteOffset: 16, as: Int32.self)
+                try #require(sys(212, reg(y), addr(m), 0) == 1)
+                other = cm.load(fromByteOffset: 16, as: Int32.self)
+            default: other = Int32(sys(25, reg(fd), how == "dup" ? 0 : 1030, 0))
+            }
+            try #require(other >= 0)
+            if how != "queued" { sys_close(fd) }
+            #expect(FileManager.default.fileExists(atPath: str(path)))
+            #expect(sys(64, reg(other), b.c("abc"), 3) == 3)
+            let again = b.open("/proc/self/fd/\(other)", rdwr)
+            try #require(again >= 0)
+            let buf = b.buf(4)
+            #expect(sys(63, reg(again), addr(buf), 2) == 2 && cstring(buf) == "ab")
+            #expect(lseek(other, 0, SEEK_CUR) == 3)
+            #expect(sys(64, reg(again), b.c("Z"), 1) == 1)
+            #expect(sys(67, reg(other), addr(buf), 3, 0) == 3 && cstring(buf) == "abZ")
+            sys_close(other)
+            #expect(FileManager.default.fileExists(atPath: str(path)))
+            sys_close(again)
+            #expect(!FileManager.default.fileExists(atPath: str(path)))
+        }
+
+        @Test func memfdHostClose() throws {
+            let b = Box()
+            let fd = Int32(sys(279, b.c("host close"), 0))
+            var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+            try #require(fcntl(fd, F_GETPATH, &path) == 0)
+            #expect(FileManager.default.fileExists(atPath: str(path)))
+            #expect(sys_fd_close(fd) == 0)
+            #expect(!FileManager.default.fileExists(atPath: str(path)))
+        }
+
+        @Test func memfdAtExit() {
+            let b = Box()
+            let fd = Int32(sys(279, b.c("a longer name"), 0))
+            defer { sys_close(fd) }
+            var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+            #expect(fcntl(fd, F_GETPATH, &path) == 0)
+            let alias = b.open("/proc/self/fd/\(fd)")
+            defer { sys_close(alias) }
+            #expect(alias >= 0)
+            memfd_cleanup()
+            #expect(!FileManager.default.fileExists(atPath: str(path)))
+            #expect(fcntl(fd, F_GETFD) >= 0)
+        }
+
+        @Test func memfdSweep() throws {
+            let b = Box()
+            let pid = dkl_test_dead_pid()
+            try #require(pid > 0)
+            let dead = "\(b.priv)/memfd.\(pid).xxxxxx"
+            let old = "\(b.priv)/memfd.abcdef"
+            let busy = "\(b.priv)/memfd.mnopqr"
+            let live = "\(b.priv)/memfd.\(getpid()).xxxxxx"
+            let fm = FileManager.default
+            let malformed = ["backup.txt", "abcde", "abcdefg", "ab_cd1", ""].map { "\(b.priv)/memfd.\(pid).\($0)" }
+            for path in [dead, old, busy, live] + malformed { try #require(fm.createFile(atPath: path, contents: nil)) }
+            let link = "\(b.priv)/memfd.ghijkl"
+            try fm.createSymbolicLink(atPath: link, withDestinationPath: live)
+            memfd_sweep_if { String(cString: $0!).hasSuffix("/memfd.mnopqr") ? 1 : 0 }
+            #expect(!fm.fileExists(atPath: dead))
+            #expect(!fm.fileExists(atPath: old))
+            #expect(fm.fileExists(atPath: busy))
+            memfd_sweep_if { _ in 0 }
+            #expect(!fm.fileExists(atPath: busy))
+            #expect(fm.fileExists(atPath: live))
+            #expect(fm.fileExists(atPath: link))
+            for path in malformed { #expect(fm.fileExists(atPath: path)) }
         }
 
         @Test func fcntlInLinuxNumbers() {

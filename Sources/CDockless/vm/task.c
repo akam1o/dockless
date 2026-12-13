@@ -32,7 +32,10 @@ int call_dup_locked(int h) {
   // (an image's open file is no host fd: one more reference to it, the same number)
   int d = h >= VFD_BASE ? sys_fd_dup(h) : fcntl(h, F_DUPFD_CLOEXEC, 0);
   if (d >= 0) call_fds[ncall_fds++] = d;
-  if (d >= 0 && h < VFD_BASE) sys_fd_place_copy(d, h);  // (the place it was opened through, for the call's lookups)
+  if (d >= 0 && h < VFD_BASE) {
+    memfd_copy(h, d);
+    sys_fd_place_copy(d, h);  // (the place it was opened through, for the call's lookups)
+  }
   return d;
 }
 void call_fds_close(void) { while (ncall_fds) sys_fd_close(call_fds[--ncall_fds]); }

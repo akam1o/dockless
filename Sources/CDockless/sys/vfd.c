@@ -157,7 +157,7 @@ void vfd_renamed(const char *from, const char *to, int swap, int replaced) {
 // the fd's references: vm/'s tables hold one (through sys_close), its mappings their own
 int sys_fd_dup(int h) {
   struct vfile *v = vf_get(h);
-  if (!v) return dup(h);
+  if (!v) { int d = dup(h); if (d >= 0) memfd_copy(h, d); return d; }
   __atomic_add_fetch(&v->refs, 1, __ATOMIC_ACQ_REL);
   return h;
 }
@@ -172,7 +172,7 @@ static void vf_put(struct vfile *v) {
 }
 int sys_fd_close(int h) {
   struct vfile *v = vf_get(h);
-  if (!v) { sys_fd_place_clear(h); so_forget(h); return close(h); }
+  if (!v) { memfd_closing(h); sys_fd_place_clear(h); so_forget(h); return close(h); }
   if (__atomic_sub_fetch(&v->refs, 1, __ATOMIC_ACQ_REL) == 0) {
     os_unfair_lock_lock(&vf_lock);
     vft[h - VFD_BASE] = NULL;
@@ -695,6 +695,7 @@ int sys_exec_open_fd(int h, int *fd, uint32_t *mode, uint32_t *uid, uint32_t *gi
   if (d < 0) return -lerr(errno);
   uint32_t m = guest_mode(&st, NULL, d);
   if (!S_ISREG(st.st_mode) || !(m & 0111)) { close(d); return -13; }
+  memfd_copy(h, d);
   *fd = d; *mode = m;
   guest_owner(&st, NULL, d, uid, gid);
   return 0;

@@ -2,6 +2,7 @@
 // (symlinks followed by hand, a cache of directories proven to be none), and the host calls' guard
 // against a symlink appearing on a resolved path (NOFOLLOW_ANY).
 #include "sys.h"
+#include <sys/queue.h>
 #include <dockless_testing.h>
 
 static int under(const char *path, const char *dir);
@@ -375,23 +376,143 @@ void sys_fd_place(int h, const char *hp, char *out, size_t n) {
   }
   sys_host_to_guest(hp, out, n);  // (the terminal's own name inside too)
 }
-// memfd_create's files: unlinked files in dockless's private directory, which Linux names "/memfd:NAME
+// memfd_create's files in dockless's private directory, which Linux names "/memfd:NAME
 // (deleted)" (a /proc/self/fd link, an exec's /proc/self/exe): the name kept on the file itself (an xattr),
 // as long as it is, wherever its fds go (another engine's too)
 #define MEMFD_XATTR "dev.tnayuki.dockless.memfd"
-// memfds made with a path still (host fds): the path goes as the fd closes (fd_closed)
-static uint8_t memfd_linked[65536 / 8];
-void memfd_made(int fd) { if (fd >= 0 && fd < 65536) __atomic_or_fetch(&memfd_linked[fd / 8], (uint8_t)(1 << (fd % 8)), __ATOMIC_RELAXED); }
-void memfd_closing(int fd) {
-  if (fd < 0 || fd >= 65536 || !(__atomic_load_n(&memfd_linked[fd / 8], __ATOMIC_RELAXED) & (1 << (fd % 8)))) return;
-  __atomic_and_fetch(&memfd_linked[fd / 8], (uint8_t)~(1 << (fd % 8)), __ATOMIC_RELAXED);
-  // (only a memfd's own path: the number may be another file's by now, if it was closed some other way)
-  char p[PATH_MAX], dir[PATH_MAX], want[PATH_MAX + 8], name[8];
-  const char *pd = sys_private_dir();
-  if (!pd || !realpath(pd, dir)) return;
-  snprintf(want, sizeof want, "%s/memfd.", dir);  // (F_GETPATH's is the resolved path: /private/var)
-  if (fcntl(fd, F_GETPATH, p) >= 0 && !strncmp(p, want, strlen(want)) && fgetxattr(fd, MEMFD_XATTR, name, sizeof name, 0, 0) >= 0) unlink(p);
+// Host fds of linked memfds. Guest dup and fork share a host fd (vm/process.c hrefs).
+static uint64_t memfd_linked[65536 / 64];
+static pthread_mutex_t memfd_lock = PTHREAD_MUTEX_INITIALIZER;
+static int memfd_marked(int fd) {
+  return fd >= 0 && fd < 65536 && (__atomic_load_n(&memfd_linked[fd / 64], __ATOMIC_RELAXED) & (1ULL << (fd % 64)));
 }
+// One entry per file made here. Its path survives even when only a socket holds it.
+struct memfd_file {
+  LIST_ENTRY(memfd_file) link;
+  dev_t dev;
+  ino_t ino;
+  unsigned refs, flying;
+  char path[];
+};
+static LIST_HEAD(, memfd_file) memfds[1024];
+static struct memfd_file *memfd_by_fd[65536];
+
+static void memfd_mark(int fd, struct memfd_file *f) {
+  memfd_by_fd[fd] = f;
+  f->refs++;
+  __atomic_fetch_or(&memfd_linked[fd / 64], 1ULL << (fd % 64), __ATOMIC_RELAXED);
+}
+int memfd_made(int fd, const char *path) {
+  struct stat st;
+  if (fd >= 65536) return -24;
+  if (fstat(fd, &st)) return -lerr(errno);
+  struct memfd_file *f = calloc(1, sizeof *f + strlen(path) + 1);
+  if (!f) return -12;
+  f->dev = st.st_dev;
+  f->ino = st.st_ino;
+  strcpy(f->path, path);
+  pthread_mutex_lock(&memfd_lock);
+  LIST_INSERT_HEAD(&memfds[f->ino % 1024], f, link);
+  memfd_mark(fd, f);
+  pthread_mutex_unlock(&memfd_lock);
+  return 0;
+}
+void memfd_copy(int from, int to) {
+  if (!memfd_marked(from) || to < 0 || to >= 65536) return;
+  pthread_mutex_lock(&memfd_lock);
+  if (memfd_by_fd[from]) memfd_mark(to, memfd_by_fd[from]);
+  pthread_mutex_unlock(&memfd_lock);
+}
+static void memfd_unlink(struct memfd_file *f) {
+  struct stat st;
+  if (!lstat(f->path, &st) && st.st_dev == f->dev && st.st_ino == f->ino) unlink(f->path);
+}
+static void memfd_drop(struct memfd_file *f) {
+  if (--f->refs) return;
+  LIST_REMOVE(f, link);
+  memfd_unlink(f);
+  free(f);
+}
+void memfd_closing(int fd) {
+  if (!memfd_marked(fd)) return;
+  pthread_mutex_lock(&memfd_lock);
+  struct memfd_file *f = memfd_by_fd[fd];
+  memfd_by_fd[fd] = NULL;
+  __atomic_fetch_and(&memfd_linked[fd / 64], ~(1ULL << (fd % 64)), __ATOMIC_RELAXED);
+  if (f) memfd_drop(f);
+  pthread_mutex_unlock(&memfd_lock);
+}
+// A right queued on a socket closed unread may keep its reference until memfd_cleanup.
+void memfd_sending(int fd, int sent) {
+  if (!memfd_marked(fd)) return;
+  pthread_mutex_lock(&memfd_lock);
+  struct memfd_file *f = memfd_by_fd[fd];
+  if (f && sent > 0) { f->flying++; f->refs++; }
+  else if (f && f->flying) { f->flying--; memfd_drop(f); }
+  pthread_mutex_unlock(&memfd_lock);
+}
+void memfd_received(int fd, const struct stat *st, int peek) {
+  if (fd < 0 || fd >= 65536) return;
+  pthread_mutex_lock(&memfd_lock);
+  struct memfd_file *f;
+  LIST_FOREACH(f, &memfds[st->st_ino % 1024], link) {
+    if (f->dev != st->st_dev || f->ino != st->st_ino) continue;
+    memfd_mark(fd, f);
+    if (!peek && f->flying) { f->flying--; memfd_drop(f); }
+    break;
+  }
+  pthread_mutex_unlock(&memfd_lock);
+}
+void memfd_cleanup(void) {
+  pthread_mutex_lock(&memfd_lock);
+  for (int i = 0; i < 1024; i++) {
+    struct memfd_file *f;
+    while ((f = LIST_FIRST(&memfds[i]))) {
+      LIST_REMOVE(f, link);
+      memfd_unlink(f);
+      free(f);
+    }
+  }
+  memset(memfd_by_fd, 0, sizeof memfd_by_fd);
+  for (int i = 0; i < 65536 / 64; i++) __atomic_store_n(&memfd_linked[i], 0, __ATOMIC_RELAXED);
+  pthread_mutex_unlock(&memfd_lock);
+}
+
+static int memfd_open_elsewhere(const char *path) {
+  pid_t pid;
+  // One match suffices. Keep the file on error.
+  return proc_listpidspath(PROC_ALL_PIDS, 0, path, 0, &pid, sizeof pid) != 0;
+}
+void memfd_sweep(void) { memfd_sweep_if(memfd_open_elsewhere); }
+
+// Dead engines' files and unopened legacy memfd.XXXXXX files.
+void memfd_sweep_if(int (*open_elsewhere)(const char *path)) {
+  const char *dir = sys_private_dir();
+  DIR *d = dir ? opendir(dir) : NULL;
+  if (!d) return;
+  struct dirent *e;
+  while ((e = readdir(d))) {
+    if (strncmp(e->d_name, "memfd.", 6)) continue;
+    const char *s = e->d_name + 6;
+    long pid = 0;
+    if (strchr(s, '.')) {
+      char *end;
+      if (*s < '0' || *s > '9') continue;
+      pid = strtol(s, &end, 10);
+      if (pid <= 0 || pid > INT32_MAX || *end != '.') continue;
+      s = end + 1;
+    }
+    if (strlen(s) != 6 || strspn(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != 6) continue;
+    if (pid && (!kill((pid_t)pid, 0) || errno != ESRCH)) continue;
+    char path[PATH_MAX];
+    struct stat st;
+    if (snprintf(path, sizeof path, "%s/%s", dir, e->d_name) >= PATH_MAX) continue;
+    if (lstat(path, &st) || !S_ISREG(st.st_mode)) continue;
+    if (pid || !open_elsewhere(path)) unlink(path);
+  }
+  closedir(d);
+}
+
 void memfd_named(int fd, const char *name) {
   size_t l = strnlen(name, 249);  // (Linux's longest; the VM checked it ends within: vm/syscall.c)
   fsetxattr(fd, MEMFD_XATTR, name, l, 0, 0);

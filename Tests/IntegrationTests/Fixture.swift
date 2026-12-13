@@ -36,7 +36,7 @@ enum Fixture {
                 "pidcalls", "pidperms",
                 "eintr", "nocontrol", "pdeath", "opts", "sockmsg", "rightsdrop", "waitmask", "bigio2", "bigread", "siginfo", "longsun", "fdreopen", "owners", "leader", "xkill",
                 "xefd", "threaduid", "abstract", "seccomp", "secprof", "procowner", "rlimits", "v6only", "devpoll", "polldup", "stdflags",
-                "reaped", "orphan", "watches", "storefd",
+                "reaped", "orphan", "watches", "storefd", "memfd",
             ] {
                 try check(run(zig, pie + ["-o", "\(out)/\(p)", "\(guest)/\(p).c"]), "building \(p)")
             }
@@ -90,6 +90,7 @@ enum Fixture {
         var stdout: String
         var stderr: String
         var status: Int32
+        var pid: pid_t = 0
     }
 
     // a program's output and status, killed after timeout seconds
@@ -124,7 +125,7 @@ enum Fixture {
         drained.wait()
         p.waitUntilExit()
         timer.cancel()
-        return Output(stdout: String(decoding: o, as: UTF8.self), stderr: String(decoding: e.d, as: UTF8.self), status: p.terminationStatus)
+        return Output(stdout: String(decoding: o, as: UTF8.self), stderr: String(decoding: e.d, as: UTF8.self), status: p.terminationStatus, pid: p.processIdentifier)
     }
 
     // dockless run [options] ROOTFS ARGV... (with env added to the test's environment)

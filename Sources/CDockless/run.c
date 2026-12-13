@@ -1,6 +1,7 @@
 // Process setup: the container's root, identities, network and sandbox, then the VM.
 #include "run.h"
 #include <dockless_store.h>
+#include "sys/sys.h"
 
 static void crash(int sig, siginfo_t *si, void *uc);
 static int mkdirs(const char *path);
@@ -123,6 +124,8 @@ int dkl_exec(const dkl_options *o, const char *path, char *const argv[]) {
   if (o->tty && dkl_tty_open()) { fprintf(stderr, "dockless: -t: the input device is not a TTY\n"); exit(125); }
   if (sandbox_check(getpid(), NULL, 0) != 1) sys_prepare_resolv();
   vm_exec_listen();  // --accept-execs: docker exec's socket (vm/exec.c), bound before the sandbox (one not had: said, no execs)
+  memfd_sweep();
+  atexit(memfd_cleanup);
   enter_sandbox(rootbuf, selfreal);
 
   char **genv = env_or_default(o);

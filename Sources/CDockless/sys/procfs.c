@@ -57,7 +57,11 @@ static void proc_cleanup(void) {
 // a private directory for generated files: mkdtemp in the per-user temporary directory
 // <per-user temporary directory>/dockless: private to the user, and the only place generated files go
 static char private_dir[256];
-void sys_set_private_dir(const char *d) { strlcpy(private_dir, d, sizeof private_dir); }  // from the parent, already checked
+// (kept in the resolved spelling, /private/var/..., which F_GETPATH gives and the sandbox matches: set before it)
+void sys_set_private_dir(const char *d) {
+  char real[PATH_MAX];
+  if (!d || !realpath(d, real) || strlcpy(private_dir, real, sizeof private_dir) >= sizeof private_dir) private_dir[0] = 0;
+}
 
 const char *sys_private_dir(void) {
   char *dir = private_dir;
@@ -68,9 +72,8 @@ const char *sys_private_dir(void) {
   mkdir(dir, 0700);
   struct stat st;
   if (lstat(dir, &st) || !S_ISDIR(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 077)) { dir[0] = 0; return NULL; }
-  char real[PATH_MAX];  // the resolved spelling (/private/var/...), which is what the sandbox matches
-  if (realpath(dir, real)) strlcpy(private_dir, real, sizeof private_dir);
-  return dir;
+  sys_set_private_dir(dir);
+  return dir[0] ? dir : NULL;
 }
 
 int proc_dir_ready(void) {

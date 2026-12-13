@@ -8,6 +8,12 @@ int dkl_test_root_open(const char *dir, int kind, int create) {
   return root_shm_open(dir, kind, O_RDWR | (create ? O_CREAT : 0));
 }
 
+pid_t dkl_test_dead_pid(void) {
+  pid_t pid = fork();
+  if (!pid) _exit(0);
+  return pid < 0 ? -1 : waitpid(pid, NULL, 0);
+}
+
 void dkl_test_reset(const char *r, const char *private_dir) {
   dkl_test_path_reset();
   dkl_test_net_reset();

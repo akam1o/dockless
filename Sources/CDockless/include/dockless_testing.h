@@ -98,6 +98,10 @@ void net_view(int fd, struct sockaddr_storage *ss, int local);
 // ---- sys/procfs.c
 void sys_set_private_dir(const char *d);
 const char *sys_private_dir(void);
+void memfd_sweep(void);
+void memfd_sweep_if(int (*open_elsewhere)(const char *path));
+void memfd_cleanup(void);
+pid_t dkl_test_dead_pid(void);
 int proc_dir_ready(void);
 int proc_path(const char *guest, char *out, int follow);
 int sys_cpu_path(const char *name, char *out);

@@ -89,6 +89,8 @@ void sys_set_ids(const char *spec);
 void sys_set_groups(const char *list);  // the supplementary groups, "g1,g2,..."
 void sys_set_caps(uint64_t bnd);  // the bounding set (Docker's default, CapAdd's and CapDrop's; all for --privileged)
 const char *sys_private_dir(void);
+void memfd_cleanup(void);
+void memfd_copy(int from, int to);
 const char *sys_root_path(void);  // the container's root (host path), once sys_init has it
 void sys_set_private_dir(const char *d);  // per-user scratch directory, made before sandboxing
 const char *sys_net_dir(void);
