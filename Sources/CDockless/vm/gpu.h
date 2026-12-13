@@ -88,7 +88,7 @@ extern struct gpu_device {
   struct gpu_renderer renderer;
   int trace;
   struct res res[MAXRES];
-  uint64_t res_next, backing_bytes;
+  uint64_t res_next, backing_bytes, blob_bytes;
 } gpu;
 
 int gfd_of(int h);

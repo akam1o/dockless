@@ -11,6 +11,7 @@ struct MonitorSpec: Codable {
     var args: [String]  // the engine's, after `run`
     var env: [String]
     var cwd: String
+    var gpuDirectory: String?
     var tty = false
     var stdin = false  // the container is given input (OpenStdin; an exec's AttachStdin)
     var stdinOnce = false  // its input ends with the first attached client's
@@ -52,6 +53,7 @@ struct MonitorState: Codable {
     var restartCount = 0
     var paused = false
     var generation = 0
+    var startError: String?
     var health: Health?
     struct Health: Codable {
         var status = "starting"
@@ -107,6 +109,7 @@ final class Monitor: @unchecked Sendable {
     func run() -> Int32 {
         st = MonitorState.read(spec.state) ?? MonitorState()
         st.monitor = getpid()
+        st.startError = nil
         st.paused = false
         let listener = listen()
         var mine = stat()
@@ -145,10 +148,14 @@ final class Monitor: @unchecked Sendable {
             let ch: API.Child
             do {
                 ch = try API.spawn(
-                    API.Launch(args: spec.args, env: spec.env, cwd: spec.cwd), tty: spec.tty, stdin: spec.stdin, size: spec.rows.map { ($0, spec.cols ?? 80) },
-                    control: !spec.exec)
+                    API.Launch(args: spec.args, env: spec.env, cwd: spec.cwd, gpuDirectory: spec.gpuDirectory),
+                    tty: spec.tty, stdin: spec.stdin, size: spec.rows.map { ($0, spec.cols ?? 80) }, control: !spec.exec)
             } catch {
                 appendErr("\(error)")
+                if spec.gpuDirectory != nil {
+                    st.startError = "could not start GPU engine"
+                    st.generation += 1
+                }
                 st.state = "exited"
                 st.exitCode = 127
                 save()
@@ -160,18 +167,6 @@ final class Monitor: @unchecked Sendable {
             }
             child = ch
             stdinClosed = false
-            st.state = "running"
-            st.pid = ch.pid
-            st.generation += 1
-            st.probe = 0
-            st.startedAt = Date().timeIntervalSince1970
-            st.exitCode = 0
-            if spec.probe != nil { st.health = MonitorState.Health() }
-            save()
-            tell("start")
-            cond.broadcast()
-            let gen = st.generation
-            cond.unlock()
             let g = DispatchGroup()
             for o in ch.out {
                 g.enter()
@@ -180,7 +175,35 @@ final class Monitor: @unchecked Sendable {
                     g.leave()
                 }
             }
-            if spec.probe != nil { Thread.detachNewThread { self.healthLoop(gen) } }
+            // Drain stderr during renderer initialization. EOF before the acknowledgement is a failed start.
+            if spec.gpuDirectory != nil {
+                cond.unlock()
+                var fd = pollfd(fd: ch.control, events: Int16(POLLIN), revents: 0)
+                var byte: UInt8 = 0
+                var result: Int32
+                repeat { result = poll(&fd, 1, 25000) } while result < 0 && errno == EINTR
+                let ready = result > 0 && read(ch.control, &byte, 1) == 1 && byte == UInt8(ascii: "1")
+                cond.lock()
+                if !ready {
+                    st.startError = "GPU renderer failed to start"
+                    kill(ch.pid, SIGKILL)
+                }
+            }
+            st.generation += 1
+            let gen = st.generation
+            if st.startError == nil {
+                st.state = "running"
+                st.pid = ch.pid
+                st.probe = 0
+                st.startedAt = Date().timeIntervalSince1970
+                st.exitCode = 0
+                if spec.probe != nil { st.health = MonitorState.Health() }
+                save()
+                tell("start")
+                cond.broadcast()
+                if spec.probe != nil { Thread.detachNewThread { self.healthLoop(gen) } }
+            }
+            cond.unlock()
             do {
                 code = try Run.waitChild(ch.pid).code
             } catch {
@@ -219,7 +242,7 @@ final class Monitor: @unchecked Sendable {
             st.exitCode = Int(code)
             st.finishedAt = Date().timeIntervalSince1970
             let again =
-                !stopping
+                !stopping && st.startError == nil
                 && (spec.restart == "always" || spec.restart == "unless-stopped"
                     || (spec.restart == "on-failure" && code != 0 && (spec.maxRetry == 0 || st.restartCount < spec.maxRetry)))
             if again {
@@ -261,7 +284,7 @@ final class Monitor: @unchecked Sendable {
         finished = true
         cond.broadcast()
         cond.unlock()
-        if !spec.removeOnExit.isEmpty {
+        if !spec.removeOnExit.isEmpty && (st.startError == nil || st.restartCount > 0) {
             // what its engine left outside its directory too, as Store.removeContainer takes it
             if !spec.rootfs.isEmpty {
                 Store.destroyShared(spec.rootfs)

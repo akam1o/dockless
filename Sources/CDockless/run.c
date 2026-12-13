@@ -74,7 +74,7 @@ int dkl_exec(const dkl_options *o, const char *path, char *const argv[]) {
   sigaction(SIGILL, &sa, NULL);
 
   sys_init(rootbuf, selfreal);
-  gpu_prepare(getenv("DOCKLESS_GPU"));
+  if (!gpu_prepare(o->gpu)) return -5;
   for (int k = 0; k < o->nmounts; k++) {  // bind mounts: the place in the container made, then the table
     char spec[2100], host[PATH_MAX], at[PATH_MAX];
     strlcpy(spec, o->mounts[k], sizeof spec);
@@ -219,6 +219,7 @@ int dkl_main(int argc, char **argv) {
       continue;
     }
     else if (!strcmp(a, "--net")) o.net_dir = v;
+    else if (!strcmp(a, "--gpu-dir")) o.gpu = v;
     else if (!strcmp(a, "--ip")) o.ip = v;
     else if (!strcmp(a, "--hosts")) { if (sys_net_hosts(v)) { fprintf(stderr, "dockless: --hosts %s: a file name in the --net directory\n", v); return 2; } }
     else if (!strcmp(a, "--publish") || !strcmp(a, "-p")) { if (o.npublish < 32) pubs[o.npublish++] = v; }

@@ -143,6 +143,47 @@ enum Wire {
         #expect(try args(probe).starts(with: ["--exec"]))  // (made with the run it is for: a new engine's)
     }
 
+    @Test func gpuSelection() throws {
+        #expect(try API.gpuDirectory(["Privileged": true, "Devices": [["PathOnHost": "/dev/dri/card0"]]]) == nil)
+        #expect(try API.gpuDirectory(["DeviceRequests": [["Count": 0, "Capabilities": [["gpu"]]], ["Count": -1, "Capabilities": [["video"]]]]]) == nil)
+        // Only put stand-ins beside the test engine, never in a developer's library directory.
+        guard (ProcessInfo.processInfo.environment["DOCKLESS_GPU"] ?? "").isEmpty else { return }
+        let backend = "\(TestEnv.home)/libgfxstream_backend.dylib"
+        let vulkan = "\(TestEnv.home)/libvulkan_kosmickrisp.dylib"
+        defer {
+            unlink(backend)
+            unlink(vulkan)
+        }
+        let requests: [[String: Any]] = [["Driver": "", "Count": -1, "Capabilities": [["gpu"]]]]
+        let devices = [["PathOnHost": "/dev/dri", "PathInContainer": "/dev/dri", "CgroupPermissions": "rwm"]]
+        func missing(_ hc: [String: Any], _ message: String) {
+            let r = Wire.call("POST", "/containers/create", ["Image": "unit/base:1", "HostConfig": hc])
+            #expect(r.status == 500)
+            #expect(r.json["message"] as? String == message)
+        }
+        missing(["DeviceRequests": requests], #"could not select device driver "" with capabilities: [[gpu]]"#)
+        try Data().write(to: URL(fileURLWithPath: backend))
+        missing(["Devices": devices], #"error gathering device information while adding custom device "/dev/dri": no such file or directory"#)
+        try Data().write(to: URL(fileURLWithPath: vulkan))
+        for selection: [String: Any] in [["Count": 2], ["DeviceIDs": ["0"]]] {
+            var r = selection
+            r["Driver"] = "any"
+            r["Capabilities"] = [["video"], ["compute", "gpu"]]
+            #expect(try API.gpuDirectory(["DeviceRequests": [r]]) == TestEnv.home)
+        }
+        #expect(try API.gpuDirectory(["Devices": [["PathOnHost": "/dev/dri/renderD128"]]]) == TestEnv.home)
+        let hc: [String: Any] = ["DeviceRequests": requests, "Devices": devices]
+        _ = create("unit-gpu", ["Cmd": ["true"], "HostConfig": hc])
+        defer { remove("unit-gpu") }
+        let inspected = try #require(Wire.call("GET", "/containers/unit-gpu/json").json["HostConfig"] as? NSDictionary)
+        #expect(inspected["Devices"] as? [[String: String]] == devices)
+        #expect(inspected["DeviceRequests"] as? NSArray == requests as NSArray)
+        let failed = Wire.call("POST", "/containers/unit-gpu/start")
+        #expect(failed.status == 500 && failed.json["message"] as? String == "GPU renderer failed to start")
+        try Data([1]).write(to: URL(fileURLWithPath: backend))
+        #expect(Wire.call("POST", "/containers/unit-gpu/start").status == 204)
+    }
+
     // HostConfig.Ulimits as the engine's --ulimit (its execs', made in it, too; -1 unlimited); a name Docker has
     // not, or a soft limit above its hard one, refused at the start
     @Test func ulimitsGoToTheEngine() throws {

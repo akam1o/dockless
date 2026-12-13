@@ -47,7 +47,7 @@ enum dkl_test_gpu_op {
   DKL_GPU_GET_CAP_SET, DKL_GPU_FILL_CAPS, DKL_GPU_VM_UNMAP, DKL_GPU_VM_MAP, DKL_GPU_REMAP, DKL_GPU_CHUNK,
   DKL_GPU_RESOURCE_CREATE, DKL_GPU_TRANSFER, DKL_GPU_NOPS
 };
-int dkl_test_gpu_install(int on);  // 0: force off regardless of DOCKLESS_GPU
+int dkl_test_gpu_install(int on);  // 0: force off
 int dkl_test_gpu_remote(void);
 void dkl_test_gpu_disconnect(void);
 void dkl_test_gpu_reset(void);

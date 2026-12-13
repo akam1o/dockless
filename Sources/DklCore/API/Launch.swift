@@ -11,6 +11,7 @@ extension API {
         var args: [String] = []  // after "run"
         var env: [String] = []
         var cwd = "/"
+        var gpuDirectory: String?
     }
 
     // lock held: the engine's arguments for c's main process, or for an exec in it
@@ -58,6 +59,7 @@ extension API {
             l.args = a + ["--exec", "--ids", "\(uid):\(uid):\(uid):\(gid):\(gid):\(gid)", "--groups", groups, c.rootfs] + e.cmd
             return l
         }
+        l.gpuDirectory = try gpuDirectory(c.hostConfig)
         a.append("--accept-execs")
         a += [
             "--path-cache", "1", "--ids", "\(uid):\(uid):\(uid):\(gid):\(gid):\(gid)", "--groups", groups, "--caps", String(caps, radix: 16),
@@ -199,7 +201,7 @@ extension API {
         do {
             let p = try Engine.spawn(
                 args, environment: l.env, directory: dir, tty: tty, stdin: stdin, size: size.map { (rows: $0.0, columns: $0.1) },
-                control: control, executable: Run.selfPath)
+                control: control, executable: Run.selfPath, gpuDirectory: l.gpuDirectory)
             return Child(pid: p.pid, control: p.control, stdin: p.stdin, out: p.output.map { ($0.fd, $0.stream) })
         } catch let e as DocklessError {
             throw APIError(500, e.message)
@@ -340,6 +342,7 @@ extension API {
         rewriteHostsAround(c)
         var spec = MonitorSpec(args: l.args, env: l.env, cwd: l.cwd, log: c.log, state: c.statePath, socket: c.socket)
         spec.rootfs = c.rootfs
+        spec.gpuDirectory = l.gpuDirectory
         spec.tty = c.tty
         spec.stdin = c.config["OpenStdin"] as? Bool ?? false
         spec.stdinOnce = c.config["StdinOnce"] as? Bool ?? false
@@ -371,11 +374,12 @@ extension API {
             throw APIError(500, "\(c.specPath): cannot write")
         }
         monitorLauncher(c.specPath)
-        let deadline = Date().addingTimeInterval(15)
+        let deadline = Date().addingTimeInterval(l.gpuDirectory == nil ? 15 : 40)
         let record = "\(dir)/containers/\(c.id).json"
         func started() -> Bool { (MonitorState.read(c.statePath)?.generation ?? 0) > before || !Store.exists(record) }  // (an AutoRemove one may be gone already)
         while !started() && Date() < deadline { lock.wait(until: Date().addingTimeInterval(0.02)) }
         guard started() else { throw APIError(500, "container \(c.id) did not start") }
+        if let error = MonitorState.read(c.statePath)?.startError { throw APIError(500, error) }
         event("container", "start", id: c.id, attrs: c.attrs)
         watch(c)
         lock.broadcast()

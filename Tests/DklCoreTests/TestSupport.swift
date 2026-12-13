@@ -62,11 +62,13 @@ enum TestEnv {
             shift
             env_fd=
             ctl=
+            gpu=
             while [ $# -gt 0 ]; do
               case "$1" in
                 -t|-it|-ti|-i|--accept-execs|--exec) shift ;;
                 --env-fd) env_fd=$2; shift 2 ;;
                 --control-fd) ctl=$2; shift 2 ;;
+                --gpu-dir) gpu=$2; shift 2 ;;
                 --ids) export STANDIN_IDS=$2; shift 2 ;;  # (what a step can show: the ids it was given)
                 -*) shift 2 ;;
                 *) break ;;
@@ -76,6 +78,10 @@ enum TestEnv {
             if [ -n "$env_fd" ]; then
               while IFS= read -r -d '' kv || [ -n "$kv" ]; do export "$kv"; done <&"$env_fd"
               exec 3<&-
+            fi
+            if [ -n "$gpu" ]; then
+              [ -s "$gpu/libgfxstream_backend.dylib" ] || exit 126
+              printf 1 >&"$ctl"
             fi
             [ -n "$ctl" ] || exec "$@"
             # the control fd: Linux signal numbers, a line each, for the command (as Mac signals).

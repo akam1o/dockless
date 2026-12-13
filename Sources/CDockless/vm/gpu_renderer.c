@@ -1,4 +1,4 @@
-// gfxstream's renderer on KosmicKrisp, loaded from $DOCKLESS_GPU.
+// gfxstream's renderer on KosmicKrisp, loaded from the engine's --gpu-dir.
 #include "gpu.h"
 #include <dlfcn.h>
 #include <stdio.h>
@@ -49,7 +49,14 @@ static void fence_cb(void *u, struct sr_fence *f) {
   (void)u;
   fence_done(f->ctx_id, f->ring_idx, !!(f->flags & SR_FLAG_FENCE_RING_IDX), f->fence_id);
 }
-static void debug_cb(void *u, struct sr_debug *d) { (void)u; if (debug_log || d->debug_type <= 2) fprintf(stderr, "[dockless gpu] %s\n", d->message); }
+// KosmicKrisp has no instance layers, so gfxstream reports Vulkan 1.0 "missing" at every start.
+static int startup_noise(const char *m) {
+  return strstr(m, "vkEnumerateInstanceLayerProperties not found") || strstr(m, "Vulkan 1.0 APIs missing");
+}
+static void debug_cb(void *u, struct sr_debug *d) {
+  (void)u;
+  if (debug_log || (d->debug_type <= 2 && !startup_noise(d->message))) fprintf(stderr, "[dockless gpu] %s\n", d->message);
+}
 
 static void attach(uint32_t ctx, uint32_t res) { sr.ctx_attach_resource((int)ctx, (int)res); }
 static void detach(uint32_t ctx, uint32_t res) { sr.ctx_detach_resource((int)ctx, (int)res); }

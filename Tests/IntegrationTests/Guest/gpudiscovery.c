@@ -1,4 +1,4 @@
-// Run manually with DOCKLESS_GPU enabled. Exercise libdrm's Linux discovery without linking libdrm.
+// Run with --device /dev/dri. Exercise libdrm's Linux discovery without linking libdrm.
 #undef NDEBUG
 #include <assert.h>
 #include <dirent.h>

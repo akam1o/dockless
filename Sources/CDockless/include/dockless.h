@@ -20,6 +20,7 @@ typedef struct dkl_options {
   const char *const *mounts;       // "HOST:GUEST[:ro]": HOST (absolute, a directory or a file) seen at GUEST
   int nmounts;
   int tty;                         // the caller's stdin, a terminal, is the container's too (-t)
+  const char *gpu;                 // --gpu-dir DIR: host renderer libraries, NULL disables the GPU
 } dkl_options;
 
 // Runs the guest program at `path` (a path inside root) as the container's first process and exits

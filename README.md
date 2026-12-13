@@ -111,6 +111,8 @@ docker build -t app .
   (or on one volume's) leaves them out, and dockless never clears an
   exclusion. Spotlight skips `~/.dockless` as a hidden directory, and the containers' roots
   (`store.noindex/`) wherever `$DOCKLESS_HOME` is.
+- Experimental [GPU support](docs/gpu.md) exposes `/dev/dri/renderD128` with `--gpus all` or
+  `--device /dev/dri`. Use trusted images only. The renderer runs outside the engine sandbox.
 - linux/amd64 images run with `--platform linux/amd64`, or when an image has no arm64 one: their x86-64
   programs run with FEX's JIT (FEXCore), dockless itself their kernel. The runner, `dkl-amd64`, comes
   with dockless, beside it (a build from source makes it with `make fex`; `scripts/fex/*.patch` are

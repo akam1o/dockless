@@ -97,10 +97,10 @@ void memfd_copy(int from, int to);
 #define GPU_NODE_MODE 020666
 #define GPU_NODE_PATH "/dev/dri/renderD128"
 
-// vm/gpu.c: the GPU's render node (DOCKLESS_GPU): its tree in place of the image's (/dev/dri and parts of /sys;
+// vm/gpu.c: the GPU's render node: its tree in place of the image's (/dev/dri and parts of /sys;
 // out NULL: only whether), the node's host file (opened as the node; stat a character device 226:128)
 struct stat;
-void gpu_prepare(const char *dir);
+int gpu_prepare(const char *dir);
 int gpu_sys_parent(const char *guest);
 int gpu_clean(const char *guest, char *buf, int follow);
 int gpu_getfl(int h, int fl);

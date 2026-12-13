@@ -86,7 +86,7 @@ public enum Engine {
     public static func spawn(
         _ arguments: [String], environment: [String], directory cwd: String, tty: Bool, stdin: Bool,
         size: (rows: Int, columns: Int)? = nil, control: Bool = false, executable path: String = executablePath,
-        hostEnvironment: [String]? = nil
+        hostEnvironment: [String]? = nil, gpuDirectory: String? = nil
     ) throws -> Process {
         var fa: posix_spawn_file_actions_t? = nil
         posix_spawn_file_actions_init(&fa)
@@ -160,9 +160,12 @@ public enum Engine {
         posix_spawn_file_actions_adddup2(&fa, ep[0], 3)
         close_after.append(ep[0])
         var extra = ["--env-fd", "3"]
+        if let gpuDirectory { extra += ["--gpu-dir", gpuDirectory] }
         if control {
             var cp: [Int32] = [0, 0]
-            guard pipe(&cp) == 0 else {
+            // GPU engines send a readiness byte back before the monitor reports a successful start.
+            let result = gpuDirectory == nil ? pipe(&cp) : socketpair(AF_UNIX, SOCK_STREAM, 0, &cp)
+            guard result == 0 else {
                 close(ep[1])
                 throw fail("pipe")
             }

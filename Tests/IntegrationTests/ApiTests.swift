@@ -512,6 +512,25 @@ import Testing
         #expect(frames.filter { $0.0 == 1 }.map { $0.1 }.joined() == "0=0x20000 1=0x1 2=0x1 null-r=0x20000 null-w=0x20001\nfile=0x20000 dir=0x24000 path=0x200000\n", "\(frames)")
     }
 
+    @Test func gpuDiscovery() throws {
+        let server = try Self.startServer()
+        defer { Self.stopServer(server) }
+        try Self.alpine()
+        func run(_ name: String, _ cmd: [String], _ hc: [String: Any]) throws {
+            let body: [String: Any] = ["Image": "alpine:3.22", "Cmd": cmd, "HostConfig": hc]
+            try #require(Self.call("POST", "/containers/create?name=\(name)", body).status == 201)
+            defer { _ = try? Self.call("DELETE", "/containers/\(name)?force=1") }
+            try #require(Self.call("POST", "/containers/\(name)/start").status == 204)
+            #expect(try Self.json("POST", "/containers/\(name)/wait")["StatusCode"] as? Int == 0)
+        }
+        try run("nogpu", ["sh", "-c", "test ! -e /dev/dri"], [:])
+        let override = ProcessInfo.processInfo.environment["DOCKLESS_GPU"] ?? ""
+        let dir = override.isEmpty ? URL(fileURLWithPath: Fixture.binary).resolvingSymlinksInPath().deletingLastPathComponent().path : override
+        guard ["libgfxstream_backend.dylib", "libvulkan_kosmickrisp.dylib"].allSatisfy({ FileManager.default.isReadableFile(atPath: "\(dir)/\($0)") }) else { return }
+        let bind = "\(Fixture.root)/tmp/dockless-tests/gpudiscovery:/gpudiscovery:ro"
+        try run("gpu", ["sh", "-ec", "test -c /dev/dri/renderD128; /gpudiscovery"], ["Binds": [bind], "Devices": [["PathOnHost": "/dev/dri"]]])
+    }
+
     // HostConfig.Init (docker run --init): docker-init (tini, make init's) the first process, read-only at /sbin/docker-init,
     // the command its child, which it reaps the orphans of (issue #6's program; the same on Docker); the command as it
     // was given in inspect, the exit a signal's as tini passes it on

@@ -2,7 +2,31 @@
 
 How a container uses the Mac's GPU (prototype on branch gpu-0-4-0). Items are marked
 **Implemented** (works on this branch) or **Planned**.
-The prototype runs only when `DOCKLESS_GPU` names the directory holding the host components.
+
+## Enabling the GPU per container
+
+`docker run --gpus all`, `docker run --device /dev/dri` and
+`docker run --device /dev/dri/renderD128` each give the container `/dev/dri/renderD128`. Without
+one of these there is no `/dev/dri` and the renderer never starts. `--privileged` alone does not
+enable the GPU.
+
+- In the Docker API, dockless accepts entries in `HostConfig.DeviceRequests` with `gpu` in any
+  set of `Capabilities` and either a `Count` of -1 or a positive number, or nonempty
+  `DeviceIDs`. `Driver` can be empty or any name. Any count or IDs give the same single device.
+  For `HostConfig.Devices`, dockless checks `PathOnHost` for the two paths above.
+- The release zip has `libgfxstream_backend.dylib` and `libvulkan_kosmickrisp.dylib` beside
+  `dockless`. From source, `make gpu` puts both in `bin/`. For development,
+  `DOCKLESS_GPU=/absolute/path/to/lib` on `dockless serve` changes where it looks. This alone
+  does not enable the GPU.
+- If either library is missing, container creation fails. `--gpus all` reports
+  `could not select device driver "" with capabilities: [[gpu]]` and `--device /dev/dri` reports
+  `error gathering device information while adding custom device "/dev/dri": no such file or directory`.
+  Startup checks again and fails with `GPU renderer failed to start` if the renderer cannot
+  initialize.
+- Each container can have 4095 resources in all, blobs included (`MAXRES` is 4096 and ID 0 is
+  reserved). Requested blob sizes total at most 4 GiB. Other shared memory totals at most 1 GiB
+  after rounding each allocation up to 16 KiB. All limits include resources awaiting release.
+  Allocations over a limit return `-ENOMEM`.
 
 ## Overview
 
@@ -266,11 +290,6 @@ determines which calls the guest driver uses.
 | libgfxstream_backend.dylib (renderer) | google/gfxstream cf47bd2 with local patches, abseil and protobuf linked statically | Apache-2.0 (abseil also Apache-2.0, protobuf BSD-3-Clause) | 11 MB |
 | libvulkan_kosmickrisp.dylib | Mesa fda2a4b, 3 KosmicKrisp patches | MIT (Mesa) | 8.6 MB |
 
-- **Planned (distribution).** Put both dylibs and the guest driver beside `dockless` in
-  dockless.zip. Put the licenses (gfxstream, protobuf, abseil, mesa) in `LICENSES/` as for FEX
-  and the rest.
-  Expect the zip to grow by a dozen or so MB. Include each license in the build output.
-
 ## What the container needs
 
 dockless supplies `/dev/dri/renderD128`. The guest driver (`libvulkan_gfxstream.so`) goes in
@@ -312,11 +331,11 @@ The example image and demo select drivers with these environment variables.
 
 ## The renderer process (implemented)
 
-- With `DOCKLESS_GPU` set to the absolute path of the host library directory, each engine starts
-  one child. Before entering the sandbox, `gpu_prepare` in `run.c` starts the same executable as
-  `dockless __gpu <dir> <name>`. The child gets only one end of a socketpair (fd 3) and stderr.
-  It loads gfxstream and KosmicKrisp without using Hypervisor.framework. It handles guest
-  commands outside the engine's sandbox. Test with trusted images.
+- Each engine for a container requesting a GPU starts one child. Before entering the sandbox,
+  `gpu_prepare` in `run.c` starts the same executable as `dockless __gpu <dir> <name>`. The
+  child gets only one end of a socketpair (fd 3) and stderr. It loads gfxstream and KosmicKrisp
+  without using Hypervisor.framework. It handles guest commands outside the engine's sandbox.
+  Test with trusted images.
 - The parent registers a one-time name with bootstrap_check_in. The child finds it with
   bootstrap_look_up and passes a reply port. Both check the sender PID of Mach messages and
   release the registration port once they exchange the dedicated blob port. From then on the
@@ -326,8 +345,8 @@ The example image and demo select drivers with these environment variables.
 - The socket carries an operation, sequence number and arguments (names and commands follow as
   bytes). The reply carries the same number, the result and any capset contents needed. Only one
   request is outstanding at a time. Number 0 marks asynchronous fence completions, which the
-  engine's reader thread handles even while waiting for a reply. If startup fails, the node
-  stays hidden.
+  engine's reader thread handles even while waiting for a reply. The monitor reports container
+  startup only after the renderer initializes.
 - **Disconnects and timeouts.** If a reply takes more than 10 seconds from send (30 seconds for
   context_destroy) or the connection breaks, the engine logs one error, terminates the child and
   reaps it. A dedicated thread in the child also watches for disconnects and kills the child
@@ -379,18 +398,20 @@ M4.
   processes.
 - This branch fixes 3 general bugs unrelated to the GPU (ec1893b7, a candidate for 0.3.3). They
   concern slow sched_yield on macOS, write prefaulting and futex deadline overflow.
-- Trying it
 
-```
-make && mkdir -p .build/gpu-test/lib
-# Put libgfxstream_backend.dylib and libvulkan_kosmickrisp.dylib in .build/gpu-test/lib/
+## Trying it
+
+```sh
+make && make gpu
 # Start with a separate home and socket from the launchd server
-DOCKLESS_HOME="$PWD/.build/gpu-test/home" DOCKLESS_GPU="$PWD/.build/gpu-test/lib" \
+DOCKLESS_HOME="$PWD/.build/gpu-test/home" \
   bin/dockless serve --socket /tmp/dkl-gpu-d5.sock
 
 # In another terminal, select the gfxstream that ships with arm64 Ubuntu
 export DOCKER_HOST=unix:///tmp/dkl-gpu-d5.sock
-docker run --rm ubuntu:24.04 sh -ec '
+docker run --rm ubuntu:24.04 sh -c 'test ! -e /dev/dri'
+docker run --rm --device /dev/dri ubuntu:24.04 sh -c 'test -c /dev/dri/renderD128'
+docker run --rm --gpus all ubuntu:24.04 sh -ec '
   apt-get update
   DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends vulkan-tools mesa-vulkan-drivers libvulkan1
   test -c /dev/dri/renderD128
@@ -500,7 +521,4 @@ docker run --rm ubuntu:24.04 sh -ec '
     in the guest driver. A long-running process eventually hits even a higher limit.
 - gfxstream crashed once at exit (`BoxedHandleManager::eraseReverseMappingLocked`, when vkcube
   aborted).
-- Limits on resource count and total blob size, and poll on the node.
-- For 0.4.0, the estimate is 2–3 weeks for headless Vulkan and OpenGL (offscreen rendering and
-  compute) under an experimental `--gpus`.
-  Allow 1 week for the remaining ioctls and 1 day to enable the node with `--gpus`.
+- poll on the node.

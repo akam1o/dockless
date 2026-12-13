@@ -22,13 +22,15 @@ docker push "$image"
 Use a registry because dockless does not support `docker load`. Its classic
 builder supports multiple stages, but this Mesa build is unverified there.
 
-On the Mac, use a GPU-enabled build of dockless. Set `DOCKLESS_GPU` on
-**serve** to the absolute directory containing `libgfxstream_backend.dylib`
-and `libvulkan_kosmickrisp.dylib`. Use trusted images only. The renderer
+On the Mac, put `libgfxstream_backend.dylib` and `libvulkan_kosmickrisp.dylib`
+beside `dockless` (included in the release zip, or run `make && make gpu`).
+Developers can override the library directory with `DOCKLESS_GPU` on
+`dockless serve`. Each container still needs `--gpus all` or
+`--device /dev/dri`. Use trusted images only. The renderer
 runs in a separate process outside the engine sandbox.
 
 ```sh
-DOCKLESS_HOME="$PWD/.build/gpu-test/home" DOCKLESS_GPU=/absolute/path/to/lib \
+DOCKLESS_HOME="$PWD/.build/gpu-test/home" \
   bin/dockless serve --socket /tmp/dkl-gpu-d5.sock
 ```
 
@@ -38,7 +40,7 @@ In another terminal on the Mac, use the same image name as above.
 export DOCKER_HOST=unix:///tmp/dkl-gpu-d5.sock
 image=registry.example.com/team/gpu-x:arm64
 docker pull "$image"
-docker run --rm "$image"
+docker run --rm --gpus all "$image"
 ```
 
 The default command, `gpu-x-demo`, needs read/write access to
@@ -71,7 +73,7 @@ Keep it on loopback. X11 TCP is disabled.
 
 ## Troubleshooting
 
-Pass these settings with `docker run --rm -e NAME=value "$image"`.
+Pass these settings with `docker run --rm --gpus all -e NAME=value "$image"`.
 
 - `GPU_X_VIEWER=0` disables the RFB connection. With no other viewer,
   300 FIFO frames take about 300 seconds and hit the 45-second timeout.

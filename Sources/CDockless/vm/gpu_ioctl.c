@@ -215,19 +215,24 @@ static int resource_slot(void) {
 static int io_create_blob(struct gpu_request *q) {
   struct { uint32_t mem, flags, bo, res; uint64_t size; uint32_t pad, cmd_size; uint64_t cmd, blob_id; uint32_t hints, pad2; } *b = (void *)q->a;
   if (b->mem != 2 || (b->flags & ~7u)) return -EINVAL;  // HOST3D only (no guest handles offered)
-  if (b->size > (1ull << 32)) return -EINVAL;  // MAP leaves 32 bits for the offset in the blob
+  uint8_t *c = NULL;
   if (b->cmd_size) {
     pthread_mutex_unlock(&gpu_lock);  // guest command
-    uint8_t *c = malloc(b->cmd_size);
+    c = malloc(b->cmd_size);
     int e = !c ? -ENOMEM : user_read(q->m, b->cmd, c, b->cmd_size) ? -EFAULT : 0;
     pthread_mutex_lock(&gpu_lock);
-    if (!e && gpu.renderer.submit_cmd((uint32_t)q->ctx, c, b->cmd_size)) e = -EINVAL;
-    free(c);
-    if (e) return e;
+    if (e) { free(c); return e; }
   }
+  // Check both limits under gpu_lock before submitting any associated command.
   int r = resource_slot();
-  if (!r) return -ENOMEM;
+  if (!r || b->size > (1ull << 32) - gpu.blob_bytes) { free(c); return -ENOMEM; }
+  if (c) {
+    int e = gpu.renderer.submit_cmd((uint32_t)q->ctx, c, b->cmd_size);
+    free(c);
+    if (e) return -EINVAL;
+  }
   if (gpu.renderer.create_blob((uint32_t)q->ctx, (uint32_t)r, b->mem, b->flags, b->blob_id, b->size)) return -EINVAL;
+  gpu.blob_bytes += b->size;
   gpu.res[r] = (struct res){.used = 1, .size = b->size, .serial = gpu.res_next++};
   int hd = gem_install(q->slot, r, 0);
   if (hd < 0) { res_drop(r); return hd; }

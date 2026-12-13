@@ -36,7 +36,7 @@ static int start_worker(void) {
   return 1;
 }
 
-// Publish the tree lazily after the pre-sandbox rendezvous.
+// Publish the tree once the renderer is ready.
 int gpu_on(void) {
   int s = gpu_state_load();
   if (s) return s > 0;
@@ -381,7 +381,8 @@ static void *teardown(void *arg) {
       if (bo->mapped) gpu.renderer.resource_unmap(r);
       gpu.renderer.resource_unref(r);
       pthread_mutex_lock(&gpu_lock);
-      gpu.backing_bytes -= CH_TRUNC(bo->layout.size + CH - 1);
+      if (bo->layout.size) gpu.backing_bytes -= CH_TRUNC(bo->layout.size + CH - 1);
+      else gpu.blob_bytes -= bo->size;
       res_free_points(bo);
       memset(bo, 0, sizeof *bo);
       r = next;
@@ -436,5 +437,5 @@ void gpu_reset(void) {
   gpu.trace = 0;
   for (int i = 1; i < MAXRES; i++) res_free_points(&gpu.res[i]);
   memset(gpu.res, 0, sizeof gpu.res);
-  gpu.backing_bytes = 0; pending = 0; ctx_next = 1; gpu.res_next = 1;
+  gpu.blob_bytes = gpu.backing_bytes = 0; pending = 0; ctx_next = 1; gpu.res_next = 1;
 }

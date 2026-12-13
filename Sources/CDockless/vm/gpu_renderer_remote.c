@@ -265,9 +265,9 @@ static int spawn_renderer(pid_t *pid, int fd, const char *dir, char *name) {
 }
 
 // sys_init saved run.c's canonical selfreal in self_exe. Do all bootstrap
-// operations before enter_sandbox, even though the node is published lazily.
-void gpu_prepare(const char *dir) {
-  if (!dir || !*dir) return;
+// operations before enter_sandbox and publish the node before acknowledging startup.
+int gpu_prepare(const char *dir) {
+  if (!dir) return 1;
   char name[128];
   snprintf(name, sizeof name, "dev.dockless.gpu.%d.%08x%08x", getpid(), arc4random(), arc4random());
   int pair[2] = {-1, -1};
@@ -284,8 +284,12 @@ void gpu_prepare(const char *dir) {
   if (!child || !gpu_send_port(child, port, 1, 0)) goto fail;
   mach_port_deallocate(mach_task_self(), child);
   mach_port_mod_refs(mach_task_self(), service, MACH_PORT_RIGHT_RECEIVE, -1);
-  gpu_remote_start(pair[0], port, pid, 10000);
-  return;
+  if (!gpu_remote_start(pair[0], port, pid, 10000) || !gpu_on()) {
+    fprintf(stderr, "[dockless gpu] renderer failed to start\n");
+    return 0;
+  }
+  // GPU engines acknowledge initialization on the reverse side of the signal socket.
+  return dkl_control_fd < 0 || write(dkl_control_fd, "1", 1) == 1;
 fail:
   fprintf(stderr, "[dockless gpu] renderer rendezvous failed\n");
   if (child) mach_port_deallocate(mach_task_self(), child);
@@ -294,4 +298,5 @@ fail:
   if (pair[0] >= 0) close(pair[0]);
   if (pair[1] >= 0) close(pair[1]);
   reap(pid);
+  return 0;
 }

@@ -480,6 +480,22 @@ extension Engine {
             }
         }
 
+        @Test func blobBudget() throws {
+            try withGPU { g in
+                try g.startGPU()
+                // The fake renderer allocates no pages until mmap.
+                try g.blob(bytes: 1 << 31)
+                try g.blob(2, bytes: 1 << 31)
+                for bytes: UInt64 in [1, .max] {
+                    #expect(g.drm(0x4a, 56, g.u64(2, 0, bytes, 0, 0, 0, 0)) == -12)
+                }
+                #expect(dkl_test_gpu_calls(DKL_GPU_CREATE_BLOB) == 2)
+                #expect(g.gemClose(1) == 0)
+                dkl_test_gpu_drain()
+                try g.blob(bytes: 1 << 31)
+            }
+        }
+
         @Test func blobLifetime() throws {
             try withGPU { g in
                 try g.startGPU()
