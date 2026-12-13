@@ -257,6 +257,24 @@ import Testing
 }
 
 @Suite struct RootResourceTests {
+    @Test func liveGenerations() throws {
+        let file = TestEnv.home + "/" + UUID().uuidString
+        let fd = open(file, O_CREAT | O_RDWR, 0o600)
+        try #require(fd >= 0)
+        defer { close(fd) }
+        unlink(file)
+        #expect(root_touch_fd(fd, 1) == -1)
+        try #require(ftruncate(fd, 4096) == 0)
+        let page = try #require(mmap(nil, 4096, PROT_READ, MAP_SHARED, fd, 0))
+        try #require(page != MAP_FAILED)
+        defer { munmap(page, 4096) }
+        let g = page.assumingMemoryBound(to: UInt32.self)
+        #expect(root_touch_fd(fd, 1) == 0)
+        #expect(g[0] == 1 && g[1] == 1)
+        #expect(root_touch_fd(fd, 0) == 0)
+        #expect(g[0] == 2 && g[1] == 1)
+    }
+
     @Test func sharedNames() {
         let root = Store.realRoot("/tmp/dockless")
         for (i, prefix) in ["dkl", "dklo", "dkle"].enumerated() {

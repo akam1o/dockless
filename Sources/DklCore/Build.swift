@@ -1245,7 +1245,7 @@ public enum Build {
                     let targets = mounts.map(\.target) + (script != nil ? ["/dev/pipes"] : [])
                     let stubs = try targets.flatMap { try Builder.stubs(st, $0) }
                     try run(st, argv, volumes: vols, env: env)
-                    if try Builder.removeStubs(st, stubs) { Store.dropPathCache(root: st.root) }  // (removed behind the engines' backs)
+                    if try Builder.removeStubs(st, stubs) { Layers.touch(st.root) }  // (removed behind the engines' backs)
                     try Builder.cacheStore(&st)
                 case "COPY", "ADD":
                     let w = Builder.execForm(exp) ?? Builder.words(exp)

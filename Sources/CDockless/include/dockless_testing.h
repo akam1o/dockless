@@ -24,6 +24,7 @@ struct vtask;
 // ---- setup: the sys/ state a test starts from
 // root as the container's root and private_dir as dockless's private directory (both host paths the test
 // owns); no mounts, no path cache, no network, the guest's identities all 0, no hostname, no /proc dir
+int root_touch_fd(int fd, int permissions);
 void dkl_test_root_name(const char *dir, int kind, char name[40]);
 int dkl_test_root_open(const char *dir, int kind, int create);
 void dkl_test_reset(const char *root, const char *private_dir);

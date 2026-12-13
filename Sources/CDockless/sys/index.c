@@ -1083,19 +1083,6 @@ int dkl_layers_up(const char *lower, const char *upper, const char *g, int all, 
   return r;
 }
 
-// root's engines forget what they knew of it (a server changed root: docker cp)
-int dkl_layers_touch(const char *rootdir) {
-  char rp[PATH_MAX];
-  if (!realpath(rootdir, rp)) return -1;
-  int fd = root_shm_open(rp, ROOT_OVERLAY, O_RDWR);
-  if (fd < 0) return 0;  // (no engine on it)
-  void *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-  close(fd);
-  if (p == MAP_FAILED) return -1;
-  __atomic_add_fetch((uint32_t *)p, 1, __ATOMIC_ACQ_REL);
-  munmap(p, 4096);
-  return 0;
-}
 // the layers a chain's table reads (their diff ids, a line each), malloc'd; NULL when unreadable
 int dkl_chain_ok(const char *path) {
   int fd = open(path, O_RDONLY | O_CLOEXEC);

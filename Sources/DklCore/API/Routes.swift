@@ -464,9 +464,9 @@ extension API {
         let tarFile = "\(c.cdir)/put-\(newID().prefix(8)).tar"
         try r.body.write(to: URL(fileURLWithPath: tarFile))
         defer { unlink(tarFile) }
-        guard Store.run("/usr/bin/tar", ["-xpf", tarFile, "-C", dst], quiet: true) == 0 else { throw APIError(400, "extracting the archive failed") }
-        Store.dropPathCache(root: c.rootfs)
-        if c.lower != nil { Layers.touch(c.rootfs) }
+        let status = Store.run("/usr/bin/tar", ["-xpf", tarFile, "-C", dst], quiet: true)
+        Layers.touch(c.rootfs)  // (even a failed extraction may have written files)
+        guard status == 0 else { throw APIError(400, "extracting the archive failed") }
         conn.respond(200, Data(), type: "text/plain")
         return true
     }

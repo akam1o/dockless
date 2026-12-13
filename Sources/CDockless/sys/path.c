@@ -80,6 +80,32 @@ void dkl_root_destroy(const char *dir) {
     shm_unlink(name);
   }
 }
+// The server changed a live root. Its engines still have these pages mapped.
+int root_touch_fd(int fd, int permissions) {
+  struct stat st;
+  if (fstat(fd, &st) || st.st_size < 4096) return -1;
+  uint32_t *g = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (g == MAP_FAILED) return -1;
+  __atomic_add_fetch(g, 1, __ATOMIC_ACQ_REL);
+  if (permissions) __atomic_add_fetch(g + 1, 1, __ATOMIC_ACQ_REL);
+  munmap(g, 4096);
+  return 0;
+}
+int dkl_layers_touch(const char *rootdir) {
+  char rp[PATH_MAX];
+  if (!realpath(rootdir, rp)) return -1;
+  int result = 0;
+  for (int i = ROOT_PATH; i <= ROOT_OVERLAY; i++) {
+    int fd = root_shm_open(rp, i, O_RDWR);
+    if (fd < 0) {
+      if (errno != ENOENT) result = -1;
+      continue;
+    }
+    if (root_touch_fd(fd, i == ROOT_PATH)) result = -1;
+    close(fd);
+  }
+  return result;
+}
 void dc_setup(void) {
   int fd = root_shm_open(root, ROOT_PATH, O_RDWR | O_CREAT);
   if (fd < 0) return;  // (no cache, rather than one the others cannot invalidate)

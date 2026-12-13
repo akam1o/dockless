@@ -759,6 +759,60 @@ import Testing
         #expect(unsupported.stdout.contains("syscall\topenat2\ttar"))
     }
 
+    @Test func archiveIntoRunningLegacyRoot() throws {
+        let server = try Self.startServer()
+        defer {
+            _ = try? Self.call("DELETE", "/containers/livecp?force=1")
+            Self.stopServer(server)
+        }
+        try Self.alpine()
+        let script = """
+            test ! -e /tmp/added && echo ready
+            for i in $(seq 1 100); do
+                if test -e /tmp/added; then cat /tmp/added; exit; fi
+                sleep 0.05
+            done
+            exit 1
+            """
+        let body: [String: Any] = ["Image": "alpine:3.22", "Cmd": ["sh", "-c", script]]
+        let made = try Self.json("POST", "/containers/create?name=livecp", body)
+        let id = try #require(made["Id"] as? String).prefix(12)
+        let home = URL(fileURLWithPath: Self.home).resolvingSymlinksInPath().path
+        let root = "\(home)/c/\(id)/rootfs"
+        try FileManager.default.removeItem(atPath: "\(home)/store.noindex/c/\(id)")
+        try FileManager.default.createDirectory(atPath: root + "/dev/pts", withIntermediateDirectories: true)
+        try #require(try Self.call("POST", "/containers/livecp/start").status == 204)
+        func logs() throws -> String { Self.text(try Self.call("GET", "/containers/livecp/logs?stdout=1").body) }
+        for _ in 0..<100 {
+            if try logs().contains("ready") { break }
+            usleep(20_000)
+        }
+        try #require(try logs().contains("ready"))
+        let pages = [0, 1].map { dkl_test_root_open(root, Int32($0), 0) }
+        defer { for fd in pages where fd >= 0 { close(fd) } }
+        try #require(pages.allSatisfy { $0 >= 0 })
+        let fd = try Self.connect()
+        let t = Self.tar([("added", "visible\n")])
+        Self.send(fd, "PUT /v1.52/containers/livecp/archive?path=/tmp HTTP/1.1\r\nHost: d\r\nContent-Type: application/x-tar\r\nContent-Length: \(t.count)\r\n\r\n", t)
+        shutdown(fd, SHUT_WR)
+        let resp = String(decoding: Self.readAll(fd), as: UTF8.self)
+        close(fd)
+        #expect(resp.hasPrefix("HTTP/1.1 200"), "\(resp)")
+        #expect(try Self.json("POST", "/containers/livecp/wait")["StatusCode"] as? Int == 0)
+        #expect(try logs().contains("visible"))
+        for (i, old) in pages.enumerated() {
+            let current = dkl_test_root_open(root, Int32(i), 0)
+            try #require(current >= 0)
+            defer { close(current) }
+            let p = try #require(mmap(nil, 4096, PROT_READ, MAP_SHARED, old, 0))
+            try #require(p != MAP_FAILED)
+            defer { munmap(p, 4096) }
+            let before = p.load(as: UInt32.self)
+            #expect(root_touch_fd(current, 0) == 0)
+            #expect(p.load(as: UInt32.self) == before &+ 1)
+        }
+    }
+
     @Test func layerlessContainer() throws {
         let server = try Self.startServer()
         defer {

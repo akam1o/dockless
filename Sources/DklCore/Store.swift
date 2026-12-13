@@ -642,13 +642,4 @@ public enum Store {
         destroyShared(root)
         rmrf(root)
     }
-
-    // the engines' shared path-cache generation for a root (CDockless's sys/path.c names it so, and sys/overlay.c
-    // the layers' after it, both from the root resolved), gone with the root
-    static func dropPathCache(root: String) {
-        var h: UInt64 = 1_469_598_103_934_665_603
-        for b in realRoot(root).utf8 { h = (h ^ UInt64(b)) &* 1_099_511_628_211 }
-        shm_unlink(String(format: "/dkl.%016llx", h))
-        shm_unlink(String(format: "/dklo.%016llx", h))  // (the layers' generation: sys/overlay.c)
-    }
 }

@@ -52,6 +52,7 @@ public enum Layers {
         guard dkl_layers_up(lower, upper, path, all ? 1 : 0, mkdirs ? 1 : 0, &out, out.count) == 0 else { return nil }
         return errorText(out)
     }
+    // Advance the path, permission and overlay generations of any engines on this root.
     public static func touch(_ root: String) { _ = dkl_layers_touch(root) }
     public static func blobs(_ chain: String) -> [String] {
         guard let p = dkl_layers_blobs(chain) else { return [] }
