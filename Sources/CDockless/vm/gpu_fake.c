@@ -1,23 +1,84 @@
 // Test SPI: a renderer with host-backed blobs and manually signalled fences.
 #include "vm.h"
-#include "gpu.h"
+#include "gpu_link.h"
+#include <sys/socket.h>
 #include <dockless_testing.h>
 
 struct fake_fence { uint32_t ctx, ring; int ringed; uint64_t id; };
 static struct {
-  int calls[DKL_GPU_NOPS], fail[DKL_GPU_NOPS], contexts, resources;
+  _Atomic int contexts, resources;
+  int calls[DKL_GPU_NOPS], fail[DKL_GPU_NOPS], block[DKL_GPU_NOPS], blocked;
   struct { void *base; uint64_t size; } blob[MAXRES];
   struct fake_fence *fences;
   size_t nfences, cap;
 } fake;
 
+static struct {
+  int fd;
+  pthread_t thread;
+  mach_port_t port;
+  struct gpu_renderer renderer;
+} server = {.fd = -1};
+
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
+
 static int fake_call(enum dkl_test_gpu_op op) {
+  pthread_mutex_lock(&lock);
   fake.calls[op]++;
-  if (fake.fail[op] < 0) { fake.fail[op]++; return 1; }
-  return fake.fail[op] > 0 && --fake.fail[op] == 0;
+  if (fake.block[op] && !--fake.block[op]) {
+    fake.blocked = 1;
+    pthread_cond_broadcast(&changed);
+    // Bound a regression that strands the test thread inside close or ioctl.
+    struct timespec timeout = {10, 0};
+    while (fake.blocked && !pthread_cond_timedwait_relative_np(&changed, &lock, &timeout)) {}
+    fake.blocked = 0;
+  }
+  int fail = fake.fail[op] < 0 || (fake.fail[op] && !--fake.fail[op]);
+  if (fake.fail[op] < 0) fake.fail[op]++;
+  pthread_mutex_unlock(&lock);
+  return fail;
 }
-int dkl_test_gpu_calls(enum dkl_test_gpu_op op) { return fake.calls[op]; }
-void dkl_test_gpu_fail(enum dkl_test_gpu_op op, int nth) { fake.fail[op] = nth; }
+int dkl_test_gpu_calls(enum dkl_test_gpu_op op) {
+  pthread_mutex_lock(&lock);
+  int n = fake.calls[op];
+  pthread_mutex_unlock(&lock);
+  return n;
+}
+void dkl_test_gpu_fail(enum dkl_test_gpu_op op, int nth) {
+  pthread_mutex_lock(&lock);
+  fake.fail[op] = nth;
+  pthread_mutex_unlock(&lock);
+}
+void dkl_test_gpu_block(enum dkl_test_gpu_op op, int nth) {
+  pthread_mutex_lock(&lock);
+  fake.block[op] = nth;
+  pthread_mutex_unlock(&lock);
+}
+int dkl_test_gpu_blocked(void) {
+  pthread_mutex_lock(&lock);
+  struct timespec timeout = {2, 0};
+  while (!fake.blocked && !pthread_cond_timedwait_relative_np(&changed, &lock, &timeout)) {}
+  int blocked = fake.blocked;
+  pthread_mutex_unlock(&lock);
+  return blocked;
+}
+void dkl_test_gpu_unblock(void) {
+  pthread_mutex_lock(&lock);
+  fake.blocked = 0;
+  memset(fake.block, 0, sizeof fake.block);
+  pthread_cond_broadcast(&changed);
+  pthread_mutex_unlock(&lock);
+}
+void dkl_test_gpu_drain(void) { gpu_drain(); }
+int dkl_test_gpu_slot(proc_t *p, int fd) {
+  pthread_mutex_lock(&proc_lock);
+  pthread_mutex_lock(&gpu_lock);
+  int k = gfd_of(fd_host(p, fd));
+  pthread_mutex_unlock(&gpu_lock);
+  pthread_mutex_unlock(&proc_lock);
+  return k;
+}
 int dkl_test_gpu_contexts(void) { return fake.contexts; }
 int dkl_test_gpu_fences(void) { return sync_file_reap(); }
 int dkl_test_gpu_empty_sync_file(proc_t *p) {
@@ -84,7 +145,7 @@ int dkl_test_gpu_signal(uint64_t id) {
   for (size_t i = 0; i < fake.nfences; i++) if (fake.fences[i].id == id) {
     struct fake_fence f = fake.fences[i];
     fake.fences[i] = fake.fences[--fake.nfences];
-    gpu_fence_done(f.ctx, f.ring, f.ringed, f.id);
+    (server.fd >= 0 ? gpu_server_done : gpu_fence_done)(f.ctx, f.ring, f.ringed, f.id);
     return 1;
   }
   return 0;
@@ -107,11 +168,44 @@ int dkl_test_gpu_install(int on) {
     gpu_vm_map = fake_vm_map;
     gpu_remap = fake_remap;
     gpu_chunk = fake_chunk;
-    gpu_install(&renderer);
+    return gpu_install(&renderer);
   } else gpu_install(NULL);
   return 0;
 }
+static void *serve_fake(void *arg) {
+  gpu_server(server.fd, server.port, &server.renderer);
+  shutdown(server.fd, SHUT_RDWR);
+  return NULL;
+}
+int dkl_test_gpu_remote(void) {
+  int pair[2];
+  if (dkl_test_gpu_install(1) || socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return -1;
+  server.renderer = gpu.renderer;
+  server.fd = pair[1];
+  if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &server.port) ||
+      mach_port_insert_right(mach_task_self(), server.port, server.port, MACH_MSG_TYPE_MAKE_SEND) ||
+      pthread_create(&server.thread, NULL, serve_fake, NULL)) {
+    if (server.port) mach_port_mod_refs(mach_task_self(), server.port, MACH_PORT_RIGHT_RECEIVE, -1);
+    close(pair[0]);
+    close(server.fd);
+    server.fd = -1;
+    return -1;
+  }
+  return gpu_remote_start(pair[0], server.port, 0, 1000) && gpu_remote_renderer(&gpu.renderer) ? 0 : -1;
+}
+void dkl_test_gpu_disconnect(void) {
+  shutdown(server.fd, SHUT_RDWR);
+}
 void dkl_test_gpu_reset(void) {
+  dkl_test_gpu_unblock();
+  if (server.fd >= 0) {
+    gpu_drain();
+    gpu_remote_reset();
+    pthread_join(server.thread, NULL);
+    close(server.fd);
+    mach_port_deallocate(mach_task_self(), server.port);
+    server.fd = -1;
+  }
   gpu_reset();
   for (int i = 1; i < MAXRES; i++) if (fake.blob[i].base) munmap(fake.blob[i].base, fake.blob[i].size);
   free(fake.fences);

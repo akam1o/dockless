@@ -1,5 +1,7 @@
 // Linux arm64 render-node calls, with only gfxstream and the VM's physical map replaced.
 import CDockless
+import Darwin
+import Dispatch
 import Testing
 
 private let node = "/dev/dri/renderD128"
@@ -13,6 +15,7 @@ private func withGPU(on: Bool = true, box: Box = Box(), _ body: (GuestProcess) t
     }
     try #require(dkl_test_gpu_install(on ? 1 : 0) == 0)
     try body(GuestProcess(box))
+    dkl_test_gpu_drain()
     #expect(dkl_test_gpu_contexts() == 0)
     #expect(dkl_test_gpu_resources() == 0)
 }
@@ -47,10 +50,10 @@ private extension GuestProcess {
         try #require(context(3) == 0)
     }
 
-    func blob(_ handle: UInt64 = 1, size: UInt64 = 56, bytes: UInt64 = 16384) throws {
+    func blob(_ handle: UInt64 = 1, resource: UInt64? = nil, size: UInt64 = 56, bytes: UInt64 = 16384) throws {
         let arg = u64(2, 0, bytes, 0, 0, 0, 0)  // HOST3D
         try #require(drm(0x4a, size, arg) == 0)
-        #expect(load(arg + 8, as: UInt64.self) == handle | (handle << 32))
+        #expect(load(arg + 8, as: UInt64.self) == handle | ((resource ?? handle) << 32))
     }
 
     func mapBlob() -> Int64 { call(222, blobVA, blobBytes, 3, 0x11, 0, 1 << 32) }
@@ -142,6 +145,82 @@ private extension GuestProcess {
 
 extension Engine {
     @Suite(.serialized) struct GPUTests {
+        @Test func remoteProtocol() throws {
+            let box = Box()
+            defer {
+                dkl_test_gpu_reset()
+                withExtendedLifetime(box) {}
+            }
+            try #require(dkl_test_gpu_remote() == 0)
+            do {
+                let g = GuestProcess(box)
+                try g.startGPU()
+                let caps = g.alloc(4)
+                try #require(g.drm(0x49, 24, g.u64(3, caps, 4)) == 0)
+                #expect(g.read(caps, 4) == "test")
+                try g.blob(bytes: blobBytes)
+                try #require(g.mapBlob() == Int64(blobVA))
+                let p = try #require(dkl_test_gpu_buffer(1))
+                for off in chunkOffsets {
+                    try #require(fault_in(g.m, blobVA + off, 1) == 0)
+                    g.host(blobVA + off).storeBytes(of: UInt8(42), as: UInt8.self)
+                    #expect(p[Int(off)] == 42)
+                }
+                try g.exec(3, fd: 1)
+                g.checkSync(1, ready: false)
+                try #require(dkl_test_gpu_signal(1) == 1)
+                // A round trip orders the callback before NOWAIT without taking a real vCPU.
+                try #require(g.drm(0x49, 24, g.u64(3, caps, 4)) == 0)
+                try #require(g.drm(0x48, 8, g.u64(0x1_0000_0001)) == 0)
+                g.checkSync(1, ready: true)
+                #expect(g.gemClose(1) == 0)
+            }
+            dkl_test_gpu_drain()
+            #expect(dkl_test_gpu_calls(DKL_GPU_UNMAP) == 1)
+            #expect(dkl_test_gpu_resources() == 0)
+            #expect(dkl_test_gpu_contexts() == 0)
+        }
+
+        @Test(arguments: [false, true]) func remoteDisconnect(timeout: Bool) throws {
+            let box = Box()
+            defer {
+                dkl_test_gpu_reset()
+                withExtendedLifetime(box) {}
+            }
+            try #require(dkl_test_gpu_remote() == 0)
+            let g = GuestProcess(box)
+            try g.startGPU()
+            try g.blob(bytes: blobBytes)
+            try #require(g.mapBlob() == Int64(blobVA))
+            try #require(fault_in(g.m, blobVA, 1) == 0)
+            try g.exec(fd: 1)
+            try g.exec(3, fd: 2)
+            try g.exec(4, fd: 3)
+            var callback = pollfd(fd: fd_host(g.p, 3), events: Int16(POLLIN), revents: 0)
+            let arg = g.u64(0x4_0000_0002, g.u64(0), 0, 0, 0, 0, 0, 0)
+            let done = DispatchSemaphore(value: 0)
+            let result = Held<Int64>()
+            dkl_test_gpu_block(DKL_GPU_SUBMIT, 1)
+            DispatchQueue.global().async {
+                result.value = g.drm(0x42, 64, arg)
+                done.signal()
+            }
+            #expect(dkl_test_gpu_blocked() == 1)
+            // Complete a different ring while the server is inside submit_cmd.
+            #expect(dkl_test_gpu_signal(3) == 1)
+            #expect(Darwin.poll(&callback, 1, 500) == 1)
+            if !timeout { dkl_test_gpu_disconnect() }
+            done.wait()
+            dkl_test_gpu_unblock()
+            #expect(result.value == -5)
+            #expect(g.drm(0, 64, g.alloc(64)) == -5)
+            let poll = g.u64(0x1_0000_0001, 0x1_0000_0002)
+            #expect(g.call(73, poll, 2, g.u64(0, 0), 0, 8) == 2)
+            g.host(blobVA).storeBytes(of: UInt8(71), as: UInt8.self)
+            #expect(g.load(blobVA, as: UInt8.self) == 71)
+            #expect(g.call(215, blobVA, blobBytes) == 0)
+        }
+
         @Test func off() throws {
             try withGPU(on: false) { g in
                 #expect(g.openNode() == -2)
@@ -317,6 +396,7 @@ extension Engine {
                 host[1] = 99
                 #expect(g.load(va + 1, as: UInt8.self) == 99)
                 #expect(g.call(215, va, 16384) == 0)
+                dkl_test_gpu_drain()
                 #expect(dkl_test_gpu_calls(DKL_GPU_UNMAP) == 1)
                 #expect(dkl_test_gpu_calls(DKL_GPU_UNREF) == 1)
                 #expect(dkl_test_gpu_resources() == 0)
@@ -359,6 +439,7 @@ extension Engine {
                         #expect(g.call(215, blobVA, blobBytes) == 0)
                         #expect(dkl_test_chunks_in_use() == used)
                         #expect(g.gemClose(1) == 0)
+                        dkl_test_gpu_drain()
                         #expect(dkl_test_gpu_calls(DKL_GPU_UNMAP) == undone + 1)
                         #expect(dkl_test_gpu_calls(DKL_GPU_UNREF) == 1)
                         #expect(dkl_test_gpu_resources() == 0)
@@ -389,6 +470,7 @@ extension Engine {
                 #expect(dkl_test_gpu_calls(DKL_GPU_MAP) == 1)
                 #expect(dkl_test_gpu_calls(DKL_GPU_UNMAP) == 0)
                 #expect(g.gemClose(1) == 0)
+                dkl_test_gpu_drain()
                 #expect(dkl_test_gpu_calls(DKL_GPU_UNMAP) == 1)
                 #expect(dkl_test_gpu_calls(DKL_GPU_UNREF) == 1)
             }
@@ -408,6 +490,7 @@ extension Engine {
                 #expect(g.call(215, blobVA, blobBytes) == 0)
                 #expect(dkl_test_chunks_in_use() == used + 2)
                 #expect(g.gemClose(1) == 0)
+                dkl_test_gpu_drain()
                 #expect(dkl_test_gpu_calls(DKL_GPU_UNMAP) == 2)
                 #expect(dkl_test_gpu_calls(DKL_GPU_UNREF) == 1)
             }
@@ -421,6 +504,7 @@ extension Engine {
                 try #require(g.drm(0x4a, 56, blob) == 0)
                 try #require(g.load(blob + 8, as: UInt64.self) == 0x2_0000_0002)
                 try #require(g.gemClose(1) == 0)
+                dkl_test_gpu_drain()
                 let baseline = dkl_test_gpu_calls(DKL_GPU_UNREF)
                 let export = g.u64(2 | (0o2000002 << 32), 0)
                 try #require(g.drm(0x2d, 12, export) == 0)
@@ -473,11 +557,13 @@ extension Engine {
                 #expect(dkl_test_gpu_calls(DKL_GPU_MAP) == 1)
                 #expect(g.call(215, blobVA, 3 * blobBytes) == 0)
                 #expect(g.call(57, 0) == 0)
+                dkl_test_gpu_drain()
                 #expect(dkl_test_gpu_contexts() == 1)
                 #expect(dkl_test_gpu_calls(DKL_GPU_UNREF) == baseline)
                 #expect(g.call(29, 2, 0x4008_6409, g.u64(1)) == 0)
                 #expect(dkl_test_gpu_calls(DKL_GPU_UNREF) == baseline)
                 #expect(g.call(57, 1) == 0)
+                dkl_test_gpu_drain()
                 #expect(dkl_test_gpu_calls(DKL_GPU_UNREF) == baseline + 1)
                 #expect(dkl_test_gpu_resources() == 0)
             }
@@ -492,11 +578,13 @@ extension Engine {
                 try #require(g.call(222, blobVA, 16384, 3, 0x11, 1, 16384) == Int64(blobVA))
                 try #require(g.call(57, 0) == 0)
                 try #require(g.call(57, 1) == 0)
+                dkl_test_gpu_drain()
                 #expect(dkl_test_gpu_resources() == 1)
                 try #require(fault_in(g.m, blobVA, 1) == 0)
                 g.host(blobVA).storeBytes(of: UInt8(73), as: UInt8.self)
                 #expect(dkl_test_gpu_buffer(1)?[16384] == 73)
                 try #require(g.call(215, blobVA, 16384) == 0)
+                dkl_test_gpu_drain()
                 #expect(dkl_test_gpu_calls(DKL_GPU_UNREF) == 1)
             }
         }
@@ -520,9 +608,11 @@ extension Engine {
                 #expect(g.drm(0x48, 8, g.u64(0x1_0000_0002)) == -16)
                 try #require(g.call(57, 0) == 0)
                 try #require(g.call(57, 1) == 0)
+                dkl_test_gpu_drain()
                 #expect(dkl_test_gpu_resources() == 1)
                 try #require(dkl_test_gpu_signal(1) == 1)
                 g.checkSync(2, ready: true)
+                dkl_test_gpu_drain()
                 #expect(dkl_test_gpu_resources() == 0)
             }
         }
@@ -543,6 +633,7 @@ extension Engine {
                 let second = try g.dmaSnapshot(1, flags: 3)
                 g.checkSync(second, ready: false)
                 try #require(g.call(57, 0) == 0)  // ring retires while dma-buf survives
+                dkl_test_gpu_drain()
                 g.checkSync(second, ready: true)
             }
         }
@@ -638,6 +729,7 @@ extension Engine {
                     let rights = sender.u64(20, 0x1_0000_0001, 1)
                     try #require(sender.call(211, 2, sender.rightsMessage(rights)) == 1)
                 }
+                dkl_test_gpu_drain()
                 #expect(dkl_test_gpu_contexts() == 0)
                 #expect(dkl_test_gpu_resources() == 1)
                 try #require(receiver.openNode() == 0)
@@ -652,6 +744,7 @@ extension Engine {
                 try #require(receiver.context(3) == 0)
                 #expect(dkl_test_gpu_calls(DKL_GPU_ATTACH) == 1)
                 #expect(receiver.gemClose(1) == 0)
+                dkl_test_gpu_drain()
                 #expect(dkl_test_gpu_calls(DKL_GPU_UNREF) == 1)
             }
         }
@@ -807,6 +900,7 @@ extension Engine {
                 #expect(g.waitSyncobj(1) == -62)
                 try #require(g.drm(0xc1, 16, g.u64(1, 0)) == 0)
                 try #require(g.call(57, 0) == 0)
+                dkl_test_gpu_drain()
                 try #require(g.openNode() == 0)
                 try #require(g.drm(0xc2, 16, g.u64(0, 1)) == 0)
                 #expect(g.waitSyncobj(1) == 0)
@@ -951,6 +1045,7 @@ extension Engine {
                 try g.merge(5, 4, fd: 6)
                 g.checkSync(6, ready: false, count: 2)
                 try #require(g.call(57, 0) == 0)  // retire both the slot and ring
+                dkl_test_gpu_drain()
                 g.checkSync(6, ready: true, count: 2)
             }
         }
@@ -1102,6 +1197,7 @@ extension Engine {
                         try #require(sender.call(57, 1) == 0)
                     }
                 }
+                dkl_test_gpu_drain()
                 #expect(dkl_test_gpu_contexts() == 1)
                 try #require(dkl_test_gpu_fences() == 1)
                 if exitBeforeReceive {
@@ -1125,6 +1221,100 @@ extension Engine {
             }
         }
 
+        @Test func privateOutputFence() throws {
+            let box = Box()
+            try withGPU(box: box) { g in
+                try g.startGPU()
+                let child = GuestProcess(box, pid: 7001, parent: g.p, forkedFrom: g.pid)
+                let arg = g.u64(0x4_0000_0006, g.u64(0), 0, 0, 3, 0, 0, 0)
+                let done = DispatchSemaphore(value: 0)
+                let result = Held<Int64>()
+                dkl_test_gpu_block(DKL_GPU_SUBMIT, 1)
+                DispatchQueue.global().async {
+                    result.value = g.drm(0x42, 64, arg)
+                    done.signal()
+                }
+                #expect(dkl_test_gpu_blocked() == 1)
+                dkl_test_files_fork(child.p, g.p)
+                dkl_test_gpu_unblock()
+                done.wait()
+                try #require(result.value == 0)
+                #expect(g.load(arg + 28, as: UInt32.self) == 1)
+                #expect(child.call(23, 0) == 1)  // no pipe or reservation inherited
+                g.checkSync(1, ready: false)
+            }
+        }
+
+        @Test func blockedDMAUnref() throws {
+            try withGPU { g in
+                try g.startGPU()
+                try g.blob()
+                try #require(g.drm(0x2d, 12, g.u64(1, 0)) == 0)
+                try #require(g.gemClose(1) == 0)
+                dkl_test_gpu_block(DKL_GPU_UNREF, 1)
+                defer { dkl_test_gpu_unblock() }
+                try #require(g.call(57, 1) == 0)
+                try #require(dkl_test_gpu_blocked() == 1)
+                try g.blob(resource: 2)  // the renderer still owns id 1
+                try #require(g.call(23, 0) == 1)
+                dkl_test_gpu_unblock()
+                dkl_test_gpu_drain()
+                #expect(dkl_test_gpu_resources() == 1)
+            }
+        }
+
+        @Test(arguments: [false, true]) func blockedDestroy(exit: Bool) throws {
+            let box = Box()
+            try withGPU(box: box) { g in
+                try g.startGPU()
+                let slot = dkl_test_gpu_slot(g.p, 0)
+                try #require(slot >= 0)
+                try g.blob()
+                try g.createSyncobj(1)
+                try g.exec(3, fd: 1)
+                dkl_test_gpu_block(DKL_GPU_CONTEXT_DESTROY, 1)
+                defer { dkl_test_gpu_unblock() }
+                if exit {
+                    let child = GuestProcess(box, pid: 7001, parent: g.p, forkedFrom: g.pid)
+                    dkl_test_files_fork(child.p, g.p)
+                    try #require(g.call(57, 0) == 0)
+                    dkl_test_proc_exit(child.p, 0, 0)
+                } else {
+                    try #require(g.call(57, 0) == 0)
+                }
+                try #require(dkl_test_gpu_blocked() == 1)
+                #expect(dkl_test_gpu_syncobjs() == 0)
+                g.checkSync(1, ready: false)
+
+                let other = GuestProcess(box, pid: 7002, parent: g.p, forkedFrom: g.pid)
+                for (index, guest) in [g, other].enumerated() {
+                    try guest.startGPU()
+                    #expect(dkl_test_gpu_slot(guest.p, 0) != slot)
+                    try guest.blob(resource: UInt64(index + 2))
+                    try guest.exec(3, fd: guest === g ? 2 : 1)
+                    let dup = guest.call(23, 0)
+                    try #require(dup >= 0)
+                    try #require(guest.call(57, UInt64(dup)) == 0)
+                    try #require(guest.call(57, 0) == 0)
+                }
+                dkl_test_files_fork(other.p, g.p)
+                dkl_test_files_exec(other.p)
+                g.checkSync(1, ready: false)
+                #expect(dkl_test_gpu_calls(DKL_GPU_CONTEXT_DESTROY) == 1)
+                #expect(dkl_test_gpu_calls(DKL_GPU_UNREF) == 0)
+                #expect(dkl_test_gpu_contexts() == 3)
+                dkl_test_gpu_unblock()
+                dkl_test_gpu_drain()
+                g.checkSync(1, ready: true)
+                g.checkSync(2, ready: true)
+                #expect(dkl_test_gpu_calls(DKL_GPU_UNREF) == 3)
+                #expect(dkl_test_gpu_resources() == 0)
+                #expect(dkl_test_gpu_contexts() == 0)
+                try #require(g.openNode() == 0)
+                #expect(dkl_test_gpu_slot(g.p, 0) == slot)
+            }
+        }
+
         @Test func lastClose() throws {
             try withGPU { g in
                 try g.startGPU()
@@ -1136,6 +1326,7 @@ extension Engine {
                 #expect(dkl_test_gpu_calls(DKL_GPU_UNREF) == 0)
                 g.checkSync(1, ready: false)
                 #expect(g.call(57, 2) == 0)
+                dkl_test_gpu_drain()
                 #expect(dkl_test_gpu_calls(DKL_GPU_CONTEXT_DESTROY) == 1)
                 #expect(dkl_test_gpu_contexts() == 0)
                 #expect(dkl_test_gpu_calls(DKL_GPU_UNREF) == 1)
@@ -1149,6 +1340,7 @@ extension Engine {
                 try g.blob()
                 try g.exec(fd: 1)
                 #expect(g.call(57, 0) == 0)
+                dkl_test_gpu_drain()
                 #expect(dkl_test_gpu_calls(DKL_GPU_CONTEXT_DESTROY) == 1)
                 g.checkSync(1, ready: false)
                 #expect(dkl_test_gpu_calls(DKL_GPU_UNREF) == 0)
@@ -1156,6 +1348,7 @@ extension Engine {
                 #expect(dkl_test_gpu_signal(1) == 1)
                 #expect(dkl_test_gpu_calls(DKL_GPU_UNREF) == 0)
                 g.checkSync(1, ready: true)  // FILE_INFO reaps
+                dkl_test_gpu_drain()
                 #expect(dkl_test_gpu_calls(DKL_GPU_UNREF) == 1)
                 #expect(dkl_test_gpu_resources() == 0)
             }
@@ -1196,6 +1389,7 @@ extension Engine {
                 try #require(dkl_test_gpu_signal(2) == 1)
                 #expect(dkl_test_gpu_calls(DKL_GPU_UNREF) == 0)
                 g.checkSync(1, ready: true)
+                dkl_test_gpu_drain()
                 #expect(dkl_test_gpu_calls(DKL_GPU_UNREF) == 1)
             }
         }
@@ -1211,6 +1405,7 @@ extension Engine {
                 g.checkSync(1, ready: false)
                 #expect(dkl_test_gpu_calls(DKL_GPU_UNREF) == 0)
                 #expect(g.call(57, 0) == 0)
+                dkl_test_gpu_drain()
                 #expect(dkl_test_gpu_contexts() == 0)
                 #expect(dkl_test_gpu_calls(DKL_GPU_UNREF) == 1)
                 #expect(dkl_test_gpu_resources() == 0)
@@ -1231,6 +1426,7 @@ extension Engine {
                 let arg = g.u64(0x4_0000_0002, g.u64(0), 0, 0, 0, 0, 0, 0)
                 try #require(g.drm(0x42, 64, arg) == 0)
                 try #require(g.call(57, 0) == 0)
+                dkl_test_gpu_drain()
                 g.checkSync(3, ready: true)
                 try g.startGPU()  // reuse the retired node slot with a higher fence id
                 dkl_test_gpu_fail(DKL_GPU_CREATE_FENCE, -2)
@@ -1242,10 +1438,12 @@ extension Engine {
                 g.checkSync(5, ready: false, count: 2)
                 #expect(dkl_test_gpu_resources() == 1)
                 try #require(g.call(57, 2) == 0)
+                dkl_test_gpu_drain()
                 g.checkSync(1, ready: true)
                 g.checkSync(4, ready: false)
                 g.checkSync(5, ready: false, count: 2)
                 try #require(g.call(57, 0) == 0)
+                dkl_test_gpu_drain()
                 g.checkSync(4, ready: true)
                 g.checkSync(5, ready: true, count: 2)
                 let byte = g.alloc(8)
@@ -1280,6 +1478,7 @@ extension Engine {
                 #expect(g.drm(0x48, 8, g.u64(0x1_0000_0001)) == -16)
                 #expect(dkl_test_gpu_signal(2) == 1)  // failed submit reserved id 1
                 #expect(g.gemClose(1) == 0)
+                dkl_test_gpu_drain()
                 #expect(dkl_test_gpu_calls(DKL_GPU_UNREF) == 1)
             }
         }

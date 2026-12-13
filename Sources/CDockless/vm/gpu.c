@@ -11,7 +11,7 @@ int gpu_state_load(void) { return __atomic_load_n(&gpu_state, __ATOMIC_ACQUIRE);
 // an open node: its host fd (a pipe's read end: never readable, no events are asked for) and its context
 #define MAXGEM 4095
 static struct gpufd {
-  int h, wfd, ctx;
+  int h, wfd, ctx;  // h == 0 free, -1 reserved by teardown
   dev_t dev;
   ino_t ino;
 } gfds[MAXGPUFD];
@@ -20,20 +20,31 @@ static uint16_t gems[MAXGPUFD][MAXGEM + 1];
 static uint8_t gpu_acc[MAXHOSTFD];  // access mode + 1: gpu_getfl runs under sobj_lock, cannot take gpu_lock
 static int ctx_next = 1;
 
-// First lookup with $DOCKLESS_GPU set starts the renderer and publishes the tree.
+// One queue entry per reserved slot. A closed slot's GEM row becomes a
+// compact list of teardown references, so last close cannot fail allocation.
+static int queue[MAXGPUFD], head, count;
+static int ready;  // list of unowned resources ready for renderer unref
+static int busy, started, stopping;
+static pthread_t worker;
+static pthread_cond_t work = PTHREAD_COND_INITIALIZER;
+static void *teardown(void *arg);
+static int start_worker(void) {
+  if (!started && pthread_create(&worker, NULL, teardown, NULL)) return 0;
+  started = 1;
+  return 1;
+}
+
+// Publish the tree lazily after the pre-sandbox rendezvous.
 int gpu_on(void) {
   int s = gpu_state_load();
   if (s) return s > 0;
   pthread_mutex_lock(&gpu_lock);
   s = gpu_state_load();
   if (s) { pthread_mutex_unlock(&gpu_lock); return s > 0; }
-  int ok = 0;
-  const char *lib = getenv("DOCKLESS_GPU"), *priv = sys_private_dir();
-  if (lib && *lib && priv) {
-    gpu.trace = getenv("DOCKLESS_GPU_TRACE") != NULL;
-    ok = gpu_renderer_load(lib, vm_log, gpu_fence_done, &gpu.renderer);
-  }
-  if (ok) ok = gpu_make_tree(priv, 1);
+  const char *priv = sys_private_dir();
+  int ok = priv && gpu_remote_renderer(&gpu.renderer);
+  if (ok) gpu.trace = getenv("DOCKLESS_GPU_TRACE") != NULL;
+  if (ok) ok = gpu_make_tree(priv, 1) && start_worker();
   __atomic_store_n(&gpu_state, ok ? 1 : -1, __ATOMIC_RELEASE);
   pthread_mutex_unlock(&gpu_lock);
   return ok;
@@ -55,7 +66,7 @@ int gpu_open(int flags) {
   if (e) return e;
   pthread_mutex_lock(&gpu_lock);
   int k;
-  for (k = 0; k < MAXGPUFD && gfds[k].h > 0; k++) {}
+  for (k = 0; k < MAXGPUFD && gfds[k].h != 0; k++) {}
   if (k == MAXGPUFD) { pthread_mutex_unlock(&gpu_lock); close(pp[0]); close(pp[1]); return -24; }
   gfds[k].h = pp[0]; gfds[k].wfd = pp[1]; gfds[k].ctx = 0;
   if (pp[0] < MAXHOSTFD) __atomic_store_n(&gpu_acc[pp[0]], (flags & O_ACCMODE) + 1, __ATOMIC_RELAXED);
@@ -64,6 +75,7 @@ int gpu_open(int flags) {
   return pp[0];
 }
 int gfd_of(int h) {
+  if (h <= 0) return -1;
   for (int k = 0; k < MAXGPUFD; k++) if (gfds[k].h == h) return k;
   return -1;
 }
@@ -86,7 +98,7 @@ int gpu_getfl(int h, int fl) {
 }
 
 int gem_resource(int slot, uint32_t handle) {
-  return handle <= MAXGEM ? gems[slot][handle] : 0;
+  return gfds[slot].h > 0 && handle <= MAXGEM ? gems[slot][handle] : 0;
 }
 
 // One handle per resource per open. create_blob already attached the creator.
@@ -157,19 +169,19 @@ static void res_free_points(struct res *r) {
 static int pending;
 // the blob's chunks back to ordinary memory, and the blob to the renderer once nothing holds it
 void res_drop(int r) {
-  if (!gpu.res[r].used || gpu.res[r].handles || gpu.res[r].dma.files || gpu.res[r].obj) return;
+  if (!gpu.res[r].used || gpu.res[r].handles || gpu.res[r].closing || gpu.res[r].dma.files || gpu.res[r].obj) return;
   if (gpu.res[r].writers.n || gpu.res[r].readers.n) {
     pthread_mutex_lock(&fence_lock);
     res_prune(&gpu.res[r]);
     pthread_mutex_unlock(&fence_lock);
     if (gpu.res[r].writers.n || gpu.res[r].readers.n) { gpu.res[r].next = pending; pending = r; return; }
   }
-  if (gpu.res[r].mapped) gpu.renderer.resource_unmap((uint32_t)r);
-  gpu.renderer.resource_unref((uint32_t)r);
-  res_free_points(&gpu.res[r]);
-  memset(&gpu.res[r], 0, sizeof gpu.res[r]);
+  // Also reached from sys_close (dma-buf) and mm_put under proc_lock.
+  // No remaining owner can find this resource. Keep its renderer id used.
+  gpu.res[r].next = ready;
+  ready = r;
+  pthread_cond_broadcast(&work);
 }
-// Retry on the guest thread. The renderer may call gpu_fence_done inside a renderer call.
 void res_reap(void) {
   dma_reap();
   int r = pending;
@@ -255,44 +267,113 @@ int gpu_mmap_obj(int h, uint64_t addr, uint64_t len, uint64_t *off, sobj_t **obj
   int r = slot >= 0 ? gem_resource(slot, *off >> 32) : dma_resource(h);
   if (slot >= 0 || r) {
     uint64_t at = slot >= 0 ? (uint32_t)*off : *off;
-    if (!obj || ((addr | at) & (CH - 1)) || !r ||
+    if (gpu_dead()) e = -EIO;
+    else if (!obj || ((addr | at) & (CH - 1)) || !r ||
         at >= gpu.res[r].size || len > PG_ROUND(gpu.res[r].size) - at) e = -EINVAL;
-    else if (!(*obj = blob_obj((int)r))) e = -ENOMEM;
+    else if (!(*obj = blob_obj((int)r))) e = gpu_dead() ? -EIO : -ENOMEM;
     else *off = at;
   }
   pthread_mutex_unlock(&gpu_lock);
   return e;
 }
 
-// href_put: a node's last descriptor closed: its context and the blobs it still holds go
+// href_put holds proc_lock. Remove all public names before the host fd
+// can be reused. Even a shared resource must survive this context's destroy.
 void gpu_closed(int h) {
   if (gpu_state_load() <= 0) return;
   pthread_mutex_lock(&gpu_lock);
   int k = gfd_of(h);
   if (k >= 0) {
     if ((unsigned)h < MAXHOSTFD) __atomic_store_n(&gpu_acc[h], 0, __ATOMIC_RELAXED);
-    uint32_t ctx = (uint32_t)gfds[k].ctx;
-    for (int i = 1; i <= MAXGEM; i++) if (gems[k][i]) gem_close(k, i);
-    if (ctx) {
-      gpu.renderer.context_destroy(ctx);
-      fence_retire(k, ctx);
-    }
-    res_reap();
-    syncobj_close(k);
     close(gfds[k].wfd);
-    memset(&gfds[k], 0, sizeof gfds[k]);
+    gfds[k].h = -1;
+    syncobj_close(k);
+    int n = 0;
+    for (int i = 1; i <= MAXGEM; i++) {
+      int r = gems[k][i];
+      if (!r) continue;
+      gpu.res[r].handles--;
+      gpu.res[r].closing++;
+      gems[k][i] = 0;
+      gems[k][n++] = r;
+    }
+    queue[(head + count++) % MAXGPUFD] = k;
+    pthread_cond_broadcast(&work);
   }
   pthread_mutex_unlock(&gpu_lock);
   sync_file_close(h);
 }
 
+static void *teardown(void *arg) {
+  pthread_mutex_lock(&gpu_lock);
+  for (;;) {
+    while (!count && !ready && !stopping) pthread_cond_wait(&work, &gpu_lock);
+    if (!count && !ready) break;
+    busy = 1;
+    int k = count ? queue[head] : -1;
+    if (k >= 0) {
+      head = (head + 1) % MAXGPUFD;
+      count--;
+      int ctx = gfds[k].ctx;
+      if (ctx) {
+        pthread_mutex_unlock(&gpu_lock);
+        gpu.renderer.context_destroy(ctx);  // joins the RenderThread, drops attachments
+        pthread_mutex_lock(&gpu_lock);
+        fence_retire(k, ctx);
+      }
+      for (int i = 0; gems[k][i]; i++) {
+        int r = gems[k][i];
+        gems[k][i] = 0;
+        gpu.res[r].closing--;
+        res_drop(r);
+      }
+      res_reap();
+    }
+    // Take a snapshot so new releases cannot starve the next node.
+    int r = ready;
+    ready = 0;
+    while (r) {
+      struct res *bo = &gpu.res[r];
+      int next = bo->next;
+      pthread_mutex_unlock(&gpu_lock);
+      if (bo->mapped) gpu.renderer.resource_unmap(r);
+      gpu.renderer.resource_unref(r);
+      pthread_mutex_lock(&gpu_lock);
+      res_free_points(bo);
+      memset(bo, 0, sizeof *bo);
+      r = next;
+    }
+    if (k >= 0) memset(&gfds[k], 0, sizeof gfds[k]);
+    busy = 0;
+    pthread_cond_broadcast(&work);
+  }
+  pthread_mutex_unlock(&gpu_lock);
+  return NULL;
+}
+
+void gpu_drain(void) {
+  pthread_mutex_lock(&gpu_lock);
+  while (count || ready || busy) pthread_cond_wait(&work, &gpu_lock);
+  pthread_mutex_unlock(&gpu_lock);
+}
+
 // Test SPI: engine tests run one at a time.
-void gpu_install(const struct gpu_renderer *r) {
+int gpu_install(const struct gpu_renderer *r) {
+  if (r && !start_worker()) return -1;
   if (r) gpu.renderer = *r;
   gpu.trace = r && getenv("DOCKLESS_GPU_TRACE") != NULL;
   __atomic_store_n(&gpu_state, r ? 1 : -1, __ATOMIC_RELEASE);
+  return 0;
 }
 void gpu_reset(void) {
+  if (started) {
+    pthread_mutex_lock(&gpu_lock);
+    stopping = 1;
+    pthread_cond_broadcast(&work);
+    pthread_mutex_unlock(&gpu_lock);
+    pthread_join(worker, NULL);
+    stopping = started = head = 0;
+  }
   __atomic_store_n(&gpu_state, 0, __ATOMIC_RELEASE);
   gpu_vm_unmap = vcpu_vm_unmap;
   gpu_vm_map = vcpu_vm_map;

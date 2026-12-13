@@ -159,7 +159,7 @@ int fd_install(proc_t *p, int h, int min, int cloexec) {
   int lim = rlim_nofile(p);  // (RLIMIT_NOFILE: F_DUPFD from it EINVAL, none free below it EMFILE)
   if (min < 0 || min >= lim) return -EINVAL;
   int g = min;
-  while (g < f->n && f->host[g] >= 0) g++;
+  while (g < f->n && f->host[g] != -1) g++;
   if (g >= lim) return -24;  // EMFILE
   fd_grow(f, g + 64);
   f->host[g] = h; f->cloexec[g] = cloexec;
@@ -171,6 +171,7 @@ int fd_install_at(proc_t *p, int h, int g, int cloexec) {
   if (!f) return -9;
   if (g < 0 || g >= rlim_nofile(p)) return -9;  // (dup2's, dup3's: EBADF at RLIMIT_NOFILE)
   fd_grow(f, g + 64);
+  if (f->host[g] == FD_RESERVED) return -EBUSY;
   href_get(h);
   int old = f->host[g];
   f->host[g] = h; f->cloexec[g] = cloexec;
@@ -196,7 +197,7 @@ files_t *files_dup(files_t *o) {
   files_t *f = calloc(1, sizeof *f);
   f->users = 1;
   fd_grow(f, o->n);
-  for (int k = 0; k < o->n; k++) { f->host[k] = o->host[k]; f->cloexec[k] = o->cloexec[k]; href_get(o->host[k]); }
+  for (int k = 0; k < o->n; k++) if (o->host[k] >= 0) { f->host[k] = o->host[k]; f->cloexec[k] = o->cloexec[k]; href_get(o->host[k]); }
   return f;
 }
 void files_exec(proc_t *p) {

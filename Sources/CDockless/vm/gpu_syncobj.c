@@ -170,6 +170,7 @@ static int wait_deps(vtask_t *t, struct dependency *d, unsigned n, unsigned flag
   }
   int parked = 0, e = 0;
   for (;;) {
+    if (gpu_dead()) { e = -EIO; break; }  // includes WAIT_FOR_SUBMIT without a fence
     unsigned ready = 0;
     for (unsigned i = 0; i < n; i++) {
       if (d[i].f && ((flags & WAIT_AVAILABLE) || done(d[i].f))) {

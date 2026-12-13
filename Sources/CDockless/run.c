@@ -74,6 +74,7 @@ int dkl_exec(const dkl_options *o, const char *path, char *const argv[]) {
   sigaction(SIGILL, &sa, NULL);
 
   sys_init(rootbuf, selfreal);
+  gpu_prepare(getenv("DOCKLESS_GPU"));
   for (int k = 0; k < o->nmounts; k++) {  // bind mounts: the place in the container made, then the table
     char spec[2100], host[PATH_MAX], at[PATH_MAX];
     strlcpy(spec, o->mounts[k], sizeof spec);

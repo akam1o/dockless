@@ -1,0 +1,14 @@
+diff --git a/common/base/Thread_pthread.cpp b/common/base/Thread_pthread.cpp
+--- a/common/base/Thread_pthread.cpp
++++ b/common/base/Thread_pthread.cpp
+@@ -150,4 +150,10 @@
+ void Thread::maskAllSignals() {
+     sigset_t set;
+     sigfillset(&set);
++#ifdef __APPLE__
++    // Darwin can retry a synchronous fault forever if its signal is blocked.
++    sigdelset(&set, SIGSEGV);
++    sigdelset(&set, SIGBUS);
++    sigdelset(&set, SIGILL);
++#endif
+     pthread_sigmask(SIG_SETMASK, &set, nullptr);

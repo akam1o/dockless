@@ -36,6 +36,7 @@ __attribute__((visibility("default"))) int dkl_exec(const dkl_options *o, const 
 // Linux signal numbers to, a line each, for the container's first process. --accept-execs: the engine makes
 // docker exec's processes (vm/exec.c); --exec: PATH run in ROOT's engine instead, as its client (client.c).
 __attribute__((visibility("default"))) int dkl_main(int argc, char **argv);
+__attribute__((visibility("default"))) int dkl_gpu_renderer_main(const char *dir, const char *name);
 
 // 1 when the calling process is in a sandbox already (an app's App Sandbox): an engine it starts inherits
 // it and cannot put on the container's own profile (sandbox.c), so the container would have the app's

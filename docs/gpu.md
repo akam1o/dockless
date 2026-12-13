@@ -13,7 +13,10 @@ Container (arm64 or x86-64 under FEX)
                                      │ ioctl, mmap
                                 /dev/dri/renderD128 (virtio-gpu render node)
 ───────────────────────────────────┼──────────────── dockless (the Linux kernel's role)
-                                vm/gpu.c ─ vm/gpu_renderer.c ─ gfxstream renderer (libgfxstream_backend.dylib)
+                                vm/gpu.c ─ vm/gpu_renderer_remote.c
+                                                │ socketpair and Mach
+───────────────────────────────────────────────┼──── dockless __gpu (child process)
+                                vm/gpu_server.c ─ vm/gpu_renderer.c ─ gfxstream(libgfxstream_backend.dylib)
                                                 │ replay Vulkan commands
                                            KosmicKrisp (Mesa's Vulkan on Metal, libvulkan_kosmickrisp.dylib)
                                                 │
@@ -43,8 +46,9 @@ Zink exposes OpenGL 4.6 in the container.
   - fstat, newfstatat and statx on the fd and stat on `/proc/self/fd/N` report the same node as
     stat on the path. The pipe's dev and ino identify it. libdrm functions that take an fd use
     fstat. As on Linux, `/proc/<pid>/fd/N` points to `/dev/dri/renderD128`.
-- On close, dockless destroys the context and drops resource references (`gpu_closed`,
-  vm/process.c).
+- When the last fd closes, `gpu_closed` removes the node and handles from the table. A dedicated
+  thread destroys the context, retires fences and drops resource references in order. The node's
+  slot stays reserved until then.
 - Changes to existing files are hooks of 1–2 lines each (ioctl in vm/syscall.c, mmap in
   vm/task.c, sobj_put in vm/memory.c, fd link targets in vm/procfs.c and the paths, stat and
   fstat above).
@@ -122,8 +126,10 @@ determines which calls the guest driver uses.
     back lets guest reads and writes reach the blob.
   - In the prototype, `DOCKLESS_GPU_TRACE=1` shows that the guest and gfxstream see each other's
     writes.
-- Planned. Move the renderer to a separate process, receive blobs as Mach memory entries and map
-  them with mach_vm_map. Placement in chunks stays the same.
+- The renderer uses mach_make_memory_entry_64 (MAP_MEM_VM_SHARE) on the pages from resource_map
+  to make a right for sharing and sends it by Mach with the request number. The engine maps the
+  pages shared at a free address with mach_vm_map and releases the right. This mapping supplies
+  the pages for the chunks above. resource_unmap removes both processes' mappings.
 
 ## Fences and syncobjs
 
@@ -185,9 +191,35 @@ determines which calls the guest driver uses.
   - dockless only supplies the node (planned options to enable it are `--gpus` or
     `--device /dev/dri`). The image or the app embedding dockless decides whether to replace the
     driver or Mesa. dockless leaves the container's files alone.
-- **Planned (separate process).** The prototype uses dlopen to load the renderer into the
-  dockless process. This requires disabling the engine sandbox (`DOCKLESS_NO_SANDBOX=1`).
-  For production, run the renderer in a separate process (`dkl-gpu`) and use Metal only there.
+
+## The renderer process (implemented)
+
+- With `DOCKLESS_GPU` set to the absolute path of the host library directory, each engine starts
+  one child. Before entering the sandbox, `gpu_prepare` in `run.c` starts the same executable as
+  `dockless __gpu <dir> <name>`. The child gets only one end of a socketpair (fd 3) and stderr.
+  It loads gfxstream and KosmicKrisp without using Hypervisor.framework. It handles guest
+  commands outside the engine's sandbox. Test with trusted images.
+- The parent registers a one-time name with bootstrap_check_in. The child finds it with
+  bootstrap_look_up and passes a reply port. Both check the sender PID of Mach messages and
+  release the registration port once they exchange the dedicated blob port. From then on the
+  engine uses only established channels. The only addition to Seatbelt allows signals to
+  children (`(allow signal (target children))`) so the engine can kill a hung child with
+  SIGKILL.
+- The socket carries an operation, sequence number and arguments (names and commands follow as
+  bytes). The reply carries the same number, the result and any capset contents needed. Only one
+  request is outstanding at a time. Number 0 marks asynchronous fence completions, which the
+  engine's reader thread handles even while waiting for a reply. If startup fails, the node
+  stays hidden.
+- **Disconnects and timeouts.** If a reply takes more than 10 seconds from send (30 seconds for
+  context_destroy) or the connection breaks, the engine logs one error, terminates the child and
+  reaps it. A dedicated thread in the child also watches for disconnects and kills the child
+  with SIGKILL if the engine exits first. Pending and subsequent GPU ioctls and new GPU mmaps
+  return EIO. All outstanding fences count as complete, sync files become readable and syncobj
+  waiters wake up. Pages already in the guest remain readable and writable until resource
+  release. The container keeps running. The renderer does not restart.
+- `scripts/gpu/gfxstream-fault-signals.patch` leaves synchronous exception signals unblocked
+  even in gfxstream's Thread::maskAllSignals. Rebuild with this patch to detect the CTS faults
+  below promptly. Hangs go undetected while no reply is due.
 
 ## Test results
 
@@ -234,11 +266,17 @@ M4.
 ```
 make && mkdir -p .build/gpu-test/lib
 # Put libgfxstream_backend.dylib and libvulkan_kosmickrisp.dylib in .build/gpu-test/lib/
-# Use a separate DOCKLESS_HOME (the default ~/.dockless conflicts with the launchd server)
-DOCKLESS_HOME=/tmp/gpu-home DOCKLESS_NO_SANDBOX=1 DOCKLESS_GPU=$PWD/.build/gpu-test/lib bin/dockless serve --socket /tmp/dkl-gpu.sock
-# Image: ubuntu:24.04 + libvulkan1 vulkan-tools mesa-utils xvfb, /usr/lib/<arch>-linux-gnu/libvulkan_gfxstream.so,
-#   /usr/share/vulkan/icd.d/gfxstream_vk_icd.json({"ICD":{"library_path":"libvulkan_gfxstream.so","api_version":"1.3.0"}})
-DOCKER_HOST=unix:///tmp/dkl-gpu.sock docker run --rm <image> vulkaninfo --summary
+# Start with a separate home and socket from the launchd server
+DOCKLESS_HOME="$PWD/.build/gpu-test/home" DOCKLESS_GPU="$PWD/.build/gpu-test/lib" \
+  bin/dockless serve --socket /tmp/dkl-gpu-d5.sock
+
+# In another terminal, select the gfxstream that ships with arm64 Ubuntu
+export DOCKER_HOST=unix:///tmp/dkl-gpu-d5.sock
+docker run --rm ubuntu:24.04 sh -ec '
+  apt-get update
+  DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends vulkan-tools mesa-vulkan-drivers libvulkan1
+  test -c /dev/dri/renderD128
+  VK_DRIVER_FILES=/usr/share/vulkan/icd.d/gfxstream_vk_icd.json vulkaninfo --summary'
 # OpenGL: Xvfb :1 & DISPLAY=:1 MESA_LOADER_DRIVER_OVERRIDE=zink LIBGL_KOPPER_DRI2=1 MESA_VK_WSI_DEBUG=sw,noshm glxinfo -B
 ```
 
@@ -261,8 +299,8 @@ DOCKER_HOST=unix:///tmp/dkl-gpu.sock docker run --rm <image> vulkaninfo --summar
     Estimate several days to 1 week.
 - **Suspend.** dockless has no container checkpoints yet (docker pause works because the
   renderer keeps its state). Keep GPU state restorable.
-  - Run the renderer in a separate process with `ANDROID_GFXSTREAM_CAPTURE_VK_SNAPSHOT=1` and
-    use `stream_renderer_snapshot` and `restore`.
+  - Start the renderer with `ANDROID_GFXSTREAM_CAPTURE_VK_SNAPSHOT=1` and use
+    `stream_renderer_snapshot` and `restore`.
   - dockless keeps the resource table (res, ctx and chunks holding blobs) and timeline fence
     values. On restore, have the renderer export the blobs again and put them back in the same
     chunks.
@@ -311,16 +349,8 @@ DOCKER_HOST=unix:///tmp/dkl-gpu.sock docker run --rm <image> vulkaninfo --summar
     upstream yet.
 - Both patches apply to the container's Mesa (Zink). Production use needs a patched Mesa in the
   container or an upstream fix.
-- **Renderer failures take the engine down too.** The prototype runs the renderer in the same
-  process, so if gfxstream or KosmicKrisp crashes or hangs, the container's engine crashes or
-  hangs with it.
-  - `gpu_closed` calls `context_destroy` while holding `proc_lock` and `gpu_lock`. gfxstream
-    waits for RenderThread to exit. If RenderThread stalls (the looping fault below), a process
-    exit hangs the whole engine. Killing the container clears it.
-  - With a separate process, the engine need only kill that process and return an error on the
-    node in either case. This is essential before production use.
-- **Host-side gfxstream bugs found by CTS.** These bugs are outside dockless but crash the
-  engine for the reason above.
+- **Host-side gfxstream bugs found by CTS.** The measurements above predate the move to a
+  separate renderer process.
   - For `memory.requirements.create_info.image.regular_tiling_linear`,
     `on_vkGetDeviceImageMemoryRequirements` (vk_decoder_global_state.cpp:3393) passes the
     original ASTC format and linear tiling to KosmicKrisp before checking whether ASTC needs
@@ -338,8 +368,8 @@ DOCKER_HOST=unix:///tmp/dkl-gpu.sock docker run --rm <image> vulkaninfo --summar
     and 1.3.
   - **What should crash appears to spin at 100% CPU.** gfxstream blocks all signals when
     creating a RenderThread (`Thread::maskAllSignals`, `sigfillset`). On macOS a faulting thread
-    with SIGSEGV blocked repeats the same instruction instead of dying. When moving to a
-    separate process, unblock SIGSEGV, SIGBUS and SIGILL on RenderThread so crashes are visible.
+    with SIGSEGV blocked repeats the same instruction instead of dying. The patch above leaves
+    SIGSEGV, SIGBUS and SIGILL unblocked on RenderThread.
   - In `api.info.get_physical_device_properties2.properties.basic`, gfxstream exposes
     `VK_EXT_pci_bus_info` but leaves `VkPhysicalDevicePCIBusInfoPropertiesEXT` unfilled.
 - **The guest driver leaves the node open.** Each pair of vkCreateInstance and vkDestroyInstance
@@ -354,5 +384,4 @@ DOCKER_HOST=unix:///tmp/dkl-gpu.sock docker run --rm <image> vulkaninfo --summar
 - Limits on resource count and total blob size, and poll on the node.
 - For 0.4.0, the estimate is 2–3 weeks for headless Vulkan and OpenGL (offscreen rendering and
   compute) under an experimental `--gpus`.
-  Allow 1 week for a separate process, 1 week for the remaining ioctls and 1 day to enable the
-  node with `--gpus`.
+  Allow 1 week for the remaining ioctls and 1 day to enable the node with `--gpus`.

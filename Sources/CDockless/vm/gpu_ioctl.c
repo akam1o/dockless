@@ -102,9 +102,11 @@ static int io_prime(struct gpu_request *q) {
   } else {
     int h = fd_host(q->p, a->fd);
     int r = h < 0 ? 0 : dma_resource(h);
+    pthread_mutex_unlock(&proc_lock);  // gpu_lock keeps the dma-buf alive through attach
     int hd = r ? gem_install(q->slot, r, 1) : h < 0 ? -EBADF : -EINVAL;
     if (hd < 0) e = hd;
     else a->handle = hd;
+    return e;
   }
   pthread_mutex_unlock(&gpu_lock);
   if (fd >= 0) e = sync_copy_out(q, fd, &a->fd, 0);
@@ -172,6 +174,7 @@ static int io_get_caps(struct gpu_request *q) {
   if (c->id != CAPSET_GFXSTREAM_VULKAN) return -EINVAL;
   gpu.renderer.get_cap_set(c->id, &maxv, &size);
   uint8_t *buf = calloc(1, size ? size : 1);
+  if (!buf) return -ENOMEM;
   gpu.renderer.fill_caps(c->id, c->ver, buf);
   int e = put_guest(q, c->addr, buf, size < c->size ? size : c->size);
   free(buf);
@@ -271,7 +274,7 @@ struct submission {
   struct exec_args *x;
   uint8_t *cmd;
   uint32_t *bos;
-  int fd, ringed, added_timeline;
+  int fd, host, ringed, added_timeline;
   struct point f;
 };
 
@@ -291,6 +294,7 @@ static int copy_out(struct gpu_request *q) {
 
 // proc_lock keeps the fd private through copyout.
 int sync_copy_out(struct gpu_request *q, int fd, int32_t *result, int e) {
+  if (gpu_dead()) e = -EIO;
   if (!e) {
     *result = fd;
     e = copy_out(q);
@@ -342,13 +346,14 @@ static int exec_submit(struct gpu_request *q, struct submission *s) {
   struct point *f = &s->f;
   if (f->id && gpu.renderer.create_fence(ctx, f->ring, s->ringed, f->id) &&
       gpu.renderer.create_fence(ctx, f->ring, s->ringed, f->id)) {
+    if (gpu_dead()) return -EIO;
     // The commands ran. A later callback covers this id too. Only ring timelines
     // retire automatically at context destruction, so remember the global submitter.
     if (!warned) fprintf(stderr, "[dockless gpu] no fence for submitted work; completing at the next fence or context end\n");
     warned = 1;
     if (!s->ringed) {
       f->slot = q->slot;
-      if (s->fd >= 0) fence_set_slot(fd_host(q->p, s->fd), q->slot);
+      if (s->fd >= 0) fence_set_slot(s->host, q->slot);
     }
   }
   return 0;
@@ -381,13 +386,34 @@ static int io_execbuffer(struct gpu_request *q) {
     if (x->flags & 2) pthread_mutex_lock(&proc_lock);
     pthread_mutex_lock(&gpu_lock);
     e = exec_reserve(q, &s);
+    // Keep the number reserved and the pipe private until copyout. Pin the
+    // table across exit or exec unsharing it while the renderer runs.
+    files_t *files = NULL;
+    if (s.fd >= 0) {
+      files = q->p->files;
+      files->users++;
+      s.host = files->host[s.fd];
+      files->host[s.fd] = FD_RESERVED;
+    }
+    if (x->flags & 2) pthread_mutex_unlock(&proc_lock);
     if (!e) e = exec_submit(q, &s);
     if (!e) exec_commit(&s);
     else if (s.added_timeline) fence_cancel();
     if (deps) syncobj_finish(deps, e ? NULL : &s.f);
     pthread_mutex_unlock(&gpu_lock);
-    if (s.fd >= 0) e = sync_copy_out(q, s.fd, &x->fence_fd, e);
-    if (x->flags & 2) pthread_mutex_unlock(&proc_lock);
+    if (files) {
+      pthread_mutex_lock(&proc_lock);
+      if (files == q->p->files) {
+        files->host[s.fd] = s.host;
+        e = sync_copy_out(q, s.fd, &x->fence_fd, e);
+      } else {
+        files->host[s.fd] = -1;
+        href_put(s.host);
+        e = -EBADF;
+      }
+      files_put(files);
+      pthread_mutex_unlock(&proc_lock);
+    }
   }
   free(s.bos); free(s.cmd);
   pthread_mutex_lock(&gpu_lock);
@@ -485,6 +511,7 @@ int gpu_ioctl(vtask_t *t, int g, uint64_t req, uint64_t arg, int64_t *r) {
   int dma = !node && dma_resource(q.h);
   if (!node) q.slot = dma ? 0 : sync_file_slot(q.h);
   int handled = q.slot >= 0;
+  if (handled && gpu_dead()) e = -EIO;
   if (handled && !e) {
     if (node) q.ctx = gpu_context(q.slot);
     if (!cmd || type != (node ? 'd' : dma ? 'b' : '>')) {
@@ -499,7 +526,7 @@ int gpu_ioctl(vtask_t *t, int g, uint64_t req, uint64_t arg, int64_t *r) {
   pthread_mutex_unlock(&proc_lock);
   if (!handled) return 0;
   if (!e && !q.skip_out) e = copy_out(&q);
-  *r = e;
+  *r = gpu_dead() ? -EIO : e;
   if (gpu.trace) trace_req(req, t0);
   return 1;
 }

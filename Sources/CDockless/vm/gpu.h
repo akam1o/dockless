@@ -23,6 +23,10 @@ struct gpu_renderer {
 typedef void (*gpu_done_fn)(uint32_t ctx, uint32_t ring, int ringed, uint64_t id);
 int gpu_renderer_load(const char *dir, int verbose, gpu_done_fn done, struct gpu_renderer *out);
 
+int gpu_remote_renderer(struct gpu_renderer *out);
+void gpu_device_lost(void);
+int gpu_dead(void);
+
 #define MAXRES 4096
 void gpu_fence_done(uint32_t ctx, uint32_t ring, int ringed, uint64_t id);
 int gpu_make_tree(const char *priv, int cleanup);
@@ -38,7 +42,7 @@ struct point_set {
 };
 // Shared by every GEM handle and dma-buf alias.
 struct res {
-  int used, handles;
+  int used, handles, closing;  // references transferred to queued contexts
   struct { int files, access; } dma;  // shared export state, access mode + 1
   void *mapped;  // renderer mapping held until res_drop, across guest munmaps
   uint64_t size, serial;
@@ -48,6 +52,10 @@ struct res {
 };
 
 // Lock order: proc_lock, mm, gpu_lock, fence_lock. Renderer callbacks take only fence_lock.
+// Never call the renderer under proc_lock or fence_lock. gpu_lock still
+// serializes caps, context creation, attach/detach, submit, fence creation,
+// blob creation, map and map rollback. The FIFO worker drops it for destroy,
+// unmap and unref. A slot stays reserved through fence retirement and cleanup.
 extern pthread_mutex_t gpu_lock, fence_lock;
 extern struct gpu_device {
   struct gpu_renderer renderer;
@@ -131,6 +139,6 @@ extern int (*gpu_vm_unmap)(uint64_t, uint64_t);
 extern int (*gpu_vm_map)(void *, uint64_t, uint64_t, int);
 extern int (*gpu_remap)(void *, void *);
 extern uint64_t (*gpu_chunk)(void);
-void gpu_install(const struct gpu_renderer *renderer);
+int gpu_install(const struct gpu_renderer *renderer);
 void gpu_reset(void);
 void gpu_node_reset(void);

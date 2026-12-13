@@ -191,6 +191,7 @@ typedef struct { uint64_t bias, entry, phdr; int phnum; } image_t;
 // A guest fd names a host fd; dup and fork share the host fd (a Linux open file description) with a
 // count, so one file has one host number and sys/'s per-fd state (eventfd, signalfd, directory
 // streams) stays with it. Close-on-exec belongs to the guest fd.
+#define FD_RESERVED (-2)  // private until EXECBUFFER publishes its sync file
 typedef struct files { int users, n; int *host; uint8_t *cloexec; } files_t;  // -1: free
 #define MAXHOSTFD 65536
 #define HREF_MAX (MAXHOSTFD + 65536)  // host fds, then the image's open files (sys/vfd.c, VFD_BASE)
@@ -407,6 +408,7 @@ int gpu_mmap_obj(int h, uint64_t addr, uint64_t len, uint64_t *off, sobj_t **obj
 int gpu_ioctl(vtask_t *t, int g, uint64_t req, uint64_t arg, int64_t *r);  // the node's ioctls, a sync file's (1: answered)
 void gpu_wake(void);  // signals and task exit
 void gpu_dma_adopt(int h);  // identify a received pipe before publishing the descriptor
+void gpu_drain(void);  // no engine locks held
 void gpu_closed(int h);  // a host fd's last reference gone
 int64_t vm_mremap(mm_t *m, uint64_t old, uint64_t olen, uint64_t nlen, int flags, uint64_t naddr);
 int64_t vm_mprotect(mm_t *m, uint64_t addr, uint64_t len, int prot);

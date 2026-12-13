@@ -51,7 +51,7 @@ void enter_sandbox(const char *root, const char *self) {
   sbpl_quote(qnet, sizeof qnet, rnet);
   int pn = snprintf(prof, sizeof prof,
            "(version 1)(deny default)"
-           "(allow process-fork)(allow process-exec (literal %s) (literal %s))(allow signal (target same-sandbox))"
+           "(allow process-fork)(allow process-exec (literal %s) (literal %s))(allow signal (target same-sandbox) (target children))"
            "(allow file-map-executable (literal %s) (literal %s) (subpath \"/usr/lib\") (subpath \"/System\"))"
            "(allow sysctl-read)(allow dynamic-code-generation)(allow ipc-posix-shm*)(allow ipc-sysv*)"
            "(allow mach-lookup (global-name \"com.apple.FSEvents\"))"

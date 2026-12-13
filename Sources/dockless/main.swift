@@ -51,6 +51,9 @@ func dispatch(_ args: [String]) -> Int32 {
     case "serve": return command(1) { try Serve.main(rest) }
     case "service": return command(1) { try Service.main(rest) }
     case "unsupported": return command(1) { try Unsupported.main(rest) }
+    case "__gpu":
+        guard rest.count == 2 else { return usage(2) }
+        return dkl_gpu_renderer_main(rest[0], rest[1])
     case "__monitor":  // a container's monitor, started by the server (API/Monitor.swift)
         guard rest.count == 1 else { return usage(2) }
         return Serve.monitor(rest[0])

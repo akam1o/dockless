@@ -38,7 +38,10 @@ static uint64_t tl_done(uint32_t ctx, uint32_t ring) {
   int k = tl_find(ctx, ring);
   return k < 0 ? UINT64_MAX : tl[k].done;  // context gone
 }
+static _Atomic int dead;
+int gpu_dead(void) { return dead; }
 int point_done(struct point p) {
+  if (dead) return 1;
   return (p.slot >= 0 && retired[p.slot] >= p.id) || tl_done(p.ctx, p.ring) >= p.id;
 }
 // Keep the writer even after signalling. The kernel counts readers in queued SCM_RIGHTS
@@ -162,6 +165,13 @@ static void fence_signal(uint32_t ctx, uint32_t ring, int retiring) {
   }
   dma_poll_update(NULL);
   pthread_cond_broadcast(&gpu_cond);
+}
+// Keep reservations intact: a submission in flight can still roll one back.
+void gpu_device_lost(void) {
+  pthread_mutex_lock(&fence_lock);
+  dead = 1;
+  fence_signal(0, 0, 1);
+  pthread_mutex_unlock(&fence_lock);
 }
 #define TRACE_FENCES 1024
 static uint64_t fence_t0[TRACE_FENCES];
@@ -503,6 +513,7 @@ int fence_reserve(struct point *p, int *added) {
 }
 
 void gpu_fence_reset(void) {
+  dead = 0;
   while (watches) watch_close(watches->h);
   for (int i = 0; i < MAXFENCE; i++) if (fences[i].used) fence_drop(i);
   free(tl); tl = NULL; ntl = captl = 0;

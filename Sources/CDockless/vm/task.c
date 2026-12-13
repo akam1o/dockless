@@ -599,6 +599,7 @@ int vm_start(const char *path, char **argv, char **envp, const char *host, const
   while (container_status < 0) pthread_cond_wait(&proc_cond, &proc_lock);
   int st = container_status;
   pthread_mutex_unlock(&proc_lock);
+  gpu_drain();
   stats_print();
   return (st & 0x7f) ? 128 + (st & 0x7f) : (st >> 8) & 255;
 }

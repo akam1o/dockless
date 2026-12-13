@@ -47,7 +47,14 @@ enum dkl_test_gpu_op {
   DKL_GPU_GET_CAP_SET, DKL_GPU_FILL_CAPS, DKL_GPU_VM_UNMAP, DKL_GPU_VM_MAP, DKL_GPU_REMAP, DKL_GPU_CHUNK, DKL_GPU_NOPS
 };
 int dkl_test_gpu_install(int on);  // 0: force off regardless of DOCKLESS_GPU
+int dkl_test_gpu_remote(void);
+void dkl_test_gpu_disconnect(void);
 void dkl_test_gpu_reset(void);
+void dkl_test_gpu_drain(void);
+void dkl_test_gpu_block(enum dkl_test_gpu_op op, int nth);
+int dkl_test_gpu_blocked(void);
+void dkl_test_gpu_unblock(void);
+int dkl_test_gpu_slot(struct proc *p, int fd);
 int dkl_test_gpu_calls(enum dkl_test_gpu_op op);
 void dkl_test_gpu_fail(enum dkl_test_gpu_op op, int nth);  // nth subsequent call, -n fails the next n calls, 0 cancels
 int dkl_test_gpu_contexts(void);
