@@ -290,6 +290,27 @@ extension Engine {
             #expect(sys(-1) == -38)
         }
 
+        @Test func procCleanup() throws {
+            let b = Box()
+            var out = [CChar](repeating: 0, count: 4096)
+            try #require(proc_path("/proc", &out, 1) == 0)
+            let dir = str(out)
+            try #require(dir.hasPrefix(b.priv + "/proc-"))
+            try #require(proc_path("/proc/sys/net/core/somaxconn", &out, 1) == 0)
+            let fm = FileManager.default
+            let threads = dir + "-threads"
+            try fm.createDirectory(atPath: threads, withIntermediateDirectories: false)
+            try Data().write(to: URL(fileURLWithPath: threads + "/1-status"))
+            try Data().write(to: URL(fileURLWithPath: b.priv + "/keep"))
+            proc_cleanup()
+            proc_cleanup()
+            #expect(try fm.contentsOfDirectory(atPath: b.priv) == ["keep"])
+            #expect(proc_dir_ready() == 0)
+            #expect(proc_path("/proc", &out, 1) == -2)
+            #expect(sys_cpu_path("online", &out) == -2)
+            #expect(try fm.contentsOfDirectory(atPath: b.priv) == ["keep"])
+        }
+
         @Test func procFilesForThisProcess() throws {
             let b = Box()
             b.dir("/usr/bin")

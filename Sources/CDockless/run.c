@@ -126,6 +126,7 @@ int dkl_exec(const dkl_options *o, const char *path, char *const argv[]) {
   vm_exec_listen();  // --accept-execs: docker exec's socket (vm/exec.c), bound before the sandbox (one not had: said, no execs)
   memfd_sweep();
   atexit(memfd_cleanup);
+  atexit(proc_cleanup);
   enter_sandbox(rootbuf, selfreal);
 
   char **genv = env_or_default(o);

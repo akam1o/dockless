@@ -23,7 +23,7 @@ void dkl_test_reset(const char *r, const char *private_dir) {
   dkl_ids_cur = NULL;
   sys_set_hostname("");
   dkl_exe_guest[0] = 0;
-  proc_dir[0] = 0;  // (made again, under private_dir, when a /proc file is first asked for)
+  dkl_test_proc_reset();
   dkl_proc_hook = NULL;
   sys_set_private_dir(private_dir);
   sys_init(r, "/dockless");

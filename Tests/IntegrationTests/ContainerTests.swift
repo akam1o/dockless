@@ -1305,6 +1305,17 @@ import Testing
                 + "socket No such device or address\n")
     }
 
+    @Test func procCleanup() throws {
+        var tmp = [CChar](repeating: 0, count: Int(PATH_MAX))
+        try #require(confstr(_CS_DARWIN_USER_TEMP_DIR, &tmp, tmp.count) > 0)
+        let base = String(decoding: tmp.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        let r = try F.dockless(["/bin/cat", "/proc/sys/net/core/somaxconn", "/proc/thread-self/status"])
+        try F.check(r, "proc cleanup")
+        #expect(r.stdout.contains("Name:"))
+        let files = try FileManager.default.contentsOfDirectory(atPath: base + "dockless")
+        #expect(files.filter { $0.hasPrefix("proc-\(r.pid)-") }.isEmpty)
+    }
+
     // a memfd's host file, in dockless's private directory, gone as it closes and as the engine exits with it open
     // (unlinked inside the sandbox too)
     @Test(arguments: ["close", "exit"])

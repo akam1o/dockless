@@ -3,11 +3,18 @@
 #include "sys.h"
 
 static FILE *open_private(const char *path);
-static void proc_cleanup(void);
 
 // The files programs commonly read, written fresh on each lookup into a per-process directory.
 char dkl_exe_guest[4096] = {0};  // the guest path being run, for /proc/self/exe
 char proc_dir[256] = {0};
+static pthread_mutex_t proc_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t idle = PTHREAD_COND_INITIALIZER;
+static int closing, active;
+
+void dkl_test_proc_reset(void) {
+  closing = 0;
+  proc_dir[0] = 0;
+}
 
 // when the Mac booted, as Linux's btime: what ps adds a process's start (since boot, in ticks) to
 static time_t boot_time(void) {
@@ -35,23 +42,17 @@ static void remove_tree(const char *dir) {
   rmdir(dir);
 }
 
-static void proc_cleanup(void) {
+void proc_cleanup(void) {
+  pthread_mutex_lock(&proc_mu);
+  if (closing) { pthread_mutex_unlock(&proc_mu); return; }
+  closing = 1;
+  while (active) pthread_cond_wait(&idle, &proc_mu);
+  pthread_mutex_unlock(&proc_mu);
   if (!proc_dir[0]) return;
-  char sub[512];  // /proc/sys's and /proc/net's directories
-  snprintf(sub, sizeof sub, "%s/sys", proc_dir);
-  remove_tree(sub);
-  snprintf(sub, sizeof sub, "%s/net", proc_dir);
-  remove_tree(sub);
-  snprintf(sub, sizeof sub, "%s-threads", proc_dir);  // (vm/procfs.c's /proc/thread-self/status files, beside it)
-  remove_tree(sub);
-  DIR *d = opendir(proc_dir);
-  if (d) {
-    struct dirent *e;
-    char p[512];
-    while ((e = readdir(d))) if (e->d_name[0] != '.') { snprintf(p, sizeof p, "%s/%s", proc_dir, e->d_name); unlink(p); }
-    closedir(d);
-  }
-  rmdir(proc_dir);
+  char threads[512];
+  snprintf(threads, sizeof threads, "%s-threads", proc_dir);  // vm/procfs.c's thread-self/status files
+  remove_tree(threads);
+  remove_tree(proc_dir);
 }
 
 // a private directory for generated files: mkdtemp in the per-user temporary directory
@@ -76,28 +77,46 @@ const char *sys_private_dir(void) {
   return dir[0] ? dir : NULL;
 }
 
-int proc_dir_ready(void) {
+static int make_proc_dir(void) {
   if (proc_dir[0]) return 1;
   const char *base = sys_private_dir();
   if (!base) return 0;
   char tmpl[256];
-  snprintf(tmpl, sizeof tmpl, "%s/proc-XXXXXX", base);
+  if (snprintf(tmpl, sizeof tmpl, "%s/proc-%d-XXXXXX", base, getpid()) >= (int)sizeof tmpl) return 0;
   if (!mkdtemp(tmpl)) { DBG("proc dir %s: %s\n", tmpl, strerror(errno)); return 0; }
   strlcpy(proc_dir, tmpl, sizeof proc_dir);
   return 1;
 }
 
+// PID 1 can exit while another thread is still populating the tree.
+static int proc_begin(int populate) {
+  pthread_mutex_lock(&proc_mu);
+  int ready = !closing && make_proc_dir();
+  if (ready && populate) active++;
+  pthread_mutex_unlock(&proc_mu);
+  return ready;
+}
+
+int proc_dir_ready(void) { return proc_begin(0); }
+
+static int proc_end(int result) {
+  pthread_mutex_lock(&proc_mu);
+  if (!--active && closing) pthread_cond_signal(&idle);
+  pthread_mutex_unlock(&proc_mu);
+  return result;
+}
+
 // /sys/devices/system/cpu/{online,possible,present}: what glibc's get_nprocs reads first
 int sys_cpu_path(const char *name, char *out) {
   if (strcmp(name, "online") && strcmp(name, "possible") && strcmp(name, "present")) return -2;
-  if (!proc_dir_ready()) return -2;
+  if (!proc_begin(1)) return -2;
   snprintf(out, 4096, "%s/cpu-%s", proc_dir, name);
   int n = 1; size_t l = sizeof n; sysctlbyname("hw.ncpu", &n, &l, NULL, 0);
   FILE *f = open_private(out);
-  if (!f) return -2;
+  if (!f) return proc_end(-2);
   if (n > 1) fprintf(f, "0-%d\n", n - 1); else fputs("0\n", f);
   fclose(f);
-  return 0;
+  return proc_end(0);
 }
 
 // /etc/resolv.conf: the Mac's IPv4 name servers (a link-local IPv6 one cannot be reached from here),
@@ -194,16 +213,15 @@ static int net_tree(const char *name, char *out) {
   return 0;
 }
 
-int proc_path(const char *guest, char *out, int follow) {
+static int populate_proc(const char *guest, char *out, int follow) {
   // /proc/sys and /proc/net there when /proc is first listed, and below a descriptor of it (the VM's /proc too)
-  if (!strcmp(guest, "/proc") && proc_dir_ready()) { char t[4096]; sys_tree("sys", t); net_tree("net", t); }
-  if (dkl_proc_hook) { if (!proc_dir_ready()) return -2; int r = dkl_proc_hook(guest, out, follow, proc_dir); if (r != 1) return r; }
+  if (!strcmp(guest, "/proc")) { char t[4096]; sys_tree("sys", t); net_tree("net", t); }
+  if (dkl_proc_hook) { int r = dkl_proc_hook(guest, out, follow, proc_dir); if (r != 1) return r; }
   char me[32];
   snprintf(me, sizeof me, "/proc/%d/", getpid());
   const char *rest = !strncmp(guest, "/proc/self/", 11) ? guest + 11 : !strncmp(guest, "/proc/thread-self/", 18) ? guest + 18
                    : !strncmp(guest, me, strlen(me)) ? guest + strlen(me) : NULL;
   if (!strcmp(guest, "/proc/self") || !strcmp(guest, "/proc") || !strcmp(guest, "/proc/thread-self")) {  // directories
-    if (!proc_dir_ready()) return -2;
     strlcpy(out, proc_dir, 4096);
     return 0;
   }
@@ -213,7 +231,6 @@ int proc_path(const char *guest, char *out, int follow) {
   if (rest && !strcmp(rest, "cwd")) { if (!getcwd(out, 4096)) return -2; return 0; }
   if (rest && !strcmp(rest, "fd")) { strlcpy(out, "/dev/fd", 4096); return 0; }
   const char *name = rest ? rest : guest + 6;
-  if (!proc_dir_ready()) return -2;
   if (!rest && (!strcmp(name, "sys") || !strncmp(name, "sys/", 4))) return sys_tree(name, out);
   if (!rest && (!strcmp(name, "net") || !strncmp(name, "net/", 4))) return net_tree(name, out);
   char flat[256];
@@ -264,6 +281,11 @@ int proc_path(const char *guest, char *out, int follow) {
   if (!f) return -2;
   fclose(f);
   return 0;
+}
+
+int proc_path(const char *guest, char *out, int follow) {
+  if (!proc_begin(1)) return -2;
+  return proc_end(populate_proc(guest, out, follow));
 }
 
 // A bind mount or volume: the guest path G is the host path S (a directory or a single file). Paths

@@ -104,6 +104,7 @@ void memfd_sweep_if(int (*open_elsewhere)(const char *path));
 void memfd_cleanup(void);
 pid_t dkl_test_dead_pid(void);
 int proc_dir_ready(void);
+void proc_cleanup(void);
 int proc_path(const char *guest, char *out, int follow);
 int sys_cpu_path(const char *name, char *out);
 int resolv_path(char *out);
