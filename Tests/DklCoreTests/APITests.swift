@@ -244,6 +244,45 @@ enum Wire {
         #expect(Wire.call("GET", "/networks/unit-net").status == 404)
     }
 
+    @Test func mountOptions() throws {
+        let mounts: [[String: Any]] = [
+            ["Type": "bind", "Source": "~/files", "Target": "/files", "ReadOnly": true],
+            ["Type": "tmpfs", "Target": "/scratch", "ReadOnly": true],
+            ["Type": "volume", "Source": "unit-data", "Target": "/data"],
+            ["Type": "volume", "Source": "unused"],
+        ]
+        let hc: [String: Any] = [
+            "Binds": ["~/src:/src:shared,rro", "./dir:/dir:ro,cached", "unit-cache:/cache:cached,ro"],
+            "Mounts": mounts, "Tmpfs": ["/ram": "size=8m,ro"],
+        ]
+        _ = create("unit-options", ["Cmd": ["true"], "HostConfig": hc])
+        defer {
+            remove("unit-options")
+            for name in ["unit-data", "unit-cache"] { #expect(Wire.call("DELETE", "/volumes/" + name).status == 204) }
+        }
+        do {
+            API.lock.lock()
+            defer { API.lock.unlock() }
+            let c = try #require(API.container("unit-options"))
+            let args = try API.mounts(c)
+            let info = API.mountsInfo(c)
+            #expect(info.count == 7 && args.count == 7)
+            #expect(args.contains(NSHomeDirectory() + "/src:/src"))
+            #expect(args.contains(NSHomeDirectory() + "/files:/files:ro"))
+            #expect(args.contains("//./dir:/dir:ro"))
+            for dst in ["/ram", "/scratch"] { #expect(args.contains(API.tmpfsDir(c, dst) + ":" + dst + ":ro")) }
+            #expect(args.contains(Store.volume("unit-cache") + ":/cache:ro"))
+            for m in info {
+                let dst = try #require(m["Destination"] as? String)
+                let path = m["Type"] as? String == "tmpfs" ? API.tmpfsDir(c, dst) : m["Source"] as? String ?? ""
+                let suffix = m["RW"] as? Bool == true ? "" : ":ro"
+                #expect(args.contains("\(path):\(dst)\(suffix)"))
+            }
+            #expect(API.volumeUsers("~/src").isEmpty && API.volumeUsers("unused").isEmpty)
+        }
+        for name in ["unit-data", "unit-cache"] { #expect(Wire.call("DELETE", "/volumes/" + name).status == 409) }
+    }
+
     @Test func volumes() {
         let v = Wire.call("POST", "/volumes/create", ["Name": "unit-vol", "Labels": ["k": "v"]])
         #expect(v.status == 201 && (v.json["Mountpoint"] as? String ?? "").hasSuffix("/store.noindex/v/unit-vol"))

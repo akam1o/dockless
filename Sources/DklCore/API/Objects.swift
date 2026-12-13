@@ -37,9 +37,18 @@ extension API {
     }
     // lock held
     static func volumeUsers(_ name: String) -> [Ctr] {
-        containers.values.filter { c in
-            (c.hostConfig["Binds"] as? [String] ?? []).contains { $0.hasPrefix(name + ":") }
-                || (c.hostConfig["Mounts"] as? [[String: Any]] ?? []).contains { ($0["Type"] as? String ?? "volume") == "volume" && $0["Source"] as? String == name }
+        guard validVolumeName(name) else { return [] }
+        return containers.values.filter { c in
+            let binds = c.hostConfig["Binds"] as? [String] ?? []
+            if binds.contains(where: { b in
+                let p = b.split(separator: ":")
+                return p.count >= 2 && p[0] == name
+            }) {
+                return true
+            }
+            return (c.hostConfig["Mounts"] as? [[String: Any]] ?? []).contains {
+                $0["Target"] is String && ($0["Type"] as? String ?? "volume") == "volume" && $0["Source"] as? String == name
+            }
         }
     }
     static func removeVolume(_ name: String) {

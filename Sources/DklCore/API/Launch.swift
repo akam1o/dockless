@@ -141,6 +141,8 @@ extension API {
         return Set(Run.capNames.indices.filter { caps >> UInt64($0) & 1 == 1 }.map { "CAP_" + Run.capNames[$0] })
     }
 
+    static func readOnly(_ options: String) -> Bool { options.split(separator: ",").contains("ro") }
+
     // HostConfig's Binds, Mounts and Tmpfs as the engine's HOST:GUEST[:ro]
     static func mounts(_ c: Ctr) throws -> [String] {
         var out: [String] = []
@@ -151,22 +153,27 @@ extension API {
         for b in c.hostConfig["Binds"] as? [String] ?? [] {
             let p = b.split(separator: ":").map(String.init)
             guard p.count >= 2 else { throw APIError(400, "invalid bind \(b)") }
-            try add(p[0], p[1], ro: p.count > 2 && p[2].split(separator: ",").contains("ro"))
+            try add(p[0], p[1], ro: p.count > 2 && readOnly(p[2]))
         }
         for m in c.hostConfig["Mounts"] as? [[String: Any]] ?? [] {
             guard let dst = m["Target"] as? String else { continue }
             let ro = m["ReadOnly"] as? Bool ?? false
             switch m["Type"] as? String ?? "volume" {
-            case "bind": try add(m["Source"] as? String ?? "", dst, ro: ro)
+            case "bind":
+                let src = m["Source"] as? String ?? ""
+                guard let path = Run.bindPath(src, startwd: "/") else { throw APIError(400, "invalid bind source \(src)") }
+                out.append("\(path):\(dst)\(ro ? ":ro" : "")")
             case "volume":
                 let name = m["Source"] as? String ?? ""  // (an anonymous one was named at create)
                 try ensureVolume(name, labels: [:], anonymous: (c.hostConfig["DklAnonymousVolumes"] as? [String] ?? []).contains(name))
                 try add(name, dst, ro: ro)
-            case "tmpfs": out.append("\(tmpfsDir(c, dst)):\(dst)")
+            case "tmpfs": out.append("\(tmpfsDir(c, dst)):\(dst)\(ro ? ":ro" : "")")
             default: throw APIError(400, "mount type \(m["Type"] ?? "") is not supported")
             }
         }
-        for (dst, _) in c.hostConfig["Tmpfs"] as? [String: String] ?? [:] { out.append("\(tmpfsDir(c, dst)):\(dst)") }
+        for (dst, options) in c.hostConfig["Tmpfs"] as? [String: String] ?? [:] {
+            out.append("\(tmpfsDir(c, dst)):\(dst)\(readOnly(options) ? ":ro" : "")")
+        }
         return out
     }
     static func tmpfsDir(_ c: Ctr, _ dst: String) -> String { "\(c.cdir)/tmpfs/\(Store.sha256(Data(dst.utf8)).prefix(12))" }

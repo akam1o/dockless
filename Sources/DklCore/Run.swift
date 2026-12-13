@@ -203,11 +203,15 @@ public enum Run {
         do { return try Engine.workingDirectory(wd, root: rootfs, image: lower) } catch let e as DocklessError { throw Failure(e.message) }
     }
 
+    static func bindPath(_ src: String, startwd: String) -> String? {
+        if src.hasPrefix("~") { return NSHomeDirectory() + src.dropFirst() }
+        if src.hasPrefix(".") { return "\(startwd)/\(src)" }
+        return src.hasPrefix("/") ? src : nil
+    }
+
     // Existing host volumes work with either root. New volumes start with the tree at guest.
     static func volumeSource(_ src: String, guest: String, rootfs: String, startwd: String, lower: String? = nil) throws -> String {
-        if src.hasPrefix("/") || src.hasPrefix(".") || src.hasPrefix("~") {
-            return src.hasPrefix("~") ? NSHomeDirectory() + src.dropFirst() : src.hasPrefix(".") ? "\(startwd)/\(src)" : src
-        }
+        if let path = bindPath(src, startwd: startwd) { return path }
         guard !src.contains("/"), !src.isEmpty else { throw Failure("a volume name is one path component") }
         let v = Store.volume(src)
         if v == Store.legacyVolume(src) { return v }

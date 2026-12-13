@@ -606,20 +606,25 @@ extension API {
         for b in c.hostConfig["Binds"] as? [String] ?? [] {
             let p = b.split(separator: ":").map(String.init)
             guard p.count >= 2 else { continue }
-            let rw = !(p.count > 2 && p[2].contains("ro"))
-            let vol = !p[0].hasPrefix("/") && !p[0].hasPrefix(".")
+            let mode = p.count > 2 ? p[2] : ""
+            let path = Run.bindPath(p[0], startwd: "/")
             out.append([
-                "Type": vol ? "volume" : "bind", "Name": vol ? p[0] : "", "Source": vol ? Store.volume(p[0]) : p[0], "Destination": p[1], "Mode": p.count > 2 ? p[2] : "",
-                "RW": rw, "Propagation": vol ? "" : "rprivate",
+                "Type": path == nil ? "volume" : "bind", "Name": path == nil ? p[0] : "", "Source": path ?? Store.volume(p[0]),
+                "Destination": p[1], "Mode": mode, "RW": !readOnly(mode), "Propagation": path == nil ? "" : "rprivate",
             ])
         }
         for m in c.hostConfig["Mounts"] as? [[String: Any]] ?? [] {
+            guard let dst = m["Target"] as? String else { continue }
             let t = m["Type"] as? String ?? "volume"
             let src = m["Source"] as? String ?? ""
+            let path = t == "volume" ? Store.volume(src) : t == "bind" ? Run.bindPath(src, startwd: "/") ?? src : ""
             out.append([
-                "Type": t, "Name": t == "volume" ? src : "", "Source": t == "volume" ? Store.volume(src) : src, "Destination": m["Target"] as? String ?? "",
+                "Type": t, "Name": t == "volume" ? src : "", "Source": path, "Destination": dst,
                 "Mode": "", "RW": !(m["ReadOnly"] as? Bool ?? false), "Propagation": "",
             ])
+        }
+        for (dst, mode) in c.hostConfig["Tmpfs"] as? [String: String] ?? [:] {
+            out.append(["Type": "tmpfs", "Name": "", "Source": "", "Destination": dst, "Mode": mode, "RW": !readOnly(mode), "Propagation": ""])
         }
         return out
     }
