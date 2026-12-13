@@ -158,36 +158,6 @@ public enum Run {
         return out
     }
 
-    // Every process of a container is a dockless process whose arguments name the container's root: when the
-    // main process ends, the rest (daemons that detached from it, say) are stopped, as Docker does.
-    static func argsMention(_ pid: pid_t, _ needle: String) -> Bool {
-        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
-        var size = 1 << 16
-        var buf = [UInt8](repeating: 0, count: size)
-        guard sysctl(&mib, 3, &buf, &size, nil, 0) == 0 else { return false }
-        let n = Array(needle.utf8)
-        guard size >= n.count + 4 else { return false }
-        for k in 4...(size - n.count) where buf[k] == n[0] && Array(buf[k..<(k + n.count)]) == n { return true }
-        return false
-    }
-    static func stopContainerProcesses(_ rootfs: String) {
-        for round in 0..<3 {
-            var pids = [pid_t](repeating: 0, count: 8192)
-            let n = Int(proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size)))
-            var left = 0
-            for pid in pids.prefix(max(0, n)) where pid > 1 && pid != getpid() {
-                var path = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
-                guard proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { continue }
-                guard (String(decoding: path.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self) as NSString).lastPathComponent == "dockless", argsMention(pid, rootfs)
-                else { continue }
-                kill(pid, round > 0 ? SIGKILL : SIGTERM)
-                left += 1
-            }
-            if left == 0 { return }
-            usleep(round > 0 ? 100_000 : 500_000)
-        }
-    }
-
     // this program, which is also the engine; unit tests stand a script in for it
     nonisolated(unsafe) static var selfOverride: String?
     static var selfPath: String {

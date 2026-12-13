@@ -28,7 +28,7 @@ struct MonitorSpec: Codable {
     var removeOnExit: [String] = []  // AutoRemove: what goes when it has ended
     var unsupported: [String]?  // AutoRemove's too: its record of what it lacked, its image and name (serve --unsupported-log)
     var exec = false
-    var rootfs = ""  // a container's: what its processes leave behind is stopped when it ends
+    var rootfs = ""  // the container's shared memory goes with its root on AutoRemove
     var waitAttach = 0  // clients that attached before the start: the engine waits for them
     var exitFile = ""  // the last exit code, kept where an AutoRemove does not take it
 
@@ -204,7 +204,6 @@ final class Monitor: @unchecked Sendable {
                 _ = g.wait(timeout: .now() + 2)
             } else {
                 g.wait()
-                if !spec.rootfs.isEmpty { Run.stopContainerProcesses(spec.rootfs) }  // what the container left (its execs' clients)
             }
             cond.lock()
             if let s = child?.stdin, s >= 0 { close(s) }  // (StdinOnce may have closed it already)

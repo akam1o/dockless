@@ -341,6 +341,24 @@ enum Wire {
         #expect(Wire.call("DELETE", "/containers/unit-merged").status == 404)
     }
 
+    @Test func unrelatedProcessSurvivesExit() throws {
+        let dir = TestEnv.dir("unrelated")
+        let path = dir + "/dockless"
+        try FileManager.default.copyItem(atPath: "/bin/sleep", toPath: path)
+        let argv = [strdup(dir), strdup("30"), nil]
+        defer { argv.forEach { free($0) } }
+        var pid: pid_t = 0
+        try #require(posix_spawn(&pid, path, nil, nil, argv, environ) == 0)
+        defer {
+            kill(pid, SIGKILL)
+            waitpid(pid, nil, 0)
+        }
+        var spec = MonitorSpec(args: [dir, "/usr/bin/true"], env: [], cwd: dir, log: dir + "/log", state: dir + "/state", socket: API.socketPath(UUID().uuidString))
+        spec.rootfs = dir
+        #expect(Monitor(spec).run() == 0)
+        #expect(waitpid(pid, nil, WNOHANG) == 0)
+    }
+
     @Test func runsWaitsAndLogs() {
         _ = create(
             "unit-run",
