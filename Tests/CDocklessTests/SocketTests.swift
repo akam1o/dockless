@@ -272,6 +272,22 @@ extension Engine {
             for fd in [s, c, a, s6, u] { sys_close(fd) }
         }
 
+        @Test func netlinkSocketsClosedFreeTheirSlots() {
+            for _ in 0..<40 {  // more than the table holds, one at a time
+                let nl = socketFd(16, 3)
+                #expect(nl >= 0)
+                sys_close(nl)
+            }
+            let held = (0..<16).map { _ in socketFd(16, 3) }  // a full table, then none more
+            #expect(held.allSatisfy { $0 >= 0 })
+            #expect(sys(198, 16, 3, 0) == -93)
+            sys_close(held[3])
+            let again = socketFd(16, 3)  // the slot a closed one left
+            #expect(again >= 0)
+            for fd in held where fd != held[3] { sys_close(fd) }
+            sys_close(again)
+        }
+
         @Test func netlinkAnswersForLoAndEth0() {
             let b = Box()
             #expect(sys(198, 16, 3, 9) == -93)  // only NETLINK_ROUTE

@@ -194,7 +194,12 @@ int64_t sys_close(int fd) {
   sp_forget(fd);
   sockaddr_abs_forget(fd);
   int ei = nefd ? efd_closing(fd) : -1;  // (an eventfd's or timerfd's: over once its pipe has no reader)
-  int ni = nnl ? nl_index(fd) : -1; if (ni >= 0) { close(nls[ni].peer); nls[ni].fd = -1; }
+  if (nnl) {
+    pthread_mutex_lock(&nl_lock);
+    int ni = nl_index(fd);
+    if (ni >= 0) { close(nls[ni].peer); nls[ni].fd = nls[ni].peer = -1; while (nnl && nls[nnl - 1].fd < 0) nnl--; }
+    pthread_mutex_unlock(&nl_lock);
+  }
   int64_t r = R(close(fd));
   efd_after_close(ei);
   gpu_after_close();

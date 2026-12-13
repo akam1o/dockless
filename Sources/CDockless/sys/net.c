@@ -466,7 +466,8 @@ static int peer_asked(int fd, int tport, uint8_t out[16]) {
 }
 struct nls_entry nls[MAXNL] = {0};
 int nnl = 0;
-int nl_index(int fd) { for (int i = 0; i < nnl; i++) if (nls[i].fd == fd) return i; return -1; }
+pthread_mutex_t nl_lock = PTHREAD_MUTEX_INITIALIZER;  // (a slot taken, a slot given back)
+int nl_index(int fd) { if (fd < 0) return -1; for (int i = 0; i < nnl; i++) if (nls[i].fd == fd) return i; return -1; }
 
 static void nl_put(char *buf, size_t *off, uint16_t type, uint16_t flags, uint32_t seq, const void *body, size_t blen) {
   uint32_t len = (uint32_t)(16 + blen);

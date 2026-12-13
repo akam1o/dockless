@@ -977,13 +977,18 @@ void sys_dispatch(ctx_t *c) {
     case 179: { memset(PTR(A0), 0, 112); uint64_t *s = PTR(A0); s[4] = 16ull << 30; s[5] = 8ull << 30; *(uint32_t *)((char *)PTR(A0) + 104) = 1; r = 0; break; }
     case 198: { int fam = (int)A0 == 10 ? AF_INET6 : (int)A0; int type = (int)A1 & 0xf;
       if (fam == 16) {  // AF_NETLINK: only NETLINK_ROUTE
-        if (A2 != 0 || nnl == MAXNL) { r = -93; break; }
+        if (A2 != 0) { r = -93; break; }
         int sv[2];
         if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) < 0) { r = R(-1); break; }
+        pthread_mutex_lock(&nl_lock);  // (another thread's open or close of one: the same table)
+        int ni = 0;  // a slot a closed one left, else a new one at the end
+        while (ni < nnl && nls[ni].fd >= 0) ni++;
+        if (ni == MAXNL) { pthread_mutex_unlock(&nl_lock); close(sv[0]); close(sv[1]); r = -93; break; }
         fcntl(sv[1], F_SETFD, FD_CLOEXEC);
         if (A1 & 02000000) fcntl(sv[0], F_SETFD, FD_CLOEXEC);
         if (A1 & 04000) fcntl(sv[0], F_SETFL, O_NONBLOCK);
-        nls[nnl].fd = sv[0]; nls[nnl].peer = sv[1]; nnl++;
+        nls[ni].fd = sv[0]; nls[ni].peer = sv[1]; if (ni == nnl) nnl++;
+        pthread_mutex_unlock(&nl_lock);
         so_new(sv[0], 16, type, 0);
         r = sv[0]; break;
       }

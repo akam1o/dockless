@@ -121,6 +121,7 @@ extern pthread_mutex_t efd_lock;
 struct nls_entry { int fd, peer; };
 extern struct nls_entry nls[MAXNL];
 extern int nnl;
+extern pthread_mutex_t nl_lock;
 int lerr(int e);
 int net_dest(int fd, struct sockaddr_storage *ss);
 int64_t net_bind(int fd, struct sockaddr_storage *ss, socklen_t dl);
