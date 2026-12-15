@@ -104,6 +104,50 @@ diff --git a/FEXCore/Source/CMakeLists.txt b/FEXCore/Source/CMakeLists.txt
    target_link_libraries(${Name} PUBLIC unordered_dense::unordered_dense)
  endfunction()
  
+diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+@@ -676,6 +676,29 @@
+     // Fill in the predicate register for the x87 ldst SVE optimization.
+     ptrue(ARMEmitter::SubRegSize::i16Bit, PRED_X87_SVEOPT, ARMEmitter::PredicatePattern::SVE_VL5);
+   }
++}
++
++// Branch on a hit, fall through on a miss or poll. Keep RipReg and NZCV live.
++void Arm64Emitter::EmitGuestLookup(ARMEmitter::Register RipReg) {
++  ARMEmitter::ForwardLabel Miss;
++  ldr(TMP1, STATE, Core::GuestPollOffset);
++  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &Miss);
++  ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(Core::CpuStateFrame, State.L1Pointer));
++  // Fold the page number into the offset to select a 64-byte set.
++  eor(ARMEmitter::Size::i64Bit, TMP4, RipReg, RipReg, ARMEmitter::ShiftType::LSR, 12);
++  and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP4, ARMEmitter::ShiftType::LSL, 6);
++  add(TMP1, TMP1, TMP2);
++  for (int Way = 0; Way < 4; ++Way) {
++    ARMEmitter::ForwardLabel Next;
++    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP4, TMP1, Way * 16);
++    sub(TMP4, TMP4, RipReg.X());
++    (void)cbnz(ARMEmitter::Size::i64Bit, TMP4, &Next);
++    // An invalidation clears the target without changing the tag.
++    (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &Miss);
++    br(TMP2);
++    (void)Bind(&Next);
++  }
++  (void)Bind(&Miss);
+ }
+
+ void Arm64Emitter::SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOptions Options) {
+diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.h
+@@ -165,6 +165,7 @@
+     bool NZCV {true};
+   };
+
++  void EmitGuestLookup(ARMEmitter::Register RipReg);
+   void SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOptions Options);
+   void FillStaticRegs(FillStaticRegOptions Options);
+
 diff --git a/FEXCore/Source/Interface/Core/CodeCache.cpp b/FEXCore/Source/Interface/Core/CodeCache.cpp
 --- a/FEXCore/Source/Interface/Core/CodeCache.cpp
 +++ b/FEXCore/Source/Interface/Core/CodeCache.cpp
@@ -308,7 +352,7 @@ diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/S
  constexpr size_t MAX_DISPATCHER_CODE_SIZE = FEXCore::Utils::FEX_PAGE_SIZE * 4;
  
  Dispatcher::Dispatcher(FEXCore::Context::ContextImpl* ctx)
-@@ -61,607 +57,64 @@
+@@ -61,607 +57,45 @@
  
    DispatchPtr = GetCursorAddress<AsmDispatch>();
  
@@ -361,7 +405,6 @@ diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/S
 +  dsb(ARMEmitter::BarrierScope::SY);
 +  isb();
    FillStaticRegs();
-+  // Exits from translated blocks already supply the destination in x2.
    ldr(RipReg, STATE_PTR(CpuStateFrame, State.rip));
 -  (void)cbnz(ARMEmitter::Size::i32Bit, ENTRY_FILL_SRA_SINGLE_INST_REG, &CompileSingleStep);
 -
@@ -413,6 +456,9 @@ diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/S
 -  Align16B();
 -
 -  (void)Bind(&LoopTop);
++  EmitGuestLookup(RipReg);
++
++  // Translated exits arrive here with the destination in x2.
    AbsoluteLoopTopAddress = GetCursorAddress<uint64_t>();
 -
 -  // Load in our RIP
@@ -436,26 +482,8 @@ diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/S
 -  add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::rsp, StaticRegisters[X86State::REG_RSP], 0);
 -  mov(EC_CALL_CHECKER_PC_REG, RipReg);
 -  ldr(TMP2, STATE_PTR(CpuStateFrame, Pointers.ExitFunctionEC));
-+  ARMEmitter::ForwardLabel Miss;
-+  ldr(TMP1, STATE, Core::GuestPollOffset);
-+  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &Miss);
-+  ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(Core::CpuStateFrame, State.L1Pointer));
-+  // One 64-byte set. Fold the page number into the offset so aligned
-+  // functions on different pages do not all compete for the same ways.
-+  eor(ARMEmitter::Size::i64Bit, TMP4, RipReg, RipReg, ARMEmitter::ShiftType::LSR, 12);
-+  and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP4, ARMEmitter::ShiftType::LSL, 6);
-+  add(TMP1, TMP1, TMP2);
-+  ARMEmitter::ForwardLabel Hit;
-+  for (int Way = 0; Way < 4; ++Way) {
-+    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP4, TMP1, Way * 16);
-+    sub(TMP4, TMP4, RipReg);
-+    (void)cbz(ARMEmitter::Size::i64Bit, TMP4, &Hit);
-+  }
-+  (void)b(&Miss);
-+  (void)Bind(&Hit);
-+  (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &Miss);
-   br(TMP2);
- 
+-  br(TMP2);
+-
 -  (void)Bind(&l_NotECCode);
 -#endif
 -
@@ -951,7 +979,6 @@ diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/S
 -    // Now go back to the regular dispatcher loop
 -    (void)b(&LoopTop);
 -  }
-+  (void)Bind(&Miss);
 +  str(RipReg, STATE_PTR(CpuStateFrame, State.rip));
 +  SpillStaticRegs(TMP1);
 +  svc(0x501);
@@ -968,7 +995,7 @@ diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/S
  
    EmitF64Sin();
    EmitF64Cos();
-@@ -703,18 +156,6 @@
+@@ -703,18 +137,6 @@
        ABIPointers[ABI] = GenerateABICall(ABI);
      }
    }
@@ -987,7 +1014,7 @@ diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/S
  
    Start = reinterpret_cast<uint64_t>(DispatchPtr);
    End = GetCursorAddress<uint64_t>();
-@@ -2415,7 +1856,7 @@
+@@ -2415,7 +1837,7 @@
      if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
        GenerateIndirectRuntimeCall<float, uint16_t, FEXCore::VectorRegType, uint64_t>(FallbackPointerReg);
      } else {
@@ -996,7 +1023,7 @@ diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/S
      }
  
      FillF32Result();
-@@ -2436,7 +1877,7 @@
+@@ -2436,7 +1858,7 @@
      if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
        GenerateIndirectRuntimeCall<double, uint16_t, FEXCore::VectorRegType, uint64_t>(FallbackPointerReg);
      } else {
@@ -1005,7 +1032,7 @@ diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/S
      }
  
      FillF64Result();
-@@ -2456,7 +1897,7 @@
+@@ -2456,7 +1878,7 @@
      if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
        GenerateIndirectRuntimeCall<double, double, uint64_t>(FallbackPointerReg);
      } else {
@@ -1014,7 +1041,7 @@ diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/S
      }
  
      FillF64Result();
-@@ -2478,7 +1919,7 @@
+@@ -2478,7 +1900,7 @@
      if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
        GenerateIndirectRuntimeCall<double, double, double, uint64_t>(FallbackPointerReg);
      } else {
@@ -1023,7 +1050,7 @@ diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/S
      }
  
      FillF64Result();
-@@ -2499,7 +1940,7 @@
+@@ -2499,7 +1921,7 @@
      if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
        GenerateIndirectRuntimeCall<uint32_t, uint16_t, FEXCore::VectorRegType, uint64_t>(FallbackPointerReg);
      } else {
@@ -1032,7 +1059,7 @@ diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/S
      }
  
      FillI16Result();
-@@ -2520,7 +1961,7 @@
+@@ -2520,7 +1942,7 @@
      if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
        GenerateIndirectRuntimeCall<uint32_t, uint16_t, FEXCore::VectorRegType, uint64_t>(FallbackPointerReg);
      } else {
@@ -1041,7 +1068,7 @@ diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/S
      }
  
      FillI32Result();
-@@ -2541,7 +1982,7 @@
+@@ -2541,7 +1963,7 @@
      if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
        GenerateIndirectRuntimeCall<uint64_t, uint16_t, FEXCore::VectorRegType, uint64_t>(FallbackPointerReg);
      } else {
@@ -1050,7 +1077,7 @@ diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/S
      }
  
      FillI64Result();
-@@ -2564,7 +2005,7 @@
+@@ -2564,7 +1986,7 @@
      if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
        GenerateIndirectRuntimeCall<uint64_t, uint16_t, FEXCore::VectorRegType, FEXCore::VectorRegType, uint64_t>(FallbackPointerReg);
      } else {
@@ -1059,7 +1086,7 @@ diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/S
      }
  
      FillI64Result();
-@@ -2585,7 +2026,7 @@
+@@ -2585,7 +2007,7 @@
      if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
        GenerateIndirectRuntimeCall<FEXCore::VectorRegType, uint16_t, FEXCore::VectorRegType, uint64_t>(FallbackPointerReg);
      } else {
@@ -1068,7 +1095,7 @@ diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/S
      }
  
      FillF80Result();
-@@ -2608,7 +2049,7 @@
+@@ -2608,7 +2030,7 @@
      if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
        GenerateIndirectRuntimeCall<FEXCore::VectorRegType, uint16_t, FEXCore::VectorRegType, FEXCore::VectorRegType, uint64_t>(FallbackPointerReg);
      } else {
@@ -1077,7 +1104,7 @@ diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/S
      }
  
      FillF80Result();
-@@ -2631,7 +2072,7 @@
+@@ -2631,7 +2053,7 @@
      if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
        // GenerateIndirectRuntimeCall<FEXCore::VectorRegPairType, uint16_t, FEXCore::VectorRegType, uint64_t>(FallbackPointerReg);
      } else {
@@ -1086,7 +1113,7 @@ diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/S
      }
  
      FillF80x2Result();
-@@ -2653,7 +2094,7 @@
+@@ -2653,7 +2075,7 @@
      if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
        // GenerateIndirectRuntimeCall<FEXCore::VectorScalarF64Pair, FEXCore::VectorRegType, uint64_t>(FallbackPointerReg);
      } else {
@@ -1095,7 +1122,7 @@ diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/S
      }
  
      FillF64x2Result();
-@@ -2684,7 +2125,7 @@
+@@ -2684,7 +2106,7 @@
      if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
        GenerateIndirectRuntimeCall<uint32_t, uint64_t, uint64_t, FEXCore::VectorRegType, FEXCore::VectorRegType, uint16_t>(FallbackPointerReg);
      } else {
@@ -1104,7 +1131,7 @@ diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/S
      }
  
      FillI32Result();
-@@ -2707,7 +2148,7 @@
+@@ -2707,7 +2129,7 @@
      if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
        GenerateIndirectRuntimeCall<uint32_t, FEXCore::VectorRegType, FEXCore::VectorRegType, uint16_t>(FallbackPointerReg);
      } else {
@@ -1211,7 +1238,7 @@ diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/In
 
  #include <FEXCore/Core/Thunks.h>
  #include <FEXCore/Core/X86Enums.h>
-@@ -55,17 +56,23 @@
+@@ -55,17 +56,26 @@
  
    uint64_t NewRIP;
  
@@ -1238,11 +1265,14 @@ diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/In
      } else {
 -      auto RipReg = GetReg(Op->NewRIP);
 -      str(RipReg.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
-+      mov(ARMEmitter::Size::i64Bit, TMP3, GetReg(Op->NewRIP));
++      // Give each indirect exit its own predictable branch sites.
++      auto RipReg = GetReg(Op->NewRIP);
++      EmitGuestLookup(RipReg);
++      mov(ARMEmitter::Size::i64Bit, TMP3, RipReg);
      }
      ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
      br(TMP2);
-@@ -332,52 +339,30 @@
+@@ -332,52 +342,30 @@
  DEF_OP(ValidateCode) {
    auto Op = IROp->C<IR::IROp_ValidateCode>();
    auto Base = GetReg(Op->Address).X();
@@ -1319,7 +1349,7 @@ diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/In
  }
 
  DEF_OP(ThreadRemoveCodeEntry) {
-@@ -433,7 +418,7 @@
+@@ -433,7 +421,7 @@
    if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
      GenerateIndirectRuntimeCall<uint64_t, void*, uint32_t>(ARMEmitter::Reg::r2);
    } else {
@@ -1438,16 +1468,42 @@ diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source
  
  void OpDispatchBuilder::LEAOp(OpcodeArgs) {
    // LEA specifically ignores segment prefixes
-@@ -666,7 +649,7 @@
+@@ -666,14 +649,23 @@
    }
- 
+
    FlushRegisterCache();
 -  auto TrueBlock = JumpTargets.find(Target);
 +  auto TrueBlock = Target > Op->PC ? JumpTargets.find(Target) : JumpTargets.end(); // Back edges must poll at a block exit.
    auto FalseBlock = JumpTargets.find(Op->PC + Op->InstSize);
- 
++
++  // Fall through to the poll and patchable exit on a taken loop branch.
++  // Adjacent x86 Jcc encodings are complements, including JP/JNP.
++  int64_t FalseOffset = 0;
++  auto OP = Op->OP & 0xF;
++  if (Target <= Op->PC) {
++    OP ^= 1;
++    std::swap(TrueBlock, FalseBlock);
++    std::swap(TargetOffset, FalseOffset);
++  }
+
    auto CurrentBlock = GetCurrentBlock();
-@@ -725,7 +708,7 @@
+
+   {
+     IRPair<IR::IROp_CondJump> CondJump_;
+-    auto OP = Op->OP & 0xF;
+     auto Cond = DecodeNZCVCondition(OP);
+     if (Cond) {
+       CondJump_ = CondJumpNZCV(*Cond);
+@@ -708,7 +700,7 @@
+       StartNewBlock();
+
+       // Leave block & store the new RIP
+-      ExitRelocatedPC(Op);
++      ExitRelocatedPC(Op, FalseOffset);
+     }
+   }
+ }
+@@ -725,7 +717,7 @@
  
    Ref CondReg = LoadGPRRegister(X86State::REG_RCX, JcxGPRSize);
  
@@ -1456,7 +1512,7 @@ diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source
    auto FalseBlock = JumpTargets.find(Op->PC + Op->InstSize);
  
    auto CurrentBlock = GetCurrentBlock();
-@@ -797,7 +780,7 @@
+@@ -797,7 +789,7 @@
    }
  
    CalculateDeferredFlags();
@@ -1465,7 +1521,7 @@ diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source
    auto FalseBlock = JumpTargets.find(Op->PC + Op->InstSize);
  
    {
-@@ -863,3 +846,3 @@
+@@ -863,3 +855,3 @@
    if (Multiblock) {
 -    auto JumpBlock = JumpTargets.find(TargetRIP);
 +    auto JumpBlock = TargetRIP > Op->PC ? JumpTargets.find(TargetRIP) : JumpTargets.end();

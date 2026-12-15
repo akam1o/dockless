@@ -653,11 +653,20 @@ void OpDispatchBuilder::CondJUMPOp(OpcodeArgs) {
   auto TrueBlock = Target > Op->PC ? JumpTargets.find(Target) : JumpTargets.end(); // Back edges must poll at a block exit.
   auto FalseBlock = JumpTargets.find(Op->PC + Op->InstSize);
 
+  // Fall through to the poll and patchable exit on a taken loop branch.
+  // Adjacent x86 Jcc encodings are complements, including JP/JNP.
+  int64_t FalseOffset = 0;
+  auto OP = Op->OP & 0xF;
+  if (Target <= Op->PC) {
+    OP ^= 1;
+    std::swap(TrueBlock, FalseBlock);
+    std::swap(TargetOffset, FalseOffset);
+  }
+
   auto CurrentBlock = GetCurrentBlock();
 
   {
     IRPair<IR::IROp_CondJump> CondJump_;
-    auto OP = Op->OP & 0xF;
     auto Cond = DecodeNZCVCondition(OP);
     if (Cond) {
       CondJump_ = CondJumpNZCV(*Cond);
@@ -692,7 +701,7 @@ void OpDispatchBuilder::CondJUMPOp(OpcodeArgs) {
       StartNewBlock();
 
       // Leave block & store the new RIP
-      ExitRelocatedPC(Op);
+      ExitRelocatedPC(Op, FalseOffset);
     }
   }
 }

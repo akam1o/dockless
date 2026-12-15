@@ -165,6 +165,7 @@ protected:
     bool NZCV {true};
   };
 
+  void EmitGuestLookup(ARMEmitter::Register RipReg);
   void SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOptions Options);
   void FillStaticRegs(FillStaticRegOptions Options);
 

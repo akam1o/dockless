@@ -679,6 +679,29 @@ void Arm64Emitter::FillSpecialRegs(ARMEmitter::Register TmpReg, ARMEmitter::Regi
   }
 }
 
+// Branch on a hit, fall through on a miss or poll. Keep RipReg and NZCV live.
+void Arm64Emitter::EmitGuestLookup(ARMEmitter::Register RipReg) {
+  ARMEmitter::ForwardLabel Miss;
+  ldr(TMP1, STATE, Core::GuestPollOffset);
+  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &Miss);
+  ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(Core::CpuStateFrame, State.L1Pointer));
+  // Fold the page number into the offset to select a 64-byte set.
+  eor(ARMEmitter::Size::i64Bit, TMP4, RipReg, RipReg, ARMEmitter::ShiftType::LSR, 12);
+  and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP4, ARMEmitter::ShiftType::LSL, 6);
+  add(TMP1, TMP1, TMP2);
+  for (int Way = 0; Way < 4; ++Way) {
+    ARMEmitter::ForwardLabel Next;
+    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP4, TMP1, Way * 16);
+    sub(TMP4, TMP4, RipReg.X());
+    (void)cbnz(ARMEmitter::Size::i64Bit, TMP4, &Next);
+    // An invalidation clears the target without changing the tag.
+    (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &Miss);
+    br(TMP2);
+    (void)Bind(&Next);
+  }
+  (void)Bind(&Miss);
+}
+
 void Arm64Emitter::SpillStaticRegs(ARMEmitter::Register TmpReg, SpillStaticRegOptions Options) {
 #ifndef VIXL_SIMULATOR
   if (EmitterCTX->HostFeatures.SupportsAFP) {

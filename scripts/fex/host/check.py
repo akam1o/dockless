@@ -82,6 +82,14 @@ expected["features"] = "ok"
 for mode in modes:
     run("features", mode)
 print("CPU features passed", flush=True)
+expected["branches"] = "ok"
+for mode in modes:
+    run("branches", mode)
+print("backward branches passed", flush=True)
+expected["indirect"] = "ok"
+for mode in modes:
+    run("indirect", mode)
+print("indirect branches passed", flush=True)
 expected["low x"] = "ok"
 run("low x")
 expected["watch"] = "ok"

@@ -73,7 +73,10 @@ DEF_OP(ExitFunction) {
       BindOrRestart(&Slow);
       ldr(TMP3, &l_ExitLink);
     } else {
-      mov(ARMEmitter::Size::i64Bit, TMP3, GetReg(Op->NewRIP));
+      // Give each indirect exit its own predictable branch sites.
+      auto RipReg = GetReg(Op->NewRIP);
+      EmitGuestLookup(RipReg);
+      mov(ARMEmitter::Size::i64Bit, TMP3, RipReg);
     }
     ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
     br(TMP2);

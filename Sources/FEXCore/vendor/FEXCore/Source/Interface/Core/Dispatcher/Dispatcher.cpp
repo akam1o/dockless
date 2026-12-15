@@ -79,30 +79,11 @@ void Dispatcher::EmitDispatcher() {
   dsb(ARMEmitter::BarrierScope::SY);
   isb();
   FillStaticRegs();
-  // Exits from translated blocks already supply the destination in x2.
   ldr(RipReg, STATE_PTR(CpuStateFrame, State.rip));
-  AbsoluteLoopTopAddress = GetCursorAddress<uint64_t>();
-  ARMEmitter::ForwardLabel Miss;
-  ldr(TMP1, STATE, Core::GuestPollOffset);
-  (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &Miss);
-  ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(Core::CpuStateFrame, State.L1Pointer));
-  // One 64-byte set. Fold the page number into the offset so aligned
-  // functions on different pages do not all compete for the same ways.
-  eor(ARMEmitter::Size::i64Bit, TMP4, RipReg, RipReg, ARMEmitter::ShiftType::LSR, 12);
-  and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP4, ARMEmitter::ShiftType::LSL, 6);
-  add(TMP1, TMP1, TMP2);
-  ARMEmitter::ForwardLabel Hit;
-  for (int Way = 0; Way < 4; ++Way) {
-    ldp<ARMEmitter::IndexType::OFFSET>(TMP2, TMP4, TMP1, Way * 16);
-    sub(TMP4, TMP4, RipReg);
-    (void)cbz(ARMEmitter::Size::i64Bit, TMP4, &Hit);
-  }
-  (void)b(&Miss);
-  (void)Bind(&Hit);
-  (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &Miss);
-  br(TMP2);
+  EmitGuestLookup(RipReg);
 
-  (void)Bind(&Miss);
+  // Translated exits arrive here with the destination in x2.
+  AbsoluteLoopTopAddress = GetCursorAddress<uint64_t>();
   str(RipReg, STATE_PTR(CpuStateFrame, State.rip));
   SpillStaticRegs(TMP1);
   svc(0x501);
