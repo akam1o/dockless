@@ -13,7 +13,7 @@ Silicon, and dockless is their kernel.
 ```sh
 docker run --rm -it alpine:3.22 sh    # 0.2 s, and nothing was booted for it
 docker compose up -d                  # your compose.yaml as it is
-docker build -t app .                 # DOCKER_BUILDKIT=0 in front if buildx is installed
+docker build -t app .                 # requires the Docker Buildx plugin
 ```
 
 ## Why
@@ -61,8 +61,7 @@ dockless is an early prototype, for development. A runtime with a real Linux ker
   do not run untrusted images.
 - **Fast system calls.** Each one leaves the VM for dockless: on what a container wrote and on mounted
   files, a `stat` takes 6.8 µs against 1.5 natively. Computation runs at native speed.
-- **BuildKit.** dockless has the classic builder only: with buildx installed, set `DOCKER_BUILDKIT=0`
-  (and `COMPOSE_BAKE=false` for compose).
+- **BuildKit.** Buildx accepts local, HTTP(S), Git and digest-pinned OCI layout contexts. Some exporters and remote sources are unavailable.
 
 The full list is in [What it cannot do](#what-it-cannot-do).
 
@@ -125,7 +124,7 @@ docker build -t app .
   Mac for an amd64 container's x86-64 programs (only theirs: an x86-64 program in an arm64 container is
   an exec format error, as on an arm64 Linux host), and answers their system calls as x86-64 Linux does
   (`uname` says x86_64). Their threads run in x86's memory order (the Mac's TSO mode). A set-ID x86-64
-  program runs as its caller (as binfmt_misc without its C flag runs one). Builds are arm64 ones. As in
+  program runs as its caller (as binfmt_misc without its C flag runs one). Builds default to arm64. As in
   Docker's containerd image store, a tag keeps the image of each platform pulled under it:
   `docker images` lists it once for each, and `--platform` picks one (arm64 when none is asked for).
 - `--init` (compose's `init: true`) runs the command under `docker-init` as Docker does: tini, at the
@@ -154,21 +153,142 @@ docker build -t app .
 What the API has: containers, execs (`-it` too), logs (`-f`, `--tail`, timestamps), wait, attach,
 stop and kill (any of Linux's signals, real-time ones too), pause, stats (CPU and memory), restart
 policies, healthchecks, published ports, networks, volumes, `docker cp`, images (pull, tag, remove),
-the classic `/build` and events (while a server runs). Tried with the docker CLI 29.10, docker
+BuildKit sessions and events (while a server runs). Tried with the docker CLI 29.10, docker
 compose 5.8 (healthchecks, `depends_on`, builds, `exec -T`, `down -v`) and Testcontainers for Go
 (its Ryuk reaper reaches the server through the mounted socket).
 
-Builds take Dockerfiles as BuildKit reads them: stages, `ARG` scoping (`TARGETARCH` and friends),
-heredocs, `COPY --from`/`--chown`/`--chmod`/`--parents`/`--exclude`, `.dockerignore` with `!` and
-`**`, `ADD` of local archives and of URLs (`--checksum`), `HEALTHCHECK`, `ONBUILD`, and `RUN
---mount` with `type=cache` (kept between builds), `type=bind`, `type=secret` (from `docker build
---secret`; never in the image or the cache) and `type=tmpfs`. Each step's result is a layer of what
-it changed, kept in a cache keyed by the steps before it and, for copies, the files' contents;
-`docker builder prune` empties the cache. Clients that want BuildKit itself (`docker buildx`,
-compose's bake) are given the classic builder: `DOCKER_BUILDKIT=0` and `COMPOSE_BAKE=false` say so
-where a client does not fall back on its own.
-Compose's classic builder never sends a `dockerfile_inline`: it builds the context's Dockerfile
-instead, so put the inline one in a file.
+### Building images
+
+Install Docker's Buildx plugin and use the default Docker driver on the dockless socket.
+Unset `DOCKER_BUILDKIT` and `COMPOSE_BAKE` if you disabled them for an earlier release.
+
+```sh
+docker build -t app .
+docker buildx build --platform linux/arm64,linux/amd64 -t app .
+docker buildx bake
+docker compose build
+```
+
+On first use dockless pulls a digest-pinned version of Docker's official `docker/dockerfile:1`
+frontend. It runs as a Linux arm64 program and translates the Dockerfile into BuildKit's LLB
+graph. The Swift solver runs each target platform separately and updates the local tag after
+all platforms succeed. Running amd64 commands requires `bin/dkl-amd64` from `make fex`.
+
+Use the default Buildx `docker` driver with the dockless context. Both the CLI and
+Compose can use the built-in builder. Workflows that create a separate builder with
+`--driver docker-container` run another BuildKit daemon and nested runc. This mode
+is unsupported. In CI, select the dockless context's default builder and omit the
+step that creates a separate builder.
+
+Buildx connects over `POST /grpc` and `POST /session`. The old `dockless build` command and
+`POST /build` have been removed. `POST /build/prune` remains available.
+
+This implements a subset of BuildKit. Local and named contexts, multi-stage builds, build arguments,
+cache mounts, file secrets, extra hosts and `--ulimit` are supported.
+`COPY` supports wildcards, `--chown`, `--chmod`, `--exclude` and `--parents`. Named owners
+are resolved from the build stage's user and group files.
+Predefined proxy arguments such as `HTTP_PROXY` and `NO_PROXY` are passed to `RUN` in
+both upper and lower case. Changing these arguments alone preserves the build cache.
+
+Git contexts use the Mac's `/usr/bin/git`. Tags, branches and subdirectories work.
+HTTPS contexts can use session authentication. SSH contexts require a client-provided
+agent and known host keys. Recursive submodules use anonymous HTTPS and the commits pinned
+by the parent repository. Git redirects and private submodule authentication are unsupported.
+
+Use `docker buildx build --ssh default .` with `RUN --mount=type=ssh,required=true …`
+to expose an SSH agent for one step. Only forward an agent to a build you trust.
+The socket and its connections close at the end of the step. No host key files are copied
+into the image.
+
+For OCI layout contexts, use `--build-context base=oci-layout://layout@sha256:…`
+with a manifest or image index digest. Buildx serves the blobs over the build session.
+
+Use `docker buildx build --check .` or `--call=outline` for Dockerfile checks and inspection.
+Buildx can evaluate source policies over the session, including HTTP sources and registry
+image configuration. Source rewrites, source signature checks and network proxy
+policies are unsupported.
+
+Buildx `--shm-size` and Dockerfile `RUN --mount=type=tmpfs,target=/work,size=64m`
+use a temporary host directory for each RUN. The limit counts the logical sizes of named
+regular files across the mount. Deleted files still open and sparse files can therefore
+differ from Linux tmpfs accounting. The host filesystem may store data on disk.
+
+`docker buildx du` counts stored layer data and tar metadata once per diff ID.
+It excludes cache mounts and does not track last use.
+`docker buildx prune -f` keeps snapshots shared with stored images. Add `--all`
+to remove the remaining build cache entries. Prune filters are unsupported.
+
+To export the final filesystem to the client,
+use `docker buildx build -o type=local,dest=out .` or
+`docker buildx build -o type=tar,dest=out.tar .`. The tar contains the files of the final stage.
+For multiple platforms the output includes `linux_arm64/` and `linux_amd64/` directories.
+Merging platforms with `platform-split=false` is unsupported.
+
+Use `docker buildx build -o type=oci,dest=image.tar .` for an OCI image archive or
+`docker buildx build --push -t localhost:5000/app:dev .` to publish an image.
+Use `-o type=oci,tar=false,dest=layout` for an OCI layout directory.
+For a single-platform Docker image archive, use
+`docker buildx build -t app:dev -o type=docker,dest=image.tar .`.
+The tag goes into the archive. Use `--load` to put an image in the local store.
+Image exports preserve layer boundaries and diff IDs for newly pulled and built layers.
+A base stored before tar metadata was recorded may be combined into a single layer.
+Recompression can change registry blob digests. See [storage](docs/storage.md).
+
+Registry uploads use HTTP on loopback and HTTPS elsewhere. Buildx supplies Basic credentials
+or fetches a Bearer token through the build session. Token endpoints must share the registry
+origin, with an exception for Docker Hub's authentication service. Upload redirects and custom
+frontends are unsupported.
+
+Registry pushes and OCI archives support `--annotation` on the index, manifests and
+per-platform manifest descriptors. Buildx requests minimal provenance by default.
+The exporter attaches an unsigned in-toto statement to each platform manifest.
+Use `--provenance=false` to omit these statements or
+`BUILDX_NO_DEFAULT_OCI_ARTIFACT=true` for the older attestation manifest format.
+The local image store retains the image filesystem and configuration only.
+
+Use `--provenance=mode=max` with a registry or OCI exporter to include SLSA v1
+provenance for a Dockerfile build. The statement includes the LLB operations,
+build arguments, labels, source URLs, resolved materials and secret or SSH IDs.
+Treat it as public when pushing. Keep credentials out of build arguments,
+Dockerfile commands and URLs. Pass secret values through `--secret`.
+Build history continues to store minimal provenance.
+
+Max mode requires registry-resolvable base images.
+
+Use `--sbom=true` with a registry or OCI output to scan the final filesystem
+of each image with `docker/buildkit-syft-scanner:stable-1`. To select a different
+BuildKit-compatible scanner, pass `--sbom=generator=IMAGE`. The scanner runs
+in a Linux guest with a read-only copy of the final filesystem. Only use a
+scanner you trust with the image contents. The exporter attaches SPDX statements
+to the image alongside any provenance. Scanning extra stages and contexts is
+unsupported.
+
+For an external build cache, use a local directory outside the context or an OCI registry tag.
+
+```sh
+docker buildx build --cache-to=type=local,dest=../app-cache .
+docker buildx build --cache-from=type=local,src=../app-cache .
+docker buildx build --cache-to=type=registry,ref=localhost:5000/app:cache,mode=max .
+docker buildx build --cache-from=type=registry,ref=localhost:5000/app:cache .
+```
+
+The cache uses gzip layers and the BuildKit cache configuration format with dockless
+operation keys. Reuse is tested between dockless workers. Import only trusted caches.
+The default mode exports layers in the final image. `mode=max` also publishes intermediate
+steps, which can include files omitted from the final image. Cache mounts are excluded.
+Re-pull older base images missing tar metadata before exporting. Registry cache imports
+can use the Buildx session for authentication. If a cache index is unavailable, for
+example on the first build, Buildx shows a warning and the build continues.
+
+Use `docker buildx history ls`, `inspect`, `export` and `rm` to manage build records.
+History includes naming fields, timing, status, step counts and output digests.
+For successful image builds, Buildx can read an unsigned SLSA v0.2 predicate per platform
+with `--metadata-file`. It records the frontend, platform and build times. The materials list
+and build arguments are omitted. History omits console logs and traces.
+
+Use `--progress=plain` to see Dockerfile loading, named LLB operations, stdout and stderr
+from RUN commands, and export progress. A stalled client can lose log output once the
+pending log buffer reaches 4 MiB.
 
 ### When a result may not be Linux's
 
@@ -363,7 +483,7 @@ Not yet:
   the other's offset.
 - A lock on an image's file open to read does not see a lock on the same file once a write copied
   it into the container. `COPY --from` a stage or an image writes that tree out once per build.
-- In the API: BuildKit itself (`docker buildx`, compose's bake); network and block I/O numbers in
+- In the API: network and block I/O numbers in
   stats; networks keep names apart, not addresses (a container that knows another's address
   reaches it); events only while a server runs.
 

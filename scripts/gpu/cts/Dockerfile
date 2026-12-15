@@ -1,4 +1,4 @@
-# Build on the dockless classic builder for linux/arm64.
+# Build on the dockless BuildKit worker for linux/arm64.
 FROM ubuntu:24.04
 RUN test "$(dpkg --print-architecture)" = arm64 && apt-get update && \
     apt-get install -y --no-install-recommends \

@@ -28,48 +28,14 @@ public enum Run {
         guard let lower else { return (try? String(contentsOfFile: "\(rootfs)\(path)", encoding: .utf8)) ?? "" }
         return Layers.read(lower: lower, upper: rootfs, path)
     }
-    // "name", "uid", "name:group" or "uid:gid" against the container's /etc/passwd and /etc/group. A name neither
-    // has is an error, as runc's (never root in its place); a uid it has not, that uid with gid 0
     static func lookupUser(_ rootfs: String, _ spec: String, lower: String? = nil) throws -> (uid: Int, gid: Int, home: String?) {
-        let parts = spec.split(separator: ":", maxSplits: 1).map(String.init)
-        let user = parts.first ?? ""
-        let group = parts.count > 1 ? parts[1] : ""
-        var uid = 0
-        var gid = 0
-        var home: String?
-        var found = false
-        let n = Int(user)  // (a number is a uid, matched by uid only; a name by name, as Docker's runc reads them)
-        for line in rootFile(rootfs, lower: lower, "/etc/passwd").split(separator: "\n") {
-            let f = line.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
-            guard f.count > 2 else { continue }
-            if n.map({ Int(f[2]) == $0 }) ?? (f[0] == user) {
-                uid = Int(f[2]) ?? 0
-                gid = f.count > 3 ? Int(f[3]) ?? 0 : 0
-                if f.count > 5 { home = f[5] }
-                found = true
-                break
-            }
-        }
-        if !found, let n { uid = n }
-        if !found && n == nil { throw Failure("unable to find user \(user): no matching entries in passwd file") }
-        if !group.isEmpty {
-            if let n = Int(group) {
-                gid = n
-            } else {
-                var had = false
-                for line in rootFile(rootfs, lower: lower, "/etc/group").split(separator: "\n") {
-                    let f = line.split(separator: ":", omittingEmptySubsequences: false)
-                    if f.count > 2 && f[0] == group {
-                        gid = Int(f[2]) ?? 0
-                        had = true
-                        break
-                    }
-                }
-                if !had { throw Failure("unable to find group \(group): no matching entries in group file") }
-            }
-        }
-        return (uid, gid, home)
+        try Accounts(rootfs, lower: lower).lookupUser(spec)
     }
+
+    static func userGroups(_ rootfs: String, _ spec: String, gid: Int, extra: [String] = [], lower: String? = nil) throws -> [Int] {
+        try Accounts(rootfs, lower: lower).userGroups(spec, gid: gid, extra: extra)
+    }
+
     // Linux's capabilities by number (CAP_CHOWN is 0), as Docker names them for --cap-add and --cap-drop
     static let capNames = [
         "CHOWN", "DAC_OVERRIDE", "DAC_READ_SEARCH", "FOWNER", "FSETID", "KILL", "SETGID", "SETUID", "SETPCAP", "LINUX_IMMUTABLE",
@@ -105,40 +71,6 @@ public enum Run {
         return (all(drop) ? 0 : capDefault & ~dropBits) | addBits
     }
 
-    // The supplementary groups Docker gives a process run as spec (lookupUser's) whose gid is gid: that gid;
-    // unless spec names a group, each group of /etc/group that lists the user's name (from /etc/passwd); then
-    // extra's (--group-add: a gid, or a group's name; one none has an error, as runc's). The engine sorts them, as
-    // Linux's setgroups does. (A number is a uid, its passwd line found by uid, as lookupUser's.)
-    static func userGroups(_ rootfs: String, _ spec: String, gid: Int, extra: [String] = [], lower: String? = nil) throws -> [Int] {
-        let parts = spec.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
-        var name: String?
-        let n = Int(parts[0])
-        for line in rootFile(rootfs, lower: lower, "/etc/passwd").split(separator: "\n") {
-            let f = line.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
-            if f.count > 2 && (n.map { Int(f[2]) == $0 } ?? (f[0] == parts[0])) {
-                name = f[0]
-                break
-            }
-        }
-        var out = [gid]
-        let groups = rootFile(rootfs, lower: lower, "/etc/group").split(separator: "\n").map {
-            $0.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
-        }
-        if parts.count == 1, let name {
-            for f in groups where f.count > 3 && f[3].split(separator: ",").contains(Substring(name)) { out.append(Int(f[2]) ?? 0) }
-        }
-        for g in extra {
-            if let n = Int(g) {
-                out.append(n)
-            } else if let f = groups.first(where: { $0.count > 2 && $0[0] == g }) {
-                out.append(Int(f[2]) ?? 0)
-            } else {
-                throw Failure("unable to find group \(g): no matching entries in group file")
-            }
-        }
-        return out
-    }
-
     // this program, which is also the engine; unit tests stand a script in for it
     nonisolated(unsafe) static var selfOverride: String?
     static var selfPath: String {
@@ -169,7 +101,12 @@ public enum Run {
     // this program with args, in dir; env goes as `--env-fd 3` (the option is put first), never on the
     // command line, where every process listing would show the values for the container's whole life
     // stdin: false gives the child /dev/null; tty: the terminal is the child's (its settings put back after)
-    static func spawnSelf(_ args: [String], env: [String] = [], in dir: String?, ignoreSignals: Bool = false, stdin: Bool = true, tty: Bool = false) throws -> Int32 {
+    static func spawnSelf(
+        _ args: [String], env: [String] = [], in dir: String?, ignoreSignals: Bool = false, stdin: Bool = true, tty: Bool = false, rpc: Int32? = nil,
+        output: (@Sendable (Int, Data) -> Void)? = nil
+    ) throws
+        -> Int32
+    {
         var fa: posix_spawn_file_actions_t? = nil
         posix_spawn_file_actions_init(&fa)
         defer { posix_spawn_file_actions_destroy(&fa) }
@@ -182,7 +119,15 @@ public enum Run {
         posix_spawnattr_init(&attr)
         defer { posix_spawnattr_destroy(&attr) }
         posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT))
-        for fd: Int32 in (stdin ? 0 : 1)...2 where fcntl(fd, F_GETFD) >= 0 {
+        if let rpc {
+            posix_spawn_file_actions_adddup2(&fa, rpc, 0)
+            posix_spawn_file_actions_adddup2(&fa, rpc, 1)
+        }
+        let pipes = output == nil ? [] : [Pipe(), Pipe()]
+        for (i, pipe) in pipes.enumerated() {
+            posix_spawn_file_actions_adddup2(&fa, pipe.fileHandleForWriting.fileDescriptor, Int32(i + 1))
+        }
+        for fd: Int32 in (rpc == nil ? (stdin ? 0 : 1) : 2)...2 where (output == nil || fd == 0) && fcntl(fd, F_GETFD) >= 0 {
             posix_spawn_file_actions_addinherit_np(&fa, fd)
         }
         let pipe = env.isEmpty ? nil : try envPipe(&fa)
@@ -198,6 +143,27 @@ public enum Run {
             if let pipe { close(pipe.writer) }
             throw Failure("cannot start dockless: \(String(cString: strerror(r)))")
         }
+        // Drain both pipes concurrently. BuildKit assigns stdout and stderr
+        // stream ids 1 and 2 and expects the final log before vertex completion.
+        let drains = DispatchGroup()
+        if let output {
+            for (i, pipe) in pipes.enumerated() {
+                try? pipe.fileHandleForWriting.close()
+                let reader = pipe.fileHandleForReading
+                drains.enter()
+                Thread.detachNewThread {
+                    defer { drains.leave() }
+                    var buffer = [UInt8](repeating: 0, count: 16384)
+                    while true {
+                        let count = Darwin.read(reader.fileDescriptor, &buffer, buffer.count)
+                        if count < 0 && errno == EINTR { continue }
+                        guard count > 0 else { break }
+                        output(i + 1, Data(buffer.prefix(count)))
+                    }
+                }
+            }
+        }
+        defer { drains.wait() }
         if let pipe { Engine.sendEnvironment(env, to: pipe.writer) }
         if ignoreSignals {  // the container's main process: signals for dockless go to it, and its end ends the container
             signal(SIGINT, SIG_IGN)

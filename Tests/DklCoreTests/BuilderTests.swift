@@ -1,5 +1,4 @@
-// dockless build end to end on the stand-in engine (TestSupport.swift): RUN steps run on the Mac in the
-// step's temporary directory, so the Dockerfiles here keep to relative paths in what they run.
+// LLB worker operations against a temporary image store.
 import CryptoKit
 import Darwin
 import DocklessKit
@@ -19,12 +18,6 @@ import Testing
             try! text.write(toFile: "\(d)/\(rel)", atomically: true, encoding: .utf8)
         }
         return d
-    }
-    func build(_ args: [String]) throws -> Int32 {
-        _ = TestEnv.home
-        let b = Build.Builder()
-        b.spawn = TestEnv.buildStep
-        return try b.main(args)
     }
 
     // A host directory as a reference first layer, independent of the builder.
@@ -47,6 +40,237 @@ import Testing
         return (TestEnv.dir("image"), cfg)
     }
     func read(_ p: String) -> String? { try? String(contentsOfFile: p, encoding: .utf8) }
+
+    @Test func symbolicCopyModes() throws {
+        typealias Mode = Build.Builder.CopyMode
+        #expect(try Mode("u=rw,go=r").apply(0o777) == 0o644)
+        #expect(try Mode("+w").apply(0o444) == 0o666)
+        #expect(try Mode("a+X").apply(0o644) == 0o644)
+        #expect(try Mode("a+X").apply(S_IFDIR | 0o644) == 0o755)
+        #expect(try Mode("a+X").apply(0o744) == 0o755)
+        #expect(try Mode("g=u-w,o=").apply(0o747) == 0o750)
+        #expect(try Mode("u+s,g+s,+t").apply(0o755) == 0o7755)
+        for invalid in ["", "a", "a+r,", "a+z", "a=888"] { #expect(throws: Failure.self) { try Mode(invalid) } }
+    }
+
+    @Test func provenanceOmitsProxyArguments() throws {
+        let options = ["build-arg:HTTP_PROXY": "http://private.invalid", "build-arg:no_proxy": "private.invalid", "build-arg:PUBLIC": "visible"]
+        let capture = BuildProvenance(options: options, definition: Data())
+        let predicate = try capture.predicate(record: Bk_HistoryRecord(), arch: "arm64", sources: BuildSources())
+        let text = String(decoding: try JSONSerialization.data(withJSONObject: predicate), as: UTF8.self)
+        #expect(text.contains("visible") && !text.contains("private.invalid"))
+    }
+
+    @Test func historyRoundTrip() throws {
+        let record = Bk_HistoryRecord.with {
+            $0.ref = "../" + UUID().uuidString
+            $0.created = BuildHistory.now()
+            $0.completed = BuildHistory.now()
+            $0.attrs = BuildHistory.attributes([
+                "build-arg:BUILDKIT_BUILD_NAME": "demo", "build-arg:OTHER": "omitted",
+                "input:context": "https://user:pass@example.org/demo.git?ref=branch&extra=omitted",
+            ])
+            $0.error.code = 13
+            $0.error.message = "Build failed"
+        }
+        #expect(record.attrs == ["build-arg:BUILDKIT_BUILD_NAME": "demo", "input:context": "https://example.org/demo.git?ref=branch"])
+        let query = Bk_HistoryQuery.with { $0.ref = record.ref }
+        try BuildHistory.save(record)
+        #expect(try BuildHistory.list(query, active: []) == [record])
+        var update = Bk_HistoryUpdate.with {
+            $0.ref = record.ref
+            $0.pinned = true
+        }
+        try BuildHistory.update(update)
+        update.finalize = true
+        update.pinned = false
+        try BuildHistory.update(update)
+        let saved = try #require(BuildHistory.list(query, active: []).first)
+        #expect(saved.pinned && saved.generation == 2 && saved.error.code == 13)
+        update.remove = true
+        try BuildHistory.update(update)
+        #expect(try BuildHistory.list(query, active: []).isEmpty)
+    }
+
+    @Test func provenanceContentLifecycle() throws {
+        let record = Bk_HistoryRecord.with {
+            $0.ref = UUID().uuidString
+            $0.frontend = "dockerfile.v0"
+            $0.attrs = ["build-arg:PRIVATE": "omitted"]
+            $0.created = BuildHistory.now()
+            $0.completed = BuildHistory.now()
+        }
+        let query = Bk_HistoryQuery.with { $0.ref = record.ref }
+        let remove = Bk_HistoryUpdate.with {
+            $0.ref = record.ref
+            $0.remove = true
+        }
+        defer { try? BuildHistory.update(remove) }
+        try BuildHistory.save(record, architectures: ["arm64", "amd64"])
+        let history = try #require(BuildHistory.list(query, active: []).first)
+        #expect(!history.hasResult)
+        #expect(Set(history.results.keys) == ["linux/arm64", "linux/amd64"])
+        let arm = try #require(history.results["linux/arm64"]?.attestations.first)
+        let amd = try #require(history.results["linux/amd64"]?.attestations.first)
+        let request = Bk_ContentRead.with { $0.digest = arm.digest }
+        let data = try BuildHistory.content(request)
+        #expect(arm.digest == "sha256:" + Store.sha256(data))
+        #expect(arm.size == data.count)
+        #expect(!String(decoding: data, as: UTF8.self).contains("omitted"))
+        var range = request
+        range.offset = 4
+        range.size = 3
+        #expect(try BuildHistory.content(range) == data.subdata(in: 4..<7))
+        range.size = Int64.max
+        #expect(try BuildHistory.content(range) == data.dropFirst(4))
+        range.offset = -1
+        #expect(throws: Failure.self) { try BuildHistory.content(range) }
+        try BuildHistory.save(record, architectures: ["arm64"])
+        let single = try #require(BuildHistory.list(query, active: []).first)
+        #expect(single.result.attestations == [arm])
+        #expect(try BuildHistory.content(request) == data)
+        #expect(throws: (any Error).self) { try BuildHistory.content(Bk_ContentRead.with { $0.digest = amd.digest }) }
+        try BuildHistory.update(remove)
+        #expect(throws: (any Error).self) { try BuildHistory.content(request) }
+    }
+
+    @Test func maxProvenanceCapturesGraphAndRejectsCredentials() throws {
+        let record = Bk_HistoryRecord.with {
+            $0.ref = "example"
+            $0.frontend = "dockerfile.v0"
+            $0.created = BuildHistory.now()
+            $0.completed = BuildHistory.now()
+        }
+        let definition = try BuildSources.snapshotDefinition(String(repeating: "1", count: 64), arch: "arm64")
+        let options = ["build-arg:VERSION": "2", "session": "unused-session", "attest:provenance": "mode=max"]
+        let capture = BuildProvenance(options: options, definition: definition)
+        let predicate = try capture.predicate(record: record, arch: "arm64", sources: BuildSources())
+        let build = try #require(predicate["buildDefinition"] as? BuildProvenance.JSON)
+        let params = try #require(build["internalParameters"] as? BuildProvenance.JSON)
+        #expect(params["targetPlatform"] as? String == "linux/arm64")
+        let config = try #require(params["buildConfig"] as? BuildProvenance.JSON)
+        let steps = try #require(config["llbDefinition"] as? [BuildProvenance.JSON])
+        #expect(steps.count == 1)
+        let json = String(decoding: try JSONSerialization.data(withJSONObject: predicate), as: UTF8.self)
+        #expect(json.contains("build-arg:VERSION"))
+        #expect(!json.contains("unused-session"))
+        let unsafe = BuildProvenance(options: ["context": "https://user:password@example.org/archive"], definition: definition)
+        #expect(throws: Failure.self) { try unsafe.predicate(record: record, arch: "arm64", sources: BuildSources()) }
+    }
+
+    @Test func httpSourceSnapshot() throws {
+        let sources = BuildSources()
+        let url = "https://example.org/context"
+        let bytes = Data("first".utf8)
+        let digest = "sha256:" + Store.sha256(bytes)
+        let original = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try bytes.write(to: original)
+        defer { try? FileManager.default.removeItem(at: original) }
+        let path = try sources.http(url, checksum: nil) { (original.path, digest) }
+        try Data("changed".utf8).write(to: original)
+        let reused = try sources.http(url, checksum: digest) { throw Failure("duplicate request") }
+        #expect(path == reused)
+        #expect(try Data(contentsOf: URL(fileURLWithPath: reused)) == bytes)
+        #expect(throws: Failure.self) {
+            try sources.http(url, checksum: "sha256:" + String(repeating: "0", count: 64)) { (original.path, digest) }
+        }
+    }
+
+    @Test func taggedDigestReference() {
+        let digest = "sha256:" + String(repeating: "a", count: 64)
+        let ref = Store.Ref("localhost:5000/acme/base:v1@" + digest)
+        #expect(ref.registry == "localhost:5000")
+        #expect(ref.repo == "acme/base")
+        #expect(ref.tag == digest)
+    }
+
+    @Test func evaluationRunsOnceAndRetainsFailures() throws {
+        var calls = 0
+        let pending = BuildEvaluation {
+            calls += 1
+            return "image"
+        }
+        #expect(calls == 0)
+        #expect(try pending.value() == "image")
+        #expect(try pending.value() == "image")
+        #expect(calls == 1)
+        let failed = BuildEvaluation {
+            calls += 1
+            throw Failure("failed")
+        }
+        #expect(throws: Failure.self) { try failed.value() }
+        #expect(throws: Failure.self) { try failed.value() }
+        #expect(calls == 2)
+    }
+
+    @Test func linkedTargetUsesCompletedImage() throws {
+        let dir = try #require(Store.imageDir("unit/build-base:1"))
+        let id = (dir as NSString).lastPathComponent
+        let arch = Store.arch(ofImage: dir)
+        let definition = try BuildSources.snapshotDefinition(id, arch: arch)
+        let b = Build.Builder()
+        let (_, result) = try b.solve(LLBGraph(definition), noCache: true)
+        let output = Store.home + "/i/" + result
+        #expect(Store.diffIDs(ofImage: output) == Store.diffIDs(ofImage: dir))
+        let invalid = try LLBGraph(BuildSources.snapshotDefinition("../bad", arch: arch))
+        #expect(throws: Failure.self) { try Build.Builder().solve(invalid, noCache: true) }
+    }
+
+    @Test func gatewayReadsOnlyRegularFilesInSource() throws {
+        let dir = context(["sub/marker": "0123456789"])
+        var req = Bk_Read.with { $0.path = "/sub/marker" }
+        #expect(try BuildSources.statFile(req, from: dir).stat.size == 10)
+        req.range.offset = 3
+        req.range.length = 4
+        #expect(try BuildSources.read(req, from: dir).data == Data("3456".utf8))
+        req.range.offset = -1
+        #expect(throws: Failure.self) { try BuildSources.read(req, from: dir) }
+        req.clearRange()
+        try FileManager.default.createSymbolicLink(atPath: dir + "/link", withDestinationPath: dir + "/sub")
+        req.path = "link/marker"
+        #expect(throws: Failure.self) { try BuildSources.read(req, from: dir) }
+        req.path = "link"
+        #expect(throws: Failure.self) { try BuildSources.statFile(req, from: dir) }
+        req.path = "sub"
+        #expect(throws: Failure.self) { try BuildSources.read(req, from: dir) }
+    }
+
+    @Test func cacheUsageCountsEachStoredLayerOnce() throws {
+        let diff = try fixtureLayer(context(["unique": UUID().uuidString]))
+        defer { Store.unpin("build") }
+        let keys = (0..<2).map { _ in Store.sha256(Data(UUID().uuidString.utf8)) }
+        Store.mkdirs(Store.home + "/b/lcache")
+        defer { for key in keys { unlink(Build.Builder.cachePath(key)) } }
+        for key in keys {
+            try (diff + "\nsha256:" + diff + "\n").write(toFile: Build.Builder.cachePath(key), atomically: true, encoding: .utf8)
+        }
+        let matches = BuildCoordinator.diskUsage().records.filter { $0.id == diff }
+        #expect(matches.count == 1)
+        #expect((matches.first?.size ?? 0) > 0)
+    }
+
+    @Test func pruneKeepsSharedCacheUntilAll() throws {
+        let base = try #require(Store.imageDir("unit/build-base:1"))
+        let shared = try #require(Store.diffIDs(ofImage: base).last)
+        let other = try fixtureLayer(context(["unique": UUID().uuidString]))
+        defer { Store.unpin("build") }
+        let keys = [shared, "sha256:" + other].map { Store.sha256(Data($0.utf8)) }
+        Store.mkdirs(Store.home + "/b/lcache")
+        for (key, diff) in zip(keys, [shared, "sha256:" + other]) {
+            try (String(diff.dropFirst(7)) + "\n" + diff + "\n").write(toFile: Build.Builder.cachePath(key), atomically: true, encoding: .utf8)
+            Store.mkdirs(Build.Builder.createdDir(key))
+        }
+        let removed = BuildCoordinator.prune(all: false)
+        #expect(removed.contains { $0.id == other })
+        #expect(!removed.contains { $0.shared })
+        #expect(Store.exists(Build.Builder.cachePath(keys[0])))
+        #expect(Store.exists(Build.Builder.createdDir(keys[0])))
+        #expect(!Store.exists(Build.Builder.cachePath(keys[1])))
+        #expect(!Store.exists(Build.Builder.createdDir(keys[1])))
+        #expect(BuildCoordinator.prune(all: true).contains { "sha256:" + $0.id == shared })
+        #expect(!Store.exists(Build.Builder.cachePath(keys[0])))
+        #expect(Store.exists(Store.home + "/layers/" + shared.dropFirst(7)))
+    }
 
     @Test func scratchCache() throws {
         let b = Build.Builder()
@@ -85,12 +309,9 @@ import Testing
             #expect(throws: Failure.self) { try b.copy(st, ["--chown=\(spec)", "f", "/f"], add: false, dry: false, &hash) }
         }
         #expect(try b.ownerIDs("4294967295:0", st)?.uid == Int(UInt32.max))
-        var mount = try Build.Builder.parseMount("type=cache,target=/x", workdir: "/")
+        var mount = Build.Mount(type: "cache", target: "/x")
         mount.gid = Int(UInt32.max) + 1
         #expect(throws: Failure.self) { try b.makeCache(mount, at: b.sdir + "/cache") }
-        for key in ["uid", "gid"] {
-            #expect(throws: Failure.self) { try Build.Builder.parseMount("type=cache,target=/x,\(key)=4294967296", workdir: "/") }
-        }
     }
 
     @Test func workdirHostPathLimit() throws {
@@ -319,19 +540,13 @@ import Testing
         try #require(base.chain != nil)
         var hash = SHA256()
         try b.copy(base, ["devices.tar", "/dev/"], add: true, dry: true, &hash)
-        let dir = try #require(Store.imageDir("unit/build-base:1"))
-        var old = (dir as NSString).lastPathComponent
-        Build.Builder.keyNext(&old, "ADD devices.tar /dev/|\(Store.hex(hash.finalize()))")
-        var stale = base  // the old snapshot has no device
-        stale.key = old
-        try Build.Builder.cacheStore(&stale)
-        defer { unlink(Build.Builder.cachePath(old)) }
-        for _ in 0..<2 {
-            #expect(try build(["-t", "unit/devices:1", b.ctx]) == 0)
-            let image = try #require(Store.imageDir("unit/devices:1"))
-            let chain = try #require(Store.lower(ofImage: image))
-            _ = try Layers.copySource(chain, "/dev/null", firstLayer: false, dry: false)
-        }
+        var st = base
+        st.key = Store.hex(hash.finalize())
+        try b.copy(st, ["devices.tar", "/dev/"], add: true, dry: false, &hash)
+        try Build.Builder.cacheStore(&st)
+        #expect(try Build.Builder.cacheHit(&st))
+        let chain = try #require(st.chain)
+        _ = try Layers.copySource(chain, "/dev/null", firstLayer: false, dry: false)
     }
 
     @Test func copyDeviceMatches() throws {
@@ -456,62 +671,6 @@ import Testing
         }
     }
 
-    @Test func scratchBuilds() throws {
-        func buildStore(_ tag: String, _ ctx: String) throws -> String {
-            let b = Build.Builder()
-            try #require(b.main(["-t", tag, ctx]) == 0)
-            return try #require(Store.imageDir(tag))
-        }
-        let meta = try buildStore("unit/empty:1", context(["Dockerfile": "FROM scratch\nENV X=y\n"]))
-        #expect(Store.lower(ofImage: meta) == nil && Store.diffIDs(ofImage: meta).isEmpty)
-        #expect(read(meta + "/chain") == "\n")
-        let ctx = context([
-            "Dockerfile": """
-            FROM scratch AS src
-            COPY <<A <<a /n/
-            upper
-            A
-            lower
-            a
-            COPY unrelated /other
-            FROM unit/empty:1 AS empty
-            FROM empty
-            COPY --from=src /n/* /copied/
-            COPY --from=src /n /tree
-            WORKDIR /work
-            ADD files.tar ./
-
-            """,
-            "extra": "archive", "unrelated": "first",
-        ])
-        try #require(Store.run("/usr/bin/tar", ["--no-mac-metadata", "-cf", ctx + "/files.tar", "-C", ctx, "extra"]) == 0)
-        let dir = try buildStore("unit/scratch:1", ctx)
-        let chain = try #require(Store.lower(ofImage: dir))
-        #expect(Store.diffIDs(ofImage: dir).count == 3)
-        for (path, body) in [("/copied/A", "upper\n"), ("/copied/a", "lower\n"), ("/tree/A", "upper\n"), ("/tree/a", "lower\n"), ("/work/extra", "archive")] {
-            #expect(Layers.read(lower: chain, upper: "", path) == body)
-        }
-        #expect(try buildStore("unit/scratch:2", ctx) == dir)
-        func cacheKeys() throws -> Set<String> {
-            Set(try FileManager.default.contentsOfDirectory(atPath: Build.Builder.cachePath("")))
-        }
-        let keys = try cacheKeys()
-        try "second".write(toFile: ctx + "/unrelated", atomically: true, encoding: .utf8)
-        #expect(try buildStore("unit/scratch:4", ctx) == dir)
-        #expect(try cacheKeys().subtracting(keys).count == 1)  // only COPY unrelated
-        let recipe = try #require(read(ctx + "/Dockerfile"))
-        for name in ["upper", "lower"] {
-            let changed = recipe.replacingOccurrences(of: name, with: "changed")
-            try changed.write(toFile: ctx + "/Dockerfile", atomically: true, encoding: .utf8)
-            let next = try buildStore("unit/scratch:3", ctx)
-            let lower = try #require(Store.lower(ofImage: next))
-            for path in ["/copied", "/tree"] {
-                #expect(Layers.read(lower: lower, upper: "", path + "/A") == (name == "upper" ? "changed\n" : "upper\n"))
-                #expect(Layers.read(lower: lower, upper: "", path + "/a") == (name == "lower" ? "changed\n" : "lower\n"))
-            }
-        }
-    }
-
     @Test func stagePaths() throws {
         let b = Build.Builder()
         b.ctx = context(["dir/keep": "data", "dir/omit": "skip"])
@@ -541,135 +700,10 @@ import Testing
         try FileManager.default.removeItem(atPath: st.root + "/names.db")
         var hash = SHA256()
         #expect(throws: Failure.self) { try b.copy(st, ["file", "/out/file"], add: false, dry: false, &hash) }
-        #expect(throws: Failure.self) { try b.prepareMounts(st, [], script: nil) }
+        #expect(throws: Failure.self) { try b.prepareMounts(st, []) }
         #expect(throws: Failure.self) { try Build.Builder.cacheStore(&st) }
         #expect(!Store.exists(st.root + "/out"))
         #expect(!Store.exists(Build.Builder.cachePath(st.key)))
-    }
-
-    // a mode only the guest has (setuid, a 0555 directory) goes with a file a later stage copies
-    @Test func copyFromKeepsRecordedModes() throws {
-        let ctx = context([
-            "Dockerfile": """
-            FROM unit/build-base:1 AS first
-            COPY --chmod=4755 tool /tool
-            COPY --chmod=555 d/ /ro/
-
-            FROM unit/build-base:1
-            COPY --from=first /tool /tool
-            COPY --from=first /ro /ro
-
-            """,
-            "tool": "t", "d/f": "f",
-        ])
-        #expect(try build(["-t", "unit/modes:1", ctx]) == 0)
-        let (root, _) = image("unit/modes:1")
-        func recorded(_ p: String) -> String? {
-            var b = [CChar](repeating: 0, count: 16)
-            let n = getxattr(p, "dev.tnayuki.dockless.mode", &b, b.count - 1, 0, XATTR_NOFOLLOW)
-            return n > 0 ? String(decoding: b.prefix(n).map { UInt8(bitPattern: $0) }, as: UTF8.self) : nil
-        }
-        var st = stat()
-        #expect(recorded("\(root)/tool") == "4755" && lstat("\(root)/tool", &st) == 0 && st.st_mode & 0o7000 == 0)  // not on the Mac
-        #expect(recorded("\(root)/ro/f") == "555")
-        // the same file with another mode only the guest has: the later COPY is no cache hit
-        let df = "\(ctx)/Dockerfile"
-        try read(df)!.replacingOccurrences(of: "--chmod=4755", with: "--chmod=6755").write(toFile: df, atomically: true, encoding: .utf8)
-        #expect(try build(["-t", "unit/modes:2", ctx]) == 0)
-        #expect(recorded("\(image("unit/modes:2").root)/tool") == "6755")
-    }
-
-    @Test func instructionsCopiesAndCache() throws {
-        let ctx = context([
-            "Dockerfile": """
-            # syntax=docker/dockerfile:1
-            ARG BASE=unit/build-base:1
-            FROM $BASE AS first
-            ARG WHO=nobody
-            ENV GREETING="hello" OTHER=x
-            LABEL l1="a b" l2=c
-            WORKDIR /app
-            RUN echo "$GREETING $WHO" > greeting && pwd > where
-            RUN ["sh", "-c", "echo exec-form > exec"]
-            COPY a.txt ./
-            COPY --chmod=755 dir/ sub/
-            COPY *.md docs/
-            ADD bundle.tar unpacked/
-            COPY <<EOF inline.txt
-            inline $WHO
-            EOF
-            RUN <<EOF
-            echo from-heredoc > heredoc
-            EOF
-            USER app
-            EXPOSE 8080/tcp 9090
-            VOLUME /data
-            STOPSIGNAL SIGINT
-            HEALTHCHECK --interval=5s --retries=4 CMD test -f greeting
-            SHELL ["/bin/sh", "-c"]
-            ENTRYPOINT ["/bin/echo"]
-            CMD ["done"]
-
-            FROM unit/build-base:1
-            COPY --from=first /app/greeting /copied
-            ONBUILD RUN echo triggered > onbuild
-
-            """,
-            "a.txt": "A\n", "dir/x.txt": "X\n", "one.md": "1", "two.md": "2", "skip.md": "s", ".dockerignore": "skip.md\n",
-        ])
-        _ = Store.lines("/usr/bin/tar", ["-cf", "\(ctx)/bundle.tar", "-C", ctx, "a.txt"])
-        #expect(try build(["-t", "unit/built:1", "--target", "first", "--build-arg", "WHO=tester", ctx]) == 0)
-        let (root, cfg) = image("unit/built:1")
-        #expect(read("\(root)/app/greeting") == "hello tester\n" && read("\(root)/app/where")?.hasSuffix("/app\n") == true)
-        #expect(read("\(root)/app/exec") == "exec-form\n" && read("\(root)/app/heredoc") == "from-heredoc\n" && read("\(root)/app/inline.txt") == "inline tester\n")
-        #expect(read("\(root)/app/a.txt") == "A\n" && read("\(root)/app/sub/x.txt") == "X\n" && read("\(root)/app/unpacked/a.txt") == "A\n")
-        #expect(read("\(root)/app/docs/one.md") == "1" && read("\(root)/app/docs/skip.md") == nil)
-        var st = stat()
-        #expect(lstat("\(root)/app/sub/x.txt", &st) == 0 && st.st_mode & 0o777 == 0o755)
-        #expect(cfg["User"] as? String == "app" && cfg["WorkingDir"] as? String == "/app" && cfg["StopSignal"] as? String == "SIGINT")
-        #expect(cfg["Entrypoint"] as? [String] == ["/bin/echo"] && cfg["Cmd"] as? [String] == ["done"])
-        #expect((cfg["Labels"] as? [String: String])?["l1"] == "a b" && (cfg["Labels"] as? [String: String])?["base"] == "1")
-        #expect((cfg["ExposedPorts"] as? [String: Any])?.keys.sorted() == ["8080/tcp", "9090/tcp"] && (cfg["Volumes"] as? [String: Any])?["/data"] != nil)
-        let hc = cfg["Healthcheck"] as? [String: Any]
-        #expect(hc?["Test"] as? [String] == ["CMD-SHELL", "test -f greeting"] && hc?["Retries"] as? Int == 4 && hc?["Interval"] as? Int == 5_000_000_000)
-        #expect((cfg["Env"] as? [String])?.contains("GREETING=hello") == true)
-
-        // the same again: every step from the cache (a RUN that would fail now is never run)
-        let first = Store.imageDir("unit/built:1")
-        #expect(try build(["-t", "unit/built:1", "--target", "first", "--build-arg", "WHO=tester", ctx]) == 0)
-        #expect(Store.imageDir("unit/built:1") == first)
-        // the whole file: the last stage, a COPY --from the first, an ONBUILD kept for children
-        #expect(try build(["-t", "unit/built:2", "--build-arg", "WHO=tester", "--no-cache", ctx]) == 0)
-        let (root2, cfg2) = image("unit/built:2")
-        #expect(read("\(root2)/copied") == "hello tester\n" && cfg2["OnBuild"] as? [String] == ["RUN echo triggered > onbuild"])
-        // a child of it runs the trigger right after its FROM (the stand-in runs a step in the stage's own root:
-        // the trigger's file is looked for in the image, not by the next step)
-        let child = context(["Dockerfile": "FROM unit/built:2\nRUN echo ok > child\n"])
-        #expect(try build(["-t", "unit/built:3", child]) == 0)
-        let root3 = image("unit/built:3").root
-        #expect(read("\(root3)/onbuild") == "triggered\n" && read("\(root3)/child") == "ok\n" && image("unit/built:3").config["OnBuild"] == nil)
-    }
-
-    // a build all from the cache is the same image, a second later too; a step run again (--no-cache)
-    // makes a new snapshot, and an image made on the old one is not named for the new one
-    @Test func imageIDFollowsTheSnapshot() throws {
-        let ctx = context(["Dockerfile": "FROM unit/build-base:1\nRUN od -An -N8 -tx1 /dev/urandom > rnd\nARG L=a\nLABEL l=$L\n"])
-        func rnd(_ tag: String) -> String? { read("\(image(tag).root)/rnd") }
-        #expect(try build(["-t", "unit/snap:a", ctx]) == 0)
-        let a = Store.imageDir("unit/snap:a")
-        let first = rnd("unit/snap:a")
-        sleep(1)
-        #expect(try build(["-t", "unit/snap:a", ctx]) == 0)
-        #expect(Store.imageDir("unit/snap:a") == a && rnd("unit/snap:a") == first)
-        #expect(try build(["-t", "unit/snap:b", "--no-cache", "--build-arg", "L=b", ctx]) == 0)
-        #expect(rnd("unit/snap:b") != first)
-        #expect(try build(["-t", "unit/snap:a2", ctx]) == 0)
-        #expect(Store.imageDir("unit/snap:a2") != a && rnd("unit/snap:a2") == rnd("unit/snap:b") && rnd("unit/snap:a") == first)
-        // WORKDIR as expanded: a directory of its own for each value
-        let wd = context(["Dockerfile": "FROM unit/build-base:1\nARG D=a\nWORKDIR /$D\nWORKDIR /\n"])
-        #expect(try build(["-t", "unit/wd:a", wd]) == 0)
-        #expect(try build(["-t", "unit/wd:b", "--build-arg", "D=b", wd]) == 0)
-        #expect(Store.exists("\(image("unit/wd:b").root)/b") && !Store.exists("\(image("unit/wd:b").root)/a"))
     }
 
     @Test func storeArchives() throws {
@@ -751,7 +785,7 @@ import Testing
         let paths = Store.cachePaths(m.id)
         Store.mkdirs(paths.old)
         try "kept".write(toFile: paths.old + "/entry", atomically: true, encoding: .utf8)
-        let locked = try b.prepareMounts(st, [m], script: nil)
+        let locked = try b.prepareMounts(st, [m])
         defer { locked.undo.reversed().forEach { $0() } }
         #expect(locked.volumes == [paths.old + ":/cache"])
         #expect(read(paths.old + "/entry") == "kept")
@@ -761,7 +795,7 @@ import Testing
         defer { close(fd) }
         #expect(flock(fd, LOCK_EX | LOCK_NB) == -1 && errno == EWOULDBLOCK)
         m.sharing = "private"
-        let other = try b.prepareMounts(st, [m], script: nil)
+        let other = try b.prepareMounts(st, [m])
         let tmp = String(other.volumes[0].prefix { $0 != ":" })
         #expect(tmp != paths.old && Layers.isStore(tmp))
         other.undo.reversed().forEach { $0() }
@@ -773,58 +807,90 @@ import Testing
         for target in ["/bad:path", "/cache/child"] {
             var bad = m
             bad.target = target
-            #expect(throws: Failure.self) { try b.prepareMounts(st, [m, bad], script: nil) }
+            #expect(throws: Failure.self) { try b.prepareMounts(st, [m, bad]) }
             #expect(!Store.exists(fresh.store))
         }
-        let made = try b.prepareMounts(st, [m], script: nil)
+        let made = try b.prepareMounts(st, [m])
         #expect(made.volumes == [fresh.store + ":/cache"])
-        let again = try b.prepareMounts(st, [m], script: nil)
+        let again = try b.prepareMounts(st, [m])
         #expect(again.volumes == made.volumes)
         #expect(!Store.exists(fresh.old))
         #expect(throws: Failure.self) { try b.makeCache(m, at: fresh.store) }
         #expect(Layers.isStore(fresh.store))
     }
-
-    @Test func mountsAndSecrets() throws {
-        let secret = "\(TestEnv.dir("secret"))/token"
-        try "s3cret".write(toFile: secret, atomically: true, encoding: .utf8)
-        let ctx = context([
-            "Dockerfile": """
-            FROM unit/build-base:1
-            RUN --mount=type=cache,target=/cache,id=unit-cache --mount=type=tmpfs,target=/scratch --mount=type=secret,id=tok,env=TOKEN \\
-                echo "len ${#TOKEN}" > secretlen
-            RUN --mount=type=bind,source=.,target=/ctx --network=none true
-
-            """
-        ])
-        #expect(try build(["-t", "unit/mounts:1", "--secret", "id=tok,src=\(secret)", ctx]) == 0)
-        let root = image("unit/mounts:1").root
-        #expect(read("\(root)/secretlen") == "len 6\n")
-        #expect(!FileManager.default.fileExists(atPath: "\(root)/cache") && !FileManager.default.fileExists(atPath: "\(root)/scratch"))  // mount points do not stay
-        #expect(!FileManager.default.fileExists(atPath: "\(root)/run/secrets"))
-        // a required secret not given, an ssh mount: refused
-        let missing = context(["Dockerfile": "FROM unit/build-base:1\nRUN --mount=type=secret,id=nope,required=true true\n"])
-        #expect(throws: (any Error).self) { try build([missing]) }
-        let ssh = context(["Dockerfile": "FROM unit/build-base:1\nRUN --mount=type=ssh true\n"])
-        #expect(throws: (any Error).self) { try build([ssh]) }
+    // protoc --encode=pb.Definition against BuildKit solver/pb/ops.proto.
+    @Test func llbFilesAndExec() throws {
+        // Scratch -> mkdir /dir, mkfile /dir/x -> exec with the resulting root.
+        let input = try #require(
+            Data(
+                base64Encoded: """
+                    CmkiZxI5CP///////////wEQ////////////ARj///////////8BMhYKBC9kaXIQ7QMYASj///////////8BEioQ////////////
+                    ASodCgYvZGlyL3gQpAMaBWhlbGxvKP///////////wEKdQpJCkdzaGEyNTY6M2MyZDUwZmVmNTVhZjg0NDc5YzQ1YWRhOThiZWM4
+                    MWEyMzlkNGExZjI1OTgzYWQyMTJmYWQwZDVkYzAzMmY0ZBIoCiEKBy9iaW4vc2gKAi1jCg9jYXQgZGlyL3ggPiBvdXQaAS8SAxoB
+                    LwpLCkkKR3NoYTI1Njo2YWQ4ZGNjZjI3ZGYwODFlM2I3OWI3ODQ3YmI5ZmZjYmI3NjA3ZmUzODA5NzdhMTc4ZGIzNTk5NTU4OWUw
+                    OGUx
+                    """, options: .ignoreUnknownCharacters))
+        let graph = try LLBGraph(input)
+        #expect(graph.vertices.map(\.kind) == [4, 2])
+        var calls = 0
+        for bypass in [true, false] {
+            let b = Build.Builder()
+            b.spawn = { args, _, root in
+                calls += 1
+                let i = try #require(args.firstIndex(of: "--lower"))
+                #expect(Layers.read(lower: args[i + 1], upper: root, "/dir/x") == "hello")
+                #expect(args.suffix(3) == ["/bin/sh", "-c", "cat dir/x > out"])
+                return 0
+            }
+            _ = try b.solve(graph, noCache: bypass)
+        }
+        #expect(calls == 1)
+        #expect(throws: Failure.self) { try LLBGraph(input.dropLast()) }
+        var broken = input
+        broken[20] ^= 1
+        #expect(throws: Failure.self) { try LLBGraph(broken) }
     }
 
-    @Test func failuresAndOptions() throws {
-        let failing = context(["Dockerfile": "FROM unit/build-base:1\nRUN exit 7\n"])
-        #expect(throws: (any Error).self) { try build(["-t", "unit/fail:1", failing]) }
-        #expect(Store.imageDir("unit/fail:1") == nil)
-        let amd = context(["Dockerfile": "FROM --platform=linux/amd64 unit/build-base:1\n"])
-        #expect(throws: (any Error).self) { try build([amd]) }
-        let named = context(["Containerfile.alt": "FROM unit/build-base:1\nRUN touch alt\n"])
-        #expect(try build(["-f", "\(named)/Containerfile.alt", "-t", "unit/alt:1", named]) == 0)
-        #expect(FileManager.default.fileExists(atPath: "\(image("unit/alt:1").root)/alt"))
-        #expect(throws: (any Error).self) { try build(["--bogus", named]) }
-        #expect(throws: (any Error).self) { try build(["-t"]) }
-        let url = context(["Dockerfile": "FROM unit/build-base:1\nADD git@github.com:o/r.git /src\n"])
-        #expect(throws: (any Error).self) { try build([url]) }
-        let scratch = context(["Dockerfile": "FROM scratch\nCOPY f /f\n", "f": "in scratch"])
-        #expect(try build(["-t", "unit/scratch:1", scratch]) == 0)
-        #expect(read("\(image("unit/scratch:1").root)/f") == "in scratch")
+    @Test func llbContextCopy() throws {
+        // local://context -> copy /x to /y in scratch. Rebuild with changed content.
+        let input = try #require(
+            Data(
+                base64Encoded: """
+                    ChMaEQoPbG9jYWw6Ly9jb250ZXh0Cn4KSQpHc2hhMjU2OmE2MDIxMjc5MTY0MWNiZWFhM2E0OWRlNGY3ZGZmOWU0MGFlNTBlYzE5
+                    ZDFiZTk2MDcyMzIwMzdjMWRiMTY3MDIiMRIvCP///////////wEiIgoCL3gSAi95IP///////////wEoAUABWP///////////wEK
+                    SwpJCkdzaGEyNTY6MGY3NmEyNWJhZWJmNDk0Y2YwZTM0YzdjZWUwNWE1OTYwMDBmZjk1ZTRjMmNmN2ViNGQ1YTcxYTVlZjA1NDZm
+                    OA==
+                    """, options: .ignoreUnknownCharacters))
+        let graph = try LLBGraph(input)
+        for value in ["first", "second"] {
+            let ctx = context(["x": value])
+            let b = Build.Builder()
+            b.ctx = ctx
+            let (_, id) = try b.solve(graph, noCache: false)
+            Store.setRef("unit/llb:1", id)
+            let root = image("unit/llb:1").root
+            #expect(read(root + "/y") == value)
+            #expect(read(root + "/x") == nil)
+        }
+    }
+
+    @Test func concurrentSolveLifetimes() throws {
+        let a = Build.Builder()
+        let b = Build.Builder()
+        a.beginSolve()
+        b.beginSolve()
+        defer { b.endSolve() }
+        do {
+            defer { a.endSolve() }
+            a.stages = [try a.fromStage("unit/build-base:1", name: nil)]
+            b.stages = [try b.fromStage("unit/build-base:1", name: nil)]
+            #expect(a.dir != b.dir && a.sdir != b.sdir)
+            #expect(a.stages[0].pin != b.stages[0].pin)
+        }
+        #expect(!Store.exists(a.dir) && !Store.exists(a.sdir))
+        #expect(Store.exists(b.dir) && Store.exists(b.stages[0].root))
+        #expect(!Store.exists("\(Store.home)/pins/\(getpid())-\(a.pin)"))
+        #expect(Store.exists("\(Store.home)/pins/\(getpid())-\(b.pin)"))
     }
 
     @Test func addFromAURL() throws {
@@ -852,75 +918,32 @@ import Testing
         }
         defer { close(s) }
         let sum = Store.sha256(Data("fetched".utf8))
-        let ctx = context(["Dockerfile": "FROM unit/build-base:1\nADD --checksum=sha256:\(sum) http://127.0.0.1:\(port)/file.txt /dl/\n"])
-        #expect(try build(["-t", "unit/url:1", ctx]) == 0)
-        #expect(read("\(image("unit/url:1").root)/dl/file.txt") == "fetched")
-        let bad = context(["Dockerfile": "FROM unit/build-base:1\nADD --checksum=sha256:\(String(repeating: "0", count: 64)) http://127.0.0.1:\(port)/f /f\n"])
-        #expect(throws: (any Error).self) { try build([bad]) }
+        let b = Build.Builder()
+        b.dir = TestEnv.dir("download")
+        let url = "http://127.0.0.1:\(port)/file.txt"
+        let path = try b.download(url, checksum: "sha256:" + sum).path
+        #expect(read(path) == "fetched")
+        #expect(throws: Failure.self) { try b.download(url, checksum: "sha256:" + String(repeating: "0", count: 64)) }
     }
 
-    // steps over the base's chain, each step's changes a layer of its own, the image naming
-    // its diff IDs; the cache gives the same image again; a sweep keeps what the cache names, a prune not
-    // RUN's ids under USER as a container's: a uid's group its passwd line's, a group by its name
     @Test func runAsUsersIDs() throws {
         TestEnv.image(
             "unit/ids-base:1",
             files: ["etc/passwd": "root:x:0:0::/root:/bin/sh\nweb:x:33:34::/var/www:/bin/sh\n", "etc/group": "root:x:0:\nwww:x:50:\n"],
             config: ["Env": ["PATH=/usr/bin:/bin"], "WorkingDir": "/"])
-        let ctx = context([
-            "Dockerfile": """
-            FROM unit/ids-base:1
-            USER 33
-            RUN echo $STANDIN_IDS > uid
-            USER web:www
-            RUN echo $STANDIN_IDS > named
-            USER 33:50
-            RUN echo $STANDIN_IDS > both
-
-            """
-        ])
-        #expect(try build(["-t", "unit/ids:1", ctx]) == 0)
-        let (root, _) = image("unit/ids:1")
-        #expect(read("\(root)/uid") == "33:33:33:34:34:34\n")
-        #expect(read("\(root)/named") == "33:33:33:50:50:50\n")
-        #expect(read("\(root)/both") == "33:33:33:50:50:50\n")
-    }
-
-    @Test func buildsOnLayers() throws {
-        let base = TestEnv.image("unit/layered-base:1", files: ["etc/os": "base\n", "srv/keep": "k"])
-        let ctx = context([
-            "Dockerfile": """
-            FROM unit/layered-base:1
-            COPY --chown=app f /srv/f
-            WORKDIR /srv/w
-            RUN echo ran > ran.txt
-            USER app
-
-            """,
-            "f": "from the context",
-        ])
-        #expect(try build(["-t", "unit/on-layers:1", ctx]) == 0)
-        let dir = Store.imageDir("unit/on-layers:1")!
-        #expect(Store.lower(ofImage: dir) != nil && !Store.exists("\(dir)/rootfs"))
-        let diffs = Store.diffIDs(ofImage: dir)
-        #expect(diffs.count == 3 && diffs.first == Store.diffIDs(ofImage: "\(Store.home)/i/\(base)").first)  // the base's, COPY's, RUN's (WORKDIR's directory with it)
-        let (root, cfg) = image("unit/on-layers:1")
-        #expect(read("\(root)/srv/f") == "from the context" && read("\(root)/etc/os") == "base\n")
-        // (the stand-in runs a step in the stage's own root, the image's files out of its sight: whiteouts are LayerTests')
-        #expect(read("\(root)/srv/w/ran.txt") == "ran\n" && read("\(root)/srv/keep") == "k")
-        var b = [CChar](repeating: 0, count: 32)
-        let n = getxattr("\(root)/srv/f", "dev.tnayuki.dockless.owner", &b, b.count - 1, 0, XATTR_NOFOLLOW)
-        #expect(n > 0 && String(decoding: b.prefix(n).map { UInt8(bitPattern: $0) }, as: UTF8.self) == "1000:1000")  // app, from the base's passwd
-        #expect(cfg["User"] as? String == "app" && cfg["WorkingDir"] as? String == "/srv/w")
-        // all from the cache: the same image
-        #expect(try build(["-t", "unit/on-layers:2", ctx]) == 0)
-        #expect(Store.imageDir("unit/on-layers:2") == dir)
-        // removed images: the cache's chains stay; a prune takes them
-        #expect(Store.removeImage("unit/on-layers:1") && Store.removeImage("unit/layered-base:1"))
-        #expect(!(((try? FileManager.default.contentsOfDirectory(atPath: "\(Store.home)/chains")) ?? []).isEmpty))
-        let pruned = Store.pruneBuildCache()
-        #expect(!((pruned["CachesDeleted"] as? [String]) ?? []).isEmpty)
-        let left = ((try? FileManager.default.contentsOfDirectory(atPath: "\(Store.home)/chains")) ?? []).filter(Store.isID)
-        #expect(left.allSatisfy { c in Store.chainIDs(diffs).contains("sha256:\(c)") } == false || left.isEmpty)
+        let b = Build.Builder()
+        b.beginSolve()
+        defer { b.endSolve() }
+        var st = try b.fromStage("unit/ids-base:1", name: nil)
+        b.stages.append(st)
+        for (user, ids) in [("33", "33:33:33:34:34:34"), ("web:www", "33:33:33:50:50:50"), ("33:50", "33:33:33:50:50:50")] {
+            st.user = user
+            b.spawn = { args, _, _ in
+                let i = try #require(args.firstIndex(of: "--ids"))
+                #expect(args[i + 1] == ids)
+                return 0
+            }
+            try b.run(st, ["true"])
+        }
     }
 }

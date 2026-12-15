@@ -454,8 +454,7 @@ docker run --rm --gpus all ubuntu:24.04 sh -ec '
 - Two things to watch for with Xvfb
   - Without DRI3, Zink needs `LIBGL_KOPPER_DRI2=1`.
   - Without a CRTC, Present gets a simulated vblank once a second.
-- dockless build makes only arm64 images. For x86-64, install and test inside a
-  `--platform linux/amd64` container.
+- Build x86-64 images with `docker buildx build --platform linux/amd64`.
 - Put the FEX that matches this dockless at `bin/dkl-amd64`.
 
 ## Open issues

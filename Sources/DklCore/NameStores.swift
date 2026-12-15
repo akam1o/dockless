@@ -59,7 +59,7 @@ extension Layers {
                 }, ptr)
         }
         return try names.compactMap { bytes in
-            guard bytes[0] != CChar(UInt8(ascii: ".")) && fnmatch(pattern, bytes, 0) == 0 else { return nil }
+            guard fnmatch(pattern, bytes, 0) == 0 else { return nil }
             guard let name = bytes.withUnsafeBufferPointer({ String(validatingCString: $0.baseAddress!) }) else {
                 throw Failure("COPY --from: invalid UTF-8 filename in \(path)")
             }
@@ -69,13 +69,22 @@ extension Layers {
     static func copySource(_ chain: String, _ path: String, firstLayer: Bool, dry: Bool) throws -> (directory: Bool, digest: [UInt8]) {
         var digest = [UInt8](repeating: 0, count: 32)
         let mode = dry ? dkl_copy_source(chain, path, firstLayer ? 1 : 0, &digest, nil, nil) : dkl_copy_source(chain, path, firstLayer ? 1 : 0, nil, nil, nil)
+        if mode == -3 { throw Failure("\(path): no such file or directory") }
         if mode == -2 { throw Failure("\(path): unsupported file type for first-layer COPY --from") }
         guard mode >= 0 else { throw Failure("\(path): not found or unreadable") }
         return (mode_t(mode) & S_IFMT == S_IFDIR, digest)
     }
-    static func copyTar(_ chain: String, _ path: String, top: String, to fd: Int32, firstLayer: Bool) -> Bool {
-        if firstLayer { return dkl_first_copy_tar(chain, path, top, fd) == 0 }
-        return tar(lower: chain, upper: nil, path, top: top, to: fd)
+    typealias CopyFilter = (String, mode_t) -> Int32
+    static func copyTar(_ chain: String, _ path: String, top: String, to fd: Int32, firstLayer: Bool, filter: CopyFilter? = nil) -> Bool {
+        guard var filter else { return dkl_copy_tar(chain, path, top, fd, firstLayer ? 1 : 0, nil, nil) == 0 }
+        return withUnsafeMutablePointer(to: &filter) { ptr in
+            dkl_copy_tar(
+                chain, path, top, fd, firstLayer ? 1 : 0,
+                { ctx, name, mode in
+                    guard let rel = String(validatingCString: name!) else { return -2 }
+                    return ctx!.assumingMemoryBound(to: CopyFilter.self).pointee(rel, mode_t(truncatingIfNeeded: mode))
+                }, ptr) == 0
+        }
     }
     // a build stage's store, open for the builder's writes (paths are the guest's)
     final class Stage {

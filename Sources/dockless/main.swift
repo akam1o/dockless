@@ -19,9 +19,6 @@ func usage(_ code: Int32) -> Int32 {
                                        the server in the foreground
           dockless run [-t] [options] ROOTFS_DIR PATH [ARGS...]
                                        the engine, on a root directory (what each container runs)
-          dockless build [-t TAG] [-f Dockerfile] [--build-arg K=V]... [--secret id=ID,src=PATH|env=VAR]...
-                    [--target STAGE] [--no-cache] CONTEXT
-                                       the builder docker build uses
           dockless unsupported [--json] CONTAINER
                                        what the container asked for that dockless lacks or only
                                        approximates: its results may not be Linux's
@@ -47,7 +44,6 @@ func dispatch(_ args: [String]) -> Int32 {
     case "run":  // the engine's entry: a container's first process, an exec, a build's RUN
         var cargs = args.map { strdup($0) } + [nil]
         return dkl_main(Int32(args.count), &cargs)
-    case "build": return command(1) { try Build.main(rest) }
     case "serve": return command(1) { try Serve.main(rest) }
     case "service": return command(1) { try Service.main(rest) }
     case "unsupported": return command(1) { try Unsupported.main(rest) }

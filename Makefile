@@ -21,8 +21,12 @@ build:
 .PHONY: dockless
 dockless: build
 	@mkdir -p bin
-	@cp "$(BUILD_BIN_DIR)/dockless" bin/dockless
-	@codesign $(CODESIGN_OPTS) --entitlements signing/dockless.entitlements bin/dockless
+	@# Concurrent suites must only see a complete, signed executable.
+	@set -eu; stage=$$(mktemp -d bin/.sign.XXXXXXXX); \
+	  trap 'rm -f "$$stage/dockless"; rmdir "$$stage"' EXIT; \
+	  cp "$(BUILD_BIN_DIR)/dockless" "$$stage/dockless"; \
+	  codesign $(CODESIGN_OPTS) --entitlements signing/dockless.entitlements "$$stage/dockless"; \
+	  mv -f "$$stage/dockless" bin/dockless
 	@echo "bin/dockless ($(BUILD_CONFIGURATION))"
 
 .PHONY: release
@@ -62,6 +66,10 @@ gpu:
 .PHONY: integration
 integration: dockless init
 	@DOCKLESS="$${DOCKLESS:-$(CURDIR)/bin/dockless}" $(SWIFT) test $(SWIFT_CONFIGURATION) --filter IntegrationTests
+
+.PHONY: test-buildkit
+test-buildkit: dockless
+	@DOCKLESS="$(CURDIR)/bin/dockless" $(SWIFT) test $(SWIFT_CONFIGURATION) --filter 'ApiTests.(buildKit|buildsKeepLinuxNames|layerlessContainer|volumesKeepLinuxNames)'
 
 .PHONY: verify
 verify: all test integration

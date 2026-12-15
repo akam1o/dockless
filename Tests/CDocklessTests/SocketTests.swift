@@ -92,6 +92,21 @@ private func socketFd(_ family: UInt64, _ type: UInt64) -> Int32 { Int32(truncat
 
 extension Engine {
     @Suite struct SocketTests {
+        @Test func ipv4EchoSocket() {
+            let b = Box()
+            sys_set_ids("0:0:0:0:0:0")
+            defer { sys_set_ids("0:0:0:0:0:0") }
+            let fd = Int32(sys(198, 2, 3, 1))
+            #expect(fd >= 0)
+            guard fd >= 0 else { return }
+            defer { sys_close(fd) }
+            let v = b.buf(4)
+            #expect(sys(209, reg(fd), 1, 3, addr(v), b.u32(4)) == 0)
+            #expect(v.load(as: Int32.self) == 3)  // Linux SOCK_RAW
+            #expect(sys(147, reg(-1), 1000, reg(-1)) == 0)
+            #expect(sys(198, 2, 3, 1) == -1)  // EPERM without CAP_NET_RAW
+        }
+
         @Test func pairsMessagesAndOptions() {
             let b = Box()
             let sv = b.buf(8)

@@ -205,6 +205,8 @@ public enum Store {
             if let at = rest.firstIndex(of: "@") {
                 tag = String(rest[rest.index(after: at)...])
                 rest = rest[..<at]
+                // A tag may precede the digest. Neither belongs in the repository path.
+                if let colon = rest.lastIndex(of: ":"), !rest[colon...].contains("/") { rest = rest[..<colon] }
             } else if let colon = rest.lastIndex(of: ":"), !rest[colon...].contains("/") {
                 tag = String(rest[rest.index(after: colon)...])
                 rest = rest[..<colon]
@@ -466,7 +468,7 @@ public enum Store {
             chains.insert(top)
             for d in l.dropFirst() { layerIDs.insert(String(d.dropFirst(7))) }
         }
-        for (sub, keep) in [("chains", chains), ("layers", layerIDs)] {
+        for (sub, keep) in [("chains", chains), ("layers", layerIDs), ("tar-metadata", layerIDs)] {
             for f in (try? FileManager.default.contentsOfDirectory(atPath: "\(home)/\(sub)")) ?? [] where isID(f) && !keep.contains(f) {
                 unlink("\(home)/\(sub)/\(f)")
             }
@@ -481,7 +483,7 @@ public enum Store {
         let dir = "\(home)/i/\(id)"
         if !isImage(dir) {
             if exists(dir) { rmrf(dir) }  // (0.1's, an unpacked tree: not read, replaced)
-            let tmp = "\(dir).tmp.\(getpid())"
+            let tmp = "\(dir).tmp.\(UUID().uuidString)"
             defer { rmrf(tmp) }
             rmrf(tmp)
             mkdirs(tmp)

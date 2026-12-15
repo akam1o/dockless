@@ -93,6 +93,9 @@ int dkl_exec(const dkl_options *o, const char *path, char *const argv[]) {
     struct stat hs;
     if (stat(spec, &hs)) { if (mkdirs(spec) || stat(spec, &hs)) { fprintf(stderr, "dockless: -v %s: %s\n", o->mounts[k], strerror(errno)); return -2; } }
     if (!realpath(spec, host)) return -2;
+    if (opt && !strncmp(opt, "tmpfs=", 6)) {
+      if (!S_ISDIR(hs.st_mode) || sys_tmpfs_add(host, g, opt + 6)) return -22;
+    }
     if (!sys_ov_on() && ns_is_store(host)) { fprintf(stderr, "dockless: -v %s: a volume of names in a container whose root has none (made before dockless 0.4.0)\n", o->mounts[k]); return -22; }
     if (sys_ov_on()) {  // with the image as a layer: made in root, the image's directories copied up
       if (ov_mount_point(g, S_ISDIR(hs.st_mode))) { fprintf(stderr, "dockless: -v %s: cannot make its place\n", o->mounts[k]); return -22; }

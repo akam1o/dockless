@@ -7,6 +7,7 @@
 // The files are this Mac's dockless's alone: structs are read as they lie, nothing is portable.
 // (docs/storage.md, "The lower layer", says what they hold; the structs here and in sys.h are the authority.)
 #include "sys.h"
+#include <dockless.h>
 #include <dockless_testing.h>
 #include <fts.h>
 #include <time.h>
@@ -361,6 +362,8 @@ static int b_load(struct ixb *b, const char *parent) {
 // and the chain's table. The tar is read once, decompressed as it is read (gzip or zstd); its digest
 // must be diffid.
 struct tarin {
+  gzFile recipe;  // framing bytes and references to file bodies in layers/<diffID>
+  int reading_body;
   int fd, gz, zs, eof, ended;  // ended: the last member or frame read to its end
   int bz, xz;
   unsigned padding;  // xz stream padding, modulo four
@@ -474,6 +477,11 @@ static ssize_t tar_read(struct tarin *t, void *buf, size_t n) {  // n bytes of t
       } else if (zr != Z_OK && zr != Z_BUF_ERROR) return -1;
       else if (zr == Z_BUF_ERROR && !k && t->z.avail_in) return -1;
     }
+    if (t->recipe && !t->reading_body && k) {
+      uint64_t record[2] = {0, (uint64_t)k};
+      if (gzwrite(t->recipe, record, sizeof record) != sizeof record ||
+          gzwrite(t->recipe, (char *)buf + got, (unsigned)k) != k) return -1;
+    }
     CC_SHA256_Update(&t->sha, (char *)buf + got, (CC_LONG)k);
     got += (size_t)k;
   }
@@ -519,6 +527,128 @@ static void b_parents(struct ixb *b, const char *p, size_t n, int layer, int64_t
     x->e.blob = NOBLOB; x->e.link_len = 0; x->layer = layer;
   }
 }
+// Both readers leave the payload to the caller. Layer import hashes the whole
+// stream and interprets whiteouts; store extraction applies ownership overrides.
+static const char *tar_start(struct tarin *t, int layer) {
+  unsigned char magic[10] = {0};
+  if (pread(t->fd, magic, sizeof magic, 0) < 0) return "cannot read archive";
+  if (!layer && !memcmp(magic, "BZh", 3) && magic[3] >= '1' && magic[3] <= '9' &&
+      (!memcmp(magic + 4, "1AY&SY", 6) || !memcmp(magic + 4, "\x17\x72\x45\x38\x50\x90", 6))) {
+    if (BZ2_bzDecompressInit(&t->b, 0, 0) != BZ_OK) return "bzip2";
+    t->bz = 1;
+  } else if (!layer && !memcmp(magic, "\xfd" "7zXZ\0", 6)) {
+    if (compression_stream_init(&t->x, COMPRESSION_STREAM_DECODE, COMPRESSION_LZMA) != COMPRESSION_STATUS_OK) return "xz";
+    t->xz = 1;
+  } else if (magic[0] == 0x28 && magic[1] == 0xb5 && magic[2] == 0x2f && magic[3] == 0xfd) {
+    t->zs = 1;
+    if (!(t->zd = ZSTD_createDStream()) || ZSTD_isError(ZSTD_initDStream(t->zd))) return "zstd";
+  }
+  if (magic[0] == 0x1f && magic[1] == 0x8b) { t->gz = 1; if (inflateInit2(&t->z, 15 + 32) != Z_OK) return "zlib"; }
+  CC_SHA256_Init(&t->sha);
+  return NULL;
+}
+static void tar_close(struct tarin *t) {
+  if (t->bz) BZ2_bzDecompressEnd(&t->b);
+  if (t->xz) compression_stream_destroy(&t->x);
+  if (t->gz) inflateEnd(&t->z);
+  if (t->zd) ZSTD_freeDStream(t->zd);
+  if (t->fd >= 0) close(t->fd);
+}
+
+struct tar_entry {
+  char name[4096], linkname[4096], type;
+  uint32_t uid, gid, perm;
+  int64_t mtime, mtime_ns;
+  uint64_t size, ma, mi;
+};
+// 1 entry, 0 end, -1 error. PAX and GNU extensions belong to the next entry.
+static int tar_next(struct tarin *t, struct tar_entry *entry, int layer, char *err, size_t errlen) {
+#define FAIL(reason) do { snprintf(err, errlen, "%s", (reason)); status = -1; goto done; } while (0)
+  int status = 0;
+  char buf[512];
+  char *pax_path = NULL, *pax_link = NULL, *long_name = NULL, *long_link = NULL;
+  int64_t pax_mtime = -1, pax_mtime_ns = 0;
+  int64_t pax_size = -1, pax_uid = -1, pax_gid = -1;
+  char hdr[512];
+  int zeros = 0;
+  for (;;) {
+    ssize_t k = tar_read(t, hdr, 512);
+    if (k < 0) FAIL(layer ? "the layer is not a readable tar" : "the archive is not a readable tar");
+    if (k == 0) break;  // (the end without its two zero blocks: a writer may leave them out)
+    if (k < 512) FAIL("truncated tar (a header cut short)");
+    int allzero = 1;
+    for (int i = 0; i < 512 && allzero; i++) allzero = !hdr[i];
+    if (allzero) { if (++zeros == 2) break; continue; }
+    {  // the header's checksum: its bytes, the field itself as spaces (unsigned, or signed as some tars made it)
+      long us = 0, ss = 0;
+      for (int i = 0; i < 512; i++) { int c = i >= 148 && i < 156 ? ' ' : (unsigned char)hdr[i]; us += c; ss += i >= 148 && i < 156 ? ' ' : (signed char)hdr[i]; }
+      long want = (long)tar_num(hdr + 148, 8);
+      if (want != us && want != ss) FAIL("not a tar (a header's checksum is wrong)");
+    }
+    zeros = 0;
+    char type = hdr[156];
+    uint64_t size = tar_num(hdr + 124, 12);
+    if (type == 'x' || type == 'g' || type == 'L' || type == 'K') {  // extended headers: their data names what follows
+      if (size > (64u << 20)) FAIL("an extended header too large");
+      char *d = malloc(size + 1);
+      if (!d || tar_read(t, d, size) != (ssize_t)size) { free(d); FAIL("truncated tar"); }
+      d[size] = 0;
+      uint64_t padn = (512 - (size & 511)) & 511;
+      if (padn && tar_read(t, buf, padn) != (ssize_t)padn) { free(d); FAIL("truncated tar"); }
+      if (type == 'L') { free(long_name); long_name = d; continue; }
+      if (type == 'K') { free(long_link); long_link = d; continue; }
+      for (char *p = d; p < d + size;) {  // "len key=value\n", each record searched within itself
+        long len = strtol(p, NULL, 10);
+        if (len <= 0 || len > d + size - p) break;
+        char *end = p + len;  // (one past its newline)
+        char *sp = memchr(p, ' ', (size_t)len);
+        char *kv = sp ? sp + 1 : NULL, *eq = kv && kv < end ? memchr(kv, '=', (size_t)(end - kv)) : NULL;
+        if (!sp || end[-1] != '\n') break;
+        if (!layer && eq && eq - kv >= 11 && !memcmp(kv, "GNU.sparse.", 11)) { free(d); FAIL("unsupported GNU sparse archive entry"); }
+        if (eq && eq < end - 1 && type == 'x') {
+          size_t vl = (size_t)(end - 1 - (eq + 1));
+          char *v = strndup(eq + 1, vl);
+          if (!v) { free(d); FAIL("out of memory"); }
+          size_t kl = (size_t)(eq - kv);
+          if (kl == 4 && !memcmp(kv, "path", 4)) { free(pax_path); pax_path = v; v = NULL; }
+          else if (kl == 8 && !memcmp(kv, "linkpath", 8)) { free(pax_link); pax_link = v; v = NULL; }
+          else if (kl == 4 && !memcmp(kv, "size", 4)) pax_size = strtoll(v, NULL, 10);
+          else if (kl == 3 && !memcmp(kv, "uid", 3)) pax_uid = strtoll(v, NULL, 10);
+          else if (kl == 3 && !memcmp(kv, "gid", 3)) pax_gid = strtoll(v, NULL, 10);
+          else if (kl == 5 && !memcmp(kv, "mtime", 5)) { pax_mtime = strtoll(v, NULL, 10); char *dot = strchr(v, '.'); if (dot) { char ns[10] = "000000000"; memcpy(ns, dot + 1, strnlen(dot + 1, 9)); pax_mtime_ns = strtoll(ns, NULL, 10); } }
+          free(v);
+        }
+        p += len;
+      }
+      free(d);
+      continue;
+    }
+    char *name = entry->name, *linkname = entry->linkname;
+    if (pax_path) strlcpy(name, pax_path, sizeof entry->name);
+    else if (long_name) strlcpy(name, long_name, sizeof entry->name);
+    else if (hdr[345] && !memcmp(hdr + 257, "ustar", 5)) snprintf(name, sizeof entry->name, "%.155s/%.100s", hdr + 345, hdr);
+    else snprintf(name, sizeof entry->name, "%.100s", hdr);
+    if (pax_link) strlcpy(linkname, pax_link, sizeof entry->linkname);
+    else if (long_link) strlcpy(linkname, long_link, sizeof entry->linkname);
+    else snprintf(linkname, sizeof entry->linkname, "%.100s", hdr + 157);
+    int64_t mtime = pax_mtime >= 0 ? pax_mtime : (int64_t)tar_num(hdr + 136, 12), mtime_ns = pax_mtime >= 0 ? pax_mtime_ns : 0;
+    uint32_t uid = pax_uid >= 0 ? (uint32_t)pax_uid : (uint32_t)tar_num(hdr + 108, 8), gid = pax_gid >= 0 ? (uint32_t)pax_gid : (uint32_t)tar_num(hdr + 116, 8);
+    uint32_t perm = (uint32_t)tar_num(hdr + 100, 8) & 07777;
+    uint64_t ma = tar_num(hdr + 329, 8), mi = tar_num(hdr + 337, 8);
+    entry->type = type;
+    entry->size = pax_size >= 0 ? (uint64_t)pax_size : size;
+    entry->mtime = mtime; entry->mtime_ns = mtime_ns;
+    entry->uid = uid; entry->gid = gid; entry->perm = perm;
+    entry->ma = ma; entry->mi = mi;
+    status = 1;
+    break;
+  }
+done:
+  free(pax_path); free(pax_link); free(long_name); free(long_link);
+  return status;
+#undef FAIL
+}
+
 int dkl_layer_import(const char *parent, const char *blob, const char *diffid, const char *out, char *err, size_t errlen) {
 #define FAIL(...) do { snprintf(err, errlen, __VA_ARGS__); goto fail; } while (0)
   struct ixb b = {0};
@@ -530,10 +660,8 @@ int dkl_layer_import(const char *parent, const char *blob, const char *diffid, c
   int r = -1;
   char dpath[PATH_MAX], dtmp[PATH_MAX], ldir[PATH_MAX];
   int have_data = 0;
-  char *pax_path = NULL, *pax_link = NULL, *long_name = NULL, *long_link = NULL;
-  int64_t pax_mtime = -1, pax_mtime_ns = 0;
-  int64_t pax_size = -1, pax_uid = -1, pax_gid = -1;
-  if (strlen(diffid) != 64) FAIL("bad diff id");
+  char archive[PATH_MAX], staging[PATH_MAX] = {0};
+  if (strlen(diffid) != 64 || strspn(diffid, "0123456789abcdef") != 64) FAIL("bad diff id");
   // layers/ beside the chains/ that out is in
   strlcpy(ldir, out, sizeof ldir);
   { char *s = strrchr(ldir, '/'); if (!s) FAIL("bad output path"); *s = 0; s = strrchr(ldir, '/'); if (!s) FAIL("bad output path"); strlcpy(s + 1, "layers", sizeof ldir - (size_t)(s + 1 - ldir)); }
@@ -553,84 +681,36 @@ int dkl_layer_import(const char *parent, const char *blob, const char *diffid, c
   uint32_t me = b.nblobs++;
   int layer = (int)me;
   if ((t.fd = open(blob, O_RDONLY | O_CLOEXEC)) < 0) FAIL("%s: %s", blob, strerror(errno));
-  unsigned char magic[4] = {0};
-  if (pread(t.fd, magic, 4, 0) == 4 && magic[0] == 0x28 && magic[1] == 0xb5 && magic[2] == 0x2f && magic[3] == 0xfd) {
-    t.zs = 1;
-    if (!(t.zd = ZSTD_createDStream()) || ZSTD_isError(ZSTD_initDStream(t.zd))) FAIL("zstd");
+  const char *why = tar_start(&t, 1);
+  if (why) FAIL("%s", why);
+  // Keep tar headers, whiteouts and padding. Regular file data is already
+  // stored in layers/ and needs just an offset and length in this stream.
+  snprintf(archive, sizeof archive, "%s/../tar-metadata", ldir);
+  if (mkdir(archive, 0700) && errno != EEXIST) FAIL("archive directory: %s", strerror(errno));
+  if ((size_t)snprintf(archive, sizeof archive, "%s/../tar-metadata/%s", ldir, diffid) >= sizeof archive) FAIL("archive path too long");
+  if (access(archive, F_OK)) {
+    if ((size_t)snprintf(staging, sizeof staging, "%s.tmp.%d.%u", archive, getpid(), tmp_seq()) >= sizeof staging) {
+      staging[0] = 0;
+      FAIL("archive path too long");
+    }
+    int fd = open(staging, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) { staging[0] = 0; FAIL("archive: %s", strerror(errno)); }
+    if (!(t.recipe = gzdopen(fd, "wb1"))) { close(fd); FAIL("archive: gzip initialization failed"); }
   }
-  if (magic[0] == 0x1f && magic[1] == 0x8b) { t.gz = 1; if (inflateInit2(&t.z, 15 + 32) != Z_OK) FAIL("zlib"); }
-  CC_SHA256_Init(&t.sha);
   uint64_t dl = LAYER_HDR;
   enum { BUFSZ = 1 << 20 };
   if (!(buf = malloc(BUFSZ))) FAIL("out of memory");
-  char hdr[512];
-  int zeros = 0;
   for (;;) {
-    ssize_t k = tar_read(&t, hdr, 512);
-    if (k < 0) FAIL("the layer is not a readable tar");
-    if (k == 0) break;  // (the end without its two zero blocks: a writer may leave them out)
-    if (k < 512) FAIL("truncated tar (a header cut short)");
-    int allzero = 1;
-    for (int i = 0; i < 512 && allzero; i++) allzero = !hdr[i];
-    if (allzero) { if (++zeros == 2) break; continue; }
-    {  // the header's checksum: its bytes, the field itself as spaces (unsigned, or signed as some tars made it)
-      long us = 0, ss = 0;
-      for (int i = 0; i < 512; i++) { int c = i >= 148 && i < 156 ? ' ' : (unsigned char)hdr[i]; us += c; ss += i >= 148 && i < 156 ? ' ' : (signed char)hdr[i]; }
-      long want = (long)tar_num(hdr + 148, 8);
-      if (want != us && want != ss) FAIL("not a tar (a header's checksum is wrong)");
-    }
-    zeros = 0;
-    char type = hdr[156];
-    uint64_t size = pax_size >= 0 ? (uint64_t)pax_size : tar_num(hdr + 124, 12);
-    if (type == 'x' || type == 'g' || type == 'L' || type == 'K') {  // extended headers: their data names what follows
-      if (size > (64u << 20)) FAIL("an extended header too large");
-      char *d = malloc(size + 1);
-      if (tar_read(&t, d, size) != (ssize_t)size) { free(d); FAIL("truncated tar"); }
-      d[size] = 0;
-      uint64_t padn = (512 - (size & 511)) & 511;
-      if (padn && tar_read(&t, buf, padn) != (ssize_t)padn) { free(d); FAIL("truncated tar"); }
-      if (type == 'L') { free(long_name); long_name = d; continue; }
-      if (type == 'K') { free(long_link); long_link = d; continue; }
-      for (char *p = d; p < d + size;) {  // "len key=value\n", each record searched within itself
-        long len = strtol(p, NULL, 10);
-        if (len <= 0 || len > d + size - p) break;
-        char *end = p + len;  // (one past its newline)
-        char *sp = memchr(p, ' ', (size_t)len);
-        char *kv = sp ? sp + 1 : NULL, *eq = kv && kv < end ? memchr(kv, '=', (size_t)(end - kv)) : NULL;
-        if (!sp || end[-1] != '\n') break;
-        if (eq && eq < end - 1 && type == 'x') {
-          size_t vl = (size_t)(end - 1 - (eq + 1));
-          char *v = strndup(eq + 1, vl);
-          size_t kl = (size_t)(eq - kv);
-          if (kl == 4 && !memcmp(kv, "path", 4)) { free(pax_path); pax_path = v; v = NULL; }
-          else if (kl == 8 && !memcmp(kv, "linkpath", 8)) { free(pax_link); pax_link = v; v = NULL; }
-          else if (kl == 4 && !memcmp(kv, "size", 4)) pax_size = strtoll(v, NULL, 10);
-          else if (kl == 3 && !memcmp(kv, "uid", 3)) pax_uid = strtoll(v, NULL, 10);
-          else if (kl == 3 && !memcmp(kv, "gid", 3)) pax_gid = strtoll(v, NULL, 10);
-          else if (kl == 5 && !memcmp(kv, "mtime", 5)) { pax_mtime = strtoll(v, NULL, 10); char *dot = strchr(v, '.'); if (dot) { char ns[10] = "000000000"; memcpy(ns, dot + 1, strnlen(dot + 1, 9)); pax_mtime_ns = strtoll(ns, NULL, 10); } }
-          free(v);
-        }
-        p += len;
-      }
-      free(d);
-      continue;
-    }
-    char name[4096], g[4096];
-    if (pax_path) strlcpy(name, pax_path, sizeof name);
-    else if (long_name) strlcpy(name, long_name, sizeof name);
-    else if (hdr[345] && !memcmp(hdr + 257, "ustar", 5)) snprintf(name, sizeof name, "%.155s/%.100s", hdr + 345, hdr);
-    else snprintf(name, sizeof name, "%.100s", hdr);
-    char linkname[4096];
-    if (pax_link) strlcpy(linkname, pax_link, sizeof linkname);
-    else if (long_link) strlcpy(linkname, long_link, sizeof linkname);
-    else snprintf(linkname, sizeof linkname, "%.100s", hdr + 157);
-    int64_t mtime = pax_mtime >= 0 ? pax_mtime : (int64_t)tar_num(hdr + 136, 12), mtime_ns = pax_mtime >= 0 ? pax_mtime_ns : 0;
-    uint32_t uid = pax_uid >= 0 ? (uint32_t)pax_uid : (uint32_t)tar_num(hdr + 108, 8), gid = pax_gid >= 0 ? (uint32_t)pax_gid : (uint32_t)tar_num(hdr + 116, 8);
-    uint32_t perm = (uint32_t)tar_num(hdr + 100, 8) & 07777;
-    uint64_t ma = tar_num(hdr + 329, 8), mi = tar_num(hdr + 337, 8);
-    free(pax_path); free(pax_link); free(long_name); free(long_link);
-    pax_path = pax_link = long_name = long_link = NULL;
-    pax_size = pax_uid = pax_gid = pax_mtime = -1; pax_mtime_ns = 0;
+    struct tar_entry entry;
+    int next = tar_next(&t, &entry, 1, err, errlen);
+    if (next < 0) goto fail;
+    if (!next) break;
+    char *name = entry.name, *linkname = entry.linkname, type = entry.type;
+    uint64_t size = entry.size;
+    uint32_t uid = entry.uid, gid = entry.gid, perm = entry.perm;
+    char g[4096];
+    int64_t mtime = entry.mtime, mtime_ns = entry.mtime_ns;
+    uint64_t ma = entry.ma, mi = entry.mi;
     if (tar_path(name, g, sizeof g)) FAIL("layer refused (a path outside the root: %s)", name);
     size_t gl = strlen(g);
     const char *base = gl == 1 ? "" : strrchr(g, '/') + 1;
@@ -638,6 +718,7 @@ int dkl_layer_import(const char *parent, const char *blob, const char *diffid, c
     uint64_t body = (type == '0' || type == 0 || type == '7') && strncmp(base, ".wh.", 4) ? size : 0;
     // the first of the entry's data, read now: what it is decides where the contents go
     size_t first = size < BUFSZ ? (size_t)size : BUFSZ;
+    t.reading_body = body != 0;
     if (first && tar_read(&t, buf, first) != (ssize_t)first) FAIL("truncated tar");
     uint64_t align = body && lay_paged(body, buf, first) ? LAYER_HDR : 16;
     if (!strncmp(base, ".wh.", 4)) {  // whiteouts: what lower layers put there goes
@@ -698,6 +779,10 @@ int dkl_layer_import(const char *parent, const char *blob, const char *diffid, c
         default: s->mode = 0;  // (a kind not kept: sparse files and the like)
       }
     }
+    if (t.recipe && body) {
+      uint64_t record[2] = {dl, body};
+      if (gzwrite(t.recipe, record, sizeof record) != sizeof record) FAIL("cannot write layer metadata");
+    }
     // the entry's data: into the layer's file when it is a regular file's, else skipped
     uint64_t left = size, padn = (512 - (size & 511)) & 511;
     for (size_t c = first; left;) {  // (the first part is in buf already)
@@ -713,6 +798,7 @@ int dkl_layer_import(const char *parent, const char *blob, const char *diffid, c
       if (pad && d_zeros(&d, pad)) FAIL("%s: %s", dtmp, strerror(errno));
       dl += pad;
     }
+    t.reading_body = 0;
     if (padn && tar_read(&t, buf, padn) != (ssize_t)padn) FAIL("truncated tar");
   }
   {  // (the digest covers the whole stream; an error in its end is the layer's)
@@ -726,6 +812,12 @@ int dkl_layer_import(const char *parent, const char *blob, const char *diffid, c
   char hex[65];
   for (int i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", dg[i]);
   if (strcmp(hex, diffid)) FAIL("layer diff id mismatch");
+  if (t.recipe) {
+    int z = gzclose(t.recipe);
+    t.recipe = NULL;
+    if (z != Z_OK || rename(staging, archive)) FAIL("cannot publish layer archive");
+    staging[0] = 0;
+  }
   if (!have_data) {  // (in place of 0.2's, if it was there: whoever has that open keeps reading it)
     if (fsync(d.fd) || close(d.fd)) { d.fd = -1; FAIL("%s: %s", dtmp, strerror(errno)); }
     d.fd = -1;
@@ -734,12 +826,11 @@ int dkl_layer_import(const char *parent, const char *blob, const char *diffid, c
   if (b_write(&b, out)) FAIL("%s: %s", out, strerror(errno));
   r = 0;
 fail:
+  if (t.recipe) gzclose(t.recipe);
+  if (staging[0]) unlink(staging);
   if (d.fd >= 0) { close(d.fd); unlink(dtmp); }
   free(buf);
-  if (t.gz) inflateEnd(&t.z);
-  if (t.zd) ZSTD_freeDStream(t.zd);
-  if (t.fd >= 0) close(t.fd);
-  free(pax_path); free(pax_link); free(long_name); free(long_link);
+  tar_close(&t);
   b_free(&b);
   return r;
 #undef FAIL
@@ -1209,7 +1300,9 @@ int dkl_layer_commit(const char *parent, const char *upper, const char *chains, 
     } else strcpy(chain, diff);
     char out[PATH_MAX];
     snprintf(out, sizeof out, "%s/%s", chains, chain);
-    if (!dkl_chain_ok(out) && dkl_layer_import(ph ? parent : NULL, tmp, diff, out, err, errlen)) goto out;
+    char archive[PATH_MAX];
+    snprintf(archive, sizeof archive, "%s/../tar-metadata/%s", chains, diff);
+    if ((!dkl_chain_ok(out) || access(archive, F_OK)) && dkl_layer_import(ph ? parent : NULL, tmp, diff, out, err, errlen)) goto out;
     memcpy(diff_out, diff, 65);
     memcpy(chain_out, chain, 65);
     r = 0;
@@ -1223,6 +1316,54 @@ out:
   free(buf);
   return r;
 }
+// Reconstruct the tar without expanding it on disk. Offset zero records
+// carry literal bytes, other records refer to the mapped layer's data file.
+int dkl_export_gzip(const char *metadata, const char *layer, const char *diff, const char *dest) {
+  int result = -1;
+  int in = open(layer, O_RDONLY | O_CLOEXEC);
+  if (in < 0) return -1;
+  gzFile recipe = gzopen(metadata, "rb");
+  gzFile out = NULL;
+  if (!recipe) goto done;
+  int fd = open(dest, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+  if (fd < 0) goto done;
+  if (!(out = gzdopen(fd, "wb"))) { close(fd); unlink(dest); goto done; }
+  CC_SHA256_CTX hash;
+  CC_SHA256_Init(&hash);
+  char buf[65536];
+  for (;;) {
+    uint64_t record[2];
+    int n = gzread(recipe, record, sizeof record);
+    if (!n && gzeof(recipe)) break;
+    if (n != sizeof record || !record[1]) goto done;
+    uint64_t off = record[0];
+    if (off && (off < LAYER_HDR || off > INT64_MAX || record[1] > INT64_MAX - off)) goto done;
+    for (uint64_t left = record[1]; left;) {
+      unsigned k = left > sizeof buf ? sizeof buf : (unsigned)left;
+      if (off) {
+        if (pread(in, buf, k, (off_t)off) != k) goto done;
+        off += k;
+      } else if (gzread(recipe, buf, k) != (int)k) goto done;
+      CC_SHA256_Update(&hash, buf, k);
+      if (gzwrite(out, buf, k) != (int)k) goto done;
+      left -= k;
+    }
+  }
+  unsigned char dg[32];
+  char hex[65];
+  CC_SHA256_Final(dg, &hash);
+  for (int i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", dg[i]);
+  if (!strcmp(hex, diff)) result = 0;
+done:
+  close(in);
+  if (recipe && gzclose(recipe) != Z_OK) result = -1;
+  if (out) {
+    if (gzclose(out) != Z_OK) result = -1;
+    if (result) unlink(dest);
+  }
+  return result;
+}
+
 // whether the image has an entry at guest path g (no link followed)
 int dkl_layers_has(const char *lower, const char *g) {
   struct ix x;
@@ -1684,8 +1825,7 @@ int dkl_store_put(const char *lower, const char *upper, const char *g, const cha
   memset(&t, 0, sizeof t);
   t.fd = -1;
   int r = -1, have_x = 0;
-  char *buf = NULL, *pax_path = NULL, *pax_link = NULL, *long_name = NULL, *long_link = NULL;
-  int64_t pax_mtime = -1, pax_mtime_ns = 0, pax_size = -1, pax_uid = -1, pax_gid = -1;
+  char *buf = NULL;
   struct sx_dtime *dt = NULL;
   size_t ndt = 0;
   char base[4096];
@@ -1701,90 +1841,22 @@ int dkl_store_put(const char *lower, const char *upper, const char *g, const cha
     if (sx_up(s, &x, base, 0, 0, &top) || ns_getattr(s, top, &a) || !S_ISDIR(a.mode)) FAIL("no such directory");
   }
   if ((t.fd = open(tarpath, O_RDONLY | O_CLOEXEC)) < 0) FAIL("%s: %s", tarpath, strerror(errno));
-  unsigned char magic[10] = {0};
-  if (pread(t.fd, magic, sizeof magic, 0) < 0) FAIL("cannot read archive");
-  if (!memcmp(magic, "BZh", 3) && magic[3] >= '1' && magic[3] <= '9' &&
-      (!memcmp(magic + 4, "1AY&SY", 6) || !memcmp(magic + 4, "\x17\x72\x45\x38\x50\x90", 6))) {
-    if (BZ2_bzDecompressInit(&t.b, 0, 0) != BZ_OK) FAIL("bzip2");
-    t.bz = 1;
-  } else if (!memcmp(magic, "\xfd" "7zXZ\0", 6)) {
-    if (compression_stream_init(&t.x, COMPRESSION_STREAM_DECODE, COMPRESSION_LZMA) != COMPRESSION_STATUS_OK) FAIL("xz");
-    t.xz = 1;
-  } else if (magic[0] == 0x28 && magic[1] == 0xb5 && magic[2] == 0x2f && magic[3] == 0xfd) {
-    t.zs = 1;
-    if (!(t.zd = ZSTD_createDStream()) || ZSTD_isError(ZSTD_initDStream(t.zd))) FAIL("zstd");
-  }
-  if (magic[0] == 0x1f && magic[1] == 0x8b) { t.gz = 1; if (inflateInit2(&t.z, 15 + 32) != Z_OK) FAIL("zlib"); }
-  CC_SHA256_Init(&t.sha);
+  const char *why = tar_start(&t, 0);
+  if (why) FAIL("%s", why);
   enum { BUFSZ = 1 << 20 };
   if (!(buf = malloc(BUFSZ))) FAIL("out of memory");
-  char hdr[512];
-  int zeros = 0;
   for (;;) {
-    ssize_t k = tar_read(&t, hdr, 512);
-    if (k < 0) FAIL("the archive is not a readable tar");
-    if (k == 0) break;
-    if (k < 512) FAIL("truncated tar");
-    int allzero = 1;
-    for (int i = 0; i < 512 && allzero; i++) allzero = !hdr[i];
-    if (allzero) { if (++zeros == 2) break; continue; }
-    {
-      long us = 0, ss = 0;
-      for (int i = 0; i < 512; i++) { int c = i >= 148 && i < 156 ? ' ' : (unsigned char)hdr[i]; us += c; ss += i >= 148 && i < 156 ? ' ' : (signed char)hdr[i]; }
-      long want = (long)tar_num(hdr + 148, 8);
-      if (want != us && want != ss) FAIL("not a tar (a header's checksum is wrong)");
-    }
-    zeros = 0;
-    char type = hdr[156];
-    uint64_t size = pax_size >= 0 ? (uint64_t)pax_size : tar_num(hdr + 124, 12);
-    if (type == 'x' || type == 'g' || type == 'L' || type == 'K') {
-      if (size > (64u << 20)) FAIL("an extended header too large");
-      char *d = malloc(size + 1);
-      if (!d || tar_read(&t, d, size) != (ssize_t)size) { free(d); FAIL("truncated tar"); }
-      d[size] = 0;
-      uint64_t padn = (512 - (size & 511)) & 511;
-      if (padn && tar_read(&t, buf, padn) != (ssize_t)padn) { free(d); FAIL("truncated tar"); }
-      if (type == 'L') { free(long_name); long_name = d; continue; }
-      if (type == 'K') { free(long_link); long_link = d; continue; }
-      for (char *p = d; p < d + size;) {
-        long len = strtol(p, NULL, 10);
-        if (len <= 0 || len > d + size - p) break;
-        char *end = p + len, *sp = memchr(p, ' ', (size_t)len);
-        char *kv = sp ? sp + 1 : NULL, *eq = kv && kv < end ? memchr(kv, '=', (size_t)(end - kv)) : NULL;
-        if (!sp || end[-1] != '\n') break;
-        if (eq && eq - kv >= 11 && !memcmp(kv, "GNU.sparse.", 11)) { free(d); FAIL("unsupported GNU sparse archive entry"); }
-        if (eq && eq < end - 1 && type == 'x') {
-          char *v = strndup(eq + 1, (size_t)(end - 1 - (eq + 1)));
-          size_t kl = (size_t)(eq - kv);
-          if (kl == 4 && !memcmp(kv, "path", 4)) { free(pax_path); pax_path = v; v = NULL; }
-          else if (kl == 8 && !memcmp(kv, "linkpath", 8)) { free(pax_link); pax_link = v; v = NULL; }
-          else if (kl == 4 && !memcmp(kv, "size", 4)) pax_size = strtoll(v, NULL, 10);
-          else if (kl == 3 && !memcmp(kv, "uid", 3)) pax_uid = strtoll(v, NULL, 10);
-          else if (kl == 3 && !memcmp(kv, "gid", 3)) pax_gid = strtoll(v, NULL, 10);
-          else if (kl == 5 && !memcmp(kv, "mtime", 5)) { pax_mtime = strtoll(v, NULL, 10); char *dot = strchr(v, '.'); if (dot) { char ns[10] = "000000000"; memcpy(ns, dot + 1, strnlen(dot + 1, 9)); pax_mtime_ns = strtoll(ns, NULL, 10); } }
-          free(v);
-        }
-        p += len;
-      }
-      free(d);
-      continue;
-    }
-    char name[4096], linkname[4096], rel[4096], full[8200];
-    if (pax_path) strlcpy(name, pax_path, sizeof name);
-    else if (long_name) strlcpy(name, long_name, sizeof name);
-    else if (hdr[345] && !memcmp(hdr + 257, "ustar", 5)) snprintf(name, sizeof name, "%.155s/%.100s", hdr + 345, hdr);
-    else snprintf(name, sizeof name, "%.100s", hdr);
-    if (pax_link) strlcpy(linkname, pax_link, sizeof linkname);
-    else if (long_link) strlcpy(linkname, long_link, sizeof linkname);
-    else snprintf(linkname, sizeof linkname, "%.100s", hdr + 157);
-    int64_t mtime = (pax_mtime >= 0 ? pax_mtime : (int64_t)tar_num(hdr + 136, 12)) * 1000000000 + (pax_mtime >= 0 ? pax_mtime_ns : 0);
-    uint32_t uid = pax_uid >= 0 ? (uint32_t)pax_uid : (uint32_t)tar_num(hdr + 108, 8), gid = pax_gid >= 0 ? (uint32_t)pax_gid : (uint32_t)tar_num(hdr + 116, 8);
-    if (own_uid >= 0) { uid = (uint32_t)own_uid; gid = (uint32_t)own_gid; }  // (COPY --chown's)
-    uint32_t perm = (uint32_t)tar_num(hdr + 100, 8) & 07777;
-    uint64_t rdev = dev_linux(tar_num(hdr + 329, 8), tar_num(hdr + 337, 8));
-    free(pax_path); free(pax_link); free(long_name); free(long_link);
-    pax_path = pax_link = long_name = long_link = NULL;
-    pax_size = pax_uid = pax_gid = pax_mtime = -1; pax_mtime_ns = 0;
+    struct tar_entry entry;
+    int next = tar_next(&t, &entry, 0, err, errlen);
+    if (next < 0) goto fail;
+    if (!next) break;
+    char *name = entry.name, *linkname = entry.linkname, type = entry.type;
+    uint64_t size = entry.size;
+    uint32_t uid = entry.uid, gid = entry.gid, perm = entry.perm;
+    char rel[4096], full[8200];
+    int64_t mtime = entry.mtime * 1000000000 + entry.mtime_ns;
+    uint64_t rdev = dev_linux(entry.ma, entry.mi);
+    if (own_uid >= 0) { uid = (uint32_t)own_uid; gid = (uint32_t)own_gid; }
     if (tar_path(name, rel, sizeof rel)) FAIL("archive refused (a path outside the directory: %s)", name);
     snprintf(full, sizeof full, "%s%s", strcmp(base, "/") ? base : "", strcmp(rel, "/") ? rel : "");
     if (!full[0]) strcpy(full, "/");
@@ -1865,12 +1937,7 @@ fail:
   links_reset();
   free(dt);
   free(buf);
-  if (t.bz) BZ2_bzDecompressEnd(&t.b);
-  if (t.xz) compression_stream_destroy(&t.x);
-  if (t.gz) inflateEnd(&t.z);
-  if (t.zd) ZSTD_freeDStream(t.zd);
-  if (t.fd >= 0) close(t.fd);
-  free(pax_path); free(pax_link); free(long_name); free(long_link);
+  tar_close(&t);
   if (s) ns_close(s);
   if (have_x) ix_close(&x);
   return r;
@@ -1879,7 +1946,16 @@ fail:
 
 // ---- docker cp out of a store: the tree at g as a tar on fd, its top entry named top; Linux's names,
 // owners and modes as the store and the image have them (PAX records where ustar's fields fall short)
-struct tw { int fd; const struct ix *x; nstore *s; int first_copy; CC_SHA256_CTX *hash; };
+struct tw {
+  int fd;
+  const struct ix *x;
+  nstore *s;
+  int first_copy;
+  CC_SHA256_CTX *hash;
+  dkl_copy_filter filter;
+  void *ctx;
+  size_t prefix;
+};
 static int tw_put(int fd, const void *b, size_t n) {
   for (const char *p = b; n;) {
     ssize_t k = write(fd, p, n);
@@ -1965,6 +2041,13 @@ static int tw_linked(uint64_t key, const char *name, char *first) {  // 1: writt
 static int first_copy_type(uint32_t mode) { return S_ISDIR(mode) || S_ISREG(mode) || S_ISLNK(mode); }
 static int tw_write(struct tw *w, uint64_t ino, const struct ns_attr *a, const struct idx_ent *e, const char *name) {
   uint32_t m = a ? a->mode : e->st.mode, uid = a ? a->uid : e->st.uid, gid = a ? a->gid : e->st.gid;
+  if (w->filter) {
+    const char *rel = name + w->prefix;
+    int perm = w->filter(w->ctx, *rel == '/' ? rel + 1 : rel, m);
+    if (perm == -1) return 0;
+    if (perm < 0 || perm > 07777) return -1;
+    m = (m & ~07777u) | (uint32_t)perm;
+  }
   int64_t mt = a ? a->mtime : e->st.mtime * 1000000000 + e->st.mtime_ns;
   uint32_t nlink = a ? a->nlink : e->st.nlink;
   if (w->first_copy) {  // copyTree's new files, one per name
@@ -2007,8 +2090,37 @@ static int tw_write(struct tw *w, uint64_t ino, const struct ns_attr *a, const s
   if (S_ISFIFO(m)) return tw_hdr(w, name, '6', m, uid, gid, 0, mt, NULL, 0);
   return 0;  // (a socket: not archived, as Docker's)
 }
+void *dkl_export_open(const char *chain, uint32_t *count) {
+  struct ix *x = calloc(1, sizeof *x);
+  if (!x || ix_open(x, chain)) { free(x); return NULL; }
+  *count = x->h->nentries;
+  return x;
+}
+void dkl_export_close(void *view) {
+  ix_close(view);
+  free(view);
+}
+int dkl_export_stat(void *view, uint32_t index, dkl_export_entry *entry) {
+  const struct ix *x = view;
+  if (index >= x->h->nentries) return -1;
+  const struct idx_ent *e = &x->ents[index];
+  *entry = (dkl_export_entry){
+    x->strs + e->path_off, e->link_len ? x->strs + e->link_off : NULL,
+    e->path_len, e->link_len, e->st.mode, e->st.uid, e->st.gid,
+    e->st.size, e->st.mtime * 1000000000 + e->st.mtime_ns, e->st.ino
+  };
+  return 0;
+}
+int64_t dkl_export_read(void *view, uint32_t index, void *buf, size_t count, uint64_t offset) {
+  const struct ix *x = view;
+  if (index >= x->h->nentries || !S_ISREG(x->ents[index].st.mode)) return -1;
+  return ix_pread(x, &x->ents[index], buf, count, offset);
+}
+
 static int tw_entry(struct tw *w, uint64_t ino, const struct ns_attr *a, const struct idx_ent *e, const struct idx_ent *below, const char *name) {
-  int r = tw_write(w, ino, a, e, name);
+  // An empty archive prefix exports a directory's contents without a root entry.
+  int contents = !*name && S_ISDIR(a ? a->mode : e->st.mode);
+  int r = contents ? 0 : tw_write(w, ino, a, e, name);
   if (r || !S_ISDIR(a ? a->mode : e->st.mode)) return r;
   char path[4096];
   if (strlcpy(path, name, sizeof path) >= sizeof path) return -1;
@@ -2019,7 +2131,7 @@ static int tw_entry(struct tw *w, uint64_t ino, const struct ns_attr *a, const s
     int next = sx_next(d, w->s, w->x, path, sizeof path, &c);
     if (next < 0) { r = -1; break; }
     if (!next) { sx_pop(&d); continue; }
-    r = tw_write(w, c.ino, c.ino ? &c.a : NULL, c.e, path);
+    r = tw_write(w, c.ino, c.ino ? &c.a : NULL, c.e, path + contents);
     if (!r && S_ISDIR(c.ino ? c.a.mode : c.e->st.mode)) r = sx_push(&d, strlen(path), w->s, c.ino, c.e);
   }
   while (d) sx_pop(&d);
@@ -2040,18 +2152,19 @@ int dkl_copy_source(const char *lower, const char *g, int first_copy, unsigned c
   struct ix x;
   if (ix_open(&x, lower)) return -1;
   const struct idx_ent *e = copy_source(&x, g);
-  int mode = e ? (int)e->st.mode : -1;
-  if (e && child && S_ISDIR(mode)) for (uint32_t i = 0; i < e->child_count; i++) {
+  if (!e) { ix_close(&x); return -3; }
+  int mode = (int)e->st.mode;
+  if (child && S_ISDIR(mode)) for (uint32_t i = 0; i < e->child_count; i++) {
     const struct idx_ent *c = &x.ents[x.children[e->child_start + i]];
     // Wildcards over a layered stage see the same devices as the Mac export.
     if (!first_copy && (S_ISCHR(c->st.mode) || S_ISBLK(c->st.mode))) continue;
     child(ctx, x.strs + c->path_off + c->name_off, c->path_len - c->name_off);
   }
-  if (first_copy && e && !first_copy_type(e->st.mode)) mode = -2;
-  else if (e && digest) {
+  if (first_copy && !first_copy_type(e->st.mode)) mode = -2;
+  else if (digest) {
     CC_SHA256_CTX sha;
     CC_SHA256_Init(&sha);
-    struct tw t = {-1, &x, NULL, first_copy, &sha};
+    struct tw t = {.fd = -1, .x = &x, .first_copy = first_copy, .hash = &sha};
     links_reset();
     if (tw_entry(&t, 0, NULL, e, NULL, g)) mode = -1;
     links_reset();
@@ -2060,7 +2173,7 @@ int dkl_copy_source(const char *lower, const char *g, int first_copy, unsigned c
   ix_close(&x);
   return mode;
 }
-static int store_tar(const char *lower, const char *upper, const char *g, const char *top, int fd, int first_copy) {
+static int store_tar(const char *lower, const char *upper, const char *g, const char *top, int fd, int first_copy, dkl_copy_filter filter, void *ctx) {
   struct ix x;
   if (ix_open(&x, lower)) return -1;
   if (!upper || !upper[0]) {  // (the chain's tree alone: COPY --from's source; no link on the way)
@@ -2068,7 +2181,7 @@ static int store_tar(const char *lower, const char *upper, const char *g, const 
     links_reset();
     const struct idx_ent *e = copy_source(&x, g);
     if (e && (!first_copy || first_copy_type(e->st.mode))) {
-      struct tw t = {fd, &x, NULL, first_copy, NULL};
+      struct tw t = {.fd = fd, .x = &x, .first_copy = first_copy, .filter = filter, .ctx = ctx, .prefix = strlen(top)};
       static const char zero[1024];
       r = tw_entry(&t, 0, NULL, e, NULL, top);
       if (!r) r = tw_put(fd, zero, sizeof zero);
@@ -2084,7 +2197,7 @@ static int store_tar(const char *lower, const char *upper, const char *g, const 
   int r = -1;
   links_reset();
   if (!tar_path(g, canon, sizeof canon) && !sx_walk(s, &x, canon, &w) && w.where) {
-    struct tw t = {fd, &x, s, 0, NULL};
+    struct tw t = {.fd = fd, .x = &x, .s = s};
     const struct idx_ent *below = NULL;  // (the image's directory under the store's, where it shows)
     if (w.where == 1 && S_ISDIR(w.a.mode)) {
       if (!strcmp(canon, "/")) below = w.e;
@@ -2100,10 +2213,13 @@ static int store_tar(const char *lower, const char *upper, const char *g, const 
   return r;
 }
 int dkl_store_tar(const char *lower, const char *upper, const char *g, const char *top, int fd) {
-  return store_tar(lower, upper, g, top, fd, 0);
+  return store_tar(lower, upper, g, top, fd, 0, NULL, NULL);
 }
 int dkl_first_copy_tar(const char *lower, const char *g, const char *top, int fd) {
-  return store_tar(lower, NULL, g, top, fd, 1);
+  return store_tar(lower, NULL, g, top, fd, 1, NULL, NULL);
+}
+int dkl_copy_tar(const char *lower, const char *g, const char *top, int fd, int first_copy, dkl_copy_filter filter, void *ctx) {
+  return store_tar(lower, NULL, g, top, fd, first_copy, filter, ctx);
 }
 // the entry at g (no link followed), as docker cp's stat header gives it: 0, or -1 for none
 int dkl_store_stat(const char *lower, const char *upper, const char *g, uint32_t *mode, int64_t *size, int64_t *mtime, char *link, size_t ln) {

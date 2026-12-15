@@ -273,9 +273,9 @@ static int populate_proc(const char *guest, char *out, int follow) {
   } else if (!rest && !strcmp(name, "version")) {
     if (OPEN()) fputs("Linux version 6.8.0-dockless (dockless) #1 SMP\n", f);
   } else if (rest && (!strcmp(name, "cgroup") || !strcmp(name, "mountinfo") || !strcmp(name, "mounts")) ) {
-    if (OPEN()) { if (name[0] == 'c') fputs("0::/\n", f); else if (name[5] == 'i') fputs("1 0 0:1 / / rw - overlay overlay rw\n", f); else fputs("overlay / overlay rw 0 0\n", f); }
+    if (OPEN()) { if (name[0] == 'c') fputs("0::/\n", f); else sys_mounts_print(f, !strcmp(name, "mountinfo")); }
   } else if (!rest && !strcmp(name, "mounts")) {
-    if (OPEN()) fputs("overlay / overlay rw 0 0\n", f);
+    if (OPEN()) sys_mounts_print(f, 0);
   }
   #undef OPEN
   if (!f) return -2;

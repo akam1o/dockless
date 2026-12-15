@@ -236,8 +236,7 @@ static void status_lines(FILE *f, int pid, int tid, const char *comm, char state
 // the files whose contents are the same for every process
 static int fixed_file(FILE *f, const char *name) {
   if (!strcmp(name, "cgroup")) fputs("0::/\n", f);
-  else if (!strcmp(name, "mountinfo")) fputs("1 0 0:1 / / rw - overlay overlay rw\n", f);
-  else if (!strcmp(name, "mounts")) fputs("overlay / overlay rw 0 0\n", f);
+  else if (!strcmp(name, "mountinfo") || !strcmp(name, "mounts")) sys_mounts_print(f, !strcmp(name, "mountinfo"));
   else if (!strcmp(name, "oom_score_adj")) fputs("0\n", f);
   else return 0;
   return 1;

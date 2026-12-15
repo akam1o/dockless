@@ -1,0 +1,103 @@
+// Wire subset of BuildKit v0.35.2 Control, LLBBridge and fsutil DiffCopy.
+// Definitions stay opaque so the original Op bytes define the cache key.
+syntax = "proto3";
+package bk;
+message Platform { string arch = 1 [json_name="Architecture"]; string os = 2 [json_name="OS"]; }
+message Version { string package = 1; string version = 2; }
+message Worker { string id = 1; map<string,string> labels = 2; repeated Platform platforms = 3; Version version = 5; }
+message Workers { repeated Worker records = 1; }
+message Info { Version version = 1; }
+message Exporter { string kind = 1; map<string,string> attrs = 2; }
+message Solve {
+ string ref = 1;
+ bytes definition = 2;
+ string exporter = 3;
+ map<string,string> attrs = 4;
+ string session = 5;
+ string frontend = 6;
+ map<string,string> options = 7;
+ CacheOptions cache = 8;
+ repeated string entitlements = 9;
+ map<string,bytes> inputs = 10;
+ bool internalBuild = 11;
+ bytes policy = 12;
+ repeated Exporter exporters = 13;
+ string policySession = 15;
+ bool proxyNetwork = 17;
+}
+message Response { map<string,string> values = 1; }
+message Status { string ref = 1; }
+message Timestamp { int64 seconds = 1; int32 nanos = 2; }
+message Vertex { string digest = 1; string name = 3; bool cached = 4; Timestamp started = 5; Timestamp completed = 6; string error = 7; }
+message VertexLog { string vertex = 1; Timestamp timestamp = 2; int64 stream = 3; bytes msg = 4; }
+message VertexWarning { string vertex = 1; int64 level = 2; bytes short = 3; }
+message Progress { repeated Vertex vertices = 1; repeated VertexLog logs = 3; repeated bytes warnings = 4; }
+message CredentialsRequest { string host = 1; }
+message CredentialsResponse { string username = 1; string secret = 2; }
+message FetchTokenRequest { string clientID = 1; string host = 2; string realm = 3; string service = 4; repeated string scopes = 5; }
+message FetchTokenResponse { string token = 1; }
+message Cap { string id = 1; bool enabled = 2; }
+message Pong { repeated Cap frontend = 1; repeated Cap llb = 2; repeated Worker workers = 3; }
+message GatewaySolve { bytes definition = 1; string frontend = 2; map<string,string> options = 3; bool allowResult = 5; bool allowArray = 6; bool final = 10; repeated Exporter cacheImports = 12; map<string,bytes> inputs = 13; bool evaluate = 14; repeated bytes policies = 15; }
+message Ref { string id = 1; bytes definition = 2; }
+message Result { string legacy = 1; Ref ref = 3; map<string,bytes> metadata = 10; }
+message GatewayResponse { string ref = 1; Result result = 3; }
+message Return { Result result = 1; bytes error = 2; }
+message Stat { string path = 1; uint32 mode = 2; uint32 uid = 3; uint32 gid = 4; int64 size = 5; int64 modTime = 6; string link = 7; }
+message Packet { uint32 kind = 1; Stat stat = 2; uint32 id = 3; bytes data = 4; }
+message SecretRequest { string id = 1; }
+message SecretResponse { bytes data = 1; }
+message Read { string ref = 1; string path = 2; FileRange range = 3; }
+message Content { bytes data = 1; }
+message Resolve {
+ string ref = 1; Platform platform = 2;
+ int32 resolver = 5; string session = 6; string store = 7; repeated bytes policies = 8;
+}
+message Image { string digest = 1; bytes config = 2; string ref = 3; }
+message FileRange { int64 offset = 1; int64 length = 2; }
+message StatResponse { Stat stat = 1; }
+message Usage { string id = 1; int64 size = 4; Timestamp created = 6; Timestamp lastUsed = 7; string detail = 9; string kind = 10; bool shared = 11; }
+message DiskUsage { repeated Usage records = 1; }
+message CacheOptions { string exportRef = 1; repeated string importRefs = 2; repeated Exporter exports = 4; repeated Exporter imports = 5; }
+message Inputs { map<string,bytes> definitions = 1; }
+message PolicyRequest { Platform platform = 1; PolicySource source = 2; }
+message PolicySource { bytes op = 1; Image image = 2; }
+message SourceOp { string identifier = 1; map<string,string> attrs = 2; }
+message PolicyResponse { Decision decision = 1; bytes request = 2; }
+message Decision { int32 action = 1; repeated Denial denials = 2; }
+message Denial { string message = 1; }
+// Minimal LLB to pass a completed, immutable Bake target to a dependent job.
+message Definition { repeated bytes ops = 1; map<string,OpMetadata> metadata = 2; }
+message OpMetadata { map<string,string> description = 2; }
+message Op { repeated Input inputs = 1; SourceOp source = 3; Platform platform = 10; }
+message Input { string digest = 1; }
+message HistoryQuery { bool activeOnly = 1; string ref = 2; bool earlyExit = 3; repeated string filters = 4; int32 limit = 5; }
+message HistoryEvent { int32 kind = 1; HistoryRecord record = 2; }
+message HistoryError { int32 code = 1; string message = 2; }
+message Descriptor { string media_type = 1; string digest = 2; int64 size = 3; map<string,string> annotations = 5; }
+message HistoryResult { repeated Descriptor attestations = 2; }
+message HistoryRecord {
+ string ref = 1;
+ string frontend = 2;
+ map<string,string> attrs = 3;
+ repeated Exporter exporters = 4;
+ HistoryError error = 5;
+ Timestamp created = 6;
+ Timestamp completed = 7;
+ map<string,string> response = 9;
+ HistoryResult result = 10;
+ map<string,HistoryResult> results = 11;
+ int32 generation = 12;
+ bool pinned = 14;
+ int32 cached = 15;
+ int32 total = 16;
+ int32 done = 17;
+ int32 warnings = 19;
+}
+message HistoryUpdate { string ref = 1; bool pinned = 2; bool remove = 3; bool finalize = 4; }
+// containerd.services.content.v1.Content, transported over the Buildx session.
+message ContentRead { string digest = 1; int64 offset = 2; int64 size = 3; }
+message BlobInfo { string digest = 1; int64 size = 2; }
+message ContentInfo { BlobInfo info = 1; }
+message ContentChunk { int64 offset = 1; bytes data = 2; }
+message ContentWrite { int32 action = 1; string ref = 2; int64 total = 3; string expected = 4; int64 offset = 5; bytes data = 6; }

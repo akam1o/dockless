@@ -1,6 +1,7 @@
 // dockless serve: the Docker Engine API on a unix socket, spoken to as Docker's clients do (a store of its
 // own under .test-data; alpine pulled once, network access the first time).
 import CDockless
+import CryptoKit
 import Darwin
 import Foundation
 import Testing
@@ -18,6 +19,34 @@ import Testing
         }
     }()
     static let sock = "/tmp/dockless-api-test-\(getpid()).sock"  // short: a unix socket's path is capped at 104 bytes, a checkout's is not
+
+    static func build(_ tag: String, _ text: String, options: [String] = [], files: [String: String] = [:], command: String = "build", stdin: Bool = false) throws {
+        let tools = "\(Fixture.data)/tools"
+        try Fixture.check(Fixture.run("/bin/sh", ["\(Fixture.repo)/scripts/fetch-docker-tools.sh", tools]), "fetching Docker clients")
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let input = Data((text + "\n").utf8)
+        if !stdin { try input.write(to: dir.appendingPathComponent("Dockerfile")) }
+        let p = Process()
+        for (path, contents) in files { try Data(contents.utf8).write(to: dir.appendingPathComponent(path)) }
+        p.executableURL = URL(fileURLWithPath: tools + "/docker")
+        p.arguments = ["--host", "unix://" + sock, "buildx", command] + (tag.isEmpty ? [] : ["--load", "-t", tag]) + options + [dir.path]
+        if stdin {
+            let pipe = Pipe()
+            p.standardInput = pipe
+            try pipe.fileHandleForWriting.write(contentsOf: input)
+            try pipe.fileHandleForWriting.close()
+        }
+        var env = ProcessInfo.processInfo.environment
+        for k in ["DOCKER_CONTEXT", "DOCKER_HOST", "BUILDX_BUILDER"] { env.removeValue(forKey: k) }
+        env["DOCKER_CONFIG"] = tools + "/config"
+        env["BUILDX_CONFIG"] = home + "/buildx"
+        p.environment = env
+        try p.run()
+        p.waitUntilExit()
+        try #require(p.terminationStatus == 0)
+    }
 
     // one request on a connection of its own: the status and the body (chunks joined)
     static func call(_ method: String, _ path: String, _ body: Any? = nil) throws -> (status: Int, body: Data) {
@@ -132,8 +161,27 @@ import Testing
         return true
     }
     static func stopServer(_ server: Process) {
-        server.terminate()
-        server.waitUntilExit()
+        // Signal this server directly and bound teardown even if it ignores SIGTERM.
+        let pid = server.processIdentifier
+        if server.isRunning && pid > 0 {
+            kill(pid, SIGTERM)
+            for _ in 0..<100 {
+                if !server.isRunning { break }
+                usleep(50_000)
+            }
+            if server.isRunning {
+                Issue.record("Test server did not respond to SIGTERM within 5 seconds")
+                kill(pid, SIGKILL)
+                for _ in 0..<40 {
+                    if !server.isRunning { break }
+                    usleep(50_000)
+                }
+            }
+            if server.isRunning {
+                Issue.record("Test server \(pid) did not exit after SIGKILL")
+                return
+            }
+        }
         // (the note this server's only: another run's, noted since, stays)
         if let s = try? String(contentsOfFile: serverPid, encoding: .utf8), s.split(separator: " ").first.map(String.init) == "\(server.processIdentifier)" {
             try? FileManager.default.removeItem(atPath: serverPid)
@@ -847,8 +895,7 @@ import Testing
             return String(decoding: Self.readAll(fd), as: UTF8.self)
         }
         try Self.alpine()
-        let build = try upload("POST /v1.52/build?t=bare:1", Self.tar([("Dockerfile", "FROM scratch\nCMD [\"/bin/sleep\", \"60\"]\n")]))
-        try #require(build.contains("Successfully built"), "\(build)")
+        try Self.build("bare:1", "FROM scratch\nCMD [\"/bin/sleep\", \"60\"]\n")
         try #require(Self.call("POST", "/containers/create?name=bare", ["Image": "bare:1"]).status == 201)
         try #require(Self.call("POST", "/containers/create?name=tools", ["Image": "alpine:3.22", "Cmd": ["true"]]).status == 201)
         let put = "PUT /v1.52/containers/bare/archive?path=/"
@@ -895,6 +942,298 @@ import Testing
         #expect(Self.tarNames(got.body).sorted() == ["in/", "in/Makefile", "in/makefile"])
     }
 
+    // Adapt testBuild, testBuildAlias and testBuildStdin to our server and cached Alpine fixture.
+    // https://github.com/docker/buildx/blob/v0.39.0/tests/build.go
+    @Test func buildKitBuildx() throws {
+        let server = try Self.startServer()
+        defer { Self.stopServer(server) }
+        try Self.alpine()
+        let recipe = """
+            FROM alpine:3.22 AS stage
+            COPY input /input
+            RUN cp /input /output
+            FROM scratch
+            COPY --from=stage /output /output
+            """
+        let files = ["input": "payload"]
+        try Self.build("", recipe, files: files)
+        try Self.build("", recipe, files: files, command: "b")
+        try Self.build("", recipe, options: ["--progress=quiet", "-f-"], files: files, stdin: true)
+    }
+
+    @Test func buildKitCopyOptionsAndWorkdir() throws {
+        let server = try Self.startServer()
+        defer { Self.stopServer(server) }
+        try Self.alpine()
+        let recipe = """
+            FROM alpine:3.22
+            COPY --chown=1000:1001 --chmod=640 package*.json /app/
+            COPY --chown=daemon:daemon --chmod=u=rw,go=r a.txt /owned
+            COPY --exclude=b.txt . /selected/
+            RUN set -e; test "$(stat -c %u:%g:%a /app/package.json)" = 1000:1001:640; \
+                test "$(stat -c %u:%g:%a /app/package-lock.json)" = 1000:1001:640; \
+                test "$(stat -c %u:%g:%a /owned)" = "$(id -u daemon):$(id -g daemon):644"; \
+                grep payload /selected/a.txt; test ! -e /selected/b.txt
+            USER 1000
+            WORKDIR /tmp/work/sub
+            RUN test -w . && test -w .. && test "$(stat -c %u /tmp)" = 0 && touch ok
+            """
+        try Self.build("", recipe, options: ["--no-cache"], files: ["package.json": "{}", "package-lock.json": "{}", "a.txt": "payload", "b.txt": "other"])
+    }
+
+    @Test func buildKitCopyStagePatterns() throws {
+        let server = try Self.startServer()
+        defer { Self.stopServer(server) }
+        try Self.alpine()
+        let recipe = """
+            FROM alpine:3.22 AS source
+            RUN mkdir -p /src/one /src/two && echo upper >/src/one/Makefile && echo lower >/src/one/makefile && \
+                echo hidden >/src/one/.hidden && echo omit >/src/two/omit && echo hello >/src/two/a.txt
+            FROM alpine:3.22
+            COPY --from=source --exclude=two/omit /src/ /selected/
+            COPY --from=source /src/*/*.txt /matched/
+            COPY --from=source /src/one/.* /hidden/
+            COPY --from=source --parents /src/./two/a.txt /parents/
+            RUN set -e; grep upper /selected/one/Makefile; grep lower /selected/one/makefile; \
+                test ! -e /selected/two/omit; grep hello /matched/a.txt; grep hidden /hidden/.hidden; \
+                grep hello /parents/two/a.txt; test ! -e /parents/two/omit; test ! -e /parents/one
+            """
+        try Self.build("", recipe, options: ["--no-cache"])
+    }
+
+    @Test func buildKitProxyEnvironment() throws {
+        let server = try Self.startServer()
+        let tag = "proxy-test:1"
+        defer {
+            _ = try? Self.call("DELETE", "/images/" + tag)
+            Self.stopServer(server)
+        }
+        try Self.alpine()
+        let recipe = """
+            FROM alpine:3.22
+            RUN test -n "$HTTP_PROXY" && test "$HTTP_PROXY" = "$http_proxy" && \
+                test -n "$HTTPS_PROXY" && test "$HTTPS_PROXY" = "$https_proxy" && \
+                test "$FTP_PROXY" = "$ftp_proxy" && test "$ALL_PROXY" = "$all_proxy" && \
+                test "$no_proxy" = localhost && test "$NO_PROXY" = localhost && echo ok >/proof
+            RUN test -n "$http_proxy" && grep ok /proof
+            """
+        let proxy = "http://proxy-test.invalid:3128"
+        let args = ["HTTP_PROXY", "https_proxy", "FTP_PROXY", "ALL_PROXY"].map { "--build-arg=\($0)=\(proxy)" }
+        try Self.build(tag, recipe, options: args + ["--build-arg=NO_PROXY=localhost", "--no-cache"])
+        let inspect = try Self.json("GET", "/images/" + tag + "/json")
+        let id = try #require(inspect["Id"] as? String)
+        let config = try String(contentsOfFile: Self.home + "/i/" + id.dropFirst(7) + "/config.json", encoding: .utf8)
+        #expect(!config.contains("proxy-test.invalid"))
+        // Neither step would pass if the absence of a proxy invalidated its cache.
+        try Self.build(tag, recipe)
+    }
+
+    @Test func buildKitUlimit() throws {
+        let server = try Self.startServer()
+        defer { Self.stopServer(server) }
+        try Self.alpine()
+        try Self.build(
+            "",
+            """
+            FROM alpine:3.22
+            RUN test "$(ulimit -Sn)" = 321 && test "$(ulimit -Hn)" = 654
+            """, options: ["--ulimit=nofile=321:654", "--no-cache"])
+    }
+
+    @Test func buildKitShmSize() throws {
+        let server = try Self.startServer()
+        defer { Self.stopServer(server) }
+        try Self.alpine()
+        let recipe = """
+            FROM alpine:3.22
+            RUN set -e; cd /dev/shm; grep ' /dev/shm .*size=8k' /proc/self/mounts; \
+                dd if=/dev/zero of=a bs=4096 count=1; mkdir sub; truncate -s 4096 sub/b; \
+                if dd if=/dev/zero of=c bs=1 count=1; then exit 11; fi; \
+                if truncate -s 4097 sub/b; then exit 12; fi; \
+                rm a; dd if=/dev/zero of=c bs=4096 count=1; test "$(wc -c <c)" -eq 4096
+            RUN --mount=type=tmpfs,target=/work,size=4k set -e; \
+                test ! -e /dev/shm/c && test ! -e /dev/shm/sub/b; \
+                grep ' /work .*size=4k' /proc/self/mountinfo; \
+                truncate -s 4096 /work/a; truncate -s 8192 /dev/shm/b; \
+                if truncate -s 1 /work/c; then exit 13; fi; \
+                dd if=/dev/zero of=/work/a bs=4096 count=1 conv=notrunc
+            RUN test ! -e /work/a
+            """
+        try Self.build("", recipe, options: ["--shm-size=8k", "--no-cache"])
+    }
+
+    @Test func buildKitFileOutputs() throws {
+        let server = try Self.startServer()
+        defer { Self.stopServer(server) }
+        let output = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: output) }
+        let payload = String(repeating: "1234567890", count: 15000)
+        let files = ["payload": payload, "empty": ""]
+        let recipe = """
+            FROM scratch
+            COPY payload /sub/file
+            COPY empty /sub/empty
+            COPY payload /sub.txt
+            """
+        try Self.build("", recipe, options: ["-o", "type=local,dest=\(output.path)/local"], files: files)
+        let archive = output.appendingPathComponent("files.tar")
+        try Self.build("", recipe, options: ["-o", "type=tar,dest=\(archive.path)"], files: files)
+        try Fixture.check(Fixture.run("/usr/bin/tar", ["-xf", archive.path, "-C", output.path]), "extracting BuildKit tar")
+        for root in [output.appendingPathComponent("local"), output] {
+            for file in ["sub/file", "sub.txt"] {
+                #expect(try Data(contentsOf: root.appendingPathComponent(file)) == Data(payload.utf8))
+            }
+            #expect(try Data(contentsOf: root.appendingPathComponent("sub/empty")).isEmpty)
+        }
+    }
+
+    @Test func buildKitPlatformOutputs() throws {
+        let server = try Self.startServer()
+        defer { Self.stopServer(server) }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let recipe = "FROM scratch\nARG TARGETARCH\nCOPY $TARGETARCH /arch"
+        let platforms = ["--platform", "linux/arm64,linux/amd64", "-o"]
+        let files = ["arm64": "arm64", "amd64": "amd64"]
+        try Self.build("", recipe, options: platforms + ["type=local,dest=\(root.path)/local"], files: files)
+        try Self.build("", recipe, options: platforms + ["type=tar,dest=\(root.path)/out.tar"], files: files)
+        try Fixture.check(Fixture.run("/usr/bin/tar", ["-xf", root.path + "/out.tar", "-C", root.path]), "extracting multi-platform tar")
+        for dir in [root, root.appendingPathComponent("local")] {
+            for arch in files.keys {
+                #expect(try Data(contentsOf: dir.appendingPathComponent("linux_\(arch)/arch")) == Data(arch.utf8))
+            }
+        }
+    }
+
+    @Test func buildKitSBOM() throws {
+        let server = try Self.startServer()
+        defer { Self.stopServer(server) }
+        try Self.alpine()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Self.build("", "FROM alpine:3.22", options: ["--sbom=true", "--provenance=false", "-o", "type=oci,tar=false,dest=\(root.path)"])
+        let folder = root.appendingPathComponent("blobs/sha256")
+        for file in try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) {
+            let data = try Data(contentsOf: file, options: .mappedIfSafe)
+            guard data.first == 123, let doc = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                doc["predicateType"] as? String == "https://spdx.dev/Document"
+            else { continue }
+            let spdx = try #require(doc["predicate"] as? [String: Any])
+            let packages = try #require(spdx["packages"] as? [[String: Any]])
+            #expect(packages.contains { $0["name"] as? String == "busybox" })
+            return
+        }
+        Issue.record("Missing SPDX statement")
+    }
+
+    @Test func buildKitDockerArchive() throws {
+        let server = try Self.startServer()
+        defer { Self.stopServer(server) }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let archive = root.appendingPathComponent("image.tar")
+        let tag = "archive-\(getpid()):test"
+        try Self.build(
+            "", "FROM scratch\nCOPY payload /file", options: ["-t", tag, "-o", "type=docker,dest=\(archive.path)"],
+            files: ["payload": "contents"])
+        #expect(try Self.call("GET", "/images/" + tag + "/json").status == 404)
+        try Fixture.check(Fixture.run("/usr/bin/tar", ["-xf", archive.path, "-C", root.path]), "extracting docker archive")
+        typealias JSON = [String: Any]
+        func json(_ name: String) throws -> Any {
+            try JSONSerialization.jsonObject(with: Data(contentsOf: root.appendingPathComponent(name)))
+        }
+        let entries = try #require(json("manifest.json") as? [JSON])
+        let entry = try #require(entries.first)
+        #expect(entry["RepoTags"] as? [String] == [tag])
+        let configPath = try #require(entry["Config"] as? String)
+        let config = try #require(json(configPath) as? JSON)
+        #expect(config["os"] as? String == "linux")
+        let layers = try #require(entry["Layers"] as? [String])
+        let file = root.appendingPathComponent(try #require(layers.first))
+        let result = Fixture.run("/usr/bin/tar", ["-xOf", file.path, "file"])
+        #expect(result.status == 0 && result.stdout == "contents")
+        let index = try #require(json("index.json") as? JSON)
+        let manifests = try #require(index["manifests"] as? [JSON])
+        let annotations = try #require(manifests.first?["annotations"] as? [String: String])
+        #expect(annotations["io.containerd.image.name"] == "docker.io/library/" + tag)
+    }
+
+    @Test func buildKitOCIArchive() throws {
+        let server = try Self.startServer()
+        defer { Self.stopServer(server) }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let archive = root.appendingPathComponent("image.tar")
+        try Self.build("", "FROM scratch\nCOPY payload /file\nCOPY payload /second", options: ["-o", "type=oci,dest=\(archive.path)"], files: ["payload": "contents"])
+        try Fixture.check(Fixture.run("/usr/bin/tar", ["-xf", archive.path, "-C", root.path]), "extracting OCI archive")
+        typealias JSON = [String: Any]
+        func json(_ path: URL) throws -> JSON {
+            let object = try JSONSerialization.jsonObject(with: Data(contentsOf: path))
+            guard let value = object as? JSON else { throw Fixture.Failure("invalid OCI document") }
+            return value
+        }
+        func blob(_ desc: JSON) throws -> URL {
+            guard let digest = desc["digest"] as? String else { throw Fixture.Failure("missing OCI digest") }
+            let url = root.appendingPathComponent("blobs/sha256/" + digest.dropFirst(7))
+            let data = try Data(contentsOf: url)
+            #expect(data.count == desc["size"] as? Int)
+            #expect("sha256:" + SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() == digest)
+            return url
+        }
+        let layout = try json(root.appendingPathComponent("oci-layout"))
+        #expect(layout["imageLayoutVersion"] as? String == "1.0.0")
+        let index = try json(root.appendingPathComponent("index.json"))
+        let manifests = try #require(index["manifests"] as? [JSON])
+        let manifest = try json(blob(#require(manifests.first)))
+        let cfg = try json(blob(#require(manifest["config"] as? JSON)))
+        let layers = try #require(manifest["layers"] as? [JSON])
+        try #require(layers.count == 2)
+        let rootfs = try #require(cfg["rootfs"] as? JSON)
+        var diffs: [String] = []
+        for (i, layer) in layers.enumerated() {
+            #expect(layer["mediaType"] as? String == "application/vnd.oci.image.layer.v1.tar+gzip")
+            let layerURL = try blob(layer)
+            let packed = root.appendingPathComponent("layer-\(i).tar.gz")
+            try FileManager.default.copyItem(at: layerURL, to: packed)
+            try Fixture.check(Fixture.run("/usr/bin/gzip", ["-d", packed.path]), "decompressing OCI layer")
+            let unpacked = try Data(contentsOf: packed.deletingPathExtension())
+            diffs.append("sha256:" + SHA256.hash(data: unpacked).map { String(format: "%02x", $0) }.joined())
+            let result = Fixture.run("/usr/bin/tar", ["-xOf", layerURL.path, i == 0 ? "file" : "second"])
+            #expect(result.status == 0 && result.stdout == "contents")
+        }
+        #expect((rootfs["diff_ids"] as? [String]) == diffs)
+    }
+
+    @Test func buildKitSession() throws {
+        let server = try Self.startServer()
+        defer {
+            _ = try? Self.call("DELETE", "/images/session-test:1")
+            Self.stopServer(server)
+        }
+        try Self.alpine()
+        let secret = Self.home + "/session-test-secret"
+        try Data("test-value".utf8).write(to: URL(fileURLWithPath: secret))
+        defer { unlink(secret) }
+        try Self.build(
+            "session-test:1",
+            """
+            FROM alpine:3.22 AS base
+            ARG MESSAGE
+            WORKDIR /app
+            COPY . .
+            RUN --mount=type=secret,id=sample,required=true test "$(cat /run/secrets/sample)" = test-value
+            RUN test ! -f excluded && test ! -f /run/secrets/sample && test "$MESSAGE" = hello && test "$(cat message)" = world
+            FROM scratch
+            COPY --from=base /app/message /result
+            """, options: ["--no-cache", "--secret", "id=sample,src=" + secret, "--build-arg", "MESSAGE=hello"],
+            files: [".dockerignore": "excluded\n", "excluded": "hidden", "message": "world"])
+        #expect(try Self.call("GET", "/images/session-test:1/json").status == 200)
+    }
+
     // a build's stages in name stores: names that differ only in case, made by a step and copied from a stage
     @Test func buildsKeepLinuxNames() throws {
         let server = try Self.startServer()
@@ -917,13 +1256,7 @@ import Testing
             EOF
             RUN cat /n/Makefile /n/makefile /n/README /n/readme > /out
             """
-        let ctx = Self.tar([("Dockerfile", df + "\n")])
-        let fd = try Self.connect()
-        Self.send(fd, "POST /v1.52/build?t=bn:1 HTTP/1.1\r\nHost: d\r\nContent-Type: application/x-tar\r\nContent-Length: \(ctx.count)\r\n\r\n", ctx)
-        shutdown(fd, SHUT_WR)
-        let resp = String(decoding: Self.readAll(fd), as: UTF8.self)
-        close(fd)
-        #expect(resp.contains("Successfully built"), "\(resp)")
+        try Self.build("bn:1", df)
         #expect(try Self.call("POST", "/containers/create?name=bn", ["Image": "bn:1", "Cmd": ["cat", "/out"]]).status == 201)
         #expect(try Self.call("POST", "/containers/bn/start").status == 204)
         #expect(try Self.json("POST", "/containers/bn/wait")["StatusCode"] as? Int == 0)
@@ -958,13 +1291,7 @@ import Testing
             RUN --mount=type=cache,id=vc,target=/c echo upper > /c/Makefile && echo lower > /c/makefile
             RUN --mount=type=cache,id=vc,target=/c cat /c/Makefile /c/makefile > /out
             """
-        let ctx = Self.tar([("Dockerfile", df + "\n")])
-        let fd = try Self.connect()
-        Self.send(fd, "POST /v1.52/build?t=vc:1 HTTP/1.1\r\nHost: d\r\nContent-Type: application/x-tar\r\nContent-Length: \(ctx.count)\r\n\r\n", ctx)
-        shutdown(fd, SHUT_WR)
-        let resp = String(decoding: Self.readAll(fd), as: UTF8.self)
-        close(fd)
-        #expect(resp.contains("Successfully built"), "\(resp)")
+        try Self.build("vc:1", df)
         _ = try? Self.call("DELETE", "/containers/vn1?force=1")
         #expect(try Self.call("POST", "/containers/create?name=vn1", ["Image": "vc:1", "Cmd": ["cat", "/out"]]).status == 201)
         #expect(try Self.call("POST", "/containers/vn1/start").status == 204)

@@ -86,6 +86,28 @@ private func whiteout(_ path: String) {
 }
 
 @Suite struct LayerTests {
+    @Test func exportReconstructsDiffWithoutDuplicatingFileBodies() throws {
+        let s = Store()
+        var bytes = Data(count: (1 << 20) + 17)
+        bytes.withUnsafeMutableBytes { arc4random_buf($0.baseAddress!, $0.count) }
+        let tar = tarBytes([("large", "0", bytes), (".wh.old", "0", Data()), ("empty", "0", Data()), ("small", "0", Data("tail".utf8))])
+        let src = s.base + "/source.tar"
+        try tar.write(to: URL(fileURLWithPath: src))
+        let id = sha256(file: src)
+        try #require(s.importLayer(nil, s.gzip(src), diff: id, as: "base") == nil)
+        let metadata = s.base + "/tar-metadata/" + id
+        let layer = s.base + "/layers/" + id
+        let output = s.base + "/result.tar"
+        let size = try Data(contentsOf: URL(fileURLWithPath: metadata)).count
+        #expect(size < 4096)
+        try #require(dkl_export_gzip(metadata, layer, id, output + ".gz") == 0)
+        try #require(run("/usr/bin/gzip", ["-d", output + ".gz"]) == 0)
+        #expect(sha256(file: output) == id)
+        try Data().write(to: URL(fileURLWithPath: layer))
+        #expect(dkl_export_gzip(metadata, layer, id, output + ".gz") != 0)
+        #expect(!FileManager.default.fileExists(atPath: output + ".gz"))
+    }
+
     @Test func directoriesRecreatedOverWhiteouts() throws {
         let s = Store()
         let image = s.tar("image", [("cp/old", "old"), ("build/old", "old"), ("merge/old", "old")])

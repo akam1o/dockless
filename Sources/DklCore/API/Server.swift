@@ -179,7 +179,7 @@ extension API {
         case ("GET", "_ping", 1), ("HEAD", "_ping", 1):
             conn.respond(
                 200, m == "HEAD" ? Data() : Data("OK".utf8), type: "text/plain; charset=utf-8",
-                headers: ["Builder-Version": "1", "Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache"])
+                headers: ["Builder-Version": "2", "Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache"])
             return true
         case ("GET", "version", 1): return ok(versionInfo())
         case ("GET", "info", 1):
@@ -191,7 +191,7 @@ extension API {
         case (_, "containers", _): return try containerRoute(r, conn, p)
         case (_, "exec", _): return try execRoute(r, conn, p)
         case (_, "images", _): return try imageRoute(r, conn, p)
-        case ("POST", "build", 1): return try build(r, conn)
+        case ("POST", "grpc", 1), ("POST", "session", 1): return try BuildRPC.upgrade(r, conn)
         case ("POST", "build", 2) where p[1] == "prune": return ok(Store.pruneBuildCache())
         case (_, "networks", _): return try networkRoute(r, conn, p)
         case (_, "volumes", _): return try volumeRoute(r, conn, p)

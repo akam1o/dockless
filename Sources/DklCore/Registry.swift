@@ -46,6 +46,7 @@ public enum Registry {
         private(set) var lastModified: String?
         var plainHTTP = false  // http:// too (ADD's URLs), never from https to http
         var loopbackOnly = false  // a registry on loopback: plain HTTP only while it stays there
+        var followRedirects = true
         private var redirects = 0
         private var failed = false
 
@@ -131,10 +132,12 @@ public enum Registry {
         // usually served from a storage host that would refuse, or keep, a second credential)
         func redirect(from old: URLRequest?, to new: URLRequest) -> URLRequest? {
             redirects += 1
-            guard redirects <= 5, new.url?.scheme == "https" || (plainHTTP && new.url?.scheme == "http" && old?.url?.scheme == "http") else { return nil }
+            guard followRedirects, redirects <= 5, new.url?.scheme == "https" || (plainHTTP && new.url?.scheme == "http" && old?.url?.scheme == "http") else { return nil }
             if loopbackOnly && new.url?.scheme == "http" && !Store.Ref.isLoopback(new.url?.host ?? "") { return nil }
             var r = new
-            if new.url?.host != old?.url?.host { r.setValue(nil, forHTTPHeaderField: "Authorization") }
+            if new.url?.host != old?.url?.host || new.url?.port != old?.url?.port || new.url?.scheme != old?.url?.scheme {
+                r.setValue(nil, forHTTPHeaderField: "Authorization")
+            }
             return r
         }
         func finish(_ error: Error?) {
@@ -143,10 +146,10 @@ public enum Registry {
         }
 
         // the status, 0 when the transfer failed
-        func run(_ url: String, token: String?, accept: String?) -> Int {
+        func run(_ url: String, authorization: String?, accept: String?) -> Int {
             guard let u = URL(string: url), u.scheme == "https" || (plainHTTP && u.scheme == "http") else { return 0 }
             var req = URLRequest(url: u)
-            if let token, !token.isEmpty { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+            if let authorization { req.setValue(authorization, forHTTPHeaderField: "Authorization") }
             if let accept { req.setValue(accept, forHTTPHeaderField: "Accept") }
             let task = Get.session.dataTask(with: req)
             (Get.session.delegate as! Router).add(task, self)
@@ -157,7 +160,7 @@ public enum Registry {
     }
 
     // Bearer realm="...",service="...",scope="..."
-    static func fetchToken(_ challenge: String) -> String? {
+    static func bearerFields(_ challenge: String) -> [String: String]? {
         guard let b = challenge.range(of: "bearer", options: .caseInsensitive) else { return nil }
         var fields: [String: String] = [:]
         var s = challenge[b.upperBound...]
@@ -170,10 +173,14 @@ public enum Registry {
             fields[key] = String(s[vstart..<end])
             s = s[s.index(after: end)...]
         }
-        guard let realm = fields["realm"], realm.hasPrefix("https://"), var u = URLComponents(string: realm) else { return nil }
+        return fields
+    }
+
+    static func fetchToken(_ challenge: String) -> String? {
+        guard let fields = bearerFields(challenge), let realm = fields["realm"], realm.hasPrefix("https://"), var u = URLComponents(string: realm) else { return nil }
         u.queryItems = [URLQueryItem(name: "service", value: fields["service"] ?? ""), URLQueryItem(name: "scope", value: fields["scope"] ?? "")]
         let g = Get(.memory)
-        guard let url = u.url?.absoluteString, g.run(url, token: nil, accept: nil) == 200,
+        guard let url = u.url?.absoluteString, g.run(url, authorization: nil, accept: nil) == 200,
             let j = try? JSONSerialization.jsonObject(with: g.body) as? [String: Any],
             let t = (j["token"] as? String) ?? (j["access_token"] as? String),
             t.utf8.allSatisfy({ $0 >= 0x21 && $0 <= 0x7e }), t.utf8.count < 8192  // it goes into a header
@@ -184,9 +191,13 @@ public enum Registry {
     // GET with a token obtained on the first 401, retried when the connection fails or the server errs
     final class Client {
         let ref: Store.Ref
-        var token = ""
+        private var authorization: String?
+        private let authorize: ((String) throws -> String)?
         var plain = false  // a loopback registry that did not answer HTTPS: plain HTTP from then on
-        init(_ ref: Store.Ref) { self.ref = ref }
+        init(_ ref: Store.Ref, authorize: ((String) throws -> String)? = nil) {
+            self.ref = ref
+            self.authorize = authorize
+        }
 
         func get(_ url: String, accept: String?, limit: UInt64? = nil, file: (() throws -> FileHandle)? = nil) throws -> Get {
             var g = Get(.memory)
@@ -195,7 +206,7 @@ public enum Registry {
                 g = Get(try file.map { .file(try $0()) } ?? .memory, limit: limit)
                 g.plainHTTP = ref.loopback
                 g.loopbackOnly = ref.loopback
-                return g.run(u, token: token, accept: accept)
+                return g.run(u, authorization: authorization, accept: accept)
             }
             func address(_ u: String) -> String { plain && u.hasPrefix("https://") ? "http://" + u.dropFirst(8) : u }
             for attempt in 0..<4 {
@@ -207,8 +218,14 @@ public enum Registry {
                 }
                 if st != 0 && st < 500 && st != 429 { break }  // (429: the registry's rate limit; waiting helps)
             }
-            if g.status == 401, let t = Registry.fetchToken(g.challenge) {
-                token = t
+            if g.status == 401 {
+                if let authorize {
+                    authorization = try authorize(g.challenge)
+                } else if let token = Registry.fetchToken(g.challenge) {
+                    authorization = "Bearer " + token
+                } else {
+                    return g
+                }
                 _ = try fetch(address(url))
             }
             return g
@@ -267,14 +284,36 @@ public enum Registry {
 
     @discardableResult
     public static func pull(_ refstr: String, arch want: String? = nil) throws -> String {
+        let resolved = try resolveImage(refstr, arch: want)
+        Store.setRef(refstr, resolved.id, arch: Store.arch(ofImage: resolved.dir))
+        return resolved.id
+    }
+
+    // Policy checks need the digest of the manifest (or index) named by the
+    // client, and must not move a local tag before the decision is known.
+    static func resolveImage(_ refstr: String, arch want: String?) throws -> (id: String, dir: String, digest: String) {
         sweep()
-        let ref = Store.Ref(refstr)
+        var ref = Store.Ref(refstr)
+        // The upstream integration mirror serves pinned Docker Hub tags. Keep
+        // the local tag unchanged and verify the pinned manifest as usual.
+        if ref.registry == "registry-1.docker.io", !ref.tag.hasPrefix("sha256:"),
+            let json = ProcessInfo.processInfo.environment["DOCKLESS_TEST_IMAGE_PINS"]
+        {
+            let pins = try JSONDecoder().decode([String: String].self, from: Data(json.utf8))
+            let key = "\(ref.repo):\(ref.tag)"
+            if let pin = pins[want.map { "\($0)/" + key } ?? key] {
+                let target = Store.Ref(pin)
+                guard target.registry == ref.registry, Store.validDigest(target.tag) else { throw Failure("invalid test image pin") }
+                ref = target
+            }
+        }
         let c = Client(ref)
         var g = try c.get("\(ref.base)/v2/\(ref.repo)/manifests/\(ref.tag)", accept: acceptAny)
         guard g.status == 200 else { throw Failure("\(refstr): manifest request failed (HTTP \(g.status))") }
         if ref.tag.hasPrefix("sha256:") && !(Store.validDigest(ref.tag) && Store.sha256(g.body) == ref.tag.dropFirst(7)) {
             throw Failure("\(refstr): manifest digest mismatch")
         }
+        let digest = "sha256:" + Store.sha256(g.body)
         guard var m = try? JSONSerialization.jsonObject(with: g.body) as? [String: Any] else { throw Failure("\(refstr): unreadable manifest") }
         var allowed = want.map { [$0] } ?? arches  // what the image's config may say it is
         if let list = m["manifests"] as? [[String: Any]] {  // an index: the architecture asked for, else arm64, else amd64
@@ -327,8 +366,7 @@ public enum Registry {
                 try pullLayers(c, dir: dir, cfg: cfg, cfgSize: Registry.size(cfgDesc), digests: digests.map { $0! }, sizes: sizes, arches: allowed)
             }
         }
-        Store.setRef(refstr, id, arch: Store.arch(ofImage: dir))  // (the platform's reference too)
-        return id
+        return (id, dir, digest)
     }
 
     // the image as layers (Layers, CDockless's sys/index.c): each layer read once as it is, its files'
@@ -348,11 +386,22 @@ public enum Registry {
 
     static func pullLayers(_ c: Client, dir: String, cfg: String, cfgSize: UInt64?, digests: [String], sizes: [UInt64?], arches: [String] = Registry.arches) throws {
         let cfgBlob = try c.blob(cfg, size: cfgSize)
-        if let data = FileManager.default.contents(atPath: cfgBlob) { try checkArch(data, arches) }
+        try importBlobs(dir: dir, cfg: cfg, cfgBlob: cfgBlob, digests: digests, sizes: sizes, arches: arches) {
+            try c.blob($0, size: $1)
+        }
+    }
+
+    // The caller owns the config and supplies verified disposable layer blobs.
+    static func importBlobs(
+        dir: String, cfg: String, cfgBlob: String, digests: [String], sizes: [UInt64?], arches: [String],
+        fetch: (String, UInt64?) throws -> String
+    ) throws {
+        guard sizes.count == digests.count, !digests.contains(cfg) else { throw Failure("invalid layer descriptors") }
         guard let data = FileManager.default.contents(atPath: cfgBlob), let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
             let diffs = ((j["rootfs"] as? [String: Any])?["diff_ids"] as? [Any])?.compactMap({ $0 as? String }), diffs.count == digests.count,
             diffs.allSatisfy(Store.validDigest)
         else { throw Failure("the image's config does not name its layers") }
+        try checkArch(data, arches)
         let chains = Store.chainIDs(diffs).map { String($0.dropFirst(7)) }
         let op = "pull.\(String(cfg.dropFirst(7).prefix(16)))"
         Store.withLayersLock(exclusive: false) { Store.pin(op, chains, layers: diffs) }  // (an image removed meanwhile does not sweep them away)
@@ -365,9 +414,9 @@ public enum Registry {
             // a layer's blob is one file however many pull it: fetched, read in and removed under its lock (one
             // that waited finds the chain made)
             try Store.withLock(String(d.dropFirst(7))) {
-                if Layers.chainOK(chain) { return }  // (one of another format, 0.2's say, is made again)
+                if Layers.chainOK(chain) && Store.exists(Store.home + "/tar-metadata/" + diffs[i].dropFirst(7)) { return }  // (one of another format, 0.2's say, is made again)
                 warn("dockless: layer \(i + 1)/\(digests.count) \(d.prefix(19))")
-                let lb = try c.blob(d, size: sizes[i])
+                let lb = try fetch(d, sizes[i])
                 defer { unlink(lb) }  // read: the compressed layer is not kept
                 do { try Layers.importLayer(parent: parent == "-" ? nil : parent, blob: lb, diffID: diffs[i], out: chain) } catch { throw Failure("layer \(i + 1): \(error)") }
             }

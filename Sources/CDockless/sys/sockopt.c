@@ -345,7 +345,8 @@ static int64_t sol_socket(int set, int fd, struct sk *k, int o, void *v, uint32_
     }
     case 3: case 4: {  // SO_TYPE, SO_ERROR
       if (set) return -92;
-      if (o == 3 && k->fam == 16) return put_int(v, lenp, k->type, 0);
+      if (o == 3 && (k->fam == 16 || (k->fam == 2 && k->type == 3 && k->proto == IPPROTO_ICMP)))
+        return put_int(v, lenp, k->type, 0);
       int e = 0; socklen_t n = sizeof e;
       int64_t r = R(getsockopt(fd, SOL_SOCKET, o == 3 ? SO_TYPE : SO_ERROR, &e, &n));
       if (r) return r;

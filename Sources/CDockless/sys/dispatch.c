@@ -449,10 +449,10 @@ void sys_dispatch(ctx_t *c) {
       if (rr < 0) { r = R(-1); break; }
       uint64_t *o = PTR(A1); memset(o, 0, 120);
       o[0] = 0xEF53; o[1] = sf.f_bsize; o[2] = sf.f_blocks; o[3] = sf.f_bfree; o[4] = sf.f_bavail; o[5] = sf.f_files; o[6] = sf.f_ffree;
-      o[8] = 255; o[9] = sf.f_bsize; r = 0; break; }
+      o[8] = 255; o[9] = sf.f_bsize; tmpfs_statfs(nr == 43 ? p1 : NULL, (int)A0, o); r = 0; break; }
     case 45: if ((r = sys_resolve(PTR(A0), p1, 1)) == -95) { r = -21; break; }  // (a name store's directory: no host file)
       if (!r && !(r = R(truncate_nfa(p1, (off_t)A1)))) setid_truncated(p1); break;
-    case 46: r = R(ftruncate((int)A0, A1)); break;
+    case 46: r = R(tmpfs_truncate((int)A0, A1, 0)); break;
     case 48: case 439: {  // faccessat: the guest's permissions judged already (sys/perm.c); here what is there, and
       // X_OK from the mode bits (the sandbox treats an X_OK probe as an exec)
       int walked = 0;  // (in a mount: p1 found by the layers' lookup already)
@@ -522,7 +522,8 @@ void sys_dispatch(ctx_t *c) {
         if (ir < 0) early = ir;
         else if (ir == 0) {
           uint32_t m = o.where == 1 ? o.ust.st_mode : o.where == 2 ? idx_mode(o.e) : 0;
-          if (o.where == 0 && !(A2 & 0100)) early = -2;
+          if (wr && ov_tree_ro(o.canon, o.cl)) early = -30;
+          else if (o.where == 0 && !(A2 & 0100)) early = -2;
           else if (o.where && (A2 & 0300) == 0300) early = -17;
           else if (o.where && (A2 & 040000) && !S_ISDIR(m)) early = -20;
           else if (o.where && S_ISLNK(m) && !(A2 & 010000000)) early = -40;  // O_NOFOLLOW on a symlink
@@ -698,31 +699,31 @@ void sys_dispatch(ctx_t *c) {
         r = eventfd_write(ei, &v, A2);
         break;
       }
-      r = sys_io_iov ? R(writev((int)A0, sys_io_iov, sys_io_n)) : R(write((int)A0, PTR(A1), A2)); break; }
+      r = R(tmpfs_write((int)A0, PTR(A1), A2, sys_io_iov, sys_io_n, 0, 0)); break; }
     case 65: { struct iovec v[1024], *pv = sys_io_iov ? sys_io_iov : iov_in(A1, (int)A2, v, 1024);
       int n = sys_io_iov ? sys_io_n : (int)A2;
       r = !pv ? -22 : so_unix((int)A0) ? recv_plain((int)A0, pv, n, 0, NULL, NULL) : R(readv((int)A0, pv, n)); break; }
     case 66: { struct iovec v[1024], *pv = sys_io_iov ? sys_io_iov : iov_in(A1, (int)A2, v, 1024);
-      r = pv ? R(writev((int)A0, pv, sys_io_iov ? sys_io_n : (int)A2)) : -22; break; }
+      r = pv ? R(tmpfs_write((int)A0, NULL, 0, pv, sys_io_iov ? sys_io_n : (int)A2, 0, 0)) : -22; break; }
     case 67: r = sys_io_iov ? R(preadv((int)A0, sys_io_iov, sys_io_n, (off_t)A3)) : R(pread((int)A0, PTR(A1), A2, A3)); break;
-    case 68: r = sys_io_iov ? R(pwritev((int)A0, sys_io_iov, sys_io_n, (off_t)A3)) : R(pwrite((int)A0, PTR(A1), A2, A3)); break;
+    case 68: r = R(tmpfs_write((int)A0, PTR(A1), A2, sys_io_iov, sys_io_n, A3, 1)); break;
     case 69: { struct iovec v[1024], *pv = sys_io_iov ? sys_io_iov : iov_in(A1, (int)A2, v, 1024);
       r = pv ? R(preadv((int)A0, pv, sys_io_iov ? sys_io_n : (int)A2, (off_t)A3)) : -22; break; }
     case 70: { struct iovec v[1024], *pv = sys_io_iov ? sys_io_iov : iov_in(A1, (int)A2, v, 1024);
-      r = pv ? R(pwritev((int)A0, pv, sys_io_iov ? sys_io_n : (int)A2, (off_t)A3)) : -22; break; }
+      r = pv ? R(tmpfs_write((int)A0, NULL, 0, pv, sys_io_iov ? sys_io_n : (int)A2, A3, 1)) : -22; break; }
     case 286: case 287: {
       struct iovec v[1024], *pv = sys_io_iov ? sys_io_iov : iov_in(A1, (int)A2, v, 1024);
       int n = sys_io_iov ? sys_io_n : (int)A2;
       if (!pv) { r = -22; break; }
-      if ((int64_t)A3 == -1) r = R(nr == 286 ? readv((int)A0, pv, n) : writev((int)A0, pv, n));
-      else r = R(nr == 286 ? preadv((int)A0, pv, n, (off_t)A3) : pwritev((int)A0, pv, n, (off_t)A3));
+      if ((int64_t)A3 == -1) r = R(nr == 286 ? readv((int)A0, pv, n) : tmpfs_write((int)A0, NULL, 0, pv, n, 0, 0));
+      else r = R(nr == 286 ? preadv((int)A0, pv, n, (off_t)A3) : tmpfs_write((int)A0, NULL, 0, pv, n, A3, 1));
       break;
     }
     case 47: { // fallocate: mode 0 only, by extending
       if (A1) { r = -95; break; }
       struct stat st; if (fstat((int)A0, &st) < 0) { r = R(-1); break; }
       off_t end = (off_t)(A2 + A3);
-      if (end > st.st_size) { fstore_t fs = {F_ALLOCATEALL, F_PEOFPOSMODE, 0, end - st.st_size, 0}; fcntl((int)A0, F_PREALLOCATE, &fs); r = R(ftruncate((int)A0, end)); }
+      if (end > st.st_size) r = R(tmpfs_truncate((int)A0, end, 1));
       else r = 0;
       break;
     }
@@ -735,7 +736,7 @@ void sys_dispatch(ctx_t *c) {
         ssize_t n = pread((int)A1, buf, left < sizeof buf ? left : sizeof buf, pos);
         if (n < 0) { err = errno; break; }
         if (n == 0) break;
-        ssize_t w = write((int)A0, buf, n);
+        ssize_t w = tmpfs_write((int)A0, buf, n, NULL, 0, 0, 0);
         if (w < 0) { err = errno; break; }
         pos += w; total += w; left -= w;
         if (w < n) break;
@@ -892,7 +893,7 @@ void sys_dispatch(ctx_t *c) {
       int64_t *oi = A1 ? PTR(A1) : NULL, *oo = A3 ? PTR(A3) : NULL;
       ssize_t got = oi ? pread((int)A0, cbuf, n, *oi) : read((int)A0, cbuf, n);
       if (got <= 0) { r = got < 0 ? R(-1) : 0; break; }
-      ssize_t put = oo ? pwrite((int)A2, cbuf, got, *oo) : write((int)A2, cbuf, got);
+      ssize_t put = tmpfs_write((int)A2, cbuf, got, NULL, 0, oo ? *oo : 0, oo != NULL);
       if (put < 0) { r = R(-1); if (!oi) lseek((int)A0, -got, SEEK_CUR); break; }  // the input as it was
       if (put < got && !oi) lseek((int)A0, put - got, SEEK_CUR);  // what was read but not written is read again
       if (oi) *oi += put;
@@ -998,7 +999,11 @@ void sys_dispatch(ctx_t *c) {
       // (asked of Darwin, the sandbox refuses the socket before Darwin can say why: EPERM)
       int seq = type == 5;
       if (seq && fam != AF_UNIX) { r = -93; break; }  // EPROTONOSUPPORT
-      r = R(socket(fam, seq ? SOCK_STREAM : type, (int)A2));
+      // Darwin's datagram ICMP socket supports echo requests without host
+      // raw-socket privileges. Keep Linux's CAP_NET_RAW check and SO_TYPE.
+      int echo = fam == AF_INET && type == SOCK_RAW && A2 == IPPROTO_ICMP;
+      if (echo && !ids_cap(13)) { r = -1; break; }
+      r = R(socket(fam, seq ? SOCK_STREAM : echo ? SOCK_DGRAM : type, (int)A2));
       if (r >= 0) { if (A1 & 02000000) fcntl((int)r, F_SETFD, FD_CLOEXEC); if (A1 & 04000) fcntl((int)r, F_SETFL, O_NONBLOCK);
         int one = 1; setsockopt((int)r, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
         int e = seq ? sp_new((int)r) : 0;

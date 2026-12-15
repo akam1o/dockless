@@ -89,27 +89,18 @@ while :; do
   echo "compat: dockless serve did not start on $DOCKLESS_HOME:" >&2; cat "$TMPD/serve.log" >&2; exit 1
 done
 export DOCKER_HOST=unix://$TMPD/d.sock
-# (the tests' docker too: Docker's own CLI, with the legacy builder, BuildKit's builder container mounting
-# what dockless does not; retry.sh's tries and sleep for its calls that give none, POSTGRES_TEST_* for
+# (the tests' docker too: Docker's own CLI, with Buildx on the dockless socket;
+# retry.sh's tries and sleep for its calls that give none, POSTGRES_TEST_* for
 # postgres's: longer waits than Docker's, on a Mac busy with other things. mysql's and mariadb's 30 tries are
 # their tests' own, their sleep this run's: 5 seconds on amd64, mysql's start on FEX taking past 30 x 2.)
 # (and wc as GNU's counts: macOS's pads them, memcached-basics's expected answer with them)
 mkdir -p $TMPD/gnu
 printf '#!/bin/sh\n/usr/bin/wc "$@" | sed -E "s/^ +//; s/ +/ /g"\n' > $TMPD/gnu/wc
 chmod +x $TMPD/gnu/wc
-export PATH=$PWD/.test-data/tools:$TMPD/gnu:$GETOPT:$PATH DOCKER_BUILDKIT=0
+export PATH=$PWD/.test-data/tools:$TMPD/gnu:$GETOPT:$PATH DOCKER_BUILDKIT=1
 export tries=$TRIES sleep=$SLEEP POSTGRES_TEST_TRIES=$TRIES POSTGRES_TEST_SLEEP=$SLEEP
-# amd64: every pull and run linux/amd64's; a docker build (dockless builds arm64 images alone) refused and
-# noted (BUILT), its test not dockless's to pass: not applicable
-BUILT=$TMPD/built
-if [ $ARCH = amd64 ]; then
-  export DOCKER_DEFAULT_PLATFORM=linux/amd64 COMPAT_BUILT=$BUILT
-  mkdir -p $TMPD/amd64
-  printf '#!/bin/sh\nif [ "$1" = build ]; then echo build >> "$COMPAT_BUILT"; echo "compat: no docker build for amd64" >&2; exit 1; fi\nexec %s "$@"\n' \
-    "$PWD/.test-data/tools/docker" > $TMPD/amd64/docker
-  chmod +x $TMPD/amd64/docker
-  export PATH=$TMPD/amd64:$PATH
-fi
+# Use the same platform for pulls, builds and runs.
+if [ $ARCH = amd64 ]; then export DOCKER_DEFAULT_PLATFORM=linux/amd64; fi
 
 # the images, each with official-images's tests for it (test/config.sh's: run.sh picks them by the
 # repository's name, the registry's path aside)
@@ -180,21 +171,18 @@ for image in $IMAGES_LIST; do
     continue
   fi
   at=0; [ -f "$LACKS" ] && at=$(wc -c < "$LACKS" | tr -d ' ')
-  # each test by itself (run.sh -t), TIMEOUT seconds each: passed, failed, timed out, or (amd64) not
-  # applicable, the test having asked for a docker build
+  # each test by itself (run.sh -t), TIMEOUT seconds each: passed, failed or timed out
   : > .test-data/compat-$name-$ARCH.log
   ok=0 ran=0 failed= nas=
   for t in $($BASH4 $TMPD/tests.sh -c "$PWD/$OI/test/config.sh" "$image" 2>/dev/null | tail -1); do
     if [ -n "${TESTS:-}" ] && [[ " $TESTS " != *" $t "* ]]; then continue; fi
     if [[ " $OUT_OF_SCOPE " == *" $t "* ]]; then nas="$nas${nas:+, }$t (out of scope)"; continue; fi
-    rm -f "$BUILT"
     # (run.sh's line for the test on stdout, the test's own stderr apart: it would come between)
     timeout "$TIMEOUT" $BASH4 $OI/test/run.sh -t "$t" "$image" > $TMPD/run.log 2> $TMPD/err.log
     r=$(grep -oE "^	'[^']+' \[[0-9]+/[0-9]+\]\.\.\.[a-z]*" $TMPD/run.log | sed -E 's/.*\.\.\.//')
     cat $TMPD/run.log $TMPD/err.log >> .test-data/compat-$name-$ARCH.log
     # (what a test cut short left: its containers, any image's, the server being this run's own)
     docker ps -aq | xargs docker rm -f >/dev/null 2>&1
-    if [ -s "$BUILT" ] && [ "$r" != passed ]; then nas="$nas${nas:+, }$t"; continue; fi
     ran=$((ran + 1))
     case "$r" in
       passed) ok=$((ok + 1)) ;;
@@ -232,7 +220,7 @@ if [ $hit = 1 ] && [ $ARCH = arm64 ]; then
 fi
 
 # the table: arm64's and amd64's side by side, as their last runs left them (passed of those run; not run:
-# out of scope, either's, and amd64's tests that build), the images in the list's order, perms last
+# out of scope on either platform), the images in the list's order, perms last
 {
   echo '| image | arm64 | amd64 | not run | arm64 failed | amd64 failed | arm64 unsupported | amd64 unsupported |'
   echo '| --- | --- | --- | --- | --- | --- | --- | --- |'

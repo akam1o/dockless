@@ -19,6 +19,7 @@ paths, and macOS caps those at 104 bytes.
 | `blobs/sha256/<hex>` | layers and configs as fetched (a layer is removed once it has been read in) |
 | `refs/<ref>` | the image (config digest) a reference names, one per platform pulled under it |
 | `i/<id>/config.json`, `i/<id>/chain` | an image's config, and its top chain's ID (empty: no layers) |
+| `tar-metadata/<diffID>` | compressed tar framing and references to regular file contents for OCI export |
 | `layers/<diffID>` | the contents of the files one layer added (the lower layer, below) |
 | `chains/<chainID>` | the table of an image's tree up to one layer (the lower layer, below) |
 | `c/<id>/` | a container's record, logs and state |
@@ -49,7 +50,16 @@ below a volume's root.
 
 ## Images (the lower layer)
 
-A pull reads each layer's tar once.
+A pull reads each layer's tar once. Both pulls and build commits record the bytes needed
+to reproduce its diff ID. The store discards the input tar after import.
+
+- **`tar-metadata/<diffID>`** stores a gzip stream of pairs of 64-bit integers in host byte order.
+  A zero offset introduces the given number of literal bytes, including headers, whiteouts
+  and padding. A nonzero offset and length reference the regular file body in `layers/<diffID>`.
+  OCI export reads the records in order, recompresses the layer and verifies the uncompressed
+  SHA-256 against the diff ID before publishing. The layer sweep removes both files together.
+  For older chains missing these records, export combines the prefix through the last missing
+  record into one layer and preserves the newer layers above it.
 
 - **`layers/<diffID>`** holds the contents of the files that layer added, once, whatever chains use them. It
   starts with a 16 KB header (`LAYER_MAGIC`, then zeros). A file likely to be mapped (any ELF file, or any of

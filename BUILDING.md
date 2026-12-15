@@ -9,14 +9,20 @@ Linux programs.
 ## Build
 
 ```sh
+swift package resolve         # fetch the dependencies pinned in Package.resolved
 make                          # bin/dockless, a debug build
 make release                  # bin/dockless, optimized: what to run containers and measure with
 make BUILD_CONFIGURATION=release
 ```
 
 `bin/dockless` is signed ad hoc with `signing/dockless.entitlements`, which grants the hypervisor; nothing
-else can create VMs. Warnings fail the build (`WARNINGS_AS_ERRORS=false` to see them only); there
-are no dependencies beyond the SDK.
+else can create VMs. Warnings fail the build (`WARNINGS_AS_ERRORS=false` to see them only); SwiftPM
+fetches SwiftNIO, NIO HTTP/2 and SwiftProtobuf. Generated Swift bindings are checked in.
+
+`make test-buildkit` signs the server and runs dockless's integration tests for the built-in
+builder. The tests use pinned Docker clients and a temporary dockless socket.
+The first run needs network access for the clients, Alpine, Dockerfile frontend
+and Syft scanner.
 
 ## docker-init
 
@@ -106,8 +112,7 @@ It writes `.test-data/compat.md`: each image's tests passed and failed, and what
 asked for that dockless lacks (their `Dockless.Unsupported`, which `dockless serve --unsupported-log FILE`
 collects as each container goes): what to work on next.
 `make compat-amd64` runs the same tests on the images' linux/amd64 builds, their x86-64 programs on
-`make fex`'s runner, with longer waits; a test that builds an image is not run there (dockless builds
-arm64 images alone), and the table shows both runs side by side.
+`make fex`'s runner, with longer waits, and the table shows both runs side by side.
 `DOCKLESS_UNIMPL=1` in an engine's environment puts the same record on its stderr, each thing once.
 `make bench` runs
 `scripts/bench/bench.c` (computation, system calls, files, threads, fork) and `fsbench.c` (the file
@@ -126,6 +131,10 @@ make clean                     # bin, .build and .test-data
 ## Debugging
 
 - `DOCKLESS_DEBUG=1` traces every system call; `DOCKLESS_VMLOG=1` the VM's exits.
+- Set `DOCKLESS_VMA_HISTORY=1` on the host engine to keep the last 4096 mapping changes
+  per address space. On a fault in an unmapped or PROT_NONE page, stderr shows the changes
+  covering that address in order. The source distinguishes x86 calls from the runner's own
+  calls. System call numbers use the engine's arm64 numbering. Protection -1 means unmapped.
 - `DOCKLESS_STATS=1` says where a container's time went: guest time, system calls by number, faults,
   parks, forks.
 - `kill -INFO` on dockless lists the container's processes and threads and what each is waiting in,

@@ -1,0 +1,146 @@
+// BuildKit temporary mounts live in a fresh host directory per RUN. Account
+// logical lengths of named files, independently of the host APFS block size.
+#include "sys.h"
+#include <fts.h>
+
+struct temporary_mount {
+  char host[PATH_MAX], guest[PATH_MAX];
+  uint64_t limit;
+};
+static struct temporary_mount mounts[64];
+static int count;
+static pthread_mutex_t growth = PTHREAD_MUTEX_INITIALIZER;
+
+// Installed during process setup, before the first guest thread.
+int sys_tmpfs_add(const char *host, const char *guest, const char *size) {
+  if (count == 64 || !*size || strspn(size, "0123456789") != strlen(size)) return -1;
+  unsigned long long limit = strtoull(size, NULL, 10);
+  if (limit > INT64_MAX) return -1;
+  struct temporary_mount *m = &mounts[count];
+  if (strlcpy(m->host, host, sizeof m->host) >= sizeof m->host ||
+      strlcpy(m->guest, guest, sizeof m->guest) >= sizeof m->guest) return -1;
+  m->limit = limit;
+  count++;
+  return 0;
+}
+
+void sys_mounts_print(FILE *f, int info) {
+  fputs(info ? "1 0 0:1 / / rw - overlay overlay rw\n" : "overlay / overlay rw 0 0\n", f);
+  for (int i = 0; i < count; i++) {
+    const struct temporary_mount *m = &mounts[i];
+    if (info) fprintf(f, "%d 1 0:%d / ", i + 2, i + 2);
+    else fputs("tmpfs ", f);
+    for (const unsigned char *p = (const unsigned char *)m->guest; *p; p++) {
+      if (strchr(" \t\n\\", *p)) fprintf(f, "\\%03o", *p);
+      else fputc(*p, f);
+    }
+    fputs(info ? " rw - tmpfs tmpfs rw" : " tmpfs rw", f);
+    if (m->limit) fprintf(f, ",size=%lluk", (unsigned long long)((m->limit + 1023) / 1024));
+    fputs(info ? "\n" : " 0 0\n", f);
+  }
+}
+
+static const struct temporary_mount *lookup(const char *path, int fd) {
+  if (!count) return NULL;
+  char buf[PATH_MAX];
+  if (!path) {
+    if (fcntl(fd, F_GETPATH, buf) < 0) return NULL;
+    path = buf;
+  }
+  for (int i = 0; i < count; i++) {
+    size_t n = strlen(mounts[i].host);
+    if (!strncmp(path, mounts[i].host, n) && (!path[n] || path[n] == '/')) return &mounts[i];
+  }
+  return NULL;
+}
+
+// Do not follow symlinks or change the process cwd. Recount on growth so
+// deletes, renames and O_TRUNC immediately release space.
+static uint64_t available(const struct temporary_mount *m) {
+  char *paths[] = {(char *)m->host, NULL};
+  FTS *tree = fts_open(paths, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, NULL);
+  if (!tree) return 0;
+  uint64_t left = m->limit;
+  ino_t *links = NULL;
+  size_t n = 0;
+  while (left) {
+    errno = 0;
+    FTSENT *e = fts_read(tree);
+    if (!e) { if (errno) left = 0; break; }
+    if (e->fts_info == FTS_DNR || e->fts_info == FTS_ERR || e->fts_info == FTS_NS) { left = 0; break; }
+    if (e->fts_info != FTS_F) continue;
+    const struct stat *st = e->fts_statp;
+    if (st->st_nlink > 1) {
+      size_t j = 0;
+      while (j < n && links[j] != st->st_ino) j++;
+      if (j < n) continue;
+      ino_t *next = realloc(links, (n + 1) * sizeof *links);
+      if (!next) { left = 0; break; }
+      links = next;
+      links[n++] = st->st_ino;
+    }
+    left = (uint64_t)st->st_size >= left ? 0 : left - st->st_size;
+  }
+  free(links);
+  fts_close(tree);
+  return left;
+}
+
+void tmpfs_statfs(const char *path, int fd, uint64_t *out) {
+  const struct temporary_mount *m = lookup(path, fd);
+  if (!m) return;
+  out[0] = 0x01021994;  // TMPFS_MAGIC
+  if (!m->limit) return;
+  out[1] = out[9] = 4096;
+  out[2] = (m->limit + 4095) / 4096;
+  out[3] = out[4] = available(m) / 4096;
+}
+
+int tmpfs_truncate(int fd, off_t len, int allocate) {
+  const struct temporary_mount *m = lookup(NULL, fd);
+  int limited = m && m->limit;
+  if (limited) pthread_mutex_lock(&growth);
+  struct stat st;
+  int r;
+  if ((limited || allocate) && fstat(fd, &st)) r = -1;
+  else if (limited && len > st.st_size && (uint64_t)(len - st.st_size) > available(m)) { errno = ENOSPC; r = -1; }
+  else if (allocate && len <= st.st_size) r = 0;
+  else {
+    if (allocate) {
+      fstore_t fs = {F_ALLOCATEALL, F_PEOFPOSMODE, 0, len - st.st_size, 0};
+      fcntl(fd, F_PREALLOCATE, &fs);
+    }
+    r = ftruncate(fd, len);
+  }
+  if (limited) pthread_mutex_unlock(&growth);
+  return r;
+}
+
+ssize_t tmpfs_write(int fd, const void *buf, size_t len, const struct iovec *iov, int n, off_t offset, int positioned) {
+  const struct temporary_mount *m = lookup(NULL, fd);
+  struct stat st;
+  int limited = m && m->limit && !fstat(fd, &st) && S_ISREG(st.st_mode);
+  if (limited) {
+    pthread_mutex_lock(&growth);
+    if (fstat(fd, &st)) { pthread_mutex_unlock(&growth); return -1; }
+    off_t at = positioned ? offset : (fcntl(fd, F_GETFL) & O_APPEND) ? st.st_size : lseek(fd, 0, SEEK_CUR);
+    if (iov) {
+      len = 0;
+      for (int i = 0; i < n; i++) {
+        if (iov[i].iov_len > SIZE_MAX - len) { len = SIZE_MAX; break; }
+        len += iov[i].iov_len;
+      }
+    }
+    uint64_t end = (uint64_t)at + len;
+    if (len && at >= 0 && (len > INT64_MAX || (end > (uint64_t)st.st_size && end - st.st_size > available(m)))) {
+      pthread_mutex_unlock(&growth);
+      errno = ENOSPC;
+      return -1;
+    }
+  }
+  ssize_t r;
+  if (iov) r = positioned ? pwritev(fd, iov, n, offset) : writev(fd, iov, n);
+  else r = positioned ? pwrite(fd, buf, len, offset) : write(fd, buf, len);
+  if (limited) pthread_mutex_unlock(&growth);
+  return r;
+}

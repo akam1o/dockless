@@ -21,9 +21,10 @@ extension API {
         let user = e?.user ?? (c.config["User"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         var uid = 0
         var gid = 0
+        let accounts = Run.Accounts(c.rootfs, lower: c.lower)
         var home = "/root"
         if let u = user {
-            let r = try Run.lookupUser(c.rootfs, u, lower: c.lower)
+            let r = try accounts.lookupUser(u)
             (uid, gid) = (r.uid, r.gid)
             if let h = r.home { home = h }
         }
@@ -39,7 +40,7 @@ extension API {
         l.cwd = try Run.workdir(c.rootfs, e?.workdir ?? (c.config["WorkingDir"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "/", lower: c.lower)
 
         // (as Docker resolves them for a container's processes, root's too: HostConfig.GroupAdd added)
-        let groups = try Run.userGroups(c.rootfs, user ?? "root", gid: gid, extra: c.hostConfig["GroupAdd"] as? [String] ?? [], lower: c.lower)
+        let groups = try accounts.userGroups(user ?? "root", gid: gid, extra: c.hostConfig["GroupAdd"] as? [String] ?? [])
             .map(String.init).joined(separator: ",")
         // its bounding set, as Docker's: HostConfig.CapAdd, CapDrop and Privileged (an exec's too)
         let caps = try Run.capabilities(

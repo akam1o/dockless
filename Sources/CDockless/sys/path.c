@@ -725,7 +725,7 @@ int truncate_nfa(const char *p, off_t len) {
   int fd = open(p, O_WRONLY | O_NONBLOCK | O_NOFOLLOW_ANY | O_CLOEXEC);  // (a FIFO must not block the open)
   if (fd < 0) return errno == ENXIO ? (errno = EINVAL, -1) : -1;
   struct stat st;
-  int r = fstat(fd, &st) ? -1 : !S_ISREG(st.st_mode) ? (errno = EINVAL, -1) : ftruncate(fd, len), e = errno;
+  int r = fstat(fd, &st) ? -1 : !S_ISREG(st.st_mode) ? (errno = EINVAL, -1) : tmpfs_truncate(fd, len, 0), e = errno;
   close(fd); errno = e; return r;
 }
 

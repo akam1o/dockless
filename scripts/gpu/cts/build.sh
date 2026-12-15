@@ -55,7 +55,7 @@ build_image() {
     mkdir -p "$context"
     cp "$here/Dockerfile" "$root/contrib/gpu/mesa-gfxstream-guest.patch" \
         "$root/contrib/gpu/wsi-x11-trace.patch" "$context/"
-    DOCKER_BUILDKIT=0 docker build --platform linux/arm64 --build-arg "JOBS=$jobs" \
+    DOCKER_BUILDKIT=1 docker build --platform linux/arm64 --build-arg "JOBS=$jobs" \
         -t "$image" "$context"
 }
 
