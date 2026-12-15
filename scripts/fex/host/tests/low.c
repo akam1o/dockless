@@ -34,6 +34,15 @@ int main(int argc, char **argv) {
   CHECK(M[P] == 0x5a);
   memset(M + P - 8, 0x5a, 8);
   switch (argv[1][0]) {
+  case 'c':
+    // Reuse the same RX code after exec, then change only its immediate.
+    CHECK(execl("/low", "/low", "updated", (char *)0) == 0);
+    return 1;
+  case 'u':
+    rw = code(C, "\x8b\x07\x83\xc0\x2a\x89\x06\xc3", 8);
+    CHECK(rw(M, (uintptr_t)(M + 8)) == 42 && M[8] == 42);
+    puts("ok");
+    return 0;
   case 'w':
     CHECK(!mprotect(M, 4 * P, 1));
     store(M + 8, 0);

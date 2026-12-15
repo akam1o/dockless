@@ -13,6 +13,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <malloc/malloc.h>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <sys/mman.h>
@@ -104,11 +106,14 @@ struct Sample {
   }
 };
 static U start_time() { return vm_stats ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0; }
-static Sample misses, hits, compiles, polls, resets, invalidations;
+static Sample misses, hits, reused, compiles, polls, resets, invalidations;
 static U distinct, retired;
+static void translation_stats();
 void fex_print_stats() {
   misses.print("miss");
   hits.print("host hit");
+  reused.print("reuse");
+  translation_stats();
   compiles.print("compile");
   polls.print("poll");
   resets.print("reset");
@@ -123,8 +128,11 @@ struct DecodePage {
   U base{};
   const uint8_t *bytes{};
   int writable{};
+  bool crossed{};
+  U low{page}, high{};
   bool load(U pc) {
     if (bytes && pc - base < page) return true;
+    if (bytes) crossed = true;
     base = pc & ~(page - 1);
     bytes = fex_fetch(space, base, &writable);
     return bytes != nullptr;
@@ -132,7 +140,11 @@ struct DecodePage {
 };
 static thread_local DecodePage decoding;
 static uint8_t fetch(U va, U) {
-  return decoding.load(va) ? decoding.bytes[va - decoding.base] : 0;
+  if (!decoding.load(va)) return 0;
+  U off = va - decoding.base;
+  decoding.low = std::min(decoding.low, off);
+  decoding.high = std::max(decoding.high, off + 1);
+  return decoding.bytes[off];
 }
 struct Calls final : FEXCore::HLE::SyscallHandler {
   void HandleSyscall(Frame *) override { std::abort(); } // never execute on the host
@@ -501,6 +513,60 @@ void fex_invalidate(fex_context *c, U begin, U end) {
   invalidations.add(start);
 }
 
+// Share immutable, unlinked translations across guest fork/exec in this host
+// process. No guest mappings, compiler pointers or patched branches survive.
+// A single read-only page makes every decoder byte and range query verifiable.
+struct Translation {
+  U pc, end, entry, low;
+  std::vector<uint8_t> input, arm;
+  std::vector<FEXCore::Core::DebugData::DirectExit> exits;
+  std::vector<FEXCore::Core::DebugDataGuestOpcode> ops;
+};
+struct TranslationSlot {
+  std::unique_ptr<Translation> block;
+  static TranslationSlot slots[16384];
+  static std::mutex locks[64];
+  std::mutex &mutex() { return locks[(this - slots) % std::size(locks)]; }
+  static TranslationSlot &at(U pc) {
+    return slots[(pc ^ (pc >> 14) ^ (pc >> 28)) % std::size(slots)];
+  }
+  // Keep the first block in each slot. An executable larger than the
+  // cache would otherwise evict its own startup code on every launch.
+  const Translation *get() {
+    std::lock_guard guard(mutex());
+    return block.get();
+  }
+  void save(U pc, U end, U entry, uint8_t *arm, U size, const FEXCore::Core::DebugData &debug) {
+    auto &d = decoding;
+    if (d.crossed || d.writable || d.low >= d.high || end > d.base + page) return;
+    auto &exits = debug.DirectExits;
+    auto &ops = debug.GuestOpcodes;
+    if (size + d.high - d.low + exits.size() * sizeof(exits[0]) + ops.size() * sizeof(ops[0]) > 2048) return;
+    auto copy = std::unique_ptr<Translation>(new Translation{
+      pc, end, entry, d.low, {d.bytes + d.low, d.bytes + d.high}, {arm, arm + size},
+      {exits.begin(), exits.end()}, {ops.begin(), ops.end()}});
+    std::lock_guard guard(mutex());
+    if (!block) block.swap(copy);
+  }
+};
+
+TranslationSlot TranslationSlot::slots[16384];
+std::mutex TranslationSlot::locks[64];
+
+static void translation_stats() {
+  U count = 0, bytes = sizeof(TranslationSlot::slots) + sizeof(TranslationSlot::locks);
+  for (auto &slot : TranslationSlot::slots) {
+    std::lock_guard guard(slot.mutex());
+    if (auto *b = slot.block.get()) {
+      ++count;
+      bytes += malloc_size(b) + malloc_size(b->input.data()) + malloc_size(b->arm.data());
+      if (!b->exits.empty()) bytes += malloc_size(b->exits.data());
+      if (!b->ops.empty()) bytes += malloc_size(b->ops.data());
+    }
+  }
+  fprintf(stderr, "[dockless] FEX cache %llu blocks %llu bytes\n", count, bytes);
+}
+
 static int lookup(fex_thread *t, regs_t *r) {
   auto c = t->owner;
   if (c->draining) return 0;
@@ -510,54 +576,70 @@ static int lookup(fex_thread *t, regs_t *r) {
   if (it == c->blocks.end()) {
     decoding = {c->space};
     if (!decoding.load(pc)) return 11;
-    FEXCore::Allocator::InitializeThread();
-    t->jit->CurrentFrame->State.rip = pc;
-    t->jit->FrontendDecoder->ResetExecutableRangeCache();
-    t->jit->FrontendDecoder->SetupDecodeInstructionsAtEntry(t->jit, pc, 0);
-    // CompileCode appends to FEX's shared host buffer. Nothing executes
-    // there or retains its pointers after we copy a block. Reuse it under
-    // mm.lock instead of entering FEX's native cache and shadow stack reset.
-    c->core()->GetLatest()->Reset();
-    auto result = c->core()->CompileCode(t->jit, pc);
-    compiles.add(start);
-    decoding = {};
-    t->jit->CPUBackend->ClearRelocations();
-    auto &b = result.CompiledCode;
-    auto entry = b.EntryPoints.find(pc);
-    // FEX's staging code buffer itself fits within imm26 reach.
-    if (!b.BlockBegin || entry == b.EntryPoints.end() || !result.DebugData || b.Size > arena) return 4;
-    if (vm_stats && c->compiled.insert(pc).second) __atomic_fetch_add(&distinct, 1, __ATOMIC_RELAXED);
-    // Even a single block larger than the test threshold can make progress.
-    U limit = c->stress ? 64 * 1024 : arena;
-    if (c->next_code != code && c->next_code - code + b.Size > limit) {
-      c->reset();
-      if (c->draining) return 0; // retry from RIP after the last task leaves
-    }
-    U dest = c->next_code;
-    U target = dest + (entry->second - b.BlockBegin);
-    it = c->blocks.emplace(pc, Block{target, std::max(pc + 1, result.StartAddr + result.Length), {}}).first;
-    for (U addr = pc & ~(page - 1); addr < it->second.end; addr += page)
-      c->translated_pages.insert(addr);
-    // Resolve backward and self links in the private copy. No other vCPU
-    // can enter this block until publication and cache maintenance finish.
-    for (auto [rip, off] : result.DebugData->DirectExits) {
-      U site = dest + off;
-      it->second.exits.push_back({rip, site});
-      if (auto to = c->blocks.find(rip); to != c->blocks.end()) {
-        uint32_t insn = fex_context::branch(site, to->second.entry);
-        memcpy(b.BlockBegin + off, &insn, sizeof insn);
+    auto publish = [&](U end, U offset, uint8_t *arm, U size, const auto &exits, const auto &ops) {
+      // Even a single block larger than the test threshold can make progress.
+      U limit = c->stress ? 64 * 1024 : arena;
+      if (c->next_code != code && c->next_code - code + size > limit) {
+        c->reset();
+        if (c->draining) return; // retry from RIP after the last task leaves
       }
+      U dest = c->next_code;
+      U target = dest + offset;
+      it = c->blocks.emplace(pc, Block{target, end, {}}).first;
+      for (U addr = pc & ~(page - 1); addr < it->second.end; addr += page)
+        c->translated_pages.insert(addr);
+      // Resolve backward and self links in the private copy. No other vCPU
+      // can enter this block until publication and cache maintenance finish.
+      for (auto [rip, off] : exits) {
+        U site = dest + off;
+        it->second.exits.push_back({rip, site});
+        if (auto to = c->blocks.find(rip); to != c->blocks.end()) {
+          uint32_t insn = fex_context::branch(site, to->second.entry);
+          memcpy(arm + off, &insn, sizeof insn);
+        }
+      }
+      c->publish(dest, arm, size, PROT_READ | PROT_EXEC);
+      c->next_code += size;
+      // A 64-byte step covers both 64 and 128 byte I-cache lines.
+      r->x[1] = dest & ~63ULL;
+      r->x[0] = (c->next_code - r->x[1] + 63) / 64;
+      for (auto &op : ops)
+        c->fault_pc.push_back({dest + op.HostEntryOffset, pc + op.GuestEntryOffset});
+      if (auto in = c->incoming.find(pc); in != c->incoming.end())
+        for (U site : in->second) c->patch(site, target);
+      for (auto [rip, site] : it->second.exits) c->incoming[rip].push_back(site);
+    };
+    auto &slot = TranslationSlot::at(pc);
+    const Translation *saved = slot.get();
+    if (!decoding.writable && saved && saved->pc == pc &&
+        !memcmp(saved->input.data(), decoding.bytes + saved->low, saved->input.size())) {
+      reused.add(start);
+      auto arm = saved->arm; // private copy for branch patching
+      publish(saved->end, saved->entry, arm.data(), arm.size(), saved->exits, saved->ops);
+    } else {
+      FEXCore::Allocator::InitializeThread();
+      t->jit->CurrentFrame->State.rip = pc;
+      t->jit->FrontendDecoder->ResetExecutableRangeCache();
+      t->jit->FrontendDecoder->SetupDecodeInstructionsAtEntry(t->jit, pc, 0);
+      // CompileCode appends to FEX's shared host buffer. Nothing executes
+      // there or retains its pointers after we copy a block. Reuse it under
+      // mm.lock instead of entering FEX's native cache and shadow stack reset.
+      c->core()->GetLatest()->Reset();
+      auto result = c->core()->CompileCode(t->jit, pc);
+      compiles.add(start);
+      t->jit->CPUBackend->ClearRelocations();
+      auto &b = result.CompiledCode;
+      auto entry = b.EntryPoints.find(pc);
+      // FEX's staging code buffer itself fits within imm26 reach.
+      if (!b.BlockBegin || entry == b.EntryPoints.end() || !result.DebugData || b.Size > arena) return 4;
+      if (vm_stats && c->compiled.insert(pc).second) __atomic_fetch_add(&distinct, 1, __ATOMIC_RELAXED);
+      U end = std::max(pc + 1, result.StartAddr + result.Length);
+      U offset = entry->second - b.BlockBegin;
+      if (!saved) slot.save(pc, end, offset, b.BlockBegin, b.Size, *result.DebugData);
+      publish(end, offset, b.BlockBegin, b.Size, result.DebugData->DirectExits, result.DebugData->GuestOpcodes);
     }
-    c->publish(dest, b.BlockBegin, b.Size, PROT_READ | PROT_EXEC);
-    c->next_code += b.Size;
-    // A 64-byte step covers both 64 and 128 byte I-cache lines.
-    r->x[1] = dest & ~63ULL;
-    r->x[0] = (c->next_code - r->x[1] + 63) / 64;
-    for (auto &op : result.DebugData->GuestOpcodes)
-      c->fault_pc.push_back({dest + op.HostEntryOffset, pc + op.GuestEntryOffset});
-    if (auto in = c->incoming.find(pc); in != c->incoming.end())
-      for (U site : in->second) c->patch(site, target);
-    for (auto [rip, site] : it->second.exits) c->incoming[rip].push_back(site);
+    decoding = {};
+    if (c->draining) return 0;
   } else {
     hits.add(start);
   }

@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import os
+import re
 from pathlib import Path
 from statistics import median
 import subprocess
@@ -47,6 +48,8 @@ def run(case, mode="guest", fault=None, directory=root):
     cmd = [args.before if mode == "before" else args.engine, "run"]
     if mode == "reference":
         cmd = [args.reference, "run", "--amd64", args.reference.resolve().with_name("dkl-amd64")]
+    if case == "low cache":
+        settings["DOCKLESS_STATS"] = "1"
     if fault:
         settings["DOCKLESS_VMLOG"] = "1"
     cmd.extend(["-e", "MESSAGE=hello", directory, *("/" + case).split()])
@@ -58,6 +61,8 @@ def run(case, mode="guest", fault=None, directory=root):
         ok = proc.returncode == 139 and fault in proc.stderr.decode()
     else:
         ok = proc.returncode == 0 and proc.stdout == (expected[case] + "\n").encode()
+    if case == "low cache":
+        ok = ok and re.search(rb"FEX reuse [1-9]\d* ", proc.stderr) and re.search(rb"FEX cache [1-9]\d* blocks [1-9]\d* bytes", proc.stderr)
     if not ok:
         raise SystemExit(f"{mode} {case} exit {proc.returncode}\n{proc.stdout!r}\n{proc.stderr!r}")
     return ms
@@ -75,6 +80,8 @@ for _ in range(9):
     run("d")
 expected["low x"] = "ok"
 run("low x")
+expected["low cache"] = "ok"
+run("low cache")
 for case, diagnostic in {
     "e": "0x123456789abc",
     "low r": "0x20000021",
