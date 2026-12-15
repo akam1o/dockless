@@ -1181,15 +1181,8 @@ void Decoder::BranchTargetInMultiblockRange() {
   const auto InstEnd = DecodeInst->PC + DecodeInst->InstSize;
 
   if (DecodeInst->TableInfo->Flags & FEXCore::X86Tables::InstFlags::FLAGS_CALL) {
-    if (ExecutableRangeWritable && CTX->AreMonoHacksActive()) {
-      // Mono generated code often contains noreturn calls with garbage following them, and calls are always backpatched
-      // after CIL compilation leading to n recompiles for a multiblock with n calls. Choose to minimize stutters over
-      // raw performance and disable tracking past calls for mono generated code.
-      return;
-    }
-
-    AddBranchTarget(InstEnd);
-    BlockInfo.EntryPoints.emplace(InstEnd);
+    // Dockless publishes only the primary entry. Decoding the return
+    // address here would compile it again on return from the call.
     return;
   }
 
@@ -1217,6 +1210,12 @@ void Decoder::BranchTargetInMultiblockRange() {
   if (GPRSize == IR::OpSize::i32Bit) {
     // If we are running a 32bit guest then wrap around addresses that go above 32bit
     TargetRIP &= 0xFFFFFFFFU;
+  }
+
+  // Keep cross-page exits independently linkable and invalidatable.
+  constexpr auto PageSize = FEXCore::Utils::FEX_PAGE_SIZE;
+  if (TargetRIP / PageSize != EntryPoint / PageSize || (Conditional && InstEnd / PageSize != EntryPoint / PageSize)) {
+    return;
   }
 
   if (Conditional) {

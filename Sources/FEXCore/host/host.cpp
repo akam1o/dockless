@@ -8,6 +8,7 @@
 #include <FEXCore/Debug/InternalThreadState.h>
 #include <FEXCore/HLE/SyscallHandler.h>
 #include <FEXCore/Utils/LogManager.h>
+#include <Hypervisor/hv_vcpu_config.h>
 #include <algorithm>
 #include <bit>
 #include <cstdio>
@@ -58,6 +59,7 @@ struct fex_thread {
   Frame *frame;
   CacheSet *table[table_chunks];
   U base, number;
+  U watch_seq = 0;
   bool active = false;
   size_t chunks = 1;
   size_t fills = 0;
@@ -128,7 +130,7 @@ struct DecodePage {
   U base{};
   const uint8_t *bytes{};
   int writable{};
-  bool crossed{};
+  bool crossed{}, watched{};
   U low{page}, high{};
   bool load(U pc) {
     if (bytes && pc - base < page) return true;
@@ -139,6 +141,7 @@ struct DecodePage {
   }
 };
 static thread_local DecodePage decoding;
+bool fex_watched_code() { return decoding.watched && !decoding.crossed; }
 static uint8_t fetch(U va, U) {
   if (!decoding.load(va)) return 0;
   U off = va - decoding.base;
@@ -262,11 +265,19 @@ static FEXCore::HostFeatures features() {
   f.SupportsAVXInst = true;  // FEX implements YMM with pairs of NEON registers.
   f.CPUMIDRs.push_back(0); // synthetic CPU 0, no Linux MIDR data
   f.ProcessPID = getpid();
-  int lse{};
-  size_t size = sizeof(lse);
-  f.SupportsAtomics = sysctlbyname("hw.optional.arm.FEAT_LSE", &lse, &size, nullptr, 0) == 0 && lse;
+  // Translated code runs on the default HVF vCPU, not in this process.
+  // Leave optional instructions disabled if HVF cannot report its features.
+  auto config = hv_vcpu_config_create();
+  uint64_t isar0{};
+  if (hv_vcpu_config_get_feature_reg(config, HV_FEATURE_REG_ID_AA64ISAR0_EL1, &isar0) == HV_SUCCESS) {
+    f.SupportsAtomics = ((isar0 >> 20) & 15) >= 2; // Atomic
+    auto ts = (isar0 >> 52) & 15;
+    f.SupportsFlagM = ts >= 1;
+    f.SupportsFlagM2 = ts >= 2;
+  }
+  os_release(config);
   uint64_t line{};
-  size = sizeof(line);
+  size_t size = sizeof(line);
   if (sysctlbyname("hw.cachelinesize", &line, &size, nullptr, 0) != 0 || !std::has_single_bit(line) || line < 4)
     line = 64;
   f.DCacheLineLog2 = std::countr_zero(line) - 2;
@@ -284,7 +295,8 @@ static void configure() {
   Set(CONFIG_VECTORTSOENABLED, "0");
   Set(CONFIG_MEMCPYSETTSOENABLED, "0");
   Set(CONFIG_SMCCHECKS, "0");
-  Set(CONFIG_MULTIBLOCK, "0");
+  Set(CONFIG_MULTIBLOCK, "1");
+  Set(CONFIG_MAXINST, "32");
   Set(CONFIG_DISKCACHE, "0");
 }
 
@@ -352,8 +364,11 @@ fex_context *fex_create(mm *m) {
   std::call_once(once, configure);
   auto c = new fex_context{};
   c->space = m;
-  auto host = features();
-  host.GuestFetch = fetch;
+  static const auto host = [] {
+    auto h = features();
+    h.GuestFetch = fetch;
+    return h;
+  }();
   c->ctx = Context::CreateNewContext(host);
   c->ctx->SetHardwareTSOSupport(true);
   c->ctx->SetSignalDelegator(&c->signals);
@@ -576,6 +591,11 @@ static int lookup(fex_thread *t, regs_t *r) {
   if (it == c->blocks.end()) {
     decoding = {c->space};
     if (!decoding.load(pc)) return 11;
+    if (decoding.writable) {
+      int watch = fex_watch(c->space, pc, &t->watch_seq);
+      if (watch < 0) return 0;
+      decoding.watched = watch != 0;
+    }
     auto publish = [&](U end, U offset, uint8_t *arm, U size, const auto &exits, const auto &ops) {
       // Even a single block larger than the test threshold can make progress.
       U limit = c->stress ? 64 * 1024 : arena;

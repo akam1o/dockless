@@ -352,6 +352,8 @@ uint64_t vma_gap(mm_t *m, uint64_t len) {
 static void cow_break(mm_t *m, uint64_t va16) {
   uint64_t *e;
   uint64_t old = chunk_of(m, va16, &e), pa = old;
+  if ((e[0] | e[1] | e[2] | e[3]) & PTE_FEX)
+    fex_invalidate(m->fex, va16, va16 + CH);
   if (__atomic_load_n(refs(old), __ATOMIC_SEQ_CST) > 1) {
     pa = chunk_alloc();
     memcpy(pa_host(pa), pa_host(old), CH);
@@ -474,7 +476,9 @@ int fault_in_locked(mm_t *m, uint64_t va, int write) {
   }
   if (write) {  // copy a chunk still shared; one no longer shared may still be read-only in the window
     uint64_t pa16 = chunk_of(m, va16, NULL);
-    if ((*e & PTE_COW) || *refs(pa16) > 1) cow_break(m, va16);
+    // A new mapping in a hole can share the host window chunk with
+    // watched pages even though its own PTE has no COW bit.
+    if ((*e & PTE_COW) || *refs(pa16) > 1 || (m->fex && !win_writable(m, va16))) cow_break(m, va16);
     else win_protect(m, va16, 0);
   }
   if (!(*e & PTE_VALID)) *e = (*e & PTE_ADDR) | program_pte(m, v->prot, (*e & PTE_COW) != 0);
@@ -548,7 +552,10 @@ mm_t *mm_fork(mm_t *p) {
         memcpy(pa_host(cp), pa_host(pa16), CH);
         win_map(c, va16, cp, 0);
         uint64_t *ce = pte_walk(c, c->root, va16, 1);
-        for (int k = 0; k < 4; k++) if (has_frame(e[k]) && !(e[k] & PTE_SKEW)) ce[k] = (cp + k * PG) | (e[k] & ~(PTE_ADDR | PTE_COW));
+        for (int k = 0; k < 4; k++) if (has_frame(e[k]) && !(e[k] & PTE_SKEW)) {
+          ce[k] = (cp + k * PG) | (e[k] & ~(PTE_ADDR | PTE_COW | PTE_FEX));
+          if (e[k] & PTE_FEX) ce[k] &= ~PTE_AP_RO;
+        }
         continue;
       }
       if (!is_lay(pa16)) __atomic_add_fetch(refs(pa16), 1, __ATOMIC_SEQ_CST);  // (a layer's counts no references)
@@ -563,7 +570,7 @@ mm_t *mm_fork(mm_t *p) {
       for (int k = 0; k < 4; k++) {
         if (!has_frame(e[k]) || (e[k] & PTE_SKEW)) continue;  // (skew pages: above)
         if (!sharedmap) e[k] |= PTE_COW | ((e[k] & PTE_VALID) ? PTE_AP_RO : 0);
-        ce[k] = e[k];
+        ce[k] = e[k] & ~PTE_FEX;  // the child has its own translation cache
       }
     }
   }

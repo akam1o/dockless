@@ -80,6 +80,11 @@ for _ in range(9):
     run("d")
 expected["low x"] = "ok"
 run("low x")
+expected["watch"] = "ok"
+run("watch")
+print("private JIT writes passed", flush=True)
+expected["low group"] = "ok"
+run("low group")
 expected["low cache"] = "ok"
 run("low cache")
 for case, diagnostic in {

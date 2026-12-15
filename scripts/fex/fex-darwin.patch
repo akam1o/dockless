@@ -121,10 +121,19 @@ diff --git a/FEXCore/Source/Interface/Core/CodeCache.cpp b/FEXCore/Source/Interf
 diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
 --- a/FEXCore/Source/Interface/Core/Core.cpp
 +++ b/FEXCore/Source/Interface/Core/Core.cpp
-@@ -460,7 +460,11 @@
+@@ -78,6 +78,8 @@
+ #include <utility>
+ #include <xxhash.h>
+
++bool fex_watched_code();
++
+ namespace FEXCore::Context {
+ ContextImpl::ContextImpl(const FEXCore::HostFeatures& Features)
+   : HostFeatures {Features}
+@@ -460,7 +462,11 @@
        CodeMapWriter->ResetAfterFork();
      }
- 
+
 +#ifdef __APPLE__
 +    ERROR_AND_DIE_FMT("Fork is unsupported on Darwin");
 +#else
@@ -133,7 +142,7 @@ diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/C
      if (Config.StrictInProcessSplitLocks) {
        StrictSplitLockMutex = 0;
      }
-@@ -528,8 +532,6 @@
+@@ -528,8 +534,6 @@
    uint64_t TotalInstructionsLength {0};
 
    bool HasCustomIR {};
@@ -142,10 +151,37 @@ diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/C
 
    if (HasCustomIRHandlers.load(std::memory_order_relaxed)) {
      std::shared_lock lk(CustomIRMutex);
-@@ -641,15 +643,22 @@
+@@ -564,6 +568,18 @@
+     }
+ #endif
+
++    // Only forward edges stay within this translation. After the first
++    // possible store, check bytes even on a watched page: the fault retires
++    // the block but the writing vCPU can still be executing its tail.
++    bool Guarded = fex_watched_code();
++    auto RegisterOp = [](const auto &Op) {
++      if (!Op.TableInfo || !Op.TableInfo->Name || !Op.Dest.IsGPR()) return false;
++      const std::string_view Name {Op.TableInfo->Name};
++      return Name == "MOV" || Name == "ADD" || Name == "SUB" || Name == "CMP" || Name == "TEST" ||
++             Name == "XOR" || Name == "AND" || Name == "OR" || Name == "INC" || Name == "DEC" ||
++             Name == "MOVAPS" || Name == "XORPD" ||
++             Name == "ADDSD" || Name == "VADDSD" || Name == "CVTSI2SD" || Name == "VCVTSI2SD";
++    };
+     for (size_t j = 0; j < CodeBlocks.size(); ++j) {
+       const auto& Block = CodeBlocks[j];
+
+@@ -601,6 +617,7 @@
+       }
+
+       uint64_t BlockInstructionsLength {};
++      size_t CheckedUntil = 0;
+       for (size_t i = 0; i < InstsInBlock; ++i) {
+         uint64_t InstAddress = Block.Entry + BlockInstructionsLength;
+         const FEXCore::X86Tables::X86InstInfo* TableInfo {nullptr};
+@@ -641,15 +658,49 @@
            Thread->OpDispatcher->_GuestOpcode(InstAddress - GuestRIP);
          }
- 
+
 -        if (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection) {
 -          auto ExistingCodePtr = reinterpret_cast<uint8_t*>(Block.Entry + BlockInstructionsLength);
 -          auto InstAddressReg = Thread->OpDispatcher->_EntrypointOffset(GPRSize, InstAddress - GuestRIP);
@@ -155,7 +191,13 @@ diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/C
 -                       Thread->OpDispatcher->_PatchableGuestCRC(IR::OpSize::i64Bit, Value, (int64_t)ExistingCodePtr, DecodedInfo->InstSize) :
 -                       Thread->OpDispatcher->Constant(Value);
 -          auto CodeChanged = Thread->OpDispatcher->_ValidateCode(CRC, InstAddressReg, DecodedInfo->InstSize);
-+        if (DecodedInfo->InstSize && (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection)) {
++        const bool GuardedInstruction = Guarded;
++        if (Guarded) {
++          const std::string_view Name = TableInfo && TableInfo->Name ? TableInfo->Name : "";
++          Guarded = Name.starts_with("J") || Name == "CMP" || Name == "TEST" || Name == "LEA" || RegisterOp(*DecodedInfo);
++        }
++        if (!GuardedInstruction && i >= CheckedUntil && DecodedInfo->InstSize &&
++            (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection)) {
 +          // No disk cache or relocation. Compare the actual instruction bytes,
 +          // in two pieces for instructions longer than a register.
 +          auto Check = [&](uint64_t Address, uint8_t Size) -> IR::Ref {
@@ -166,7 +208,28 @@ diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/C
 +            auto Base = Thread->OpDispatcher->_EntrypointOffset(GPRSize, Address - GuestRIP);
 +            return Thread->OpDispatcher->_ValidateCode(Thread->OpDispatcher->Constant(Bytes), Base, Size);
 +          };
-+          auto Size = DecodedInfo->InstSize;
++          // Only extend a check past register arithmetic and moves. The
++          // debugger's memory flag alone misses implicit stores such as PUSHF.
++          auto RegisterOnly = [&](const auto &Op) {
++            if (!RegisterOp(Op)) return false;
++            for (const auto &Src : Op.Src) {
++              if (!Src.IsNone() && !Src.IsGPR() && !Src.IsLiteral()) return false;
++            }
++            return true;
++          };
++          unsigned Size = DecodedInfo->InstSize;
++          CheckedUntil = i + 1;
++          while (CheckedUntil < InstsInBlock) {
++            const auto &Prev = Block.DecodedInstructions[CheckedUntil - 1];
++            const auto &Next = Block.DecodedInstructions[CheckedUntil];
++            if (!RegisterOnly(Prev) ||
++                !Next.InstSize || Size + Next.InstSize > 16 ||
++                InstAddress % FEXCore::Utils::FEX_PAGE_SIZE + Size + Next.InstSize > FEXCore::Utils::FEX_PAGE_SIZE) {
++              break;
++            }
++            Size += Next.InstSize;
++            ++CheckedUntil;
++          }
 +          auto CodeChanged = Check(InstAddress, std::min<unsigned>(Size, 8));
 +          if (Size > 8) {
 +            CodeChanged = Thread->OpDispatcher->_Or(IR::OpSize::i64Bit, CodeChanged, Check(InstAddress + 8, Size - 8));
@@ -174,29 +237,29 @@ diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/C
 
            auto InvalidateCodeCond = Thread->OpDispatcher->CondJump(CodeChanged);
 
-@@ -1054,7 +1063,9 @@
+@@ -1054,7 +1105,9 @@
  void ContextImpl::InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) {
    FEXCORE_PROFILE_SCOPED("InvalidateCodeBuffersCodeRange");
- 
+
 +#ifndef __APPLE__ // std::shared_mutex cannot be probed recursively by its owner.
    LOGMAN_THROW_A_FMT(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
 +#endif
    std::scoped_lock lk {CodeBufferListLock};
    auto it = CodeBufferList.begin();
    while (it != CodeBufferList.end()) {
-@@ -1068,7 +1079,9 @@
+@@ -1068,7 +1121,9 @@
  }
- 
+
  void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) {
 +#ifndef __APPLE__ // std::shared_mutex cannot be probed recursively by its owner.
    LOGMAN_THROW_A_FMT(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
 +#endif
- 
+
    // Ensures now-modified mappings aren't cached as being in their previous non-executable state.
    // Accessing FrontendDecoder is safe as the thread's code invalidation mutex must be locked here.
-@@ -1148,13 +1161,17 @@
+@@ -1148,13 +1203,17 @@
  }
- 
+
  void ContextImpl::AddForceTSOInformation(const IntervalList<uint64_t>& ValidRanges, fextl::set<uint64_t>&& Instructions) {
 +#ifndef __APPLE__ // std::shared_mutex cannot be probed recursively by its owner.
    LogMan::Throw::AFmt(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
@@ -204,12 +267,12 @@ diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/C
    ForceTSOValidRanges.Insert(ValidRanges);
    ForceTSOInstructions.merge(std::move(Instructions));
  }
- 
+
  void ContextImpl::RemoveForceTSOInformation(uint64_t Address, uint64_t Size) {
 +#ifndef __APPLE__ // std::shared_mutex cannot be probed recursively by its owner.
    LogMan::Throw::AFmt(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
 +#endif
- 
+
    ForceTSOValidRanges.Remove({Address, Address + Size});
    ForceTSOInstructions.erase(ForceTSOInstructions.lower_bound(Address), ForceTSOInstructions.upper_bound(Address + Size));
 diff --git a/FEXCore/Source/Interface/Core/DiskCache.cpp b/FEXCore/Source/Interface/Core/DiskCache.cpp
@@ -1090,7 +1153,33 @@ diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interfa
    } else {
      HitNonExecutableRange = true;
      // See PeekByte, this specific case may cause some executable memory to read as 0 but it doesn't matter as the entire instruction will be rolled back anyway.
-@@ -1710,6 +1719,8 @@
+@@ -1173,11 +1182,4 @@
+   if (DecodeInst->TableInfo->Flags & FEXCore::X86Tables::InstFlags::FLAGS_CALL) {
+-    if (ExecutableRangeWritable && CTX->AreMonoHacksActive()) {
+-      // Mono generated code often contains noreturn calls with garbage following them, and calls are always backpatched
+-      // after CIL compilation leading to n recompiles for a multiblock with n calls. Choose to minimize stutters over
+-      // raw performance and disable tracking past calls for mono generated code.
+-      return;
+-    }
+-
+-    AddBranchTarget(InstEnd);
+-    BlockInfo.EntryPoints.emplace(InstEnd);
++    // Dockless publishes only the primary entry. Decoding the return
++    // address here would compile it again on return from the call.
+     return;
+@@ -1209,4 +1211,10 @@
+     TargetRIP &= 0xFFFFFFFFU;
+   }
+-
++
++  // Keep cross-page exits independently linkable and invalidatable.
++  constexpr auto PageSize = FEXCore::Utils::FEX_PAGE_SIZE;
++  if (TargetRIP / PageSize != EntryPoint / PageSize || (Conditional && InstEnd / PageSize != EntryPoint / PageSize)) {
++    return;
++  }
++
+   if (Conditional) {
+@@ -1710,6 +1718,8 @@
          }
        }
  
@@ -1376,6 +1465,11 @@ diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source
    auto FalseBlock = JumpTargets.find(Op->PC + Op->InstSize);
  
    {
+@@ -863,3 +846,3 @@
+   if (Multiblock) {
+-    auto JumpBlock = JumpTargets.find(TargetRIP);
++    auto JumpBlock = TargetRIP > Op->PC ? JumpTargets.find(TargetRIP) : JumpTargets.end();
+     if (JumpBlock != JumpTargets.end()) {
 diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
 --- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
 +++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp

@@ -845,7 +845,7 @@ void OpDispatchBuilder::JUMPOp(OpcodeArgs) {
   CalculateDeferredFlags();
   // This is just an unconditional relative literal jump
   if (Multiblock) {
-    auto JumpBlock = JumpTargets.find(TargetRIP);
+    auto JumpBlock = TargetRIP > Op->PC ? JumpTargets.find(TargetRIP) : JumpTargets.end();
     if (JumpBlock != JumpTargets.end()) {
       Jump(GetNewJumpBlock(TargetRIP));
     } else {

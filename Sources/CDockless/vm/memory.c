@@ -422,11 +422,13 @@ int win_writable(mm_t *m, uint64_t va16) {
   uint64_t bit = 0, *w = ro_word(m, va16, 0, &bit);
   return !(w && (__atomic_load_n(w, __ATOMIC_RELAXED) & bit));
 }
-void win_protect(mm_t *m, uint64_t va16, int ro) {
+int win_protect(mm_t *m, uint64_t va16, int ro) {
   uint64_t bit = 0, *w = ro_word(m, va16, ro, &bit);
-  if (!ro && !(w && (*w & bit))) return;  // writable already
-  mach_vm_protect(mach_task_self(), WA(m, va16), CH, FALSE, ro ? VM_PROT_READ : VM_PROT_READ | VM_PROT_WRITE);
+  if (!ro && !(w && (*w & bit))) return 0;  // writable already
+  int kr = mach_vm_protect(mach_task_self(), WA(m, va16), CH, FALSE, ro ? VM_PROT_READ : VM_PROT_READ | VM_PROT_WRITE);
+  if (kr) return kr;
   if (w) *w = ro ? *w | bit : *w & ~bit;
+  return 0;
 }
 int host_remap(void *dst, const void *src, uint64_t len) {
   mach_vm_address_t t = (mach_vm_address_t)dst;

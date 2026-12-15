@@ -367,6 +367,22 @@ extension Engine {
             #expect(vm_brk(m, base + 16384) == Int64(base))  // a mapping in the way
         }
 
+        @Test func x86ForwardBranchKeepsLoopExit() throws {
+            let m = mm_new()!
+            defer { mm_put(m) }
+            let src: UInt64 = 0x2000_0000
+            try #require(vm_mmap(m, src, 4096, rw, anonPrivate | 0x10, -1, 0) == Int64(src))
+            // jz src+3, ret, jmp src. Include the forward target in this translation
+            // and leave the backward jump as a linkable exit that polls for signals.
+            let bytes: [UInt8] = [0x74, 0x01, 0xc3, 0xeb, 0xfb]
+            for (i, byte) in bytes.enumerated() { poke(m, src + UInt64(i), byte) }
+            try #require(vm_mprotect(m, src, 4096, 5) == 0)
+            var entry: UInt64 = 0
+            var frame: UInt64 = 0
+            try #require(dkl_test_x86_compile(m, src, &entry, &frame) == 0 && entry != 0)
+            #expect(dkl_test_x86_branch(m, src, src) == entry)
+        }
+
         @Test func x86DirectLinks() throws {
             let m = mm_new()!
             defer { mm_put(m) }

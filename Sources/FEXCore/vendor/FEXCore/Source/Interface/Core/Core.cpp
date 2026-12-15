@@ -79,6 +79,8 @@ $end_info$
 #include <utility>
 #include <xxhash.h>
 
+bool fex_watched_code();
+
 namespace FEXCore::Context {
 ContextImpl::ContextImpl(const FEXCore::HostFeatures& Features)
   : HostFeatures {Features}
@@ -567,6 +569,18 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
     }
 #endif
 
+    // Only forward edges stay within this translation. After the first
+    // possible store, check bytes even on a watched page: the fault retires
+    // the block but the writing vCPU can still be executing its tail.
+    bool Guarded = fex_watched_code();
+    auto RegisterOp = [](const auto &Op) {
+      if (!Op.TableInfo || !Op.TableInfo->Name || !Op.Dest.IsGPR()) return false;
+      const std::string_view Name {Op.TableInfo->Name};
+      return Name == "MOV" || Name == "ADD" || Name == "SUB" || Name == "CMP" || Name == "TEST" ||
+             Name == "XOR" || Name == "AND" || Name == "OR" || Name == "INC" || Name == "DEC" ||
+             Name == "MOVAPS" || Name == "XORPD" ||
+             Name == "ADDSD" || Name == "VADDSD" || Name == "CVTSI2SD" || Name == "VCVTSI2SD";
+    };
     for (size_t j = 0; j < CodeBlocks.size(); ++j) {
       const auto& Block = CodeBlocks[j];
 
@@ -604,6 +618,7 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
       }
 
       uint64_t BlockInstructionsLength {};
+      size_t CheckedUntil = 0;
       for (size_t i = 0; i < InstsInBlock; ++i) {
         uint64_t InstAddress = Block.Entry + BlockInstructionsLength;
         const FEXCore::X86Tables::X86InstInfo* TableInfo {nullptr};
@@ -644,7 +659,13 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
           Thread->OpDispatcher->_GuestOpcode(InstAddress - GuestRIP);
         }
 
-        if (DecodedInfo->InstSize && (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection)) {
+        const bool GuardedInstruction = Guarded;
+        if (Guarded) {
+          const std::string_view Name = TableInfo && TableInfo->Name ? TableInfo->Name : "";
+          Guarded = Name.starts_with("J") || Name == "CMP" || Name == "TEST" || Name == "LEA" || RegisterOp(*DecodedInfo);
+        }
+        if (!GuardedInstruction && i >= CheckedUntil && DecodedInfo->InstSize &&
+            (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection)) {
           // No disk cache or relocation. Compare the actual instruction bytes,
           // in two pieces for instructions longer than a register.
           auto Check = [&](uint64_t Address, uint8_t Size) -> IR::Ref {
@@ -655,7 +676,28 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
             auto Base = Thread->OpDispatcher->_EntrypointOffset(GPRSize, Address - GuestRIP);
             return Thread->OpDispatcher->_ValidateCode(Thread->OpDispatcher->Constant(Bytes), Base, Size);
           };
-          auto Size = DecodedInfo->InstSize;
+          // Only extend a check past register arithmetic and moves. The
+          // debugger's memory flag alone misses implicit stores such as PUSHF.
+          auto RegisterOnly = [&](const auto &Op) {
+            if (!RegisterOp(Op)) return false;
+            for (const auto &Src : Op.Src) {
+              if (!Src.IsNone() && !Src.IsGPR() && !Src.IsLiteral()) return false;
+            }
+            return true;
+          };
+          unsigned Size = DecodedInfo->InstSize;
+          CheckedUntil = i + 1;
+          while (CheckedUntil < InstsInBlock) {
+            const auto &Prev = Block.DecodedInstructions[CheckedUntil - 1];
+            const auto &Next = Block.DecodedInstructions[CheckedUntil];
+            if (!RegisterOnly(Prev) ||
+                !Next.InstSize || Size + Next.InstSize > 16 ||
+                InstAddress % FEXCore::Utils::FEX_PAGE_SIZE + Size + Next.InstSize > FEXCore::Utils::FEX_PAGE_SIZE) {
+              break;
+            }
+            Size += Next.InstSize;
+            ++CheckedUntil;
+          }
           auto CodeChanged = Check(InstAddress, std::min<unsigned>(Size, 8));
           if (Size > 8) {
             CodeChanged = Thread->OpDispatcher->_Or(IR::OpSize::i64Bit, CodeChanged, Check(InstAddress + 8, Size - 8));

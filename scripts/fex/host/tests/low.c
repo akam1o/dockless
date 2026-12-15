@@ -59,6 +59,24 @@ int main(int argc, char **argv) {
     CHECK(!mprotect(C, P, 1));
     rw(M, (uintptr_t)(M + 8));
     break;
+  case 'g': {
+    // mov eax,1; add eax,2; add eax,3; ret. End exactly at the page
+    // boundary and change immediates in both halves of the checked span.
+    static const byte body[] = {0xb8,1,0,0,0, 0x05,2,0,0,0, 0x05,3,0,0,0, 0xc3};
+    map(C, P);
+    CHECK(!mprotect(C + P, P, PROT_NONE));
+    byte *p = C + P - sizeof body;
+    memcpy(p, body, sizeof body);
+    CHECK(!mprotect(C, P, PROT_READ | PROT_WRITE | PROT_EXEC));
+    op sum = (op)p;
+    CHECK(sum(0, 0) == 6);
+    p[11] = 9;
+    CHECK(sum(0, 0) == 12);
+    p[6] = 7;
+    CHECK(sum(0, 0) == 17);
+    puts("ok");
+    return 0;
+  }
   case 'x': {
     // Direct jmp rel32 to the next page. Keep the caller linked during remap.
     op jump = code(C, "\xe9\xfb\x0f\0\0", 5);

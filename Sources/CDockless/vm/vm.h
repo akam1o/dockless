@@ -57,6 +57,7 @@
 #define PTE_SWF (1ull << 56)  // software, in an invalid entry: the page has its frame and contents, no access yet
 #define PTE_SKEW (1ull << 57) // software: a page of a shared object's area not lined up with its chunks (vma_t skew), on
                               // its own: its frame one 4 KB page of an object's chunk, counted per page, no window
+#define PTE_FEX (1ull << 58)  // private JIT chunk, guarded until the next write
 #define PTE_ADDR 0x0000FFFFFFFFF000ull
 
 typedef struct vma {
@@ -96,6 +97,7 @@ static inline int64_t sobj_base(const sobj_t *o) { return o->phase ? (int64_t)o-
 struct mm {
   int x86;
   fex_context *fex;
+  uint64_t watch_seq;  // protection changes pending a vCPU TLB flush
   uint64_t *jit_chunks;
   size_t njit, cap_jit;
   pthread_mutex_t lock;  // recursive: a host fault may come while this thread works on the mm
@@ -365,7 +367,7 @@ uint64_t pte_skip(mm_t *m, uint64_t va);
 uint64_t pte_bits(int prot, int cow);
 // Share src's pages at the fixed address dst in this task for len bytes. Returns 0 or the Mach error code.
 int host_remap(void *dst, const void *src, uint64_t len);
-void win_protect(mm_t *m, uint64_t va16, int ro);
+int win_protect(mm_t *m, uint64_t va16, int ro);
 void win_map(mm_t *m, uint64_t va16, uint64_t pa16, int ro);
 void win_unmap(mm_t *m, uint64_t va16);
 void win_ro_mark(mm_t *m, uint64_t start, uint64_t end, int ro);

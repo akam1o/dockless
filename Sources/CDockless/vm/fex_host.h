@@ -19,6 +19,7 @@ FEX_API void fex_print_stats(void);
 void *fex_map_frame(mm_t *m, uint64_t va);
 FEX_API void fex_enter(fex_thread *t, pthread_mutex_t *lock);
 void *fex_map(mm_t *m, uint64_t va, int prot);
+int fex_watch(mm_t *m, uint64_t pc, uint64_t *seen);
 const uint8_t *fex_fetch(mm_t *m, uint64_t va, int *writable);
 int user_read(mm_t *m, uint64_t va, void *data, size_t n);
 int user_write(mm_t *m, uint64_t va, const void *data, size_t n);
