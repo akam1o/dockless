@@ -78,6 +78,10 @@ for case, output in expected.items():
     print(case, output, flush=True)
 for _ in range(9):
     run("d")
+expected["features"] = "ok"
+for mode in modes:
+    run("features", mode)
+print("CPU features passed", flush=True)
 expected["low x"] = "ok"
 run("low x")
 expected["watch"] = "ok"

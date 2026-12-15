@@ -1,5 +1,6 @@
 #include "SwiftPM.h"
 #include "fex_host.h"
+#include "DarwinFeatures.h"
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/Context.h>
 #include <FEXCore/Core/HostFeatures.h>
@@ -258,31 +259,51 @@ struct fex_context {
   }
 };
 
-static FEXCore::HostFeatures features() {
-  FEXCore::HostFeatures f{};
-  f.ProcessFeatures.HostType = FEXCore::HostFeatures::HostTypeEnum::Linux; // guest ABI
-  f.ProcessFeatures.Is64BitMode = true;
-  f.SupportsAVXInst = true;  // FEX implements YMM with pairs of NEON registers.
-  f.CPUMIDRs.push_back(0); // synthetic CPU 0, no Linux MIDR data
-  f.ProcessPID = getpid();
-  // Translated code runs on the default HVF vCPU, not in this process.
-  // Leave optional instructions disabled if HVF cannot report its features.
-  auto config = hv_vcpu_config_create();
-  uint64_t isar0{};
-  if (hv_vcpu_config_get_feature_reg(config, HV_FEATURE_REG_ID_AA64ISAR0_EL1, &isar0) == HV_SUCCESS) {
-    f.SupportsAtomics = ((isar0 >> 20) & 15) >= 2; // Atomic
-    auto ts = (isar0 >> 52) & 15;
-    f.SupportsFlagM = ts >= 1;
-    f.SupportsFlagM2 = ts >= 2;
+// Read the configuration used by hv_vcpu_create(..., nullptr). FEX owns
+// the register fields and the mapping to JIT and x86 CPUID capabilities.
+struct GuestCPU final : FEX::CPUFeatures {
+  FEXCore::HostFeatures host{};
+  FEXCore::CPUID::ARMFeatureRegisters registers{};
+
+  GuestCPU() {
+    auto config = hv_vcpu_config_create();
+    auto read = [config](hv_feature_reg_t reg, FeatureReg &dest) {
+      uint64_t value;
+      if (hv_vcpu_config_get_feature_reg(config, reg, &value) == HV_SUCCESS) dest.SetReg(value);
+    };
+    read(HV_FEATURE_REG_ID_AA64ISAR0_EL1, ISAR0);
+    read(HV_FEATURE_REG_ID_AA64ISAR1_EL1, ISAR1);
+    read(HV_FEATURE_REG_ID_AA64MMFR0_EL1, MMFR0);
+    read(HV_FEATURE_REG_ID_AA64MMFR1_EL1, MMFR1);
+    read(HV_FEATURE_REG_ID_AA64MMFR2_EL1, MMFR2);
+    read(HV_FEATURE_REG_ID_AA64PFR0_EL1, PFR0);
+    read(HV_FEATURE_REG_ID_AA64PFR1_EL1, PFR1);
+    read(HV_FEATURE_REG_DCZID_EL0, DCZID);
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
+    if (__builtin_available(macOS 27.0, *)) {
+      read(HV_FEATURE_REG_ID_AA64ISAR2_EL1, ISAR2);
+      read(HV_FEATURE_REG_ID_AA64PFR2_EL1, PFR2);
+      read(HV_FEATURE_REG_ID_AA64MMFR3_EL1, MMFR3);
+    }
+#endif
+    os_release(config);
+    // No SVE register state in the engine. Leave ZFR0 and SVEVL zero.
+    FillFeatureFlags();
+    uint64_t line{};
+    size_t size = sizeof(line);
+    if (sysctlbyname("hw.cachelinesize", &line, &size, nullptr, 0) != 0 || !std::has_single_bit(line) || line < 4)
+      line = 64;
+    uint64_t ctr = uint64_t(std::countr_zero(line) - 2) << 16;
+    registers = GetCPUIDFeatureRegisters(ctr);
+    host.ProcessFeatures.HostType = FEXCore::HostFeatures::HostTypeEnum::Linux;
+    host.ProcessFeatures.Is64BitMode = true;
+    host.CPUMIDRs.push_back(0);
+    host.ProcessPID = getpid();
+    host.GuestFetch = fetch;
+    // SCTLR_EL1.UCI and DZE are enabled in vcpu_create.
+    FEX::FetchHostFeatures(*this, host, true, ctr, 0);
   }
-  os_release(config);
-  uint64_t line{};
-  size_t size = sizeof(line);
-  if (sysctlbyname("hw.cachelinesize", &line, &size, nullptr, 0) != 0 || !std::has_single_bit(line) || line < 4)
-    line = 64;
-  f.DCacheLineLog2 = std::countr_zero(line) - 2;
-  return f;
-}
+};
 
 static void configure() {
   LogMan::Msg::InstallHandler([](LogMan::DebugLevels, const char *msg) { fprintf(stderr, "FEX %s\n", msg); });
@@ -364,12 +385,9 @@ fex_context *fex_create(mm *m) {
   std::call_once(once, configure);
   auto c = new fex_context{};
   c->space = m;
-  static const auto host = [] {
-    auto h = features();
-    h.GuestFetch = fetch;
-    return h;
-  }();
-  c->ctx = Context::CreateNewContext(host);
+  static const GuestCPU cpu;
+  c->ctx = Context::CreateNewContext(cpu.host);
+  c->ctx->SetCPUIDHostFeatures(cpu.registers);
   c->ctx->SetHardwareTSOSupport(true);
   c->ctx->SetSignalDelegator(&c->signals);
   c->ctx->SetSyscallHandler(&c->calls);

@@ -23,6 +23,7 @@ for patch in musl-libcxx safepoints fex-darwin; do
   git apply --directory="${src#"$PWD"/}" "scripts/fex/$patch.patch"
 done
 
+python3 scripts/fex/host-features.py "$src/Source/Common" "$src/FEXCore/Source"
 cmake -S "$src" -B "$out" -G Ninja -Wno-dev \
   -DOVERRIDE_HASH=$commit -DOVERRIDE_VERSION=$tag \
   -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE="-O1 -DNDEBUG" \
