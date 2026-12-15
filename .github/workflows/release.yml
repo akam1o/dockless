@@ -28,6 +28,15 @@ jobs:
       - name: Lint
         run: make check
 
+      - name: zig for tini
+        run: |
+          set -euo pipefail
+          zig=zig-aarch64-macos-0.17.1
+          curl -fsSL -o "$RUNNER_TEMP/$zig.tar.xz" "https://ziglang.org/download/0.17.1/$zig.tar.xz"
+          echo "75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d  $RUNNER_TEMP/$zig.tar.xz" | shasum -a 256 -c -
+          tar -xJf "$RUNNER_TEMP/$zig.tar.xz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$zig" >> "$GITHUB_PATH"
+
       - name: Unit tests
         # The server, builds, pulls and the engine without a VM. The integration tests are not run
         # here: they create VMs, and a hosted runner is itself a VM without nested virtualization.
@@ -38,33 +47,9 @@ jobs:
         # postflight steps strip Gatekeeper's quarantine on the user's machine.
         run: make release
 
-      - name: zig, cmake and ninja for the x86-64 runner
-        # zig the version the runner is built and tested with (its musl and libc++ go into it), checked
-        # against ziglang.org's sha256
-        run: |
-          set -euo pipefail
-          zig=zig-aarch64-macos-0.17.1
-          curl -fsSL -o "$RUNNER_TEMP/$zig.tar.xz" "https://ziglang.org/download/0.17.1/$zig.tar.xz"
-          echo "75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d  $RUNNER_TEMP/$zig.tar.xz" | shasum -a 256 -c -
-          tar -xJf "$RUNNER_TEMP/$zig.tar.xz" -C "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/$zig" >> "$GITHUB_PATH"
-          command -v cmake >/dev/null && command -v ninja >/dev/null || brew install cmake ninja
-
-      - name: FEX's sources and build, from an earlier run
-        uses: actions/cache@v4
-        with:
-          path: .build/fex
-          # FEX's libraries change with these only; the runner itself is built again every run
-          key: fex-${{ hashFiles('scripts/build-fex.sh', 'scripts/fex/*.patch', 'scripts/fex/*.cmake') }}
-
-      - name: The x86-64 runner
-        # dkl-amd64 (scripts/build-fex.sh): a Linux program the engine loads, not the Mac's, so not signed;
-        # the cask's dockless finds it beside itself
-        run: scripts/build-fex.sh bin
-
       - name: docker-init
         # tini (scripts/build-init.sh), what docker run --init runs a container's command under: a Linux
-        # program, not signed; the cask's dockless finds it beside itself, as it finds dkl-amd64
+        # program, not signed; the cask's dockless finds it beside itself
         run: scripts/build-init.sh bin
 
       - name: The GPU's sources and build, from an earlier run
@@ -75,11 +60,13 @@ jobs:
           key: gpu-${{ hashFiles('scripts/build-gpu.sh', 'scripts/gpu/*') }}
 
       - name: Tools for gfxstream and Mesa
-        # cmake and ninja are here already for FEX. LLVM builds the compilers Mesa runs at build time.
+        # LLVM builds the compilers Mesa runs at build time.
         if: steps.gpu.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           missing=()
+          command -v cmake >/dev/null || missing+=(cmake)
+          command -v ninja >/dev/null || missing+=(ninja)
           command -v meson >/dev/null || missing+=(meson)
           python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' || missing+=(python)
           command -v pkg-config >/dev/null || missing+=(pkgconf)
@@ -103,14 +90,13 @@ jobs:
 
       - name: Zip
         # ditto keeps the signatures and dockless's entitlements. Everything at the archive's top:
-        # the cask names {{staged_path}}/dockless, and dockless finds dkl-amd64, docker-init and
+        # the cask names {{staged_path}}/dockless, and dockless finds docker-init and
         # the GPU's libraries beside itself.
         run: |
           set -euo pipefail
           stage="$RUNNER_TEMP/dockless.zip.d"
           rm -rf "$stage" && mkdir "$stage"
           /usr/bin/ditto bin/dockless "$stage/dockless"
-          /usr/bin/ditto bin/dkl-amd64 "$stage/dkl-amd64"
           /usr/bin/ditto bin/docker-init "$stage/docker-init"
           for lib in libgfxstream_backend.dylib libvulkan_kosmickrisp.dylib; do
             /usr/bin/ditto "bin/$lib" "$stage/$lib"

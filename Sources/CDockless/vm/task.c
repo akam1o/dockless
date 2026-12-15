@@ -46,12 +46,19 @@ int vm_stats = 0;
 static uint64_t st_guest, st_sys, st_fault, st_park, st_unpark, st_fork, st_exec;
 static uint64_t st_nsys, st_nfault, st_ncancel, st_npark, st_nfork, st_nexec;
 static uint64_t st_sys_ns[460], st_sys_n[460];
+static uint64_t svc_n[9], svc_ns[9];
 static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 static void stats_print(void) {
   if (!vm_stats) return;
   fprintf(stderr, "[dockless] stats: guest %.2fs | syscalls %llu, %.2fs | faults %llu, %.2fs | canceled exits %llu\n", st_guest / 1e9, st_nsys, st_sys / 1e9, st_nfault, st_fault / 1e9, st_ncancel);
   fprintf(stderr, "[dockless] stats: park %llu, %.2fs + unpark %.2fs | fork %llu, %.2fs | exec %llu, %.2fs\n", st_npark, st_park / 1e9, st_unpark / 1e9, st_nfork, st_fork / 1e9, st_nexec, st_exec / 1e9);
   fprintf(stderr, "[dockless] stats: file chunks: %llu the layer's own, %llu read into memory\n", st_lay, st_fread);
+  static const char *const ops[] = {"other", "dispatch", "syscall", "cpuid", "exception", "fallback", "xcr", "random", "smc"};
+  for (int i = 0; i <= 8; ++i) {
+    if (svc_n[i] || (i && svc_n[1]))
+      fprintf(stderr, "[dockless] FEX svc %#x %s %llu %.3f ms\n", i ? 0x500 + i : 0, ops[i], svc_n[i], svc_ns[i] / 1e6);
+  }
+  if (svc_n[1]) fex_print_stats();
   int order[460]; for (int k = 0; k < 460; k++) order[k] = k;
   for (int a = 0; a < 460; a++) for (int b = a + 1; b < 460; b++) if (st_sys_ns[order[b]] > st_sys_ns[order[a]]) { int x = order[a]; order[a] = order[b]; order[b] = x; }
   for (int k = 0; k < 12 && st_sys_ns[order[k]]; k++)
@@ -165,10 +172,11 @@ void unpark(vtask_t *t) {
 
 int64_t vm_mmap(mm_t *m, uint64_t addr, uint64_t len, int prot, int lflags, int fd, uint64_t off) {
   if (!len || (off & (PG - 1))) return -EINVAL;
+  if (len >= mm_limit(m)) return -ENOMEM;
   len = PG_ROUND(len);
   if (len >= VA_SIZE) return -ENOMEM;
   int fixed = lflags & 0x10, anon = lflags & 0x20;
-  if (fixed && ((addr & (PG - 1)) || addr >= VA_SIZE || len > VA_SIZE - addr)) return -EINVAL;
+  if (fixed && ((addr & (PG - 1)) || addr >= mm_limit(m) || len > mm_limit(m) - addr)) return -EINVAL;
   // a shared file's: the phase of its object, if it has one (any offset's mapping at an address its chunks line up
   // with: its pages in 16 KB chunks the other mappings of the object share), else the offset's own
   uint64_t lead = 0, requested = len;
@@ -179,7 +187,7 @@ int64_t vm_mmap(mm_t *m, uint64_t addr, uint64_t len, int prot, int lflags, int 
   if ((lflags & 3) == MAP_SHARED && !fixed && !lead) len = (len + CH - 1) & ~(CH - 1);  // whole chunks: copy-on-write never splits them, objects line up
   if (!fixed) {
     addr = PG_TRUNC(addr);
-    int clash = !addr || addr >= VA_SIZE || len > VA_SIZE - addr;
+    int clash = !addr || addr >= mm_limit(m) || len > mm_limit(m) - addr;
     for (vma_t *v = m->vmas; v && !clash; v = v->next) if (v->start < addr + len && v->end > addr) clash = 1;
     if (clash && !(addr = vma_gap(m, len))) return -ENOMEM;
     if (lead) {  // (whole chunks for the object, including both ends, plus room to align the base)
@@ -252,7 +260,7 @@ int task_start(vtask_t *t) {
   pthread_attr_t a;
   pthread_attr_init(&a);
   pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-  pthread_attr_setstacksize(&a, 1 << 20);
+  pthread_attr_setstacksize(&a, t->fex ? 8 << 20 : 1 << 20);
   pthread_t th;
   int e = pthread_create(&th, &a, task_thread, t);
   if (e) { errno = e; return -11; }
@@ -361,6 +369,7 @@ static void task_done(vtask_t *t) {
   pthread_cond_broadcast(&proc_cond);  // a waiter may have seen the zombie with this task still counted
   pthread_mutex_unlock(&proc_lock);
   vcpu_give(t);
+  x86_stop(t);
   mm_put(t->mm);
   for (int k = 0; k < 33; k++) free(t->rtq[k].v);
   free(t);
@@ -376,6 +385,10 @@ static void task_run(vtask_t *t) {
     dkl_pflags_cur = &t->proc->pflags;
     dkl_caps_cur = &t->caps;
     if (t->dead) return;
+    if (t->fex) {
+      fex_enter(t->fex, &t->mm->lock);
+      if (t->dead) return; // killed while waiting for the arena
+    }
     uint64_t g0 = vm_stats ? now_ns() : 0;
     __atomic_store_n(&t->in_guest, 1, __ATOMIC_SEQ_CST);
     vcpu_exit_t ex = vcpu_run(&t->vcpu);
@@ -383,6 +396,7 @@ static void task_run(vtask_t *t) {
     __atomic_add_fetch(&t->guest_runs, 1, __ATOMIC_SEQ_CST);
     uint64_t g1 = vm_stats ? now_ns() : 0;
     ST_ADD(st_guest, g1 - g0);
+    int spilled = 0;
     t->restartable = 0;
     if (ex.kind != VCPU_EXCEPTION) {
       ST_ADD(st_ncancel, 1);
@@ -392,6 +406,38 @@ static void task_run(vtask_t *t) {
     uint64_t esr = ex.esr, far = ex.far, pc = ex.pc;
     int ec = (int)(esr >> 26), kill_sig = 0;
     if (ec == 0x15) {  // svc
+      if (t->fex) {
+        int op = esr & 0xffff;
+        // Misses and syscalls have already spilled to the frame. Only
+        // the dispatcher arguments and its entry state need updating.
+        int dispatch = op == 0x501 || op == 0x502;
+        regs_t r;
+        if (!dispatch) vcpu_get_regs(&t->vcpu, &r);
+        pthread_mutex_lock(&t->mm->lock);
+        kill_sig = fex_svc(t->fex, op, &r, &far);
+        pthread_mutex_unlock(&t->mm->lock);
+        if (dispatch) {
+          vcpu_set_x(&t->vcpu, 0, r.x[0]);
+          if (r.x[0]) vcpu_set_x(&t->vcpu, 1, r.x[1]);
+          vcpu_set_x(&t->vcpu, 28, r.x[28]);
+          vcpu_set_sp(&t->vcpu, r.sp);
+          vcpu_set_pc(&t->vcpu, r.pc);
+        } else vcpu_set_regs(&t->vcpu, &r);
+        // Measure through register restoration, including lock contention.
+        // The syscall itself is timed separately below.
+        if (vm_stats) {
+          int i = op >= 0x501 && op <= 0x508 ? op - 0x500 : 0;
+          ST_ADD(svc_n[i], 1);
+          ST_ADD(svc_ns[i], now_ns() - g1);
+        }
+        spilled = op != 0x505 && op != 0x506 && op != 0x507;
+        if (kill_sig) {
+          t->fault_sig = kill_sig; t->fault_code = 1; t->fault_addr = far;
+          if (vm_log) fprintf(stderr, "dockless: x86 signal %d at %#llx (svc %#x)\n", kill_sig, far, op);
+          goto fault;
+        }
+        if (op != 0x502) goto resume;
+      }
       int done = vm_syscall(t);
       if (vm_stats) {
         uint64_t d = now_ns() - g1;
@@ -403,7 +449,7 @@ static void task_run(vtask_t *t) {
       if (done) return;
     } else if (ec == 0x24 || ec == 0x20) {  // data or instruction abort
       int write = ec == 0x24 && (esr & (1 << 6)) && !(esr & (1 << 8));
-      int faulted = far >= VA_SIZE || fault_in(t->mm, far, write);
+      int faulted = (t->fex && ec == 0x20) || far >= VA_SIZE || fault_in(t->mm, far, write);
       ST_ADD(st_nfault, 1); ST_ADD(st_fault, now_ns() - g1);
       if (faulted) {
         pthread_mutex_lock(&t->mm->lock);
@@ -411,7 +457,7 @@ static void task_run(vtask_t *t) {
         pthread_mutex_unlock(&t->mm->lock);
         kill_sig = 11;
         t->fault_sig = 11; t->fault_code = fv ? 2 : 1; t->fault_addr = far;  // SEGV_ACCERR, SEGV_MAPERR
-        if (vm_log || (t->proc->act[11].handler <= 1 && !t->proc->x86_upcall))
+        if (vm_log || (t->proc->act[11].handler <= 1))
           fprintf(stderr, "dockless: pid %d: segmentation fault at %#llx (pc %#llx, esr %#llx)\n", t->proc->pid, far, pc, esr);
       }
     } else if (ec == 0x18 && (esr & 1) && ((esr >> 20) & 3) == 3 && !((esr >> 14) & 7) && !((esr >> 10) & 15)) {
@@ -427,17 +473,24 @@ static void task_run(vtask_t *t) {
       if (user_read(t->mm, pc, &insn, 4)) insn = 0;
       kill_sig = 4;
       t->fault_sig = 4; t->fault_code = 1; t->fault_addr = pc;  // ILL_ILLOPC
-      if (vm_log || (t->proc->act[4].handler <= 1 && !t->proc->x86_upcall))
+      if (vm_log || (t->proc->act[4].handler <= 1))
         fprintf(stderr, "dockless: pid %d: exception class %#x at %#llx (esr %#llx, instruction %08x)\n", t->proc->pid, ec, pc, esr, insn);
+    }
+  fault:
+    if (kill_sig && t->fex && !spilled) {
+      regs_t r;
+      vcpu_get_regs(&t->vcpu, &r);
+      pthread_mutex_lock(&t->mm->lock);
+      fex_spill(t->fex, &r);
+      pthread_mutex_unlock(&t->mm->lock);
+      vcpu_set_regs(&t->vcpu, &r);
+      spilled = 1;
     }
     if (kill_sig) {  // a synchronous signal: to its handler if there is one, else the process ends
       pthread_mutex_lock(&proc_lock);
       proc_t *p = t->proc;
       uint64_t h = p->act[kill_sig].handler;
-      // (an x86-64 program's: the runner's always, unblocked as Linux forces a fault's signal; it tells the
-      // program's own faults from its safe points, and blocked from not by the mask it is given)
-      if (p->x86_upcall) t->blocked &= ~SIGBIT(kill_sig);
-      if ((h > 1 || p->x86_upcall) && !(t->blocked & SIGBIT(kill_sig))) {
+      if (h > 1 && !(t->blocked & SIGBIT(kill_sig))) {
         t->pending |= SIGBIT(kill_sig);
         pthread_mutex_unlock(&proc_lock);
       } else {
@@ -447,18 +500,29 @@ static void task_run(vtask_t *t) {
     }
   resume:
     if (t->dead) return;
-    if (stop_wait(t)) return;
+    // deliverable() includes job stops. Poll first if the task would
+    // otherwise park with a return PC in the translation arena.
+    if ((!t->fex || spilled) && stop_wait(t)) return;
     // a kick interrupted the call but nothing is to be handled: run it again. (A call the host keeps ending with
     // EINTR, no signal behind it: given the EINTR after a thousand runs in a row, not run for ever.)
     if (t->restartable && !deliverable(t) && ++t->reruns > 1000) t->restartable = 0;
     if (t->restartable && !deliverable(t)) {
-      vcpu_set_pc(&t->vcpu, vcpu_pc(&t->vcpu) - 4);
-      vcpu_set_x(&t->vcpu, 0, t->orig_x0);
+      if (t->fex) fex_restart(t->fex);
+      else {
+        vcpu_set_pc(&t->vcpu, vcpu_pc(&t->vcpu) - 4);
+        vcpu_set_x(&t->vcpu, 0, t->orig_x0);
+      }
       t->restartable = 0;
+    }
+    if (t->fex && !spilled) {
+      // An asynchronous kick may have interrupted a block or an ABI helper.
+      if (deliverable(t)) fex_poll(t->fex);
+      goto flush;
     }
     int dv = deliver(t, t->restartable == 1);  // (2: one a handler ends, SA_RESTART or not)
     if (dv == 1) return;
     if (dv == 2) goto resume;  // stopped: wait, then the interrupted call runs again
+  flush:
     // (its own changes, after the last of them; the mm's from a thread not a task's)
     if (t->tlb_flush | __atomic_exchange_n(&t->mm->tlb_dirty, 0, __ATOMIC_ACQ_REL)) {
       t->tlb_flush = 0;
@@ -523,15 +587,15 @@ int proc_launch(proc_t *p, const char *path, char **argv, char **envp) {
   int r = setup_exec(m, path, argv, envp, &entry, &sp, &p->ids, ran, sizeof ran);
   if (r) { mm_put(m); return r; }
   exe_canon(p->cwd, p->gcwd, ran, sizeof ran);
-  p->x86 = exec_ran_runner();
+  p->x86 = m->x86;
   regs_t *start = calloc(1, sizeof *start);
   start->sp = sp; start->pc = entry;
   pthread_mutex_lock(&proc_lock);
   p->mm = m;
   proc_set_args_cwd(p, p->cwd, p->gcwd, ran, path, argv, envp);
-  exec_pass_fd(p, m);
   p->start_ns = mono_ns();
   vtask_t *t = task_new(p, m, start);  // m's first reference stays with the process
+  if (m->x86) x86_start(t, start, NULL, 0, 0, 0);
   t->tid = p->pid;
   t->ids = p->ids;
   t->caps = *sys_caps();  // (its bounding set)

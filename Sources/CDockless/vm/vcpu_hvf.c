@@ -63,12 +63,12 @@ void vcpu_create(vcpu_t *cpu, mm_t *m, int tso) {
   HV(hv_vcpu_set_sys_reg(c, HV_SYS_REG_VBAR_EL1, KERNEL_VA));
   HV(hv_vcpu_set_sys_reg(c, HV_SYS_REG_CPACR_EL1, 3ull << 20));  // FP and SIMD at EL0 and EL1
   HV(hv_vcpu_set_sys_reg(c, HV_SYS_REG_CNTKCTL_EL1, 3));         // EL0 reads the counters
-  HV(hv_vcpu_set_vtimer_offset(c, 0));  // every vCPU's virtual counter mach_absolute_time (the runner's clock: DKLT)
+  HV(hv_vcpu_set_vtimer_offset(c, 0));  // every vCPU's virtual counter mach_absolute_time
   // M, C, SA, SA0, I, DZE, UCT, nTWI, nTWE, UCI, plus the RES1 bits Linux sets
   uint64_t sctlr = 1 | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 12) | (1 << 14) | (1 << 15) | (1 << 16) | (1 << 18) | (1 << 26) |
                    (1 << 11) | (1 << 20) | (1 << 22) | (1 << 23) | (1 << 28) | (1 << 29);
   HV(hv_vcpu_set_sys_reg(c, HV_SYS_REG_SCTLR_EL1, sctlr));
-  if (tso) HV(hv_vcpu_set_sys_reg(c, HV_SYS_REG_ACTLR_EL1, 2));
+  if (tso && vcpu_set_tso(cpu, 1)) DIE("hardware TSO unavailable");
 }
 
 void vcpu_destroy(vcpu_t *cpu) {

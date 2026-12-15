@@ -360,16 +360,11 @@ public enum Store {
         let data = FileManager.default.contents(atPath: "\(dir)/config.json") ?? Data()
         return ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["architecture"] as? String ?? "arm64"
     }
-    // the x86-64 runner, which the engine runs x86-64 programs with: dkl-amd64 beside dockless (the release's, in
-    // the cask's staged directory, the symlink on PATH resolved; make fex's in bin/), so always the one built with
-    // it; nil when none
-    static let noRunner = "linux/amd64 images run with FEX's JIT, dkl-amd64 beside dockless (a build from source: make fex)"
-    public static var amd64Runner: String? { runner(beside: Run.selfPath) }
-    static func runner(beside exe: String, _ name: String = "dkl-amd64") -> String? {
+    static func runner(beside exe: String, _ name: String) -> String? {
         let r = "\((exe as NSString).deletingLastPathComponent)/\(name)"
         return FileManager.default.isExecutableFile(atPath: r) ? r : nil
     }
-    // docker-init (tini), which docker run --init runs the container's command under, found as the runner is
+    // docker-init (tini), which docker run --init runs the container's command under
     static let noInit = "--init runs the command under docker-init, beside dockless (a build from source: make init)"
     static var initBinary: String? { runner(beside: Run.selfPath, "docker-init") }
     static func effectiveLower(_ chain: String?) throws -> String {

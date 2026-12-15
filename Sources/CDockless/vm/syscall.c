@@ -21,7 +21,7 @@ static int may_wait(int nr, const uint64_t *a);
 // of the window, or the host would read and write a different region (or past the window).
 static int span_ok(mm_t *m, uint64_t va, uint64_t len) {
   if (!len) return 1;
-  if (!va_range_ok(va, len)) return 0;
+  if (!va_range_ok(va, len) || va >= mm_limit(m) || len > mm_limit(m) - va) return 0;
   uint64_t r0 = va >> REGION_BITS, r1 = (va + len - 1) >> REGION_BITS;
   if (r0 == r1) return 1;
   if (r1 - r0 >= 64) return 0;
@@ -99,7 +99,7 @@ int user_write(mm_t *m, uint64_t va, const void *in, size_t n) {
 // (ppoll's, pselect6's, as Linux's poll_select_finish writes it): seconds and nanoseconds apart, so a
 // timeout as long as a timespec holds is not overflowed; none once it is up (up: the call timed out).
 // Written as other results are (user_write); one that cannot be leaves the call's result as it is
-static void timeout_left(mm_t *m, uint64_t va, const int64_t ts[2], uint64_t elapsed, int up) {
+static void timeout_left(mm_t *m, uint64_t va, const int64_t ts[2], uint64_t elapsed, int up, int timeval) {
   int64_t left[2] = {0, 0};
   if (!up) {
     int64_t es = (int64_t)(elapsed / 1000000000), en = (int64_t)(elapsed % 1000000000);
@@ -108,6 +108,7 @@ static void timeout_left(mm_t *m, uint64_t va, const int64_t ts[2], uint64_t ela
     if (left[1] < 0) { left[1] += 1000000000; left[0]--; }
     if (left[0] < 0) left[0] = left[1] = 0;
   }
+  if (timeval) left[1] /= 1000;
   (void)user_write(m, va, left, sizeof left);
 }
 // a guest string into buf (n bytes, NUL included), page by page as each is found readable: -EFAULT for
@@ -537,7 +538,10 @@ static int64_t do_membarrier(vtask_t *t, int cmd, unsigned flags) {
 // a guest system call; 1: this thread is done, 2: the whole process is
 int vm_syscall(vtask_t *t) {
   ctx_t *c = &t->ctx;
-  vcpu_get_call(&t->vcpu, c);
+  if (t->fex) {
+    c->x[8] = DKL_X86 + fex_call(t->fex, c->x, &c->sp);
+    c->pc = c->x[6];
+  } else vcpu_get_call(&t->vcpu, c);
   mm_t *m = t->mm;
   proc_t *p = t->proc;
   uint64_t *a = c->x;
@@ -545,29 +549,45 @@ int vm_syscall(vtask_t *t) {
   uint64_t x86_orig[6];
   memcpy(x86_orig, a, sizeof x86_orig);
   uint64_t x86_nr = a[8] - DKL_X86;  // (an x86-64 call's own number, before x86_call makes it arm64's)
-  // (the numbers past DKL_X86 are the runner's alone: an arm64 program's call of one is no x86-64 call, but
-  // an ordinary one, its seccomp filter judging it, and ENOSYS)
-  int is_x86 = p->x86 && a[8] >= DKL_X86 && a[8] < DKL_X86 + 512;
-  // seccomp on an x86-64 program's call as it made it (x86-64's arch, its number, its arguments, x6 its RIP),
-  // asked by its runner before the runner does anything of it (a call it makes of another, one it answers
-  // itself): 1 to make it, else its answer (an ERRNO's, a TRAP's); a kill ends the thread or the process here.
-  // What the runner then hands over (DKL_X86 + a number) is the kernel's own work, no filter's
-  if (p->x86 && a[8] >= DKL_X86 + 512 && a[8] < DKL_X86 + 1024) {
-    int64_t sr = 1;
-    if (t->sc_mode) {
-      int s = seccomp_entry(t, AUDIT_ARCH_X86_64, (int)(a[8] - DKL_X86 - 512), x86_orig, a[6], &sr);
-      if (s >= 2) return s - 1;
-      if (s == 0) sr = 1;
-    }
-    t->last_nr = -1;
-    c->x[0] = (uint64_t)sr;
-    vcpu_set_x(&t->vcpu, 0, (uint64_t)sr);
+  int is_x86 = t->fex != NULL;
+  if (is_x86 && t->sc_mode) {
+    int64_t sr;
+    int sc = seccomp_entry(t, AUDIT_ARCH_X86_64, (int)x86_nr, a, c->pc, &sr);
+    if (sc >= 2) return sc - 1;
+    if (sc == 1) { fex_result(t->fex, sr); return 0; }
+  }
+  if (is_x86 && x86_nr == 37) {  // alarm
+    int64_t next[4] = {0, 0, (unsigned)a[0], 0}, prev[4];
+    int64_t err = do_setitimer(p, 0, next, prev);
+    fex_result(t->fex, err ? err : prev[2] + (prev[3] >= 500000 || (!prev[2] && prev[3])));
     return 0;
+  }
+  if (is_x86 && x86_nr == 201) {  // time
+    int64_t now = time(NULL);
+    fex_result(t->fex, a[0] && user_write(m, a[0], &now, 8) ? -EFAULT : now);
+    return 0;
+  }
+  if (is_x86 && x86_nr == 213 && (int)a[0] <= 0) {
+    fex_result(t->fex, -EINVAL);
+    return 0;
+  }
+  if (is_x86 && x86_nr == 158) {
+    fex_result(t->fex, fex_arch_prctl(t->fex, a[0], a[1]));
+    return 0;
+  }
+  if (is_x86 && x86_nr == 15) {
+    uint64_t mask, alt, size;
+    int bad = fex_sigreturn(t->fex, &mask, &alt, &size);
+    pthread_mutex_lock(&proc_lock);
+    if (bad) proc_exit_locked(p, 11);
+    else { t->blocked = mask & ~UNBLOCKABLE; t->alt_sp = alt; t->alt_size = size; }
+    pthread_mutex_unlock(&proc_lock);
+    return bad != 0;
   }
   if (is_x86 && x86_call(a, &x86) < 0) {  // an x86-64 program's (vm/x86.c)
     unsupported_note(U_AMD64_SYSCALL, (int64_t)x86_nr, 0);  // (one it has no answer for: recorded, sys/unsupported.c)
     t->last_nr = -1;
-    vcpu_set_x(&t->vcpu, 0, (uint64_t)-38);  // ENOSYS (Linux's)
+    fex_result(t->fex, (uint64_t)-38);  // ENOSYS (Linux's)
     return 0;
   }
   int nr = (int)a[8];
@@ -577,13 +597,24 @@ int vm_syscall(vtask_t *t) {
   t->last_nr = nr; t->in_call = 1;
   DBG("vm sys %d (%llx, %llx, %llx, %llx) tid %d\n", nr, a[0], a[1], a[2], a[3], t->tid);
   int masked = 0, filtered = 0;  // (filtered: a result a seccomp filter gave, an EINTR too: never the call made again)
-  // seccomp (vm/seccomp.c): judged before anything of it is done (its mask not yet taken too; an x86-64 call's
-  // above; the runner's own, the kernel's work for it, never: as FEX's on Linux, which filters the program's calls
-  // only)
-  if (t->sc_mode && !is_x86 && !p->x86) {
+  if (t->sc_mode && !is_x86) {
     int sc = seccomp_entry(t, AUDIT_ARCH_AARCH64, nr, a, c->pc, &r);
     if (sc >= 2) return sc - 1;
     if (sc == 1) { filtered = 1; goto call_done; }
+  }
+  int64_t times[4];
+  if (is_x86 && nr == 88 && x86_nr != 280 && a[2]) {
+    int old = x86_nr == 132;
+    if (user_read(m, a[2], times, old ? 16 : 32)) { r = -EFAULT; goto call_done; }
+    if (old) {
+      times[2] = times[1];
+      times[1] = times[3] = 0;
+    } else {
+      if ((uint64_t)times[1] >= 1000000 || (uint64_t)times[3] >= 1000000) { r = -EINVAL; goto call_done; }
+      times[1] *= 1000;
+      times[3] *= 1000;
+    }
+    sys_utime = times;
   }
   // the waits that take a signal mask (ppoll, pselect6, epoll_pwait, epoll_pwait2): it is the thread's while
   // they wait, and for the signal they end with; the caller's again after (after its handler, for EINTR: the
@@ -614,90 +645,11 @@ int vm_syscall(vtask_t *t) {
       pthread_mutex_lock(&proc_lock); p->exiting = 1; proc_exit_locked(p, ((int)a[0] & 255) << 8); pthread_mutex_unlock(&proc_lock);
       return 2;
     case 167:  // prctl: PR_SET_PDEATHSIG and PR_GET_PDEATHSIG, the thread's; PR_GET_SECCOMP and PR_SET_SECCOMP
-      // (vm/seccomp.c); the memory model (Asahi Linux's, which FEX asks for) and the x86-64 runner's; the rest in sys/
+      // (vm/seccomp.c); the memory model; the rest in sys/
       if ((int)a[0] == 21 || (int)a[0] == 22) { r = seccomp_prctl(t, (int)a[0], a[1], a[2]); break; }
       if (a[0] == 0x6d4d444c) { r = t->tso; break; }  // PR_GET_MEM_MODEL: 0 default, 1 TSO
-      if (a[0] == 0x444b4c58) { p->x86_upcall = a[1]; r = 0; break; }  // 'DKLX': the x86-64 runner's signal entry
-      // 'DKLT': the runner's clock, {the virtual counter (every vCPU's, mach_absolute_time: no offset), CLOCK_MONOTONIC's
-      // ns, CLOCK_REALTIME's ns} at one moment into a1: from them it tells the time itself, out of the counter
-      // EL0 reads, without a call each time (x86-64 programs have no vDSO here)
-      if (a[0] == 0x444b4c54 && p->x86_upcall) {
-        struct timespec mo, re;
-        uint64_t c0 = mach_absolute_time();
-        clock_gettime(CLOCK_MONOTONIC, &mo);
-        clock_gettime(CLOCK_REALTIME, &re);
-        uint64_t c1 = mach_absolute_time();
-        uint64_t out[3] = {c0 + (c1 - c0) / 2, (uint64_t)mo.tv_sec * 1000000000ull + (uint64_t)mo.tv_nsec, (uint64_t)re.tv_sec * 1000000000ull + (uint64_t)re.tv_nsec};
-        r = user_write(m, a[1], out, sizeof out) ? -EFAULT : 0;
-        break;
-      }
-      if (a[0] == 0x444b4c59 && p->x86_upcall) {  // 'DKLY': the runner's /proc/cpuinfo lines (FEX's CPU), the engine's for every x86-64 process
-        char buf[sizeof dkl_x86_cpuinfo];
-        size_t n = a[2] < sizeof buf - 1 ? a[2] : sizeof buf - 1;
-        if (user_read(m, a[1], buf, n)) { r = -EFAULT; break; }
-        buf[n] = 0;
-        pthread_mutex_lock(&proc_lock); strlcpy(dkl_x86_cpuinfo, buf, sizeof dkl_x86_cpuinfo); pthread_mutex_unlock(&proc_lock);
-        r = 0;
-        break;
-      }
-      // 'DKLR': the code the runner may decode at a1, as FEX's own Linux layer finds it (QueryGuestExecutableRange):
-      // its area and those after it that are executable too, end to end ({start, end} into a2: the decoder goes
-      // forward), 1, and 2 too if one of them is writable; 0 for an address in none (FEX's decoder stops there, and the program's jump to it faults).
-      // Executable: PROT_EXEC, or readable under READ_IMPLIES_EXEC
-      if (a[0] == 0x444b4c52 && p->x86_upcall) {
-        uint64_t va = a[1], out[2];
-        int rie = (t->persona & 0x0400000) != 0;
-#define DKLR_X(v) (((v)->prot & PROT_EXEC) || (rie && ((v)->prot & PROT_READ)))
-        pthread_mutex_lock(&m->lock);
-        vma_t *v = vma_find(m, va);
-        r = 0;
-        if (v && DKLR_X(v)) {
-          int run_writable = (v->prot & PROT_WRITE) != 0;
-          uint64_t end = v->end;
-          for (vma_t *w = v; w->next && w->next->start == w->end && DKLR_X(w->next); w = w->next) {
-            end = w->next->end;
-            run_writable |= (w->next->prot & PROT_WRITE) != 0;
-          }
-          r = 1 | (run_writable ? 2 : 0);
-          out[0] = v->start, out[1] = end;
-        }
-#undef DKLR_X
-        pthread_mutex_unlock(&m->lock);
-        if (r && user_write(m, a[2], out, 16)) r = -EFAULT;
-        break;
-      }
-      // 'DKLM', 'DKLA': the runner's view of a page, for its code pages (written only through a fault it takes):
-      // the protection of the area at a1 (PROT_*, 0x100 if MAP_SHARED), ENOMEM if none; and a shared one's
-      // views in this address space, each page's address with its protection in its low bits, into a2 (a3 at most),
-      // how many there are its result (more than a3: the runner asks again with room for them all)
-      if ((a[0] == 0x444b4c4d || a[0] == 0x444b4c41) && p->x86_upcall) {
-        uint64_t va = a[1] & ~0xfffULL, *views = NULL;
-        int n = 0;
-        pthread_mutex_lock(&m->lock);
-        vma_t *v = vma_find(m, va);
-        if (!v) r = -ENOMEM;
-        else if (a[0] == 0x444b4c4d) r = v->prot | (v->flags & MAP_SHARED ? 0x100 : 0);
-        else if (!v->obj) { views = malloc(8); if (views) views[n++] = va | (uint64_t)v->prot; r = views ? 0 : -ENOMEM; }
-        else {
-          uint64_t off = v->obj_off + (va - v->start);
-          for (vma_t *w = m->vmas; w; w = w->next)
-            if (w->obj == v->obj && off >= w->obj_off && off < w->obj_off + (w->end - w->start)) n++;
-          int k = 0;
-          views = malloc((size_t)n * 8);
-          for (vma_t *w = m->vmas; w && views; w = w->next)
-            if (w->obj == v->obj && off >= w->obj_off && off < w->obj_off + (w->end - w->start)) views[k++] = (w->start + (off - w->obj_off)) | (uint64_t)w->prot;
-          r = views ? 0 : -ENOMEM;
-        }
-        pthread_mutex_unlock(&m->lock);
-        if (a[0] == 0x444b4c41 && !r) {
-          uint64_t w = (uint64_t)n < a[3] ? (uint64_t)n : a[3];
-          r = user_write(m, a[2], views, (size_t)w * 8) ? -EFAULT : n;
-        }
-        free(views);
-        break;
-      }
       if (a[0] == 0x4d4d444c) {                         // PR_SET_MEM_MODEL
-        if (a[1] > 1) { r = -EINVAL; break; }
+        if (a[1] > 1 || (is_x86 && !a[1])) { r = -EINVAL; break; }
         // (the task's only once the vCPU took it: a mode it lacks is neither reported nor set again later)
         r = vcpu_set_tso(&t->vcpu, (int)a[1]) ? -EINVAL : 0;
         if (!r) t->tso = (int)a[1];
@@ -783,13 +735,13 @@ int vm_syscall(vtask_t *t) {
       break;
     }
     case 215:
-      if ((a[0] & (PG - 1)) || !va_range_ok(a[0], a[1])) { r = -EINVAL; break; }
+      if ((a[0] & (PG - 1)) || !va_range_ok(a[0], a[1]) || a[0] >= mm_limit(m) || a[1] > mm_limit(m) - a[0]) { r = -EINVAL; break; }
       pthread_mutex_lock(&m->lock); writeback(m, a[0], PG_ROUND(a[0] + a[1])); vma_cut(m, a[0], PG_ROUND(a[0] + a[1])); unmap_range(m, a[0], PG_ROUND(a[0] + a[1])); pthread_mutex_unlock(&m->lock);
       r = 0; break;
-    case 226: if (!va_range_ok(a[0], a[1])) { r = -ENOMEM; break; }
+    case 226: if (!va_range_ok(a[0], a[1]) || a[0] >= mm_limit(m) || a[1] > mm_limit(m) - a[0]) { r = -ENOMEM; break; }
       if ((t->persona & 0x0400000) && (a[2] & PROT_READ)) a[2] |= PROT_EXEC;  // (READ_IMPLIES_EXEC)
       pthread_mutex_lock(&m->lock); r = vm_mprotect(m, a[0], a[1], (int)a[2]); pthread_mutex_unlock(&m->lock); break;
-    case 233: if (!va_range_ok(a[0], a[1])) { r = -EINVAL; break; } pthread_mutex_lock(&m->lock); r = vm_madvise(m, a[0], a[1], (int)a[2]); pthread_mutex_unlock(&m->lock); break;
+    case 233: if (!va_range_ok(a[0], a[1]) || a[0] >= mm_limit(m) || a[1] > mm_limit(m) - a[0]) { r = -EINVAL; break; } pthread_mutex_lock(&m->lock); r = vm_madvise(m, a[0], a[1], (int)a[2]); pthread_mutex_unlock(&m->lock); break;
     case 216: {  // mremap: a locked area grown within RLIMIT_MEMLOCK (Linux's vma_to_resize)
       uint64_t lim = lock_limit(t);
       pthread_mutex_lock(&m->lock);
@@ -806,7 +758,7 @@ int vm_syscall(vtask_t *t) {
       pthread_mutex_unlock(&m->lock);
       break;
     }
-    case 227: if (!va_range_ok(a[0], a[1])) { r = -ENOMEM; break; } pthread_mutex_lock(&m->lock); writeback(m, a[0], a[0] + a[1]); pthread_mutex_unlock(&m->lock); r = 0; break;  // msync
+    case 227: if (!va_range_ok(a[0], a[1]) || a[0] >= mm_limit(m) || a[1] > mm_limit(m) - a[0]) { r = -ENOMEM; break; } pthread_mutex_lock(&m->lock); writeback(m, a[0], a[0] + a[1]); pthread_mutex_unlock(&m->lock); r = 0; break;  // msync
     case 96: t->clear_tid = a[0]; r = t->tid; break;  // set_tid_address
     case 172: r = p->pid; break;
     case 90: case 91: {  // capget, capset: the header and the data copied in and out once here, as Linux's (EFAULT
@@ -966,7 +918,7 @@ int vm_syscall(vtask_t *t) {
       pthread_mutex_unlock(&proc_lock);
       unpark(t);
       r = -4;
-      vcpu_set_x(&t->vcpu, 0, (uint64_t)r);
+      if (is_x86) fex_result(t->fex, r); else vcpu_set_x(&t->vcpu, 0, (uint64_t)r);
       return 0;  // no restart
     }
     case 137: {  // rt_sigtimedwait
@@ -1261,12 +1213,18 @@ int vm_syscall(vtask_t *t) {
       break;
     }
     case 72: {  // pselect6: the sets hold guest fd numbers, so it is a poll of their host fds
+      int timeval = is_x86 && x86_nr == 23;
       int nfds = (int)a[0];
       if (nfds < 0 || nfds > 1024) { r = -EINVAL; break; }
       uint64_t *sets[3] = {a[1] ? (uint64_t *)gx(a[1]) : NULL, a[2] ? (uint64_t *)gx(a[2]) : NULL, a[3] ? (uint64_t *)gx(a[3]) : NULL};
       int64_t ts[2] = {0, 0};
       if (a[4]) {
         if (user_read(m, a[4], ts, sizeof ts)) { r = -EFAULT; break; }
+        if (timeval) {
+          if (ts[1] < 0 || ts[0] < 0 || ts[0] > INT64_MAX - ts[1] / 1000000) { r = -EINVAL; break; }
+          ts[0] += ts[1] / 1000000;
+          ts[1] = ts[1] % 1000000 * 1000;
+        }
         if (ts[0] < 0 || ts[1] < 0 || ts[1] >= 1000000000) { r = -EINVAL; break; }
       }
       struct pollfd pf[1024]; int gfd[1024], n = 0;
@@ -1301,13 +1259,13 @@ int vm_syscall(vtask_t *t) {
       for (int i = 0; i < n; i++) href_put(pf[i].fd);
       pthread_mutex_unlock(&proc_lock);
       if (pend && got == 0) {
-        if (a[4]) timeout_left(m, a[4], ts, 0, 0);
+        if (a[4]) timeout_left(m, a[4], ts, 0, 0, timeval);
         r = -4;
         break;
       }
       uint64_t t1 = mono_ns();  // (before unpark, which may wait for a vCPU: not the call's time)
       if (ms) unpark(t);
-      if (a[4]) timeout_left(m, a[4], ts, t1 - t0, got == 0);
+      if (a[4]) timeout_left(m, a[4], ts, t1 - t0, got == 0, timeval);
       if (got < 0) { r = -sys_lerr(e); break; }
       for (int k = 0; k < 3; k++) if (sets[k]) memset(sets[k], 0, ((nfds + 63) / 64) * 8);
       r = 0;
@@ -1411,7 +1369,12 @@ int vm_syscall(vtask_t *t) {
         // its timeout read once: the one waited for and the one what is left of is written back from
         sys_poll_timed = 1;
         int bad_ts = 0;
-        if (a[2]) {
+        if (is_x86 && x86_nr == 7 && (int)x86_orig[2] >= 0) {
+          int ms = (int)x86_orig[2];
+          sys_poll_ts[0] = ms / 1000;
+          sys_poll_ts[1] = ms % 1000 * 1000000;
+          sys_poll_timed = 2;
+        } else if (a[2]) {
           bad_ts = user_read(m, a[2], sys_poll_ts, sizeof sys_poll_ts) ? -EFAULT
                    : sys_poll_ts[0] < 0 || sys_poll_ts[1] < 0 || sys_poll_ts[1] >= 1000000000 ? -EINVAL : 0;
           sys_poll_timed = 2;
@@ -1437,7 +1400,8 @@ int vm_syscall(vtask_t *t) {
         sys_pollfds = hpf;
       }
       dkl_cwd = p->cwd;
-      sys_x86 = p->x86_upcall != 0;
+      sys_x86 = is_x86;
+      sys_old_getdents = is_x86 && x86_nr == 78;
       dkl_gcwd = p->gcwd;
       // a buffer the host kernel will write: registered under proc_lock before it is made writable, so a
       // fork either sees it (and copies the chunk for the child) or runs first (and the prefault then
@@ -1509,7 +1473,7 @@ int vm_syscall(vtask_t *t) {
         interrupted = pend || __atomic_load_n(&t->dead, __ATOMIC_RELAXED);
       }
       // ppoll's timeout, as it was read: what is left of it written back after (the clock read for it only)
-      int has_pts = nr == 73 && sys_poll_timed == 2;
+      int has_pts = nr == 73 && saved[2] && sys_poll_timed == 2;
       int64_t pts[2] = {has_pts ? sys_poll_ts[0] : 0, has_pts ? sys_poll_ts[1] : 0};
       uint64_t w0 = has_pts ? mono_ns() : 0, w1 = 0;
       // (ppoll and epoll_pwait: a look first, as Linux's goes over the fds before it sees the signal; what is
@@ -1525,7 +1489,7 @@ int vm_syscall(vtask_t *t) {
       if (has_pts) w1 = mono_ns();  // (before unpark, which may wait for a vCPU: not the call's time)
       if (nr == 73) sys_poll_timed = 0;
       if (parked) unpark(t);
-      if (has_pts && !interrupted && (int64_t)c->x[0] != -EINVAL && (int64_t)c->x[0] != -EFAULT) timeout_left(m, saved[2], pts, w1 - w0, (int64_t)c->x[0] == 0);
+      if (has_pts && !interrupted && (int64_t)c->x[0] != -EINVAL && (int64_t)c->x[0] != -EFAULT) timeout_left(m, saved[2], pts, w1 - w0, (int64_t)c->x[0] == 0, 0);
       t->busy_start = t->busy_end = 0;
       r = (int64_t)c->x[0];
       dkl_open_host[0] = 0;  // (one an open did not take: not the next's)
@@ -1597,6 +1561,8 @@ int vm_syscall(vtask_t *t) {
     }
   }
 call_done:
+  sys_utime = NULL;
+  sys_old_getdents = 0;
   if (masked) {
     pthread_mutex_lock(&proc_lock);
     drop_ignored_locked(t);  // (those the call's mask let through, ignored: gone, as on Linux)
@@ -1609,7 +1575,7 @@ call_done:
   if (vm_log && r == -14) fprintf(stderr, "[dockless] tid %d: call %d (%llx, %llx, %llx, %llx) -> EFAULT\n", t->tid, nr, c->x[0], c->x[1], c->x[2], c->x[3]);
   if (vm_log && r < 0 && (nr == 134 || nr == 132 || nr == 135)) fprintf(stderr, "[dockless] tid %d: call %d (%llx, %llx, %llx) -> %lld pc %llx lr %llx\n", t->tid, nr, a[0], a[1], a[2], r, c->pc, c->x[30]);
   if (x86) r = x86_post(x86, m, x86_orig, r);  // (x86-64's results and structures)
-  vcpu_set_x(&t->vcpu, 0, (uint64_t)r);
+  if (is_x86) fex_result(t->fex, r); else vcpu_set_x(&t->vcpu, 0, (uint64_t)r);
   c->x[0] = (uint64_t)r;  // (read by nothing else: where tests, which have no vCPU, find the result)
   t->restartable = r != -4 || filtered ? 0 : never_restarted(nr, a) ? 2 : 1;  // (a filter's EINTR: never)
   // the first thread's ids changed (setuid and its kin, setgroups, prctl's): its process's as the others see them

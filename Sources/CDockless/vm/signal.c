@@ -280,9 +280,7 @@ again:
   proc_t *p = t->proc;
   uint64_t d = pending_now(t);
   if (!d) { pthread_mutex_unlock(&proc_lock); return 0; }
-  // the fault's own first, then the other synchronous ones, as Linux's next_signal takes them (a fault's signal at
-  // the instruction that faulted: not after another's handler, at a place of that handler's, which the runner took
-  // for the fault's)
+  // Deliver the fault at the instruction that caused it, before any other handler.
   const uint64_t sync = SIGBIT(11) | SIGBIT(7) | SIGBIT(4) | SIGBIT(5) | SIGBIT(8) | SIGBIT(31);
   if (t->fault_sig && (d & SIGBIT(t->fault_sig))) d = SIGBIT(t->fault_sig);
   else if (d & sync) d &= sync;
@@ -294,15 +292,6 @@ again:
   uint64_t handler = p->act[sig].handler, flags = p->act[sig].flags, restorer = p->act[sig].restorer, amask = p->act[sig].mask;
   int guest = (*mark & SIGBIT(sig)) != 0;
   *mark &= ~SIGBIT(sig);
-  // an x86-64 program's fault (the runner's arm64 code's: FEX's JIT, or its page that asks for a safe
-  // point): the runner's whatever the program's disposition, which only it can tell apart (x4: whether
-  // the program has a handler for it)
-  int x86_handled = handler > 1;
-  if (p->x86_upcall && t->fault_sig == sig && (sig == 11 || sig == 7 || sig == 4 || sig == 8 || sig == 5)) {
-    handler = p->x86_upcall;
-    flags &= ~0x80000000ull;  // (SA_RESETHAND the runner's to do, for a fault it gives the program)
-    amask = 0;
-  }
   // dropped: and the next looked at, as Linux's get_signal goes on (one ignored kept while blocked, unblocked with
   // a handled one after it: that one's handler runs now, not at the next exit)
   if (handler == 1 || (handler == 0 && (default_ignored(sig) || guest))) { pthread_mutex_unlock(&proc_lock); goto again; }
@@ -321,16 +310,6 @@ again:
     proc_exit_locked(p, sig);
     pthread_mutex_unlock(&proc_lock);
     return 1;
-  }
-  // an x86-64 program's handler: its runner's entry instead (x0 the signal, x1 siginfo, x2 the ucontext,
-  // x3 whether the call it interrupted is to run again, SA_RESTART's), on the runner's own stack; the
-  // runner builds the x86-64 frame (scripts/fex/runner) and restarts the call itself
-  int x86_restart = 0;
-  if (p->x86_upcall) {
-    x86_restart = restart && (flags & 0x10000000);
-    handler = p->x86_upcall;
-    flags &= ~(0x10000000ull | 0x08000000ull | 0x04000000ull);  // (no restart, altstack or restorer here)
-    restart = 0;
   }
   uint64_t old = t->in_suspend ? t->suspend_mask : t->blocked;
   t->in_suspend = 0;
@@ -360,6 +339,13 @@ again:
     } else f->fault = t->fault_addr;
     t->fault_sig = 0;
   }
+  if (t->fex) {
+    if (restart && (flags & 0x10000000)) fex_restart(t->fex);
+    if (!fex_signal(t->fex, sig, handler, flags, (flags & 0x04000000) ? restorer : X86_LIMIT - PG,
+                    old, t->alt_sp, t->alt_size, f->siginfo)) return 0;
+    pthread_mutex_lock(&proc_lock); proc_exit_locked(p, 11); pthread_mutex_unlock(&proc_lock);
+    return 1;
+  }
   memcpy(f->regs, r.x, sizeof f->regs);
   f->sp = r.sp; f->pc = r.pc; f->pstate = r.pstate;
   f->fp.magic = 0x46508001; f->fp.size = sizeof f->fp; f->fp.fpsr = (uint32_t)r.fpsr; f->fp.fpcr = (uint32_t)r.fpcr;
@@ -373,8 +359,6 @@ again:
   vcpu_set_x(&t->vcpu, 0, sig);
   vcpu_set_x(&t->vcpu, 1, sp);
   vcpu_set_x(&t->vcpu, 2, sp + 128);
-  vcpu_set_x(&t->vcpu, 3, (uint64_t)x86_restart);
-  vcpu_set_x(&t->vcpu, 4, (uint64_t)x86_handled);
   vcpu_set_x(&t->vcpu, 30, (flags & 0x04000000) ? restorer : TRAMP_VA);
   vcpu_set_sp(&t->vcpu, sp);
   vcpu_set_pc(&t->vcpu, handler);

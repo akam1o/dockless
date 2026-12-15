@@ -49,7 +49,7 @@ int64_t do_shmat(vtask_t *t, int id, uint64_t addr, int flags) {
   if (addr) addr = (flags & 020000) ? addr & ~(CH - 1) : addr;  // SHM_RND
   if (addr & (CH - 1)) { pthread_mutex_unlock(&m->lock); sobj_put(o); return -EINVAL; }
   if (!addr) { addr = vma_gap(m, len + CH); addr = (addr + CH - 1) & ~(CH - 1); }
-  if (!addr) { pthread_mutex_unlock(&m->lock); sobj_put(o); return -12; }
+  if (!addr || addr >= mm_limit(m) || len > mm_limit(m) - addr) { pthread_mutex_unlock(&m->lock); sobj_put(o); return -12; }
   if (m->lock_future && !lock_room(m, lim, size)) { pthread_mutex_unlock(&m->lock); sobj_put(o); return -11; }  // (EAGAIN: MCL_FUTURE)
   vma_add(m, addr, addr + len, (flags & 010000) ? PROT_READ : PROT_READ | PROT_WRITE, MAP_SHARED, -1, 0, 0);
   vma_t *v = vma_find(m, addr);

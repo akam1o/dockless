@@ -56,7 +56,7 @@ final class BuildCoordinator: @unchecked Sendable {
             $0.id = "dockless"
             $0.labels = ["org.mobyproject.buildkit.worker.snapshotter": "dockless", "org.mobyproject.buildkit.worker.moby.host-gateway-ip": API.gateway]
             $0.version = version
-            $0.platforms = (Store.amd64Runner == nil ? ["arm64"] : ["arm64", "amd64"]).map { arch in
+            $0.platforms = ["arm64", "amd64"].map { arch in
                 Bk_Platform.with {
                     $0.arch = arch
                     $0.os = "linux"

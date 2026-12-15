@@ -455,7 +455,7 @@ docker run --rm --gpus all ubuntu:24.04 sh -ec '
   - Without DRI3, Zink needs `LIBGL_KOPPER_DRI2=1`.
   - Without a CRTC, Present gets a simulated vblank once a second.
 - Build x86-64 images with `docker buildx build --platform linux/amd64`.
-- Put the FEX that matches this dockless at `bin/dkl-amd64`.
+- x86-64 runs on the FEXCore linked into `bin/dockless`.
 
 ## Open issues
 

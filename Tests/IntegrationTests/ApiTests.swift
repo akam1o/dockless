@@ -20,7 +20,9 @@ import Testing
     }()
     static let sock = "/tmp/dockless-api-test-\(getpid()).sock"  // short: a unix socket's path is capped at 104 bytes, a checkout's is not
 
-    static func build(_ tag: String, _ text: String, options: [String] = [], files: [String: String] = [:], command: String = "build", stdin: Bool = false) throws {
+    static func build(
+        _ tag: String, _ text: String, options: [String] = [], files: [String: String] = [:], executable: URL? = nil, command: String = "build", stdin: Bool = false
+    ) throws {
         let tools = "\(Fixture.data)/tools"
         try Fixture.check(Fixture.run("/bin/sh", ["\(Fixture.repo)/scripts/fetch-docker-tools.sh", tools]), "fetching Docker clients")
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -30,6 +32,7 @@ import Testing
         if !stdin { try input.write(to: dir.appendingPathComponent("Dockerfile")) }
         let p = Process()
         for (path, contents) in files { try Data(contents.utf8).write(to: dir.appendingPathComponent(path)) }
+        if let executable { try FileManager.default.copyItem(at: executable, to: dir.appendingPathComponent(executable.lastPathComponent)) }
         p.executableURL = URL(fileURLWithPath: tools + "/docker")
         p.arguments = ["--host", "unix://" + sock, "buildx", command] + (tag.isEmpty ? [] : ["--load", "-t", tag]) + options + [dir.path]
         if stdin {
@@ -1141,6 +1144,23 @@ import Testing
             }
             #expect(try Data(contentsOf: root.appendingPathComponent("sub/empty")).isEmpty)
         }
+    }
+
+    @Test func buildKitAMD64Run() throws {
+        let server = try Self.startServer()
+        defer {
+            _ = try? Self.call("DELETE", "/images/amd64-run:1")
+            Self.stopServer(server)
+        }
+        // A scratch image with a static x86-64 ELF exercises the translator during RUN.
+        let program = URL(fileURLWithPath: Fixture.root + "/tmp/dockless-tests/x86")
+        let recipe = """
+            FROM scratch
+            COPY x86 /x86
+            RUN ["/x86", "child"]
+            """
+        try Self.build("amd64-run:1", recipe, options: ["--platform=linux/amd64", "--no-cache"], executable: program)
+        #expect(try Self.json("GET", "/images/amd64-run:1/json")["Architecture"] as? String == "amd64")
     }
 
     @Test func buildKitPlatformOutputs() throws {

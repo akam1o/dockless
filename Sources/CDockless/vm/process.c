@@ -235,7 +235,6 @@ int64_t do_clone(vtask_t *t, uint64_t flags, uint64_t newsp, uint64_t ptid, uint
     np->mm = m;  // the process's reference: the fork's own, or a new one on a shared address space
     if (flags & 0x100) __atomic_add_fetch(&m->users, 1, __ATOMIC_SEQ_CST);
     memcpy(np->act, p->act, sizeof np->act);
-    np->x86_upcall = p->x86_upcall;
     np->x86 = p->x86;
     pthread_mutex_lock(&dkl_ids_mu); np->ids = t->ids; pthread_mutex_unlock(&dkl_ids_mu);  // (the forking thread's: one state of them)
     np->pflags = p->pflags;
@@ -270,6 +269,7 @@ int64_t do_clone(vtask_t *t, uint64_t flags, uint64_t newsp, uint64_t ptid, uint
   seccomp_fork(t, nt);  // (and its seccomp mode and filters)
   nt->blocked = t->blocked;
   nt->tso = t->tso;
+  if (t->fex) x86_start(nt, r, t, flags, newsp, tls);
   nt->persona = t->persona;
   if (np == p) memcpy(nt->comm, t->comm, sizeof nt->comm);
   if (np == p) { nt->alt_sp = 0; nt->alt_size = 0; } else { nt->alt_sp = t->alt_sp; nt->alt_size = t->alt_size; }
@@ -348,12 +348,7 @@ int64_t do_execve_path(vtask_t *t, const char *gp, uint64_t gargv, uint64_t genv
   int r = setup_exec(m, path, av, ev, &entry, &sp, &ids, ran, sizeof ran);
   if (!r) exe_canon(cwd, gcwd, ran, sizeof ran);
   dkl_cwd = was_cwd; dkl_gcwd = was_gcwd;
-  // exec commits in one hold of proc_lock, from FEX's descriptor's number (EMFILE when the table will
-  // have none: nothing of the process changed yet) to the descriptor installed
-  if (!r) {
-    pthread_mutex_lock(&proc_lock);
-    if (exec_passing() && !exec_pass_room(t->proc)) { pthread_mutex_unlock(&proc_lock); exec_pass_drop(); r = -24; }
-  }
+  if (!r) pthread_mutex_lock(&proc_lock);
   if (!r) proc_set_args_cwd(t->proc, cwd, gcwd, ran, path, av, ev);
   for (int k = 0; av[k]; k++) free(av[k]);
   for (int k = 0; k < ne; k++) free(ev[k]);
@@ -380,23 +375,24 @@ int64_t do_execve_path(vtask_t *t, const char *gp, uint64_t gargv, uint64_t genv
   t->comm[0] = 0;
   mm_t *old_p = p->mm;
   __atomic_add_fetch(&m->users, 1, __ATOMIC_SEQ_CST);  // m's first reference is the process's, this one the task's
+  x86_stop(t);
   t->mm = m;
   p->mm = m;
   files_exec(p);
-  exec_pass_fd(p, m);
   if (p->vfork_waiting) { p->vfork_waiting = 0; pthread_cond_broadcast(&proc_cond); }
   for (int k = 1; k <= 64; k++) if (p->act[k].handler != 1) memset(&p->act[k], 0, sizeof p->act[k]);
-  p->x86_upcall = 0;  // (a new program's runner says its own)
-  p->x86 = exec_ran_runner();
+  p->x86 = m->x86;
   t->alt_sp = t->alt_size = 0;
   pthread_mutex_unlock(&proc_lock);
-  if (t->tso) { t->tso = 0; vcpu_set_tso(&t->vcpu, 0); }  // a new program starts in Arm's order
+  t->tso = m->x86;
+  if (vcpu_set_tso(&t->vcpu, t->tso) && t->tso) DIE("hardware TSO unavailable");
   t->clear_tid = 0;
   dkl_mm = m;
   mm_put(old);
   if (old_p) mm_put(old_p);
   regs_t z = {0};
   z.sp = sp; z.pc = entry;
+  if (m->x86) x86_start(t, &z, NULL, 0, 0, 0);
   vcpu_set_regs(&t->vcpu, &z);
   vcpu_switch_mm(&t->vcpu, m);
   return 0;

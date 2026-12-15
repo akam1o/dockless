@@ -394,7 +394,7 @@ int64_t perm_gate(ctx_t *c) {
       int dfd = (int)x[0], fl = (int)x[3];
       if (x[1] ? sys_stat_at(dfd, GP(x[1]), fl & 0x100, &l, &sp) : sys_stat_at(dfd, "", 0x1000, &l, &sp)) return 0;
       if (sp || owner_or(&w, &l)) return 0;
-      const int64_t *t = x[2] ? (const int64_t *)gx(x[2]) : NULL;
+      const int64_t *t = sys_utime ? sys_utime : x[2] ? (const int64_t *)gx(x[2]) : NULL;
       const int64_t now = (1l << 30) - 1, omit = (1l << 30) - 2;
       if (t && t[1] == omit && t[3] == omit) return 0;
       if (!t || (t[1] == now && t[3] == now)) return may(&w, &l, 2);

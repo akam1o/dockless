@@ -14,10 +14,6 @@ extension Build.Builder {
             try (lines.joined(separator: "\n") + "\n").write(toFile: network + "/hosts", atomically: true, encoding: .utf8)
             a += ["--net", network, "--ip", "10.89.0.2"]
         }
-        if st.arch == "amd64" {
-            guard let runner = Store.amd64Runner else { throw Failure(Store.noRunner) }
-            a += ["--amd64", runner]
-        }
         let accounts = Run.Accounts(st.root, lower: st.lower)
         var gid = 0
         if !st.user.isEmpty {  // its ids as a container's (Run.lookupUser: a uid's passwd group, a group's name)

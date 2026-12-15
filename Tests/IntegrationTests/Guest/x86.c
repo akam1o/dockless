@@ -6,13 +6,11 @@
 // handler (si_addr), and to none (the process ends by it); a handler's ucontext, each register where
 // Linux puts it, a change to it the program's (as Go's preemption pushes a call by its rsp and rip).
 // "x86 cpuinfo": /proc/cpuinfo as an x86-64 one (each processor's, its flags).
-// "x86 seccomp": a filter judges the program's calls as it made them (x86-64's arch and numbers: one the runner
-// makes of another, one it answers itself), never the runner's own.
+// "x86 seccomp" checks the architecture and syscall numbers before ABI conversion.
 // "x86 smc": code the program writes, run again as it is now: changed by a store (in another block, and just
 // ahead in the block running), by read(2) into it, through another view of a shared page (memfd's, as JITs
 // that never map a page writable and executable at once have it), by another thread.
-// "x86 clock": the time the runner tells itself (clock_gettime, gettimeofday, time from the counter): never
-// backwards across threads, in step with a sleep the engine makes and with the engine's own clocks.
+// "x86 clock" compares the time across threads and with the duration of a sleep.
 // "x86 legacy": x86-64's calls arm64 has not (poll, select, alarm and pause, time, epoll's packed
 // events, the old getdents, utime and utimes, mknod), each as Linux answers it.
 #define _GNU_SOURCE
@@ -189,8 +187,7 @@ static int async(int die) {
   return 0;
 }
 
-// a filter as x86-64 programs write them: anything not x86-64's killed, getppid EPERM's 42; then what the
-// runner does for the program (memory, threads, a child) goes on, its own calls no filter's
+// The filter sees the original syscall numbers and survives exec.
 static int seccomp_x86(void) {
   struct sock_filter f[] = {
     BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
@@ -199,9 +196,9 @@ static int seccomp_x86(void) {
     BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
     BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getppid, 0, 1),
     BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | 42),
-    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_poll, 0, 1),  // (one the runner makes of ppoll)
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_poll, 0, 1),  // (translated to ppoll)
     BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | 43),
-    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_brk, 0, 1),  // (one the runner answers itself)
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_brk, 0, 1),  // (handled by the VM)
     BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | 44),
     BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
   };
@@ -224,7 +221,7 @@ static int seccomp_x86(void) {
   if (!c) _exit(7);
   int st;
   waitpid(c, &st, 0);
-  // an exec keeps the filter: the new program's runner asks it too
+  // an exec keeps the filter: the new program sees the same result
   fflush(stdout);
   pid_t x = fork();
   if (!x) {
@@ -251,6 +248,49 @@ static void smc_put(uint8_t *p, int v) {  // mov eax, v; ret
   memcpy(p + 1, &v, 4);
   p[5] = 0xc3;
 }
+// Exercise a grown lookup table. Five RIPs with the same page number
+// XOR page offset fill all four ways and then evict one.
+static int lookup(void) {
+  const int rw = PROT_READ | PROT_WRITE, rx = PROT_READ | PROT_EXEC;
+  uint8_t *p = mmap(NULL, 16 * 4096, rw, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+  if (p == MAP_FAILED) return 1;
+  for (int i = 0; i < 1100; ++i) smc_put(p + 8 * i, i);
+  if (mprotect(p, 3 * 4096, rx)) return 1;
+  for (int i = 0; i < 1100; ++i)
+    if (((smc_fn)(p + 8 * i))() != i) return 1;
+
+  uint8_t *q = (uint8_t *)(((uintptr_t)(p + 3 * 4096) + 32767) & ~(uintptr_t)32767);
+  for (int i = 0; i < 5; ++i) smc_put(q + 4097 * i, 100 + i);
+  if (mprotect(q, 5 * 4096, rx)) return 1;
+  for (int round = 0; round < 3; ++round) {
+    for (int i = 0; i < 4; ++i)
+      if (((smc_fn)(q + 4097 * i))() != 100 + i + (i == 1 ? round * 10 : 0)) return 1;
+    // Replace one of the older ways while the others stay valid.
+    if (mprotect(q + 4096, 4096, rw)) return 1;
+    smc_put(q + 4097, 101 + (round + 1) * 10);
+    if (mprotect(q + 4096, 4096, rx)) return 1;
+  }
+  for (int i = 4; i >= 0; --i)
+    if (((smc_fn)(q + 4097 * i))() != (i == 1 ? 131 : 100 + i)) return 1;
+
+  // movabs rax, imm64 with redundant segment overrides, then ret at
+  // the end of a page. Change each half of the instruction in turn.
+  if (mprotect(p, 4096, rw | PROT_EXEC) || mprotect(p + 4096, 4096, PROT_NONE)) return 1;
+  for (int prefixes = 0; prefixes <= 5; ++prefixes) {
+    uint8_t *code = p + 4096 - 11 - prefixes;
+    memset(code, 0x2e, prefixes);
+    memcpy(code + prefixes, "\x48\xb8", 2);
+    p[4095] = 0xc3;
+    for (int i = 0; i < 3; ++i) {
+      uint64_t v = (i ? 1ULL << 63 : 0) + (i == 2);
+      memcpy(p + 4087, &v, 8);
+      if (((uint64_t (*)(void))code)() != v) return 1;
+    }
+  }
+  puts("lookup ok");
+  return 0;
+}
+
 static uint8_t *smc_other;
 static volatile int smc_phase;
 static void *smc_writer(void *a) {
@@ -335,7 +375,7 @@ static int clock_check(void) {
   long long gap = (long long)(re / 1000) - ((long long)tv.tv_sec * 1000000 + tv.tv_usec);
   struct timespec cpu;  // (a clock the engine keeps: asked of it)
   int c = clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu);
-  // memory it can't be told to (read-only, unmapped): EFAULT, the runner's store giving way to the engine's call
+  // memory it can't be told to (read-only, unmapped): EFAULT
   void *ro = mmap(NULL, 8192, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   munmap((char *)ro + 4096, 4096);
   int ef = 0;
@@ -393,9 +433,7 @@ static int ymm_check(void) {
   return 0;
 }
 
-// signals landing on a thread while the runner takes its safe points and another thread maps and unmaps
-// memory: a fault's SIGSEGV (a safe point's page) and a SIGUSR1 pending together; the fault's goes first,
-// or the runner takes it later, in the other's handler, for a fault there (the process died: SIGSEGV)
+// Interrupt a copying thread while another changes mappings in the same mm.
 static volatile int storm_stop;
 static volatile pid_t storm_tid;
 static long storm_bad;
@@ -444,7 +482,81 @@ static int storm(void) {
   return 0;
 }
 
+// One page of direct callers survives replacement of the page they jump to.
+// Reusing the same RIP with a different result catches stale L1 and direct hits.
+enum { functions = 256 };
+static atomic_int spinning, finished;
+static void *spin_until_done(void *arg) {
+  unsigned long i = 0, sum = 0;
+  atomic_store(&spinning, 1);
+  while (!atomic_load_explicit(&finished, memory_order_relaxed)) {
+    ++i;
+    sum += i;
+  }
+  return i && sum == (i & 1 ? i * ((i + 1) / 2) : (i / 2) * (i + 1)) ? NULL : arg;
+}
+
+static void *replace_targets(void *arg) {
+  uint8_t *p = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+  if (p == MAP_FAILED) return arg;
+  for (int i = 0; i < functions; i++) memcpy(p + i * 16, "\xe9\xfb\x0f\0\0", 5); // jmp .+4096
+  if (mprotect(p, 4096, PROT_READ | PROT_EXEC)) return arg;
+  uint8_t *q = p + 4096;
+  for (int round = 0; round < 40; round++) {
+    if (mprotect(q, 4096, PROT_READ | PROT_WRITE) || madvise(q, 4096, MADV_DONTNEED)) return arg;
+    int base = (int)(uintptr_t)arg * 100000 + round * functions;
+    for (int i = 0; i < functions; i++) {
+      int v = base + i;
+      q[i * 16] = 0xb8; // mov eax, v
+      memcpy(q + i * 16 + 1, &v, 4);
+      q[i * 16 + 5] = 0xc3; // ret
+    }
+    if (mprotect(q, 4096, PROT_READ | PROT_EXEC)) return arg;
+    for (int i = 0; i < functions; i++) {
+      int (*call)(void) = (void *)(p + i * 16);
+      if (call() != base + i || call() != base + i) return arg;
+    }
+  }
+  munmap(p, 8192);
+  return NULL;
+}
+
+static int reset_threads(void) {
+  pthread_t spin, workers[3];
+  if (pthread_create(&spin, NULL, spin_until_done, (void *)1)) return 1;
+  while (!atomic_load(&spinning)) {}
+  for (uintptr_t i = 0; i < 3; i++)
+    if (pthread_create(&workers[i], NULL, replace_targets, (void *)(i + 1))) return 1;
+  void *error;
+  for (int i = 0; i < 3; i++)
+    if (pthread_join(workers[i], &error) || error) return 1;
+  atomic_store(&finished, 1);
+  if (pthread_join(spin, &error) || error) return 1;
+  puts("reset threads ok");
+  return 0;
+}
+
+// A stream of distinct translations with no invalidation to free space.
+static int reset_stream(void) {
+  enum { count = 262144 };
+  uint8_t *p = mmap(NULL, count * 8, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+  if (p == MAP_FAILED) return 1;
+  for (int i = 0; i < count; i++) {
+    p[i * 8] = 0xb8;
+    memcpy(p + i * 8 + 1, &i, 4);
+    p[i * 8 + 5] = 0xc3;
+  }
+  if (mprotect(p, count * 8, PROT_READ | PROT_EXEC)) return 1;
+  for (int i = 0; i < count; i++)
+    if (((int (*)(void))(p + i * 8))() != i) return 1;
+  puts("reset stream ok");
+  return 0;
+}
+
 int main(int argc, char **argv) {
+  if (argc > 1 && !strcmp(argv[1], "lookup")) return lookup();
+  if (argc > 1 && !strcmp(argv[1], "reset")) return reset_threads();
+  if (argc > 1 && !strcmp(argv[1], "stream")) return reset_stream();
   if (argc > 1 && !strcmp(argv[1], "child")) { printf("child %s\n", argv[0]); return 0; }
   if (argc > 1 && !strcmp(argv[1], "storm")) return storm();
   if (argc > 1 && !strcmp(argv[1], "ymm")) return ymm_check();

@@ -23,6 +23,8 @@ __thread struct iovec *sys_io_iov;     // set by vm/ around a read or write (int
 __thread int sys_io_n;
 __thread int sys_poll_now;
 __thread int sys_x86;
+__thread int sys_old_getdents;
+__thread const int64_t *sys_utime;
 char dkl_x86_cpuinfo[4096] = {0};
 __thread int sys_poll_timed;
 __thread int64_t sys_poll_ts[2];
@@ -818,7 +820,7 @@ void sys_dispatch(ctx_t *c) {
     case 223: r = fcntl((int)A0, F_GETFD) < 0 ? -9 : 0; break;  // fadvise64: advice only, taken as read
     case 88: { // utimensat
       struct timespec tsv[2], *tp = NULL;
-      if (A2) { memcpy(tsv, PTR(A2), sizeof tsv); tp = tsv;
+      if (A2) { memcpy(tsv, sys_utime ? (const void *)sys_utime : PTR(A2), sizeof tsv); tp = tsv;
         for (int k = 0; k < 2; k++) { if (tsv[k].tv_nsec == (1l << 30) - 1) tsv[k].tv_nsec = UTIME_NOW; else if (tsv[k].tv_nsec == (1l << 30) - 2) tsv[k].tv_nsec = UTIME_OMIT; } }
       if (!A1) { r = fd_read_only((int)A0) ? -30 : R(futimens((int)A0, tp)); break; }
       if (sys_ns_on()) {  // (what has no host file: its times in the store)

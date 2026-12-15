@@ -12,7 +12,7 @@ public enum Serve {
     // A launchd server whose program is replaced (brew upgrade, a new build) ends once no request is being
     // answered, clients connected or not (an idle keep-alive connection kept one going for days), for launchd
     // to start the new one on the next connection: it would go on with the old code, and with an upgrade's
-    // staged directory gone, no dkl-amd64 beside it
+    // staged directory gone
     public static func main(_ argv: [String]) throws -> Int32 {
         var sock = "\(Store.home)/docker.sock"
         var idle: Double?
@@ -408,7 +408,6 @@ extension API {
             guard let id = imageID(image) else { throw APIError(404, "No such image: \(image)") }
             (iid, arch) = (id, Store.arch(ofImage: "\(Store.home)/i/\(id)"))
         }
-        if arch == "amd64" && Store.amd64Runner == nil { throw APIError(500, Store.noRunner) }
         var hc = b.removeValue(forKey: "HostConfig") as? [String: Any] ?? [:]
         _ = try gpuDirectory(hc)
         if let json = seccompJSON(hc) { _ = try seccompProgram(json, hc) }  // (a profile Docker refuses: refused at the create, as Docker's)

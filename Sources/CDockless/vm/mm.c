@@ -2,6 +2,12 @@
 // munmap, mprotect, madvise, brk).
 #include "vm.h"
 
+// For x86 VMAs, PROT_EXEC grants the decoder access. Only the runtime's
+// own mappings contain instructions for the Arm vCPU.
+static uint64_t program_pte(mm_t *m, int prot, int cow) {
+  return pte_bits(prot, cow) | (m->x86 ? PTE_UXN : 0);
+}
+
 static void page_init(vma_t *v, uint64_t va, uint64_t pa);
 static void chunk_populate(mm_t *m, uint64_t va16, uint64_t pa16);
 static void vma_insert(mm_t *m, vma_t *v);
@@ -67,7 +73,8 @@ static void page_init(vma_t *v, uint64_t va, uint64_t pa) {
       if (sys_fd_pread(v->fd, pa_host(pa), n, v->off + rel) < 0) DBG("vm: page read failed: %s\n", strerror(errno));
     }
   }
-  if (v->tramp) { uint32_t *c = pa_host(pa); c[0] = 0xD2801168; c[1] = 0xD4000001; }  // mov x8, #139; svc #0
+  if (v->tramp == 2) memcpy(pa_host(pa), "\xb8\x0f\0\0\0\x0f\x05", 7);  // mov eax,15; syscall
+  else if (v->tramp) { uint32_t *c = pa_host(pa); c[0] = 0xD2801168; c[1] = 0xD4000001; }  // mov x8, #139; svc #0
   sys_icache_invalidate(pa_host(pa), PG);
 }
 
@@ -141,6 +148,7 @@ void writeback(mm_t *m, uint64_t start, uint64_t end) {
 
 // cut [start, end) out of the area list
 void vma_cut(mm_t *m, uint64_t start, uint64_t end) {
+  fex_invalidate(m->fex, start, end);
   vma_t **pp = &m->vmas;
   while (*pp) {
     vma_t *v = *pp;
@@ -273,8 +281,9 @@ int64_t vm_mremap(mm_t *m, uint64_t old, uint64_t olen, uint64_t nlen, int flags
   enum { MAYMOVE = 1, FIXED = 2 };
   if ((old & (PG - 1)) || !olen || !nlen || (flags & ~(MAYMOVE | FIXED)) || ((flags & FIXED) && !(flags & MAYMOVE))) return -EINVAL;
   olen = PG_ROUND(olen); nlen = PG_ROUND(nlen);
+  if (old >= mm_limit(m) || nlen >= mm_limit(m) || olen > mm_limit(m) - old) return -EINVAL;
   if (!olen || !nlen || olen >= VA_SIZE || nlen >= VA_SIZE || !va_range_ok(old, olen)) return -EINVAL;
-  if ((flags & FIXED) && ((naddr & (PG - 1)) || nlen > VA_SIZE - naddr || (naddr < old + olen && old < naddr + nlen))) return -EINVAL;
+  if ((flags & FIXED) && ((naddr & (PG - 1)) || naddr >= mm_limit(m) || nlen > mm_limit(m) - naddr || (naddr < old + olen && old < naddr + nlen))) return -EINVAL;
   vma_t *v = vma_find(m, old);
   if (!v) return -EFAULT;
   if (v->obj || (v->flags & 3) == MAP_SHARED) return -ENOMEM;
@@ -353,7 +362,7 @@ static void cow_break(mm_t *m, uint64_t va16) {
     if (!has_frame(e[k]) || (e[k] & PTE_SKEW)) continue;  // (a skew area's page: another chunk's, never copied)
     if (e[k] & PTE_VALID) {
       vma_t *v = vma_find(m, va16 + k * PG);
-      e[k] = (pa + k * PG) | pte_bits(v ? v->prot : PROT_READ, 0);
+      e[k] = (pa + k * PG) | program_pte(m, v ? v->prot : PROT_READ, 0);
     } else e[k] = (pa + k * PG) | PTE_SWF;
   }
   tlb_changed(m);
@@ -372,7 +381,7 @@ static void chunk_validate(mm_t *m, uint64_t va16) {
     vma_t *v = last && pva >= last->start && pva < last->end ? last : vma_find(m, pva);
     last = v;
     if (!v || !(v->prot & 7)) continue;
-    ce[k] = (ce[k] & (PTE_ADDR | PTE_SKEW)) | pte_bits(v->prot, (ce[k] & PTE_COW) != 0);
+    ce[k] = (ce[k] & (PTE_ADDR | PTE_SKEW)) | program_pte(m, v->prot, (ce[k] & PTE_COW) != 0);
   }
 }
 
@@ -437,7 +446,7 @@ int fault_in_locked(mm_t *m, uint64_t va, int write) {
       __atomic_add_fetch(refs(pa16), 1, __ATOMIC_SEQ_CST);  // (a reference a page: unmap_range puts it)
       *e = (pa16 + (o & (CH - 1))) | PTE_SKEW | PTE_SWF;
     }
-    if (!(*e & PTE_VALID)) *e = (*e & (PTE_ADDR | PTE_SKEW)) | pte_bits(v->prot, 0);
+    if (!(*e & PTE_VALID)) *e = (*e & (PTE_ADDR | PTE_SKEW)) | program_pte(m, v->prot, 0);
     r = 0;
     goto out;
   }
@@ -448,7 +457,7 @@ int fault_in_locked(mm_t *m, uint64_t va, int write) {
       uint64_t *ce = pte_walk(m, m->root, va16, 1);
       for (int k = 0; k < 4; k++) if (!has_frame(ce[k]) && vma_find(m, va16 + k * PG) == v) ce[k] = (pa16 + k * PG) | PTE_SWF;
     }
-    if (!(*e & PTE_VALID)) *e = (*e & PTE_ADDR) | pte_bits(v->prot, 0);
+    if (!(*e & PTE_VALID)) *e = (*e & PTE_ADDR) | program_pte(m, v->prot, 0);
     chunk_validate(m, va16);
     r = 0;
     goto out;
@@ -468,7 +477,7 @@ int fault_in_locked(mm_t *m, uint64_t va, int write) {
     if ((*e & PTE_COW) || *refs(pa16) > 1) cow_break(m, va16);
     else win_protect(m, va16, 0);
   }
-  if (!(*e & PTE_VALID)) *e = (*e & PTE_ADDR) | pte_bits(v->prot, (*e & PTE_COW) != 0);
+  if (!(*e & PTE_VALID)) *e = (*e & PTE_ADDR) | program_pte(m, v->prot, (*e & PTE_COW) != 0);
   chunk_validate(m, va16);
   if (fresh && !write) fault_around(m, v, va16);
   r = 0;
@@ -560,6 +569,7 @@ mm_t *mm_fork(mm_t *p) {
   }
   FLUSH_RUN();
 #undef FLUSH_RUN
+  c->x86 = p->x86;
   c->brk_base = p->brk_base; c->brk_cur = p->brk_cur; c->mmap_top = p->mmap_top;
   tlb_changed(p);
   pthread_mutex_unlock(&p->lock);
@@ -570,6 +580,9 @@ void mm_put(mm_t *m) {
   if (__atomic_sub_fetch(&m->users, 1, __ATOMIC_SEQ_CST)) return;
   writeback(m, 0, VA_SIZE);
   m->dying = 1;
+  fex_destroy(m->fex);
+  for (size_t k = 0; k < m->njit; k++) chunk_put(m->jit_chunks[k]);
+  free(m->jit_chunks);
   for (vma_t *v = m->vmas; v;) { vma_t *n = v->next; unmap_range(m, v->start, v->end); vma_release(v); free(v); v = n; }
   for (size_t k = 0; k < m->ntables; k++) chunk_put(m->tables[k]);
   free(m->tables);
@@ -642,7 +655,7 @@ int64_t vm_mprotect(mm_t *m, uint64_t addr, uint64_t len, int prot) {
     if (!(*e & PTE_VALID)) continue;
     tlb_changed(m);
     if (!prot) { *e = (*e & (PTE_ADDR | PTE_COW | PTE_SKEW)) | PTE_SWF; continue; }
-    *e = (*e & (PTE_ADDR | PTE_SKEW)) | pte_bits(prot, (*e & PTE_COW) != 0);
+    *e = (*e & (PTE_ADDR | PTE_SKEW)) | program_pte(m, prot, (*e & PTE_COW) != 0);
   }
   return 0;
 }
@@ -687,7 +700,7 @@ int va_range_ok(uint64_t va, uint64_t len) { return va < VA_SIZE && len <= VA_SI
 int64_t vm_brk(mm_t *m, uint64_t want) { return vm_brk_prot(m, want, PROT_READ | PROT_WRITE); }
 // prot: the new pages' (personality's READ_IMPLIES_EXEC: executable too, as Linux's data default)
 int64_t vm_brk_prot(mm_t *m, uint64_t want, int prot) {
-  if (want < m->brk_base || want > VA_SIZE) return m->brk_cur;
+  if (want < m->brk_base || want > mm_limit(m)) return m->brk_cur;
   uint64_t old_end = PG_ROUND(m->brk_cur), new_end = PG_ROUND(want);
   if (new_end > old_end) {
     for (vma_t *v = m->vmas; v; v = v->next) if (v->start < new_end && v->end > old_end) return m->brk_cur;
@@ -703,6 +716,7 @@ int64_t vm_brk_prot(mm_t *m, uint64_t want, int prot) {
 // MADV_DONTNEED: private anonymous pages read as zero afterwards
 int64_t vm_madvise(mm_t *m, uint64_t addr, uint64_t len, int advice) {
   if (advice != 4 || (addr & (PG - 1))) return 0;
+  fex_invalidate(m->fex, addr, PG_ROUND(addr + len));
   uint64_t end = PG_ROUND(addr + len);
   vma_t *v = NULL;
   for (uint64_t va = addr; va < end; va += PG) {

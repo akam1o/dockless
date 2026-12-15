@@ -644,43 +644,51 @@ import Testing
         #expect(accepted.n == 4)
     }
 
-    // an x86-64 program, with the runner (make fex: FEX's JIT, the engine its kernel); without it, ENOEXEC
-    @Test(.enabled(if: Fixture.amd64 != nil, "the x86-64 runner is not built: make fex")) func x86ProgramsRunWithFEX() throws {
-        let fex = ["--amd64", F.amd64!]
-        let r = try F.dockless(["/tmp/dockless-tests/x86"], options: fex)
+    @Test(arguments: ["reset", "stream"])
+    func x86TranslationResets(_ mode: String) throws {
+        let r = try F.dockless(["/tmp/dockless-tests/x86", mode], timeout: 120, env: ["DKL_TEST_FEX_RESET": "1"])
+        let expected = mode == "reset" ? "threads" : "stream"
+        #expect(r.status == 0 && r.stdout == "reset \(expected) ok\n", "\(r.stderr.suffix(300))")
+        #expect(r.stderr.contains("FEX reset 50\n"))
+    }
+
+    @Test func x86ProgramsRunWithFEX() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/x86"])
         let lines = r.stdout.split(separator: "\n")
         #expect(r.status == 0 && lines == ["x86_64 200000 /tmp/dockless-tests/x86", "child renamed", "child viafd"])
         // signals while it runs in the JIT (at its safe points), its state kept; faults to its handler, or
         // the end of it by the signal
-        let a = try F.dockless(["/tmp/dockless-tests/x86", "async"], options: fex)
+        let a = try F.dockless(["/tmp/dockless-tests/x86", "async"])
         #expect(a.status == 0 && a.stdout == "spin 1\nticks 1 kept 1 1 1 1\nsegv 1\nucontext 1 1 1\n")
-        let d = try F.dockless(["/tmp/dockless-tests/x86", "async", "die"], options: fex)
+        let d = try F.dockless(["/tmp/dockless-tests/x86", "async", "die"])
         #expect(d.status == 139 && d.stdout == "spin 1\nticks 1 kept 1 1 1 1\nsegv 1\nucontext 1 1 1\n")
-        let sc = try F.dockless(["/tmp/dockless-tests/x86", "seccomp"], options: fex)
+        let sc = try F.dockless(["/tmp/dockless-tests/x86", "seccomp"])
         #expect(sc.stdout == "exec getppid -1 42\nseccomp 0 getppid -1 42 poll -1 43 brk -1 44 thread 1 child 7\n")
-        let ci = try F.dockless(["/tmp/dockless-tests/x86", "cpuinfo"], options: fex)
+        let ci = try F.dockless(["/tmp/dockless-tests/x86", "cpuinfo"])
         #expect(ci.stdout == "cpuinfo 1\n")
-        let smc = try F.dockless(["/tmp/dockless-tests/x86", "smc"], options: fex)
+        let lookup = try F.dockless(["/tmp/dockless-tests/x86", "lookup"])
+        #expect(lookup.status == 0 && lookup.stdout == "lookup ok\n", "\(lookup.stderr)")
+        let smc = try F.dockless(["/tmp/dockless-tests/x86", "smc"])
         #expect(smc.stdout == "smc 1 1 1 1 1\n")
         // x86-64's calls arm64 has not, each as Linux answers it
-        let l = try F.dockless(["/bin/sh", "-c", "rm -rf /tmp/x86dents; /tmp/dockless-tests/x86 legacy; rm -rf /tmp/x86dents"], options: fex)
+        let l = try F.dockless(["/bin/sh", "-c", "rm -rf /tmp/x86dents; /tmp/dockless-tests/x86 legacy; rm -rf /tmp/x86dents"])
         #expect(
             l.stdout
                 == "poll 0 1 1\nselect 0 0\nalarm 5 pause -1 1\ntime 1\nepoll -1 1 1 1\ngetdents 0 22 20\nutime 1 1\nmknod 0 1\n")
-        // the time the runner tells itself: never backwards across threads, in step with the engine's
-        let ck = try F.dockless(["/tmp/dockless-tests/x86", "clock"], options: fex)
+        // Clocks agree across threads and with the engine.
+        let ck = try F.dockless(["/tmp/dockless-tests/x86", "clock"])
         #expect(ck.stdout == "clock 0 1 1 1 1 3\n")
         // the YMM registers' upper halves across a signal handler that clobbers them, in an XSAVE frame
-        let ymm = try F.dockless(["/tmp/dockless-tests/x86", "ymm"], options: fex)
+        let ymm = try F.dockless(["/tmp/dockless-tests/x86", "ymm"])
         #expect(ymm.stdout == "ymm 1 1 1\n")
         // a fault's SIGSEGV and another signal pending together: the fault's first, at the instruction that faulted
-        let storm = try F.dockless(["/tmp/dockless-tests/x86", "storm"], options: fex)
+        let storm = try F.dockless(["/tmp/dockless-tests/x86", "storm"])
         #expect(storm.stdout == "storm 0\n" && storm.status == 0)
         // a setuid x86-64 program runs as the caller (as binfmt_misc without its C flag has it)
         let s = try F.dockless(
-            ["/bin/sh", "-c", "cp /tmp/dockless-tests/x86 /tmp/dockless-tests/x86-root && chmod 4755 /tmp/dockless-tests/x86-root"], options: fex)
+            ["/bin/sh", "-c", "cp /tmp/dockless-tests/x86 /tmp/dockless-tests/x86-root && chmod 4755 /tmp/dockless-tests/x86-root"])
         #expect(s.status == 0)
-        let u = try F.dockless(["/tmp/dockless-tests/x86-root", "ids"], options: fex + ["--ids", "1000:1000:1000:1000:1000:1000"])
+        let u = try F.dockless(["/tmp/dockless-tests/x86-root", "ids"], options: ["--ids", "1000:1000:1000:1000:1000:1000"])
         #expect(u.stdout == "r=1000 e=1000\n")
     }
     @Test func missingInitialExecutable() throws {
@@ -688,11 +696,6 @@ import Testing
         #expect(path.status == 127 && path.stderr.contains("No such file or directory"))
         let name = try F.dockless(["no-such-command"])
         #expect(name.status == 127 && name.stderr.contains("cannot execute (errno 2)"))
-    }
-
-    @Test func x86ProgramsWithoutFEX() throws {
-        let r = try F.dockless(["/tmp/dockless-tests/x86"])
-        #expect(r.status == 127 && r.stderr.contains("Exec format error"))
     }
 
     // O_RDONLY|O_TRUNC on a read-only mount: EROFS for a regular file, as Linux has it (truncation writes),

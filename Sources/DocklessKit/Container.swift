@@ -28,7 +28,6 @@ public struct Configuration: Sendable {
     public var tty = false  // a terminal of its own (Container.input and output both the pty)
     public var terminalSize: (rows: Int, columns: Int)?
     public var input = false  // a pipe to its stdin (/dev/null otherwise); with tty, always
-    public var amd64Runner: String?  // an amd64 root's x86-64 runner (dkl-amd64)
     public var engine: String?  // the executable that is the engine: Engine.executablePath when nil
     public var extraArguments: [String] = []  // further engine options, before the root
 
@@ -45,7 +44,6 @@ public struct Configuration: Sendable {
         if !groups.isEmpty { a += ["--groups", groups.map(String.init).joined(separator: ",")] }
         if let hostname { a += ["--hostname", hostname] }
         for m in mounts { a += ["-v", "\(m.host):\(m.guest)" + (m.readOnly ? ":ro" : "")] }
-        if let amd64Runner { a += ["--amd64", amd64Runner] }
         if let image { a += ["--lower", image] }
         a += extraArguments
         return a + [root] + command
@@ -59,7 +57,6 @@ public struct Configuration: Sendable {
         let abs = { (p: String) in p.hasPrefix("/") ? p : "\(here)/\(p)" }
         c.root = abs(c.root)
         c.image = c.image.map(abs)
-        c.amd64Runner = c.amd64Runner.map(abs)
         c.engine = abs(c.engine ?? Engine.executablePath)
         for i in c.mounts.indices { c.mounts[i].host = abs(c.mounts[i].host) }
         return c
@@ -145,7 +142,7 @@ public final class Container: @unchecked Sendable {
         for m in c.mounts where [m.host, m.guest].contains(where: { $0.contains(":") || $0.contains("\0") }) {
             throw DocklessError("mount \(m.host) at \(m.guest): a path with a colon or a NUL")
         }
-        for p in [c.root, c.image ?? "", c.engine!, c.amd64Runner ?? "", c.workingDirectory] + c.command where p.contains("\0") {
+        for p in [c.root, c.image ?? "", c.engine!, c.workingDirectory] + c.command where p.contains("\0") {
             throw DocklessError("\(p): a NUL in it")
         }
         // the descriptors spawn hands the engine are its own to name: another --env-fd or --control-fd would

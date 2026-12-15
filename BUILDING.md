@@ -17,7 +17,7 @@ make BUILD_CONFIGURATION=release
 
 `bin/dockless` is signed ad hoc with `signing/dockless.entitlements`, which grants the hypervisor; nothing
 else can create VMs. Warnings fail the build (`WARNINGS_AS_ERRORS=false` to see them only); SwiftPM
-fetches SwiftNIO, NIO HTTP/2 and SwiftProtobuf. Generated Swift bindings are checked in.
+builds [FEXCore](#fex) from source and fetches SwiftNIO, NIO HTTP/2 and SwiftProtobuf. Generated Swift bindings are checked in.
 
 `make test-buildkit` signs the server and runs dockless's integration tests for the built-in
 builder. The tests use pinned Docker clients and a temporary dockless socket.
@@ -32,25 +32,43 @@ make init           # docker run --init's init into bin/docker-init, beside bin/
 
 `scripts/build-init.sh` builds [tini](https://github.com/krallin/tini) at the tag and commit Docker's
 `docker-init` is (`tini version 0.19.0 - git.de40ad0`), with zig for aarch64-linux-musl, static; its
-sources go to `.build/tini`. As with the x86-64 runner, dockless looks for it beside itself only, and
+sources go to `.build/tini`. dockless looks for it beside itself only, and
 `make install` installs it with dockless. `make integration` builds it, for its `--init` test.
 
 ## FEX
 
-```sh
-make fex            # the x86-64 runner into bin/dkl-amd64, beside bin/dockless: what linux/amd64 images run with
-```
+SwiftPM compiles [FEXCore](Sources/FEXCore/README.md), its dependencies and the host bridge
+as one C/C++ target for Apple Silicon. Both the CLI and apps using `DocklessKit` link it
+through `CDockless`. A normal build works offline with Xcode alone, including the first build.
+See [x86-64 execution](docs/x86.md).
 
-`scripts/build-fex.sh` builds [FEX](https://github.com/FEX-Emu/FEX) at a pinned tag on the Mac, with
-zig as the cross compiler (musl and libc++, static: nothing needed of an image), cmake and ninja; its
-sources go to `.build/fex`. With FEX's libraries it builds `dkl-amd64` (`scripts/fex/runner`): FEXCore's
-JIT and a loader, whose system calls go to the engine as x86-64 ones (`vm/x86.c`). dockless looks for it
-beside itself only (a release has it there too), so a runner is always the one built with its dockless;
-`make install` installs it with dockless.
-`scripts/fex/musl-libcxx.patch` is what dockless changes in FEX to build that way (FEX is usually
-built with glibc and libstdc++), and one fix; the patch says why, hunk by hunk. `safepoints.patch` makes
-a backward conditional branch a safe point too, so a signal reaches a loop with no system call in it.
-The integration tests run x86-64 programs with it when it is there (`$DOCKLESS_AMD64` for another one).
+### Updating FEXCore
+
+Edit the bridge in `Sources/FEXCore/host` directly. Keep changes to upstream sources in
+`scripts/fex/*.patch` and regenerate `Sources/FEXCore/vendor`. The script replaces that
+whole directory, including the generated IR, configuration and version headers.
+
+1. Prepare a local [FEX](https://github.com/FEX-Emu/FEX) checkout with the pinned objects
+   for `External/fmt`, `External/xxhash`, `External/unordered_dense` and `External/range-v3`.
+   CMake requires range-v3 at configure time. Regeneration needs Git, CMake, Ninja, Python 3
+   and Xcode on Apple Silicon.
+2. For a new version, update `tag` and `commit` in `scripts/fex/vendor.sh`, rebase the patches
+   in the order listed there and check the compiler definitions against `Package.swift`.
+   The script uses local Git objects and ignores working-copy changes.
+3. From the dockless root, run
+
+   ```sh
+   FEX_SRC=/path/to/FEX scripts/fex/vendor.sh   # defaults to .build/fex/src
+   git status --short --untracked-files=all Sources/FEXCore
+   make check
+   make release
+   make test
+   ```
+
+4. Review the changes to the linked objects, their header dependencies and
+   [SwiftPM.h](Sources/FEXCore/SwiftPM.h). Update the [source record](Sources/FEXCore/README.md),
+   `NOTICE` and `LICENSES/` with the revision. Include the regenerated files in the same change.
+   Run `make compat-amd64` on a Mac with the test images to exercise guest execution.
 
 ## GPU
 
@@ -100,7 +118,7 @@ store of their own (`.test-data/api-home`) and use Docker's own CLI and compose 
 ```sh
 make compat                    # widely used official images, each with Docker Hub's own tests for it
 make compat IMAGES="redis php" # the ones whose name matches
-make compat-amd64              # their linux/amd64 images, on FEX (make fex first)
+make compat-amd64              # their linux/amd64 images, on FEX
 make bench                     # where time goes: scripts/bench
 ```
 
@@ -112,7 +130,7 @@ It writes `.test-data/compat.md`: each image's tests passed and failed, and what
 asked for that dockless lacks (their `Dockless.Unsupported`, which `dockless serve --unsupported-log FILE`
 collects as each container goes): what to work on next.
 `make compat-amd64` runs the same tests on the images' linux/amd64 builds, their x86-64 programs on
-`make fex`'s runner, with longer waits, and the table shows both runs side by side.
+FEXCore, with longer waits. The table shows both runs side by side.
 `DOCKLESS_UNIMPL=1` in an engine's environment puts the same record on its stderr, each thing once.
 `make bench` runs
 `scripts/bench/bench.c` (computation, system calls, files, threads, fork) and `fsbench.c` (the file
@@ -138,9 +156,7 @@ make clean                     # bin, .build and .test-data
 - `DOCKLESS_STATS=1` says where a container's time went: guest time, system calls by number, faults,
   parks, forks.
 - `kill -INFO` on dockless lists the container's processes and threads and what each is waiting in,
-  with a waiting thread's pc, lr and the return addresses its frame records (x29) lead to: for the
-  x86-64 runner, `llvm-symbolizer --obj` on a `dkl-amd64` linked without `--strip-all`
-  (`scripts/fex/runner/build.py`), its addresses less 0xb00000000000.
+  with a waiting thread's pc, lr and the return addresses its frame records (x29) lead to.
 - `DOCKLESS_API_LOG=1` (or a file's path) logs every API request; a launchd-started server writes to
   `~/.dockless/serve.log`. A container's monitor keeps its state in `~/.dockless/c/ID/state.json`.
 - `DOCKLESS_NO_SANDBOX=1` runs without the Seatbelt profile; `DOCKLESS_SANDBOX_SELFTEST=1` shows what host

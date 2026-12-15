@@ -44,12 +44,6 @@ coverage:
 	@$(SWIFT) test $(SWIFT_CONFIGURATION) --enable-code-coverage --skip IntegrationTests
 	@scripts/coverage.sh
 
-# the x86-64 runner (FEX's JIT), for linux/amd64 images: built with zig into bin/dkl-amd64, beside
-# bin/dockless (which finds it there), FEX's sources in .build/fex
-.PHONY: fex
-fex:
-	@scripts/build-fex.sh bin
-
 # docker-init, the init docker run --init runs a container's command under: tini, built with zig into
 # bin/docker-init, beside bin/dockless (which finds it there), its sources in .build/tini
 .PHONY: init
@@ -79,7 +73,7 @@ verify: all test integration
 compat: release
 	@DOCKLESS="$(CURDIR)/bin/dockless" scripts/compat.sh $(IMAGES)
 
-# the same, their linux/amd64 images on FEX's JIT (make fex's runner, bin/dkl-amd64)
+# the same, their linux/amd64 images on FEX's JIT
 .PHONY: compat-amd64
 compat-amd64: release
 	@DOCKLESS="$(CURDIR)/bin/dockless" scripts/compat.sh --amd64 $(IMAGES)
@@ -99,8 +93,6 @@ install: release
 	@install -d "$(INSTALL_BIN)"
 	@install -m 755 bin/dockless "$(INSTALL_BIN)/dockless"
 	@echo "installed $(INSTALL_BIN)/dockless"
-	@if [ -f bin/dkl-amd64 ]; then install -m 755 bin/dkl-amd64 "$(INSTALL_BIN)/dkl-amd64" && \
-	  echo "installed $(INSTALL_BIN)/dkl-amd64"; else echo "no bin/dkl-amd64 (make fex): linux/amd64 images will not run"; fi
 	@if [ -f bin/docker-init ]; then install -m 755 bin/docker-init "$(INSTALL_BIN)/docker-init" && \
 	  echo "installed $(INSTALL_BIN)/docker-init"; else echo "no bin/docker-init (make init): --init will not run"; fi
 	@if [ -f bin/libgfxstream_backend.dylib ] && [ -f bin/libvulkan_kosmickrisp.dylib ]; then \

@@ -31,7 +31,8 @@ the slot while enough are free. A task can therefore finish a syscall on a diffe
   The kernel decodes the MRS, writes the destination unless it is XZR and advances PC by four.
 * `vcpu_set_tso` selects Arm ordering or x86-64 ordering for FEX. PR_SET_MEM_MODEL records
   the choice only on success and returns EINVAL on failure. Clone inherits the choice,
-  recreation must honor it and exec resets it to Arm ordering.
+  recreation must honor it and exec selects the mode for the new image.
+  [x86-64 tasks](x86.md) require TSO throughout execution.
 
 ## Exits and synchronization
 

@@ -257,7 +257,7 @@ static int populate_proc(const char *guest, char *out, int follow) {
                         mem / 1024, mem / 2048, mem / 2048);
   } else if (!rest && !strcmp(name, "cpuinfo")) {
     int n = 1; size_t l = sizeof n; sysctlbyname("hw.ncpu", &n, &l, NULL, 0);
-    // (an x86-64 program's: the CPU FEX shows it, as its runner put it, each processor a core of one package)
+    // (an x86-64 program's: the CPU FEX shows it, each processor a core of one package)
     if (OPEN() && sys_x86 && dkl_x86_cpuinfo[0])
       for (int k = 0; k < n; k++)
         fprintf(f, "processor\t: %d\n%sphysical id\t: 0\nsiblings\t: %d\ncore id\t\t: %d\ncpu cores\t: %d\napicid\t\t: %d\n\n", k, dkl_x86_cpuinfo, n, k, n, k);

@@ -1,5 +1,4 @@
-// An x86-64 program's system calls, as its runner (dkl-amd64: FEX's JIT, scripts/fex/runner) hands them
-// over: svc with x8 = DKL_X86 + x86-64's number, its arguments in x0..x5 (rdi, rsi, rdx, r10, r8, r9).
+// The engine translates x86-64 syscall arguments to the arm64 Linux ABI.
 // Each becomes its arm64 counterpart, the same call where Linux has one under another number, the *at
 // form of an old one (open, access, ...); the rest ENOSYS (vm_syscall).
 #include "vm.h"
@@ -55,11 +54,24 @@ int x86_call(uint64_t *a, int *post) {
   int r = -1;
   *post = 0;
   if (n < sizeof same / sizeof *same && same[n]) r = same[n];
-  if (n >= 424 && n < 470 && n != 435) r = (int)n;  // (from pidfd_send_signal on, one numbering for both; clone3 the runner's)
+  if (n >= 424 && n < 470) r = (int)n;  // (from pidfd_send_signal on, one numbering for both)
   if (n == 257) a[2] = oflags(a[2], 1);  // openat's flags
   if (n == 72 && a[1] == 4) a[2] = oflags(a[2], 1);  // fcntl F_SETFL
   if (n == 72 && a[1] == 3) *post = X86_GETFL;  // F_GETFL: x86-64's bits back
   if (r < 0) switch (n) {  // an old call: its *at form, the working directory's (AT_FDCWD)
+    case 7:  // poll with a millisecond timeout, converted by vm_syscall
+      a[2] = a[3] = 0; r = 73; break;
+    case 23:  // select with a timeval
+      a[5] = 0; r = 72; break;
+    case 34:  // pause
+      a[0] = a[1] = a[2] = a[3] = 0; r = 73; break;
+    case 78: r = 61; break;  // getdents, type at the end
+    case 132: case 235:  // utime, utimes
+      a[2] = a[1]; a[1] = a[0]; a[0] = (uint64_t)-100;
+      // fall through
+    case 261: a[3] = 0; r = 88; break;  // futimesat
+    case 213: a[0] = 0; r = 20; break;  // epoll_create
+    case 232: a[4] = 0; r = 22; break;  // epoll_wait
     case 2:  // open (path, flags, mode)
       a[3] = a[2]; a[2] = oflags(a[1], 1); a[1] = a[0]; a[0] = (uint64_t)-100; r = 56; break;
     case 85:  // creat (path, mode): openat O_CREAT|O_WRONLY|O_TRUNC
@@ -99,7 +111,7 @@ int x86_call(uint64_t *a, int *post) {
       a[3] = 0; r = 74; break;
     case 284:  // eventfd (count)
       a[1] = 0; r = 19; break;
-    case 57: case 58:  // fork, vfork: clone with SIGCHLD (the runner's whole process copied, FEX's state too)
+    case 57: case 58:  // fork, vfork: clone with SIGCHLD
       a[0] = 17; a[1] = a[2] = a[3] = a[4] = 0; r = 220; break;
     case 4: case 6:  // stat, lstat (path, buf): newfstatat, x86-64's struct stat made of arm64's
       a[3] = n == 6 ? 0x100 : 0; a[2] = a[1]; a[1] = a[0]; a[0] = (uint64_t)-100; *post = X86_STAT1; r = 79; break;

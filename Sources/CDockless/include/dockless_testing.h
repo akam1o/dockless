@@ -183,6 +183,9 @@ int setup_process(struct mm *m, const char *path, char **argv, char **envp, uint
 int user_write(struct mm *m, uint64_t va, const void *in, size_t n);
 int user_read(struct mm *m, uint64_t va, void *out, size_t n);
 int user_ok(struct mm *m, uint64_t va, uint64_t len);
+int dkl_test_x86_compile(struct mm *m, uint64_t pc, uint64_t *entry, uint64_t *frame);
+// The translated branch's destination, zero for the local miss stub, UINT64_MAX for no such exit.
+uint64_t dkl_test_x86_branch(struct mm *m, uint64_t from, uint64_t to);
 // the area holding va: 1 and its range, protection (PROT_*), flags (MAP_*) and file offset; 0 if none
 int dkl_test_vma(struct mm *m, uint64_t va, uint64_t *start, uint64_t *end, int *prot, int *flags, uint64_t *off);
 int dkl_test_vma_count(struct mm *m);
@@ -190,7 +193,7 @@ void dkl_test_mm_brk(struct mm *m, uint64_t *base, uint64_t *cur);
 uint64_t dkl_test_gx(struct mm *m, uint64_t a);  // gx() with m as the thread's address space
 // the page entry of va: 0 without one; else 1, with its frame's reference count and whether the entry
 // is valid, writable at EL0, and copy-on-write
-int dkl_test_pte(struct mm *m, uint64_t va, uint32_t *refs, int *valid, int *writable, int *cow);
+int dkl_test_pte(struct mm *m, uint64_t va, uint32_t *refs, int *valid, int *writable, int *executable, int *cow);
 
 // ---- vm/process.c, vm/signal.c, vm/procfs.c, vm/shm.c, vm/futex.c: processes and tasks without
 // threads or vCPUs (a task here never runs: it is what calls are made for)

@@ -11,6 +11,7 @@
 #pragma once
 #include "../internal.h"
 #include "vcpu.h"
+#include "fex_host.h"
 #include <dockless.h>
 #include <CoreServices/CoreServices.h>
 #include <dispatch/dispatch.h>
@@ -93,6 +94,10 @@ typedef struct sobj {
 static inline int64_t sobj_base(const sobj_t *o) { return o->phase ? (int64_t)o->phase - (int64_t)CH : 0; }
 
 struct mm {
+  int x86;
+  fex_context *fex;
+  uint64_t *jit_chunks;
+  size_t njit, cap_jit;
   pthread_mutex_t lock;  // recursive: a host fault may come while this thread works on the mm
   uint64_t root;         // level-1 table PA
   int asid;
@@ -115,6 +120,7 @@ struct mm {
   int objs;              // an object area was made here (io_plan then pins object pages)
   int skews;             // a skew area was made here (vma_t skew): host addresses of a page then looked up (vm_gh)
 };
+static inline uint64_t mm_limit(const mm_t *m) { return m->x86 ? X86_LIMIT : VA_SIZE; }
 #define WA(m, va) win_va((m), (va), 1)
 #define WIN_POOL 8
 
@@ -132,6 +138,7 @@ typedef struct vtask {
   proc_t *proc;
   mm_t *mm;
   vcpu_t vcpu;
+  fex_thread *fex;
   ctx_t ctx;           // what sys/ sees of a system call
   uint64_t clear_tid;  // CLONE_CHILD_CLEARTID / set_tid_address
   int dead;            // its process exited: stop at the next exit
@@ -235,8 +242,7 @@ struct proc {
   int itimer[3];        // setitimer's three timers: their slots in vtimers, +1
   struct dkl_ids ids;   // uid and gid, real, effective and saved: its first thread's, as /proc and the others see it
   struct dkl_pflags pflags;  // what prctl keeps of it (dumpable, THP)
-  uint64_t x86_upcall;  // an x86-64 program's runner: where its handlers' signals go (vm/signal.c); 0: none
-  int x86;              // the program is an x86-64 one (its runner what runs): the runner's own calls are no seccomp filter's
+  int x86;
   char exe[1024];       // for /proc: the program (guest path), its arguments and environment (NUL-separated)
   char name[256];       // and its name (comm, stat, status): the file exec was given, a script's own for a script
   uint32_t dump_filter;  // /proc/<pid>/coredump_filter's bits (Linux's 9): kept across exec, a fork's from its parent
@@ -319,7 +325,6 @@ static inline void tlb_changed(mm_t *m) {
   else __atomic_store_n(&m->tlb_dirty, 1, __ATOMIC_RELEASE);
 }
 extern int vm_log;
-extern int vm_stats;
 extern int vcpu_demand;
 extern int hrefs[HREF_MAX];
 extern uint64_t hwino[HREF_MAX];
@@ -392,14 +397,11 @@ int setup_process(mm_t *m, const char *path, char **argv, char **envp, uint64_t 
 int setup_exec(mm_t *m, const char *path, char **argv, char **envp, uint64_t *entry, uint64_t *sp_out, struct dkl_ids *ids, char *ran, size_t rn);
 int pdeath_live_locked(vtask_t *u);  // u's PR_SET_PDEATHSIG, none once its process's ids changed since (proc_lock held)
 int exec_took_setid(void);  // the last setup_exec on this thread took its program's set-ID bits
-int exec_ran_runner(void);  // the last setup_exec on this thread loaded the x86-64 runner (an x86-64 program)
 void exec_first(int fd, int dir, int cloexec, int nofollow);  // the next setup_exec on this thread, as execveat asks: the file host fd fd has open, or a name below host fd dir (path /dev/fd/N/name); the guest fd close-on-exec; AT_SYMLINK_NOFOLLOW
-void exec_pass_fd(proc_t *p, mm_t *m);  // after setup_exec and exec's closing: an x86-64 program's file for FEX (AT_EXECFD)
-int exec_passing(void);  // setup_exec left an x86-64 program's file for exec_pass_fd
-int exec_pass_room(proc_t *p);  // a number for it once exec's descriptors close (proc_lock held)
-void exec_pass_drop(void);  // let it go (exec failing)
 void park(vtask_t *t);
 void park_keep(vtask_t *t);
+void x86_start(vtask_t *t, regs_t *r, vtask_t *parent, uint64_t flags, uint64_t sp, uint64_t tls);
+void x86_stop(vtask_t *t);
 void vcpu_yield(vtask_t *t);
 void unpark(vtask_t *t);
 int64_t vm_mmap(mm_t *m, uint64_t addr, uint64_t len, int prot, int lflags, int fd, uint64_t off);
@@ -533,11 +535,10 @@ int seccomp_status(vtask_t *t, int *filters);
 int user_str(mm_t *m, uint64_t va, char *buf, size_t n);  // a guest string copied out: -EFAULT, or -ENAMETOOLONG past n
 void fd_tables_init(void);
 int vm_syscall(vtask_t *t);
-#define DKL_X86 0x10000  // x8 = DKL_X86 + an x86-64 system call's number: the x86-64 runner's (vm/x86.c)
+#define DKL_X86 0x10000  // x8 = DKL_X86 + an x86-64 system call's number: internal to vm/x86.c
 enum { X86_SAME_FD = 1, X86_STAT1, X86_STAT2, X86_UNAME, X86_GETFL };  // x86_post's
 int x86_call(uint64_t *a, int *post);
 int64_t x86_post(int post, mm_t *m, const uint64_t *orig, int64_t r);
-extern int dkl_amd64_runner;  // the x86-64 runner (dkl-amd64), open on the Mac before the sandbox; -1: none
 int vm_proc(const char *guest, char *out, int follow, const char *dir);
 int vm_adopt(const int *h, int n, int *g);
 int vm_fd(int g);

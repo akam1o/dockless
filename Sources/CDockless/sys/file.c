@@ -97,8 +97,8 @@ int64_t do_getdents64(int fd, char *buf, size_t n) {
     *(uint64_t *)r = e->d_ino;
     *(int64_t *)(r + 8) = telldir(dp);
     *(uint16_t *)(r + 16) = rec;
-    r[18] = node && e->d_ino == node ? DT_CHR : e->d_type;
-    memcpy(r + 19, e->d_name, nl + 1);
+    r[sys_old_getdents ? rec - 1 : 18] = node && e->d_ino == node ? DT_CHR : e->d_type;
+    memcpy(r + (sys_old_getdents ? 18 : 19), e->d_name, nl + 1);
     off += rec;
   }
   dir_release(ds);

@@ -51,10 +51,9 @@ Nothing to boot, nothing to size in advance, and a stopped container's memory is
 dockless is an early prototype, for development. A runtime with a real Linux kernel in a VM
 ([Related work](#related-work)) is the one to choose when you need:
 
-- **amd64 images that start many programs, or JIT code of their own.** linux/amd64 images run with
-  [FEX](https://fex-emu.com), their computation at about native speed, but each program they start
-  costs some 50 ms more, and a runtime that compiles code as it runs is much slower (the JVM's
-  `javac -help` takes 8–17 s, against 0.8 s in the image's arm64 one).
+- **amd64 images that start many programs or generate code at runtime.** The built-in
+  [FEXCore translator](docs/x86.md) translates x86-64 code as each program runs. Repeated
+  launches and JIT compilation can be costly. Prefer a linux/arm64 image when available.
 - **A real Linux kernel**: privileged containers, namespaces, cgroups, iptables, FUSE, ptrace,
   io_uring.
 - **Isolation you can rely on.** dockless keeps containers in ([Security](#security)), but is no kernel:
@@ -118,12 +117,9 @@ docker build -t app .
 - Experimental [GPU support](docs/gpu.md) exposes `/dev/dri/renderD128` with `--gpus all` or
   `--device /dev/dri`. Use trusted images only. The renderer runs outside the engine sandbox.
 - linux/amd64 images run with `--platform linux/amd64`, or when an image has no arm64 one: their x86-64
-  programs run with FEX's JIT (FEXCore), dockless itself their kernel. The runner, `dkl-amd64`, comes
-  with dockless, beside it (a build from source makes it with `make fex`; `scripts/fex/*.patch` are
-  what dockless changes in FEX). A container sees nothing of FEX: the engine loads the runner from the
-  Mac for an amd64 container's x86-64 programs (only theirs: an x86-64 program in an arm64 container is
-  an exec format error, as on an arm64 Linux host), and answers their system calls as x86-64 Linux does
-  (`uname` says x86_64). Their threads run in x86's memory order (the Mac's TSO mode). A set-ID x86-64
+  programs run through [FEXCore](docs/x86.md). The engine translates x86-64 instructions and
+  handles Linux system calls. The VM executes the translated blocks in hardware TSO mode.
+  dockless chooses this path from the ELF machine type on each exec. A set-ID x86-64
   program runs as its caller (as binfmt_misc without its C flag runs one). Builds default to arm64. As in
   Docker's containerd image store, a tag keeps the image of each platform pulled under it:
   `docker images` lists it once for each, and `--platform` picks one (arm64 when none is asked for).
@@ -172,7 +168,7 @@ docker compose build
 On first use dockless pulls a digest-pinned version of Docker's official `docker/dockerfile:1`
 frontend. It runs as a Linux arm64 program and translates the Dockerfile into BuildKit's LLB
 graph. The Swift solver runs each target platform separately and updates the local tag after
-all platforms succeed. Running amd64 commands requires `bin/dkl-amd64` from `make fex`.
+all platforms succeed. The engine runs amd64 commands through its built-in FEXCore translator.
 
 Use the default Buildx `docker` driver with the dockless context. Both the CLI and
 Compose can use the built-in builder. Workflows that create a separate builder with
@@ -363,7 +359,8 @@ library. The engine never runs in the app's own process: the process it runs in 
 container's kernel (sandboxed to the container's files, its signals taken, its one VM), so each
 container is an engine process the app spawns. The app's own executable can be that engine: it calls
 `Engine.runIfInvoked()` first thing in `main` and is signed with the `com.apple.security.hypervisor`
-entitlement (`signing/dockless.entitlements`).
+entitlement (`signing/dockless.entitlements`). SwiftPM links [FEXCore](docs/x86.md) statically
+through `DocklessKit`, so the app can run x86-64 programs without a separate FEX installation.
 
 ```swift
 import DocklessKit
@@ -499,10 +496,11 @@ Not yet:
 
 ## Build from source
 
-With Xcode's Swift 6 toolchain:
+Use Xcode's Swift 6 toolchain. SwiftPM compiles [FEXCore](BUILDING.md#fex) and its dependencies
+from the sources included in dockless. See [Updating FEXCore](BUILDING.md#updating-fexcore).
 
 ```sh
-make release && make install   # bin/dockless, signed with the hypervisor entitlement (and make fex's bin/dkl-amd64, make init's bin/docker-init, make gpu's libraries), into /usr/local/bin (DEST_DIR=... elsewhere)
+make release && make install   # bin/dockless, signed with the hypervisor entitlement (and make init's bin/docker-init, make gpu's libraries), into /usr/local/bin (DEST_DIR=... elsewhere)
 dockless service install            # then the docker context, as above; brew install docker docker-compose for the CLI
 ```
 
@@ -510,7 +508,6 @@ dockless service install            # then the docker context, as above; brew in
 make               # bin/dockless (debug)
 make test          # unit tests (the server, builds, pulls, the engine without a VM)
 make integration   # dockless on Linux programs, and Docker's own CLI and compose on dockless serve; needs zig
-make fex           # bin/dkl-amd64, the x86-64 runner for linux/amd64 images (make install takes it too); needs zig, cmake and ninja
 make init          # bin/docker-init, what --init runs a container's command under (make install takes it too); needs zig
 ```
 
@@ -520,5 +517,5 @@ installing, formatting, debugging.
 ## License
 
 [MIT License](LICENSE). dockless includes Zstandard's decompressor (BSD,
-`Sources/CZstd`), the x86-64 runner FEX and the libraries built into it, and `--init`'s tini; [NOTICE](NOTICE)
+`Sources/CZstd`), FEXCore and its dependencies, and `--init`'s tini; [NOTICE](NOTICE)
 lists them, [LICENSES/](LICENSES) has their texts, and the release's dockless.zip carries all three.

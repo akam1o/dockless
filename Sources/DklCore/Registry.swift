@@ -16,7 +16,7 @@ public enum Registry {
     static let maxBlob: UInt64 = 8 << 30  // one layer
 
     // the architectures dockless runs, in the order an index's are preferred: arm64 natively, amd64 with
-    // FEX (CDockless's vm/elf.c, scripts/build-fex.sh)
+    // FEX (CDockless's vm/elf.c, Sources/FEXCore)
     public static let arches = ["arm64", "amd64"]
     // a platform as Docker writes it (linux/amd64, linux/arm64/v8, linux/x86_64) as one of arches, or nil
     public static func arch(platform p: String) -> String? {

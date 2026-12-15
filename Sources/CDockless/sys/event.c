@@ -266,7 +266,8 @@ int64_t do_epoll_ctl(int ep, int op, int fd, struct lepoll_event *ev) {
   int chr = !fstat(fd, &st) && S_ISCHR(st.st_mode);
   uint32_t e = ev->events;
   unsigned short extra = ((e & EPOLLET) ? EV_CLEAR : 0) | ((e & EPOLLONESHOT) ? EV_ONESHOT : 0);
-  void *ud = (void *)ev->data;
+  void *ud;
+  memcpy(&ud, (char *)ev + (sys_x86 ? 4 : 8), sizeof ud);  // packed on x86-64
   struct kevent m[4], got[4];
   int nm = 0;
   if (op == 3) {  // MOD: both go, and what is wanted is added afresh (EV_ADD on a knote that exists keeps its
@@ -288,6 +289,8 @@ int64_t do_epoll_ctl(int ep, int op, int fd, struct lepoll_event *ev) {
 }
 
 int64_t do_epoll_wait(int ep, struct lepoll_event *out, int max, int ms) {
+  struct lepoll_event events[256], *guest = out;
+  if (sys_x86) out = events;
   struct kevent k[256];
   if (max > 256) max = 256;
   struct timespec ts = {ms / 1000, (ms % 1000) * 1000000L};
@@ -304,6 +307,11 @@ int64_t do_epoll_wait(int ep, struct lepoll_event *out, int max, int ms) {
     if (j == m) { out[m].events = 0; out[m].data = (uint64_t)k[i].udata; out[m].pad = (uint32_t)k[i].ident; m++; }
     out[j].events |= ev;
   }
-  for (int j = 0; j < m; j++) out[j].pad = 0;
+  for (int j = 0; j < m; j++) {
+    if (sys_x86) {
+      memcpy((char *)guest + j * 12, &out[j].events, 4);
+      memcpy((char *)guest + j * 12 + 4, &out[j].data, 8);
+    } else out[j].pad = 0;
+  }
   return m;
 }

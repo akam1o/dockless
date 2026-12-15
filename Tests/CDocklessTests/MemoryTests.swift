@@ -40,12 +40,13 @@ private struct Pte {
     var refs: UInt32 = 0
     var valid: Int32 = 0
     var writable: Int32 = 0
+    var executable: Int32 = 0
     var cow: Int32 = 0
 }
 
 private func pte(_ m: OpaquePointer, _ va: UInt64) -> Pte? {
     var p = Pte()
-    return dkl_test_pte(m, va, &p.refs, &p.valid, &p.writable, &p.cow) == 1 ? p : nil
+    return dkl_test_pte(m, va, &p.refs, &p.valid, &p.writable, &p.executable, &p.cow) == 1 ? p : nil
 }
 
 private func munmap(_ m: OpaquePointer, _ a: UInt64, _ len: UInt64) {
@@ -54,7 +55,7 @@ private func munmap(_ m: OpaquePointer, _ a: UInt64, _ len: UInt64) {
     unmap_range(m, a, a + len)
 }
 
-/// a minimal arm64 ELF: one PT_LOAD of the whole file (and some bss), maybe a PT_INTERP
+/// a minimal ELF: one PT_LOAD of the whole file (and some bss), maybe a PT_INTERP
 private func elf(type: UInt16, vaddr: UInt64, entry: UInt64, interp: String? = nil, machine: UInt16 = 183) -> Data {
     var d = Data(count: 0x200)
     func put<T: FixedWidthInteger>(_ v: T, _ at: Int) { withUnsafeBytes(of: v.littleEndian) { d.replaceSubrange(at..<at + MemoryLayout<T>.size, with: $0) } }
@@ -366,6 +367,106 @@ extension Engine {
             #expect(vm_brk(m, base + 16384) == Int64(base))  // a mapping in the way
         }
 
+        @Test func x86DirectLinks() throws {
+            let m = mm_new()!
+            defer { mm_put(m) }
+            let src: UInt64 = 0x2000_0000
+            let dst = src + 4096
+            try #require(vm_mmap(m, src, 8192, rw, anonPrivate | 0x10, -1, 0) == Int64(src))
+            // jz dst, call dst, jmp dst and a self loop. The conditional falls through to the call.
+            let bytes: [UInt8] = [0x0f, 0x84, 0xfa, 0x0f, 0, 0, 0xe8, 0xf5, 0x0f, 0, 0, 0xe9, 0xf0, 0x0f, 0, 0, 0xeb, 0xfe]
+            for (i, byte) in bytes.enumerated() { poke(m, src + UInt64(i), byte) }
+            poke(m, dst, 0xc3)
+            try #require(vm_mprotect(m, src, 8192, 5) == 0)
+            var frame: UInt64 = 0
+            func compile(_ pc: UInt64) throws -> UInt64 {
+                var entry: UInt64 = 0
+                let result = dkl_test_x86_compile(m, pc, &entry, &frame)
+                try #require(result == 0 && entry != 0)
+                return entry
+            }
+            _ = try compile(src)
+            #expect(pte(m, frame + 12288)?.writable == 0)
+            #expect(pte(m, frame + 16384)?.writable == 0)
+            #expect(pte(m, frame + 16384)?.executable == 0)
+            #expect(pte(m, frame + 32768) == nil)  // the rest of the table is allocated on growth
+            #expect(dkl_test_x86_branch(m, src, dst) == 0)
+            let call = try compile(src + 6)
+            #expect(dkl_test_x86_branch(m, src, src + 6) == call)
+            let target = try compile(dst)
+            _ = try compile(src + 11)  // target already published
+            let loop = try compile(src + 16)
+            #expect(dkl_test_x86_branch(m, src + 16, src + 16) == loop)
+            let callers = [src, src + 6, src + 11]
+            for pc in callers { #expect(dkl_test_x86_branch(m, pc, dst) == target) }
+            #expect(vm_madvise(m, dst, 4096, 4) == 0)
+            for pc in callers { #expect(dkl_test_x86_branch(m, pc, dst) == 0) }
+            #expect(dkl_test_x86_branch(m, src, src + 6) == call)
+            #expect(vm_mprotect(m, dst, 4096, rw) == 0)
+            poke(m, dst, 0xc3)
+            #expect(vm_mprotect(m, dst, 4096, 5) == 0)
+            let replacement = try compile(dst)
+            #expect(replacement != target)
+            for pc in callers { #expect(dkl_test_x86_branch(m, pc, dst) == replacement) }
+        }
+
+        @Test func x86SecondPageInvalidatesEntry() throws {
+            let m = mm_new()!
+            defer { mm_put(m) }
+            let page: UInt64 = 0x2100_0000
+            try #require(vm_mmap(m, page, 8192, rw, anonPrivate | 0x10, -1, 0) == Int64(page))
+            let pc = page + 4093
+            let bytes: [UInt8] = [0xb8, 1, 2, 3, 4, 0xc3]  // mov eax, imm32 across the boundary, then ret
+            for (i, byte) in bytes.enumerated() { poke(m, pc + UInt64(i), byte) }
+            try #require(vm_mprotect(m, page, 8192, 5) == 0)
+            var first: UInt64 = 0
+            var next: UInt64 = 0
+            var frame: UInt64 = 0
+            try #require(dkl_test_x86_compile(m, pc, &first, &frame) == 0)
+            try #require(dkl_test_x86_compile(m, pc, &next, &frame) == 0)
+            #expect(next == first)
+            try #require(vm_mprotect(m, page + 4096, 4096, rw) == 0)
+            poke(m, page + 4096, 5)
+            try #require(vm_mprotect(m, page + 4096, 4096, 5) == 0)
+            try #require(dkl_test_x86_compile(m, pc, &next, &frame) == 0)
+            #expect(next != first)
+        }
+
+        @Test func x86LoadAndCompile() throws {
+            let b = Box()
+            b.dir("/bin")
+            var data = elf(type: 3, vaddr: 0, entry: 0x100, machine: 62)
+            data.replaceSubrange(0x100..<0x103, with: [0x31, 0xc0, 0xc3])  // xor eax,eax; ret
+            try data.write(to: URL(fileURLWithPath: b.host("/bin/x")))
+            chmod(b.host("/bin/x"), 0o755)
+            let m = mm_new()!
+            defer { mm_put(m) }
+            var argv = cArgs(["custom", "arg"])
+            var envp = cArgs([])
+            defer { (argv + envp).forEach { free($0) } }
+            var pc: UInt64 = 0
+            var sp: UInt64 = 0
+            try #require(setup_process(m, "/bin/x", &argv, &envp, &pc, &sp) == 0)
+            let st = InitialStack(m, sp)
+            #expect(st.argv == ["custom", "arg"] && st.aux[2] == nil && st.aux[9] == pc)
+            #expect(guestString(m, st.aux[15] ?? 0) == "x86_64")
+            #expect(sp < 1 << 47 && pc < 1 << 47)
+            var target: UInt64 = 0
+            var frame: UInt64 = 0
+            try #require(dkl_test_x86_compile(m, pc, &target, &frame) == 0)
+            #expect(target >= 1 << 47 && pte(m, target)?.writable == 0)
+            #expect(frame >= 1 << 47 && pte(m, frame)?.writable == 1)
+            #expect(pte(m, pc)?.executable == 0 && pte(m, target)?.executable == 1 && pte(m, frame)?.executable == 0)
+            #expect(area(m, target) == nil && area(m, frame) == nil)
+            #expect(vm_mmap(m, frame, 4096, rw, anonPrivate | 0x10, -1, 0) < 0)
+            let child = mm_fork(m)!
+            defer { mm_put(child) }
+            #expect(pte(child, frame) == nil && pte(child, target) == nil)
+            let page = pc & ~UInt64(4095)
+            #expect(vm_mprotect(m, page, 4096, rw) == 0)
+            #expect(dkl_test_x86_compile(m, pc, &target, &frame) == 11)
+        }
+
         @Test func anInterpreterRunsFirst() throws {
             let b = Box()
             b.dir("/bin")
@@ -414,7 +515,7 @@ extension Engine {
             #expect(load("/bin/script", env: &envp) == (0, ["/bin/sh", "-e", "/bin/script", "arg"]))
             #expect(load("/bin/loop1", env: &envp).0 == -40)  // ELOOP
             #expect(load("/bin/text", env: &envp).0 == -8)  // ENOEXEC
-            #expect(load("/bin/x86", env: &envp).0 == -8)
+            #expect(load("/bin/x86", env: &envp).0 == 0)
             #expect(load("/bin/plain", env: &envp).0 == -13)  // EACCES
             #expect(load("/bin", env: &envp).0 == -13)
             #expect(load("/bin/none", env: &envp).0 == -2)

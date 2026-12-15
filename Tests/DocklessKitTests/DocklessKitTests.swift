@@ -32,10 +32,9 @@ private func readAll(_ h: FileHandle) -> String { String(decoding: h.readDataToE
                 "-v", "/Users/a/p:/project", "-v", "/x:/y:ro", "--lower", "/s/chains/abc", "/r", "/bin/sh", "-c", "true",
             ])
         c.tty = false
-        c.amd64Runner = "/a/dkl-amd64"
         #expect(c.engineArguments.prefix(1) == ["--ids"])
         #expect(!c.engineArguments.contains { $0.hasSuffix("-pids") })
-        #expect(c.engineArguments.contains("--amd64"))
+        #expect(!c.engineArguments.contains("--amd64"))
     }
 
     // the stand-in engine: its arguments and environment (fd 3) to stdout, its directory to stderr, then the
@@ -117,12 +116,11 @@ private func readAll(_ h: FileHandle) -> String { String(decoding: h.readDataToE
         defer { FileManager.default.changeCurrentDirectoryPath(here) }
         var c = Configuration(root: "rootfs", command: ["/bin/true"])
         c.engine = "engine"
-        c.amd64Runner = "dkl-amd64"
         c.mounts = [.init(host: "proj", guest: "/p")]
         let ctr = try Container.start(c)
         ctr.signal(0)
         let out = String(decoding: ctr.output.readDataToEndOfFile(), as: UTF8.self)
-        #expect(out.contains("-v \(d)/proj:/p --amd64 \(d)/dkl-amd64 \(d)/rootfs /bin/true\n"))
+        #expect(out.contains("-v \(d)/proj:/p \(d)/rootfs /bin/true\n"))
         #expect(ctr.waitUntilExit() == 0)
     }
 

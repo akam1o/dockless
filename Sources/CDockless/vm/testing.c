@@ -75,12 +75,13 @@ int64_t dkl_test_futex(vtask_t *t, uint64_t *a) {
   dkl_mm = was;
   return r;
 }
-int dkl_test_pte(mm_t *m, uint64_t va, uint32_t *rc, int *valid, int *writable, int *cow) {
+int dkl_test_pte(mm_t *m, uint64_t va, uint32_t *rc, int *valid, int *writable, int *executable, int *cow) {
   uint64_t *e = pte_walk(m, m->root, va, 0);
   if (!e || !has_frame(*e)) return 0;
   *rc = *refs(CH_TRUNC((*e & PTE_ADDR) - RAM_IPA) + RAM_IPA);
   *valid = (*e & PTE_VALID) != 0;
   *writable = *valid && !(*e & PTE_AP_RO);
+  *executable = *valid && !(*e & PTE_UXN);
   *cow = (*e & PTE_COW) != 0;
   return 1;
 }
@@ -147,3 +148,28 @@ int dkl_test_deliver_dropped(vtask_t *t) {
   return deliver(t, 0) == 0 && !t->proc->zombie && !(deliverable(t) & SIGBIT(sig));
 }
 void dkl_test_set_control_fd(int fd) { dkl_control_fd = fd; }
+
+// Run the compiler half of a dispatch miss without creating a VM. Expose
+// only the guest entry and frame addresses so tests can inspect their PTEs.
+int dkl_test_x86_compile(mm_t *m, uint64_t pc, uint64_t *entry, uint64_t *frame) {
+  regs_t r = {.pc = pc};
+  vtask_t t = {.mm = m};
+  x86_start(&t, &r, NULL, 0, 0, 0);
+  uint64_t addr;
+  int sig = fex_svc(t.fex, 0x501, &r, &addr);
+  *frame = r.x[28];
+  *entry = fex_target(t.fex, pc);
+  x86_stop(&t);
+  return sig;
+}
+
+// Inspect the instruction published in RAM, independently of the host target map.
+uint64_t dkl_test_x86_branch(mm_t *m, uint64_t from, uint64_t to) {
+  uint64_t site = m->fex ? fex_site(m->fex, from, to) : 0;
+  if (!site) return UINT64_MAX;
+  uint64_t *e = pte_walk(m, m->root, site, 0);
+  uint32_t insn = *(uint32_t *)((char *)pa_host(*e & PTE_ADDR) + (site % PG));
+  if (insn >> 26 != 5) return UINT64_MAX;
+  int32_t offset = (int32_t)(insn << 6) >> 4;
+  return offset == 4 ? 0 : site + offset;
+}

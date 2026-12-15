@@ -18,17 +18,37 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-protobuf.git", from: "1.30.0"),
     ],
     targets: [
+        // Darwin/arm64 FEXCore and the engine bridge. Only CDockless uses the C interface in vm/fex_host.h.
+        .target(
+            name: "FEXCore", exclude: ["README.md"], publicHeadersPath: "host",
+            cSettings: [
+                .headerSearchPath("."), .headerSearchPath("../CDockless/vm"),
+                .headerSearchPath("vendor/Generated"),
+                .headerSearchPath("vendor/FEXCore/Source"),
+                .headerSearchPath("vendor/FEXCore/include"),
+                .headerSearchPath("vendor/FEXHeaderUtils"),
+                .headerSearchPath("vendor/CodeEmitter"),
+                .headerSearchPath("vendor/External/fmt/include"),
+                .headerSearchPath("vendor/External/xxhash"),
+                .headerSearchPath("vendor/External/unordered_dense/include"),
+                .headerSearchPath("vendor/External/cephes/include"),
+                .headerSearchPath("vendor/External/SoftFloat-3e/include"),
+                .headerSearchPath("vendor/External/SoftFloat-3e/include/SoftFloat-3e"),
+                .define("NDEBUG"), .define("ARCHITECTURE_arm64"), .define("FEX_DISABLE_TELEMETRY"),
+                .define("FEXCORE_PRESERVE_ALL_ATTR", to: "__attribute__((preserve_all))"),
+                .define("INLINE", to: "static inline"), .define("INLINE_LEVEL", to: "4"),
+                .define("SOFTFLOAT_BUILTIN_CLZ"), .define("SOFTFLOAT_FAST_INT64"),
+                .define("SOFTFLOAT_FAST_DIV32TO16"), .define("SOFTFLOAT_FAST_DIV64TO32"),
+            ]),
         // Zstandard's decompressor, vendored as released (Sources/CZstd/README.md): zstd image layers
         .target(
             name: "CZstd", exclude: ["LICENSE", "README.md"], publicHeadersPath: "include",
             cSettings: [.define("ZSTD_DISABLE_ASM", to: "1"), .define("ZSTD_LEGACY_SUPPORT", to: "0"), .define("DEBUGLEVEL", to: "0")]),
         .target(
-            name: "CDockless", dependencies: ["CZstd"], publicHeadersPath: "include",
-            // (no unsafe flags, which a package depended on by version may not have: internal.h quiets unused
-            // static functions, and every global has an initializer, so none is a common symbol, as -fno-common had it)
+            name: "CDockless", dependencies: ["CZstd", "FEXCore"], publicHeadersPath: "include",
             linkerSettings: [
                 .linkedFramework("Hypervisor"), .linkedFramework("CoreServices"), .linkedLibrary("z"), .linkedLibrary("sqlite3"),
-                .linkedLibrary("bz2"), .linkedLibrary("compression"),
+                .linkedLibrary("bz2"), .linkedLibrary("compression"), .linkedLibrary("c++"),
             ]),
         // the engine spawned, a container started, signalled and waited for; images as layers
         .target(name: "DocklessKit", dependencies: ["CDockless"]),
@@ -51,5 +71,6 @@ let package = Package(
         // dockless itself, on Linux programs: needs bin/dockless (make) and zig; make integration
         .testTarget(name: "IntegrationTests", dependencies: ["CDockless"], exclude: ["Guest"]),
     ],
-    cLanguageStandard: .gnu11
+    cLanguageStandard: .gnu11,
+    cxxLanguageStandard: .gnucxx20
 )

@@ -8,7 +8,7 @@
 #
 #   make compat                 all of them (a release build)
 #   make compat IMAGES="redis php"  the ones whose name matches; scripts/compat.sh runs it directly
-#   make compat-amd64           their linux/amd64 images (scripts/compat.sh --amd64; make fex first)
+#   make compat-amd64           their linux/amd64 images (scripts/compat.sh --amd64)
 #   COMPAT_PULL=1               pull again what the store has (a tag moved since)
 #   COMPAT_RM=1                 remove each image once checked (one on disk at a time)
 #   TIMEOUT=600, TRIES=30       seconds a test may take; retry.sh's tries (amd64: 1800 and 90)
@@ -30,8 +30,7 @@ cd "$(dirname "$0")/.."
 DOCKLESS=${DOCKLESS:-$PWD/bin/dockless}
 L=public.ecr.aws/docker/library
 OUT=.test-data/compat.md
-# --amd64 (make compat-amd64): the same images' linux/amd64 ones, their x86-64 programs on FEX's JIT (the
-# runner beside $DOCKLESS: make fex's bin/dkl-amd64); slower, so longer waits. Each run keeps its rows
+# --amd64 (make compat-amd64): the same images' linux/amd64 ones, their x86-64 programs on FEX's JIT; slower, so longer waits. Each run keeps its rows
 # (.test-data/compat-ARCH.tsv) and the table shows both.
 ARCH=arm64
 [ "${1:-}" = --amd64 ] && { ARCH=amd64; shift; }
@@ -65,9 +64,6 @@ if [ -z "$BASH4" ] || [ -z "$GETOPT" ]; then
   exit 1
 fi
 mkdir -p "$DOCKLESS_HOME"
-if [ $ARCH = amd64 ] && [ ! -x "$(dirname "$DOCKLESS")/dkl-amd64" ]; then  # (the runner: beside dockless)
-  echo "compat: --amd64 needs the x86-64 runner beside $DOCKLESS: make fex" >&2; exit 1
-fi
 TMPD=$(mktemp -d)
 sh scripts/fetch-docker-tools.sh .test-data/tools
 export DOCKER_CONFIG=$PWD/.test-data/tools/config
