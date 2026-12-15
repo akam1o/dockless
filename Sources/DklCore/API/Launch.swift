@@ -14,6 +14,26 @@ extension API {
         var gpuDirectory: String?
     }
 
+    // Granting the whole card includes microphone access. Never silently widen
+    // a request for just one node or a restricted device mapping.
+    static func soundRequested(_ hc: [String: Any]) throws -> Bool {
+        var sound = false
+        for device in hc["Devices"] as? [[String: Any]] ?? [] {
+            guard let path = device["PathOnHost"] as? String else { continue }
+            if path.hasPrefix("/dev/snd/") {
+                throw APIError(500, "error gathering device information while adding custom device \"\(path)\": no such file or directory")
+            }
+            guard path == "/dev/snd" else { continue }
+            let target = device["PathInContainer"] as? String ?? ""
+            let permissions = device["CgroupPermissions"] as? String ?? ""
+            guard target.isEmpty || target == path, permissions.isEmpty || Set(permissions) == Set("rwm") || Set(permissions) == Set("rw") else {
+                throw APIError(400, "dockless supports /dev/snd only at /dev/snd with read and write access")
+            }
+            sound = true
+        }
+        return sound
+    }
+
     // lock held: the engine's arguments for c's main process, or for an exec in it
     static func launch(_ c: Ctr, exec e: Exec? = nil) throws -> Launch {
         var l = Launch()
@@ -62,6 +82,9 @@ extension API {
         }
         l.gpuDirectory = try gpuDirectory(c.hostConfig)
         a.append("--accept-execs")
+        if try soundRequested(c.hostConfig) {
+            a += ["--device", "/dev/snd"]
+        }
         a += [
             "--path-cache", "1", "--ids", "\(uid):\(uid):\(uid):\(gid):\(gid):\(gid)", "--groups", groups, "--caps", String(caps, radix: 16),
             "--net", netDir, "--ip", c.ip, "--hosts", "hosts.\(c.short)", "--hostname", c.config["Hostname"] as? String ?? c.short,

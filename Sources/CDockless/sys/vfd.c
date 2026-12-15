@@ -242,7 +242,7 @@ int sys_fd_fstat(int h, struct stat *st) {
   st->st_dev = (dev_t)l.dev; st->st_ino = l.ino; st->st_mode = (mode_t)l.mode; st->st_size = l.size; st->st_nlink = (nlink_t)l.nlink;
   return 0;
 }
-int sys_fd_getfl(int h) { struct vfile *v = vf_get(h); return v ? O_RDONLY : gpu_getfl(h, fcntl(h, F_GETFL)); }
+int sys_fd_getfl(int h) { struct vfile *v = vf_get(h); return v ? O_RDONLY : snd_getfl(h, gpu_getfl(h, fcntl(h, F_GETFL))); }
 int sys_fd_cloexec(int h) { struct vfile *v = vf_get(h); return v ? v->cloexec : (fcntl(h, F_GETFD) & FD_CLOEXEC) != 0; }
 // a path for the fd, as F_GETPATH gives one (root and the guest's path: sys_host_to_guest turns it back)
 int sys_fd_path(int h, char *out) {

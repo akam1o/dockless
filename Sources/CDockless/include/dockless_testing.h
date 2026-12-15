@@ -40,6 +40,13 @@ void dkl_test_index_close(void);
 int64_t dkl_test_syscall(int nr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
 
 int64_t dkl_test_syscall_fds(int nr, uint8_t mask, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
+// ---- vm/snd.c: manually clocked PCM device
+int dkl_test_snd_install(void);
+void dkl_test_snd_reset(void);
+void dkl_test_snd_input(int16_t sample);
+void dkl_test_snd_advance(uint64_t ns);
+unsigned dkl_test_snd_recording(int16_t *dst, unsigned size);
+
 // ---- vm/gpu.c: serialized tests, reset after releasing the guest's files and mappings
 enum dkl_test_gpu_op {
   DKL_GPU_CONTEXT_CREATE, DKL_GPU_CONTEXT_DESTROY, DKL_GPU_ATTACH, DKL_GPU_DETACH, DKL_GPU_SUBMIT,

@@ -212,8 +212,9 @@ int64_t vm_mmap(mm_t *m, uint64_t addr, uint64_t len, int prot, int lflags, int 
     filesz = (uint64_t)st.st_size > off ? st.st_size - off : 0;
     if (filesz > len) filesz = len;
     int e = gpu_mmap_obj(fd, addr, requested, &off, (lflags & 3) == MAP_SHARED ? &o : NULL);
+    if (!e && !o) e = snd_mmap_obj(fd, requested, &off, (lflags & 3) == MAP_SHARED ? &o : NULL);
     if (e) return e;
-    if (o) len = requested;  // a blob: only placement needs whole chunks
+    if (o) len = requested;  // a device mapping: only placement needs whole chunks
   }
   if (anon && (lflags & 3) == MAP_SHARED && !(addr & (CH - 1)) && !(len & (CH - 1))) {
     // shared anonymous memory: an object, so pages first touched after a fork are still the same pages

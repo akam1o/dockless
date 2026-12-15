@@ -105,9 +105,24 @@ void memfd_copy(int from, int to);
 #define GPU_NODE_MODE 020666
 #define GPU_NODE_PATH "/dev/dri/renderD128"
 
+struct stat;
+// The ALSA card (vm/snd*.c). Node indices start at 1.
+int snd_prepare(void);
+int snd_path(const char *guest, char *out);
+const char *snd_guest(const char *host);
+int snd_node(const char *host);
+int snd_minor(dev_t dev, uint64_t ino);
+const char *snd_pipe(struct stat *st);
+int snd_open(int node, int flags);
+int snd_getfl(int h, int flags);
+int snd_pcm_fd(int h);
+int snd_poll_fd(int h, short events);
+int snd_revents(int h);
+int snd_fd_node(int h);
+void snd_closed(int h);
+
 // vm/gpu.c: the GPU's render node: its tree in place of the image's (/dev/dri and parts of /sys;
 // out NULL: only whether), the node's host file (opened as the node; stat a character device 226:128)
-struct stat;
 int gpu_prepare(const char *dir);
 int gpu_sys_parent(const char *guest);
 int gpu_clean(const char *guest, char *buf, int follow);

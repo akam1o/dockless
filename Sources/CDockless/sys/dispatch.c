@@ -101,7 +101,7 @@ static int never_ready(void) {
 int sys_poll_each(struct pollfd *pf, unsigned int n, int now, const int64_t *to) {
   int copy = 0;
   for (nfds_t k = 0; !copy && k < n; k++) {
-    copy = gpu_dma_size(pf[k].fd) >= 0;
+    copy = snd_pcm_fd(pf[k].fd) || gpu_dma_size(pf[k].fd) >= 0;
     for (nfds_t j = 0; !copy && j < k; j++) copy = pf[k].fd >= 0 && pf[j].fd == pf[k].fd;
   }
   if (!copy) return now ? poll(pf, n, 0) : sys_poll_until(pf, n, to);
@@ -117,6 +117,12 @@ int sys_poll_each(struct pollfd *pf, unsigned int n, int now, const int64_t *to)
     at[k] = (int)j;
   }
   for (nfds_t k = 0; k < nu; k++) {
+    // Both PCM directions signal readiness on a read end.
+    if (snd_pcm_fd(u[k].fd)) {
+      u[k].fd = snd_poll_fd(u[k].fd, u[k].events);
+      u[k].events = POLLIN;
+      continue;
+    }
     int fd = gpu_dma_poll_fd(u[k].fd);
     if (fd < 0 && u[k].fd >= 0) { free(u); free(at); errno = ENOMEM; return -1; }
     u[k].fd = fd;
@@ -125,7 +131,9 @@ int sys_poll_each(struct pollfd *pf, unsigned int n, int now, const int64_t *to)
   if (r >= 0) {
     r = 0;
     for (nfds_t k = 0; k < n; k++) {
-      pf[k].revents = pf[k].fd < 0 ? 0 : (short)(u[at[k]].revents & (pf[k].events | POLLERR | POLLHUP | POLLNVAL));
+      int events = u[at[k]].revents;
+      if ((events & POLLIN) && snd_pcm_fd(pf[k].fd)) events = snd_revents(pf[k].fd);
+      pf[k].revents = pf[k].fd < 0 ? 0 : (short)(events & (pf[k].events | POLLERR | POLLHUP | POLLNVAL));
       r += pf[k].revents != 0;
     }
   }
@@ -216,8 +224,8 @@ static int64_t sys_prctl(const uint64_t *x) {
 #undef PTR
 }
 
-static int gpu_stat(struct stat *st) {
-  if (gpu_pipe_st(st)) return 1;
+static int device_stat(struct stat *st) {
+  if (snd_pipe(st) || gpu_pipe_st(st)) return 1;
   return gpu_anon_inode(st) != NULL;
 }
 
@@ -225,11 +233,11 @@ static int gpu_stat(struct stat *st) {
 static int stat_host(int fd, const char *path, struct stat *st) {
   if (!path) {
     if (fstat(fd, st)) return -1;
-    gpu_stat(st);
+    device_stat(st);
     return 0;
   }
   if (!strncmp(path, "/dev/fd/", 8) && path[8] && strspn(path + 8, "0123456789") == strlen(path + 8) &&
-      !fstat(atoi(path + 8), st) && gpu_stat(st)) return 0;
+      !fstat(atoi(path + 8), st) && device_stat(st)) return 0;
   return fstatat(AT_FDCWD, path, st, NFA);
 }
 
@@ -318,7 +326,7 @@ void sys_dispatch(ctx_t *c) {
       x[0] = (uint64_t)r;
       return;
     }
-    if (nr != 62 && gpu_sync_fd((int)A0)) {
+    if (nr != 62 && (snd_pcm_fd((int)A0) || gpu_sync_fd((int)A0))) {
       sun_done();
       x[0] = (uint64_t)-EINVAL;
       return;
@@ -558,6 +566,8 @@ void sys_dispatch(ctx_t *c) {
       } else if ((r = at_path((int)A0, PTR(A1), p1, !(A2 & 0100000)))) break;
       if (!place[0] && !sys_ov_on() && sys_mount_aliased(p1) && !sys_resolved_place(p1, place, sizeof place)) place[0] = 0;  // (without the layers: the place reached)
       if (!dkl_tty_path() && !strcmp(p1, "/dev/tty")) { r = -6; break; }  // no controlling terminal: ENXIO (sys/path.c)
+      int sound = snd_node(p1);
+      if (sound) { r = snd_open(sound, (int)A2); break; }
       if (gpu_node(p1)) { r = gpu_open((int)A2); break; }  // the GPU's render node (vm/gpu.c)
       // /proc/self/fd/N (or /dev/fd/N) of a host file or directory: the host's /dev/fd/N is a duplicate (its
       // offset the descriptor's, writable only if the descriptor is), where Linux opens the file anew (an
@@ -572,6 +582,7 @@ void sys_dispatch(ctx_t *c) {
         hn = atoi(p1 + 8);
         char real[PATH_MAX];
         int have = !fstat(hn, &via_st);
+        if (have && (sound = snd_fd_node(hn))) { r = snd_open(sound, (int)A2); break; }
         if (have && gpu_pipe_st(&via_st)) { r = gpu_open((int)A2); break; }
         if (have && S_ISSOCK(via_st.st_mode)) { r = -6; break; }
         if (have && (S_ISREG(via_st.st_mode) || S_ISDIR(via_st.st_mode)) && fcntl(hn, F_GETPATH, real) >= 0) {
@@ -1182,6 +1193,8 @@ void sys_dispatch(ctx_t *c) {
       struct timespec ts[4] = {st.st_atimespec, st.st_birthtimespec, st.st_ctimespec, st.st_mtimespec};
       for (int k = 0; k < 4; k++) { *(int64_t *)(o + 64 + 16 * k) = ts[k].tv_sec; *(uint32_t *)(o + 72 + 16 * k) = (uint32_t)ts[k].tv_nsec; }
       rdev_d2l(st.st_rdev, (uint32_t *)(o + 128), (uint32_t *)(o + 132));
+      int minor = snd_minor(st.st_dev, st.st_ino);
+      if (minor >= 0) { *(uint16_t *)(o + 28) = 020666; *(uint32_t *)(o + 128) = 116; *(uint32_t *)(o + 132) = minor; }
       if (gpu_node_st(&st)) { *(uint16_t *)(o + 28) = GPU_NODE_MODE; *(uint32_t *)(o + 128) = GPU_NODE_MAJOR; *(uint32_t *)(o + 132) = GPU_NODE_MINOR; }
       *(uint32_t *)(o + 136) = major(st.st_dev); *(uint32_t *)(o + 140) = minor(st.st_dev);
       r = 0; break;

@@ -74,6 +74,7 @@ int dkl_exec(const dkl_options *o, const char *path, char *const argv[]) {
   sigaction(SIGILL, &sa, NULL);
 
   sys_init(rootbuf, selfreal);
+  if (o->sound && !snd_prepare()) { fprintf(stderr, "dockless: cannot initialize /dev/snd\n"); return -5; }
   if (!gpu_prepare(o->gpu)) return -5;
   for (int k = 0; k < o->nmounts; k++) {  // bind mounts: the place in the container made, then the table
     char spec[2100], host[PATH_MAX], at[PATH_MAX];
@@ -216,6 +217,7 @@ int dkl_main(int argc, char **argv) {
       continue;
     }
     else if (!strcmp(a, "--net")) o.net_dir = v;
+    else if (!strcmp(a, "--device") && !strcmp(v, "/dev/snd")) o.sound = 1;
     else if (!strcmp(a, "--gpu-dir")) o.gpu = v;
     else if (!strcmp(a, "--ip")) o.ip = v;
     else if (!strcmp(a, "--hosts")) { if (sys_net_hosts(v)) { fprintf(stderr, "dockless: --hosts %s: a file name in the --net directory\n", v); return 2; } }
@@ -226,7 +228,7 @@ int dkl_main(int argc, char **argv) {
     i += 2;
   }
   if (argc - i < 2) {
-    fprintf(stderr, "usage: %s run [-t] [--net DIR --ip IP [--hosts FILE]] [-p GUEST:HOST]... [-e K=V]... ROOT PATH [ARGS...]\n", argv[0]);
+    fprintf(stderr, "usage: %s run [-t] [--device /dev/snd] [--net DIR --ip IP [--hosts FILE]] [-p GUEST:HOST]... [-e K=V]... ROOT PATH [ARGS...]\n", argv[0]);
     return 2;
   }
   o.root = argv[i];

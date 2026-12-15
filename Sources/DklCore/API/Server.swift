@@ -410,6 +410,7 @@ extension API {
         }
         var hc = b.removeValue(forKey: "HostConfig") as? [String: Any] ?? [:]
         _ = try gpuDirectory(hc)
+        _ = try soundRequested(hc)
         if let json = seccompJSON(hc) { _ = try seccompProgram(json, hc) }  // (a profile Docker refuses: refused at the create, as Docker's)
         let nc = b.removeValue(forKey: "NetworkingConfig") as? [String: Any] ?? [:]
         let ic = imageConfigJSON(iid)["config"] as? [String: Any] ?? [:]

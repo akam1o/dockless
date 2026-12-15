@@ -141,7 +141,7 @@ void href_put(int h) {
     close(v->wfd);
     pthread_mutex_unlock(&v->lock);
   }
-  gpu_closed(h);
+  snd_closed(h); gpu_closed(h);
   sys_close(h);
 }
 int fd_host(proc_t *p, int g) { return p->files && g >= 0 && g < p->files->n ? p->files->host[g] : -1; }
@@ -188,7 +188,7 @@ void fd_drop(proc_t *p, int g) {
 int fd_adopt(proc_t *p, int h, int min) {
   if (h < 0) return -9;
   int g = h >= MAXHOSTFD && !(h >= VFD_BASE && h < HREF_MAX) ? -24 : fd_install(p, h, min, sys_fd_cloexec(h));
-  if (g < 0) { gpu_closed(h); sys_close(h); return g; }
+  if (g < 0) { snd_closed(h); gpu_closed(h); sys_close(h); return g; }
   gpu_dma_adopt(h);
   hrefs[h] = 1;
   return g;

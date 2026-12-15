@@ -47,6 +47,7 @@ func dispatch(_ args: [String]) -> Int32 {
     case "serve": return command(1) { try Serve.main(rest) }
     case "service": return command(1) { try Service.main(rest) }
     case "unsupported": return command(1) { try Unsupported.main(rest) }
+    case "__audio": return dkl_audio_main()
     case "__gpu":
         guard rest.count == 2 else { return usage(2) }
         return dkl_gpu_renderer_main(rest[0], rest[1])

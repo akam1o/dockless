@@ -433,7 +433,7 @@ static int fd_waits(int h, short ev) {
   if (h < HREF_MAX && !hkind[h]) {
     struct stat st;
     int never = fstat(h, &st) || S_ISREG(st.st_mode) || S_ISDIR(st.st_mode) || (S_ISCHR(st.st_mode) && !isatty(h));
-    if (!never && S_ISFIFO(st.st_mode) && (gpu_dma_size(h) >= 0 || gpu_sync_fd(h))) never = 1;  // dma-buf, sync file I/O fails immediately
+    if (!never && S_ISFIFO(st.st_mode) && (snd_pcm_fd(h) || gpu_dma_size(h) >= 0 || gpu_sync_fd(h))) never = 1;  // PCM, dma-buf and sync file I/O fails immediately
     hkind[h] = never ? 1 : 2;
   }
   if (h < HREF_MAX && hkind[h] == 1) return 0;
@@ -991,6 +991,7 @@ int vm_syscall(vtask_t *t) {
       r = 0; break;
     }
     case 29: {  // ioctl: a terminal's (vm/tty.c); FIONREAD on an inotify fd is the size of its queued records
+      if (snd_ioctl(t, (int)a[0], a[1], a[2], &r)) break;
       if (gpu_ioctl(t, (int)a[0], a[1], a[2], &r)) break;  // the GPU's node, a sync file (vm/gpu.c)
       if (a[1] == 0x8912) {  // SIOCGIFCONF on a socket: lo and eth0 as sys/file.c answers for them, a struct ifreq
                              // each; struct ifconf {int len; char *buf} read once, the buffer checked as it is used

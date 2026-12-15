@@ -22,6 +22,7 @@ typedef struct dkl_options {
   int nmounts;
   int tty;                         // the caller's stdin, a terminal, is the container's too (-t)
   const char *gpu;                 // --gpu-dir DIR: host renderer libraries, NULL disables the GPU
+  int sound;                       // --device /dev/snd
 } dkl_options;
 
 // Runs the guest program at `path` (a path inside root) as the container's first process and exits
@@ -38,6 +39,7 @@ __attribute__((visibility("default"))) int dkl_exec(const dkl_options *o, const 
 // Linux signal numbers to, a line each, for the container's first process. --accept-execs: the engine makes
 // docker exec's processes (vm/exec.c); --exec: PATH run in ROOT's engine instead, as its client (client.c).
 __attribute__((visibility("default"))) int dkl_main(int argc, char **argv);
+__attribute__((visibility("default"))) int dkl_audio_main(void);
 __attribute__((visibility("default"))) int dkl_gpu_renderer_main(const char *dir, const char *name);
 
 // 1 when the calling process is in a sandbox already (an app's App Sandbox): an engine it starts inherits

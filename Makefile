@@ -16,7 +16,7 @@ all: dockless
 
 .PHONY: build
 build:
-	@$(SWIFT_BUILD) --product dockless
+	@$(SWIFT_BUILD) --product dockless -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$(CURDIR)/signing/Info.plist"
 
 .PHONY: dockless
 dockless: build

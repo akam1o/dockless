@@ -47,6 +47,7 @@ let package = Package(
         .target(
             name: "CDockless", dependencies: ["CZstd", "FEXCore"], publicHeadersPath: "include",
             linkerSettings: [
+                .linkedFramework("AudioToolbox"), .linkedFramework("AVFoundation"),
                 .linkedFramework("Hypervisor"), .linkedFramework("CoreServices"), .linkedLibrary("z"), .linkedLibrary("sqlite3"),
                 .linkedLibrary("bz2"), .linkedLibrary("compression"), .linkedLibrary("c++"),
             ]),

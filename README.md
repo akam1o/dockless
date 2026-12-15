@@ -114,6 +114,9 @@ docker build -t app .
   (or on one volume's) leaves them out, and dockless never clears an
   exclusion. Spotlight skips `~/.dockless` as a hidden directory, and the containers' roots
   (`store.noindex/`) wherever `$DOCKLESS_HOME` is.
+- Experimental [audio support](docs/audio.md) gives a container an ALSA card with
+  `--device /dev/snd`. This enables playback and microphone capture, subject to Mac permission.
+  Use trusted images only. The CoreAudio helper runs outside the engine sandbox.
 - Experimental [GPU support](docs/gpu.md) exposes `/dev/dri/renderD128` with `--gpus all` or
   `--device /dev/dri`. Use trusted images only. The renderer runs outside the engine sandbox.
 - Use `--platform linux/amd64` for 64-bit x86 or `--platform linux/386` for 32-bit x86.

@@ -410,6 +410,9 @@ void x86_stop(vtask_t *t);
 void vcpu_yield(vtask_t *t);
 void unpark(vtask_t *t);
 int64_t vm_mmap(mm_t *m, uint64_t addr, uint64_t len, int prot, int lflags, int fd, uint64_t off);
+// the ALSA card (vm/snd.c)
+int snd_mmap_obj(int h, uint64_t len, uint64_t *off, sobj_t **obj);
+int snd_ioctl(vtask_t *t, int g, uint64_t req, uint64_t arg, int64_t *r);
 // the GPU's render node (vm/gpu.c)
 int gpu_mmap_obj(int h, uint64_t addr, uint64_t len, uint64_t *off, sobj_t **obj);  // 0 and no object for ordinary files
 int gpu_ioctl(vtask_t *t, int g, uint64_t req, uint64_t arg, int64_t *r);  // the node's ioctls, a sync file's (1: answered)

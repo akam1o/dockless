@@ -29,6 +29,7 @@ public enum Engine {
     // container's status; otherwise returns. An app that is its own engine calls this before anything
     // else in main: before threads, before AppKit.
     public static func runIfInvoked(_ arguments: [String] = CommandLine.arguments) {
+        if arguments.count == 2, arguments[1] == "__audio" { exit(dkl_audio_main()) }
         if arguments.count == 4, arguments[1] == "__gpu" {
             exit(dkl_gpu_renderer_main(arguments[2], arguments[3]))
         }

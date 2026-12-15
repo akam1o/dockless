@@ -143,6 +143,33 @@ enum Wire {
         #expect(try args(probe).starts(with: ["--exec"]))  // (made with the run it is for: a new engine's)
     }
 
+    @Test func soundSelection() throws {
+        #expect(try !API.soundRequested(["Privileged": true]))
+        #expect(try !API.soundRequested(["Devices": [["PathOnHost": "/dev/dri"]]]))
+        #expect(try API.soundRequested(["Devices": [["PathOnHost": "/dev/snd"]]]))
+        for (device, status) in [
+            (["PathOnHost": "/dev/snd/controlC1"], 500),
+            (["PathOnHost": "/dev/snd", "PathInContainer": "/other"], 400),
+            (["PathOnHost": "/dev/snd", "CgroupPermissions": "w"], 400),
+        ] {
+            let response = Wire.call("POST", "/containers/create", ["Image": "unit/base:1", "HostConfig": ["Devices": [device]]])
+            #expect(response.status == status)
+        }
+        let devices = [["PathOnHost": "/dev/snd", "PathInContainer": "/dev/snd", "CgroupPermissions": "rwm"]]
+        _ = create("unit-sound", ["Cmd": ["true"], "HostConfig": ["Devices": devices]])
+        defer { remove("unit-sound") }
+        let hc = try #require(Wire.call("GET", "/containers/unit-sound/json").json["HostConfig"] as? NSDictionary)
+        #expect(hc["Devices"] as? [[String: String]] == devices)
+        API.lock.lock()
+        defer { API.lock.unlock() }
+        let c = try #require(API.container("unit-sound"))
+        let args = try API.launch(c).args
+        let option = try #require(args.firstIndex(of: "--device"))
+        #expect(args[option + 1] == "/dev/snd")
+        let probe = Exec(id: "", ctr: c.id, body: ["Cmd": ["true"]])
+        #expect(try !API.launch(c, exec: probe).args.contains("--device"))
+    }
+
     @Test func gpuSelection() throws {
         #expect(try API.gpuDirectory(["Privileged": true, "Devices": [["PathOnHost": "/dev/dri/card0"]]]) == nil)
         #expect(try API.gpuDirectory(["DeviceRequests": [["Count": 0, "Capabilities": [["gpu"]]], ["Count": -1, "Capabilities": [["video"]]]]]) == nil)

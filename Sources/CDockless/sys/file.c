@@ -105,7 +105,7 @@ int64_t do_getdents64(int fd, char *buf, size_t n) {
     errno = 0;
     struct dirent *e = readdir(dp);
     if (!e) { if (errno) err = R(-1); break; }  // (an error, not the end: what was read first, else the error)
-    int type = node && e->d_ino == node ? DT_CHR : e->d_type;
+    int type = (node && e->d_ino == node) || snd_minor(ds->dev, e->d_ino) >= 0 ? DT_CHR : e->d_type;
     size_t rec = linux_dirent(buf + off, n - off, e->d_ino, telldir(dp), type, e->d_name);
     if (!rec) { seekdir(dp, pos); if (!off) err = -22; break; }
     off += rec;
