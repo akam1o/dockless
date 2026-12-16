@@ -421,6 +421,23 @@ static void task_run(vtask_t *t) {
         if (nr == 221) { ST_ADD(st_nexec, 1); ST_ADD(st_exec, d); }
       }
       if (done) return;
+    } else if (ec == 0x24 && (esr & 0x3F) == 0x21) {  // alignment: an access the CPU will not split, not paging
+      uint64_t bad = far;
+      int code = 0;
+      int r = t->fex ? align_emulate(t, pc, &bad, &code) : -ENOSYS;
+      if (r == -EFAULT) { kill_sig = 11; t->fault_sig = 11; t->fault_addr = bad; t->fault_code = code; }  // (the page that failed)
+      else if (r == -EINVAL) { kill_sig = 11; t->fault_sig = 11; t->fault_addr = 0; t->fault_code = 0x80; }  // x86's #GP: SI_KERNEL
+      else if (r && t->fex) {  // (FEX's code: an access it should not have made)
+        kill_sig = 11; t->fault_sig = 11; t->fault_addr = far;
+        pthread_mutex_lock(&t->mm->lock);
+        t->fault_code = vma_find(t->mm, far) ? 2 : 1;
+        pthread_mutex_unlock(&t->mm->lock);
+      } else if (r) { kill_sig = 7; t->fault_sig = 7; t->fault_code = 1; t->fault_addr = far; }  // SIGBUS, BUS_ADRALN, as Linux
+      if (kill_sig && (vm_log || t->proc->act[kill_sig].handler <= 1)) {
+        uint32_t insn = 0;
+        if (insn_at(t->mm, pc, &insn)) insn = 0;
+        fprintf(stderr, "dockless: pid %d: unaligned access at %#llx (pc %#llx, esr %#llx, instruction %08x)\n", t->proc->pid, far, pc, esr, insn);
+      }
     } else if (ec == 0x24 || ec == 0x20) {  // data or instruction abort
       int write = ec == 0x24 && (esr & (1 << 6)) && !(esr & (1 << 8));
       // Decide si_code while the mapping that denied the access is still current.

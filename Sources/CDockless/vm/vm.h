@@ -365,6 +365,8 @@ void chunk_put(uint64_t pa);
 extern int tlb_quarantine;       // vCPUs exist: freed chunks wait for a completed flush (memory.c)
 uint64_t tlb_flush_issue(void);  // a flush about to be requested: its generation
 void tlb_flush_done(uint64_t gen);  // that flush completed on every vCPU
+int align_emulate(vtask_t *t, uint64_t pc, uint64_t *addr, int *code);
+int insn_at(mm_t *m, uint64_t pc, uint32_t *insn);  // an executable instruction through the page tables: 0 or -EFAULT  // an alignment fault in FEX's code performed (align.c): 0, -ENOSYS, -EFAULT
 sobj_t *sobj_file(int fd, uint64_t phase);  // the file's object (made with this phase if it has none yet)
 int64_t sobj_phase(int fd);  // the phase of the file's object, or -1 for none
 sobj_t *sobj_try_anon(void);

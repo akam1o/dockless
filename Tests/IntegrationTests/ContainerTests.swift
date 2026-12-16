@@ -689,6 +689,10 @@ import Testing
         #expect(ci.stdout == "cpuinfo 1\n")
         let lookup = try F.dockless(["/tmp/dockless-tests/x86", "lookup"])
         #expect(lookup.status == 0 && lookup.stdout == "lookup ok\n", "\(lookup.stderr)")
+        let split = try F.dockless(["/tmp/dockless-tests/x86", "splitlock"], timeout: 60)
+        #expect(split.stdout == "splitlock 100000 100000 1\n", "\(split.stderr)")
+        let splitFault = try F.dockless(["/tmp/dockless-tests/x86", "splitfault"], timeout: 60)
+        #expect(splitFault.stdout == "splitfault 1 1 1 1\n", "\(splitFault.stdout) \(splitFault.stderr)")
         let smc = try F.dockless(["/tmp/dockless-tests/x86", "smc"])
         #expect(smc.stdout == "smc 1 1 1 1 1\n")
         // x86-64's calls arm64 has not, each as Linux answers it
@@ -1188,6 +1192,12 @@ import Testing
         let r = try F.dockless(["/tmp/dockless-tests/bigio2"], timeout: 180)
         let want = try String(contentsOfFile: "\(F.repo)/Tests/IntegrationTests/Guest/bigio2.expected", encoding: .utf8)
         #expect(r.stdout == want, "\(r.stderr.prefix(300))")
+    }
+
+    // a misaligned exclusive load: SIGBUS, BUS_ADRALN (1), at that address
+    @Test func misalignedExclusiveIsSIGBUS() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/unaligned"], timeout: 30)
+        #expect(r.status == 0 && r.stdout == "sigbus code=1 addr=1\n", "\(r.stderr)")
     }
 
     // what a signal carries, to a handler, sigtimedwait and signalfd (Docker's, the same): kill's sender

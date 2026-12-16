@@ -11,6 +11,10 @@
 // ahead in the block running), by read(2) into it, through another view of a shared page (memfd's, as JITs
 // that never map a page writable and executable at once have it), by another thread.
 // "x86 clock" compares the time across threads and with the duration of a sleep.
+// "x86 splitlock": locked operations on values that cross a 16-byte boundary (an alignment fault on arm64,
+// performed by the engine), from two threads at once, none lost.
+// "x86 splitfault": such an operation across a page it may not write or that is not there faults at that
+// page, nothing written; a failing cmpxchg on a read-only page faults too; a misaligned cmpxchg16b is #GP.
 // "x86 legacy": x86-64's calls arm64 has not (poll, select, alarm and pause, time, epoll's packed
 // events, the old getdents, utime and utimes, mknod), each as Linux answers it.
 #define _GNU_SOURCE
@@ -580,7 +584,64 @@ static int reset_stream(void) {
   return 0;
 }
 
+static _Alignas(64) unsigned char split_buf[128];
+static void *split_count(void *arg) {
+  (void)arg;
+  volatile unsigned *a = (volatile unsigned *)(split_buf + 14);           // bytes 14-17
+  volatile unsigned long *b = (volatile unsigned long *)(split_buf + 60);  // bytes 60-67
+  for (int k = 0; k < 50000; k++) {
+    __asm__ volatile("lock xaddl %0, %1" : "+r"((unsigned){1}), "+m"(*a) : : "memory");
+    unsigned long old = *b, want;
+    do want = old + 1; while (!__atomic_compare_exchange_n(b, &old, want, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
+  }
+  return 0;
+}
+static int splitlock(void) {
+  pthread_t t;
+  pthread_create(&t, 0, split_count, 0);
+  split_count(0);
+  pthread_join(t, 0);
+  unsigned long x = 5, *c = (unsigned long *)(split_buf + 92);  // bytes 92-99: xchg's implicit lock
+  __asm__ volatile("xchgq %0, %1" : "+r"(x), "+m"(*c) : : "memory");
+  printf("splitlock %u %lu %d\n", *(volatile unsigned *)(split_buf + 14), *(volatile unsigned long *)(split_buf + 60), *c == 5 && x == 0);
+  return 0;
+}
+
+static sigjmp_buf sf_jb;
+static volatile uintptr_t sf_addr;
+static volatile int sf_code;
+static void sf_on(int s, siginfo_t *i, void *u) { (void)s; (void)u; sf_addr = (uintptr_t)i->si_addr; sf_code = i->si_code; siglongjmp(sf_jb, 1); }
+static int splitfault(void) {
+  struct sigaction sa = {0};
+  sa.sa_sigaction = sf_on;
+  sa.sa_flags = SA_SIGINFO;
+  sigaction(SIGSEGV, &sa, 0);
+  unsigned char *m = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  volatile unsigned *x = (volatile unsigned *)(m + 4094);
+  int acc = 0, map = 0, cmp = 0, cx16 = 0;
+  mprotect(m + 4096, 4096, PROT_READ);  // the second page read-only: SEGV_ACCERR there, the first half untouched
+  if (!sigsetjmp(sf_jb, 1)) __asm__ volatile("lock xaddl %0, %1" : "+r"((unsigned){1}), "+m"(*x) : : "memory");
+  else acc = sf_addr == (uintptr_t)(m + 4096) && sf_code == 2 && m[4094] == 0 && m[4095] == 0;
+  munmap(m + 4096, 4096);  // gone: SEGV_MAPERR there
+  if (!sigsetjmp(sf_jb, 1)) __asm__ volatile("lock xaddl %0, %1" : "+r"((unsigned){1}), "+m"(*x) : : "memory");
+  else map = sf_addr == (uintptr_t)(m + 4096) && sf_code == 1 && m[4094] == 0;
+  unsigned char *r = mmap(0, 8192, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  volatile unsigned *y = (volatile unsigned *)(r + 4094);
+  unsigned want = 7;  // (the value there is 0: the comparison fails, the write is still checked)
+  if (!sigsetjmp(sf_jb, 1)) __asm__ volatile("lock cmpxchgl %2, %1" : "+a"(want), "+m"(*y) : "r"(9u) : "memory", "cc");
+  else cmp = sf_addr == (uintptr_t)(r + 4094) && sf_code == 2;
+  static _Alignas(16) unsigned char pair[48];
+  unsigned long lo = 0, hi = 0;
+  if (!sigsetjmp(sf_jb, 1))
+    __asm__ volatile("lock cmpxchg16b %0" : "+m"(*(volatile unsigned char(*)[16])(pair + 8)), "+a"(lo), "+d"(hi) : "b"(1ul), "c"(2ul) : "memory", "cc");
+  else cx16 = sf_addr == 0 && sf_code == 0x80;  // (SI_KERNEL)
+  printf("splitfault %d %d %d %d\n", acc, map, cmp, cx16);
+  return 0;
+}
+
 int main(int argc, char **argv) {
+  if (argc > 1 && !strcmp(argv[1], "splitfault")) return splitfault();
+  if (argc > 1 && !strcmp(argv[1], "splitlock")) return splitlock();
   if (argc > 1 && !strcmp(argv[1], "decommit")) return decommit();
   if (argc > 1 && !strcmp(argv[1], "lookup")) return lookup();
   if (argc > 1 && !strcmp(argv[1], "reset")) return reset_threads();
