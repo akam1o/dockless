@@ -503,6 +503,17 @@ static int vf_call(ctx_t *c, uint8_t mask) {
     case 47: r = -9; break;  // fallocate: not open for writing
     case 200: case 201: case 202: case 203: case 204: case 205: case 206: case 207:
     case 208: case 209: case 210: case 211: case 212: case 242: case 269: r = -88; break;  // ENOTSOCK
+    case 76: {  // splice: read the image in place, even for a short transfer from a large file
+      if (!v || (v->lflags & 010000000)) { r = -9; break; }  // output is read-only, or input is O_PATH
+      if (v->dir) { r = -22; break; }
+      if (x[1]) return 1;  // explicit offset: do_splice already uses sys_fd_pread
+      pthread_mutex_lock(&v->mu);
+      int64_t pos = (int64_t)v->pos;
+      r = do_splice((int)x[0], &pos, (int)x[2], x[3] ? GP(x[3]) : NULL, x[4], (unsigned)x[5]);
+      if (r > 0) v->pos = (uint64_t)pos;
+      pthread_mutex_unlock(&v->mu);
+      break;
+    }
     case 285:  // copy_file_range: only a regular, readable input needs a stand-in
       return v && !v->dir && !vfd_is((int)x[2]) && !x[5] ? 2 : 1;
     case 46: r = -22; break;  // ftruncate: not open for writing

@@ -15,6 +15,14 @@ import Testing
         #expect(try F.dockless(["/bin/busybox", "echo", "hi"]).stdout == "hi\n")
     }
 
+    @Test func spliceInterruptedAndOutOfSpace() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let result = try F.dockless(["/tmp/dockless-tests/splice"], options: ["-v", "\(dir.path):/limited:tmpfs=4"], timeout: 15)
+        #expect(result.status == 0 && result.stdout == "splice ok\n", "\(result.stderr)")
+    }
+
     @Test func shellPipesForkExec() throws {
         let r = try F.dockless(["/bin/sh", "-c", "a=$((6*7)); n=$(for i in 1 2 3; do echo $i; done | wc -l); cd /etc; echo $a $n $(pwd)"])
         #expect(F.words(r.stdout) == "42 3 /etc")

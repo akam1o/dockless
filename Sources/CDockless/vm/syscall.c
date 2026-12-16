@@ -261,7 +261,8 @@ static int strict_args(mm_t *m, int nr, const uint64_t *a) {
       return l > 0 && user_rw(m, a[3], (uint64_t)(l < 264 ? l : 264), 1) ? -EFAULT : 0;
     }
     case 441: return a[3] && user_rw(m, a[3], 16, 0) ? -EFAULT : 0;  // epoll_pwait2's timeout
-    case 285: return (a[1] && user_rw(m, a[1], 8, 1)) || (a[3] && user_rw(m, a[3], 8, 1)) ? -EFAULT : 0;  // copy_file_range
+    case 76: case 285:  // splice, copy_file_range
+      return (a[1] && user_rw(m, a[1], 8, 1)) || (a[3] && user_rw(m, a[3], 8, 1)) ? -EFAULT : 0;
     case 29: {  // ioctl on a socket: the interface requests sys/ answers itself (sys/file.c)
                 // (on what is not a socket they are ENOTTY, the pointer unread)
       struct stat st;
@@ -466,6 +467,7 @@ static int may_wait(int nr, const uint64_t *a) {
     case 441: return !a[3] || ((int64_t *)gx(a[3]))[0] || ((int64_t *)gx(a[3]))[1];                       // epoll_pwait2 (its timespec read: strict_args)
     case 72: case 101: case 115: case 203: case 32: case 137: case 98: return 1;                           // pselect, sleeps, connect, flock
     case 25: return a[1] == 7 || a[1] == 38;                                                               // F_SETLKW, F_OFD_SETLKW
+    case 76: return !(a[5] & 2);  // splice: either end may wait unless SPLICE_F_NONBLOCK
   }
   return 0;
 }
@@ -478,9 +480,9 @@ void fd_tables_init(void) {
                            205, 206, 207, 208, 209, 210, 211, 212, 269, 223, 286, 287, 33, 34, 35, 48, 439, 53, 54, 56,
                            78, 79, 80, 88, 291, 25, 202, 242, 441, 7, 10, 13, 16};
   for (unsigned k = 0; k < sizeof a0 / sizeof *a0; k++) fdargs[a0[k]] |= 1;
-  fdargs[21] = fdargs[37] = fdargs[38] = fdargs[276] = fdargs[285] = 1 | 4;
+  fdargs[21] = fdargs[37] = fdargs[38] = fdargs[76] = fdargs[276] = fdargs[285] = 1 | 4;
   fdargs[36] = 2;
-  fdargs[71] = 1 | 2;
+  fdargs[71] = fdargs[77] = 1 | 2;
   static const int nf[] = {56, 198, 202, 242, 19, 20, 85, 279, 26};
   for (unsigned k = 0; k < sizeof nf / sizeof *nf; k++) newfd[nf[k]] = 1;
 }
@@ -1476,15 +1478,16 @@ int vm_syscall(vtask_t *t) {
       if (parked) park(t);
       int hfd0 = (int)a[0];  // the host fd, before the result takes x[0]
       int coherent = __atomic_load_n(&nfile_sobjs, __ATOMIC_RELAXED) != 0;
-      // copy_file_range (in, &off_in, out, &off_out, len) and sendfile (out, in, &off, count): where they read and write
-      int moving = coherent && (nr == 285 || nr == 71);
-      int src = nr == 285 ? (int)a[0] : (int)a[1], dst = nr == 285 ? (int)a[2] : (int)a[0];
-      uint64_t mlen = nr == 285 ? a[4] : a[3];
+      // splice and copy_file_range (in, &off_in, out, &off_out, len) and sendfile (out, in, &off, count)
+      int inout = nr == 76 || nr == 285;
+      int moving = coherent && (inout || nr == 71);
+      int src = inout ? (int)a[0] : (int)a[1], dst = inout ? (int)a[2] : (int)a[0];
+      uint64_t mlen = inout ? a[4] : a[3];
       int64_t src_off = 0, dst_off = 0;
       if (moving) {
-        uint64_t sp = nr == 285 ? a[1] : a[2];
+        uint64_t sp = inout ? a[1] : a[2];
         src_off = sp ? *(int64_t *)gx(sp) : lseek(src, 0, SEEK_CUR);
-        dst_off = nr == 285 && a[3] ? *(int64_t *)gx(a[3]) : lseek(dst, 0, SEEK_CUR);
+        dst_off = inout && a[3] ? *(int64_t *)gx(a[3]) : lseek(dst, 0, SEEK_CUR);
         if (src_off >= 0) sobj_sync(src, (uint64_t)src_off, mlen, 0);
       }
       // a vectored read's length (the read may land on the array itself)
@@ -1570,8 +1573,8 @@ int vm_syscall(vtask_t *t) {
         hwino[r] = ov_ns_object((int)r);
         if (hwino[r] && (saved[2] & 01000)) ov_ev_put(IN_MODIFY, 0, NULL, 0, hwino[r], 0, 0, 0);
       }
-      if (hfd0 >= 0 && hfd0 < HREF_MAX && hwino[hfd0] && ((r > 0 && (nr == 64 || nr == 66 || nr == 68 || nr == 70 || nr == 287 || nr == 71)) || (r == 0 && (nr == 46 || nr == 47))))
-        ov_ev_put(IN_MODIFY, 0, NULL, 0, hwino[hfd0], 0, 0, 0);
+      if (dst >= 0 && dst < HREF_MAX && hwino[dst] && ((r > 0 && (nr == 64 || nr == 66 || nr == 68 || nr == 70 || nr == 287 || nr == 71 || inout)) || (r == 0 && (nr == 46 || nr == 47))))
+        ov_ev_put(IN_MODIFY, 0, NULL, 0, hwino[dst], 0, 0, 0);
       if (nr == 73) {
         sys_pollfds = NULL;
         int16_t *gp = npfd ? (int16_t *)gx(saved[0]) : NULL;
@@ -1598,7 +1601,7 @@ int vm_syscall(vtask_t *t) {
         pthread_mutex_unlock(&proc_lock);
       }
       if (nr == 74 && r >= 0 && (int)saved[0] >= 0) r = (int)saved[0];  // signalfd4 on an existing fd
-      if (r == -32 && (nr == 64 || nr == 66 || nr == 68 || nr == 70 || nr == 206 || nr == 211 || nr == 269 || nr == 287 || nr == 71)) {
+      if (r == -32 && (nr == 64 || nr == 66 || nr == 68 || nr == 70 || nr == 206 || nr == 211 || nr == 269 || nr == 287 || nr == 71 || nr == 76)) {
         struct sinfo si = {0, p->pid, (int32_t)p->ids.r_uid, 0, 0};  // SI_USER, its own
         pthread_mutex_lock(&proc_lock); signal_task_from(t, 13, &si); pthread_mutex_unlock(&proc_lock);
       }

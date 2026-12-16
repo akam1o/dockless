@@ -154,6 +154,7 @@ int mkdir_nfa(const char *p, mode_t m);
 int symlink_nfa(const char *t, const char *p);
 ssize_t readlink_nfa(const char *p, char *buf, size_t n);
 int tmpfs_truncate(int fd, off_t len, int allocate);
+ssize_t tmpfs_splice_room(int fd, off_t offset, size_t len);
 ssize_t tmpfs_write(int fd, const void *buf, size_t len, const struct iovec *iov, int n, off_t offset, int positioned);
 void tmpfs_statfs(const char *path, int fd, uint64_t *out);
 int truncate_nfa(const char *p, off_t len);
@@ -188,6 +189,7 @@ void sys_perm_changed(void);  // a chmod or a chown done
 int perm_moves(int nr);  // whether call nr may change what perm.c has cached (perm.c)
 size_t linux_dirent(char *dst, size_t space, uint64_t ino, uint64_t next, int type, const char *name);
 int64_t do_getdents64(int fd, char *buf, size_t n);
+int64_t do_splice(int in, int64_t *oi, int out, int64_t *oo, size_t len, unsigned flags);
 void fd_closed(int fd);
 int efd_index(int fd);
 void memfd_named(int fd, const char *name);  // memfd_create's file, its name (path.c)

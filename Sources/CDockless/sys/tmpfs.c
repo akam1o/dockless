@@ -116,6 +116,27 @@ int tmpfs_truncate(int fd, off_t len, int allocate) {
   return r;
 }
 
+// A splice may make a short transfer. Limit the read from the pipe to the
+// bytes we can overwrite plus the free space, accounting for a sparse gap.
+ssize_t tmpfs_splice_room(int fd, off_t offset, size_t len) {
+  const struct temporary_mount *m = lookup(NULL, fd);
+  if (!m || !m->limit) return (ssize_t)len;
+  pthread_mutex_lock(&growth);
+  struct stat st;
+  ssize_t room = -1;
+  if (offset < 0) offset = lseek(fd, 0, SEEK_CUR);
+  if (offset >= 0 && !fstat(fd, &st)) {
+    uint64_t end = (uint64_t)st.st_size + available(m);
+    if ((uint64_t)offset >= end) errno = ENOSPC;
+    else {
+      uint64_t left = end - (uint64_t)offset;
+      room = (ssize_t)(left < len ? left : len);
+    }
+  }
+  pthread_mutex_unlock(&growth);
+  return room;
+}
+
 ssize_t tmpfs_write(int fd, const void *buf, size_t len, const struct iovec *iov, int n, off_t offset, int positioned) {
   const struct temporary_mount *m = lookup(NULL, fd);
   struct stat st;

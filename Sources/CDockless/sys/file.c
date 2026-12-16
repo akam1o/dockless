@@ -1,6 +1,83 @@
-// Directory listings (getdents64), ioctls on files (a terminal's are vm/tty.c's), and closing an fd with what this
-// layer kept for it.
+// Directory listings, splice, ioctls on files (a terminal's are vm/tty.c's), and closing an fd.
 #include "sys.h"
+#include <libproc.h>
+
+// Darwin gives the ends of an anonymous pipe different inodes. A named FIFO has one inode.
+static int one_pipe(int a, int b) {
+  struct pipe_fdinfo x, y;
+  if (proc_pidfdinfo(getpid(), a, PROC_PIDFDPIPEINFO, &x, sizeof x) != sizeof x ||
+      proc_pidfdinfo(getpid(), b, PROC_PIDFDPIPEINFO, &y, sizeof y) != sizeof y) return 0;
+  return x.pipeinfo.pipe_handle == y.pipeinfo.pipe_peerhandle || x.pipeinfo.pipe_handle == y.pipeinfo.pipe_handle;
+}
+
+// Some devices use a pipe for readiness. Its bytes belong to the device.
+static int device_pipe(int fd) {
+  return efd_index(fd) >= 0 || snd_pcm_fd(fd) || gpu_dma_size(fd) >= 0 || gpu_sync_fd(fd);
+}
+
+// GNU grep drains its input this way when stdout is /dev/null. Move a pipe's worth at a time,
+// advancing the supplied offsets (or the open files' positions) only by the bytes written.
+int64_t do_splice(int in, int64_t *oi, int out, int64_t *oo, size_t len, unsigned flags) {
+  if (flags & ~15u) return -22;  // SPLICE_F_MOVE, NONBLOCK, MORE, GIFT
+  if (!len) return 0;
+  struct stat si, so;
+  if (sys_fd_fstat(in, &si) || sys_fd_fstat(out, &so)) return R(-1);
+  int fi = sys_fd_getfl(in), fo = sys_fd_getfl(out);
+  if (fi < 0 || fo < 0 || (fi & O_ACCMODE) == O_WRONLY || (fo & O_ACCMODE) == O_RDONLY) return -9;
+  int pin = S_ISFIFO(si.st_mode), pout = S_ISFIFO(so.st_mode);
+  if ((!pin && !pout) || (pin && device_pipe(in)) || (pout && device_pipe(out))) return -22;
+  if ((pin && oi) || (pout && oo)) return -29;  // ESPIPE
+  if (pin && pout && ((si.st_dev == so.st_dev && si.st_ino == so.st_ino) || one_pipe(in, out))) return -22;
+  // A socket could take just part of what we took from the pipe. Let the caller copy instead.
+  if (S_ISSOCK(so.st_mode) || (!pout && (fo & O_APPEND))) return -22;
+  if ((oi && !S_ISREG(si.st_mode)) || (oo && !S_ISREG(so.st_mode))) return -22;
+  int64_t from = 0, to = 0;
+  if (oi) memcpy(&from, oi, sizeof from);
+  if (oo) memcpy(&to, oo, sizeof to);
+  if (from < 0 || to < 0) return -22;
+  int nb = (flags & 2) != 0, nbout = pout && (nb || (fo & O_NONBLOCK));
+  int waitout = pin && (pout || (S_ISCHR(so.st_mode) && isatty(out)));
+  // A pipe has no seek position to restore. Wait for input first (EOF must
+  // not block on a full destination), then for room before taking any bytes.
+  if (pin && (nb || waitout || S_ISREG(so.st_mode))) {
+    struct pollfd p = {in, POLLIN, 0};
+    int rc = poll(&p, 1, nb || (fi & O_NONBLOCK) ? 0 : -1);
+    if (rc <= 0) return rc ? R(-1) : -11;
+    int ready;
+    if (!ioctl(in, FIONREAD, &ready)) {
+      if (!ready && (p.revents & POLLHUP)) return 0;
+      if (ready > 0 && len > (size_t)ready) len = (size_t)ready;
+    }
+  }
+  if (nbout || waitout) {
+    struct pollfd p = {out, POLLOUT, 0};
+    int rc = poll(&p, 1, nb || (fo & O_NONBLOCK) ? 0 : -1);
+    if (rc <= 0) return rc ? R(-1) : -11;  // EAGAIN before consuming any input
+    if (p.revents & (POLLERR | POLLHUP)) return -32;
+    if (len > PIPE_BUF) len = PIPE_BUF;  // the space POLLOUT promises
+  }
+  char buf[1 << 16];
+  if (len > sizeof buf) len = sizeof buf;
+  if (pin && S_ISREG(so.st_mode)) {
+    ssize_t room = tmpfs_splice_room(out, oo ? to : -1, len);
+    if (room < 0) return R(-1);
+    len = (size_t)room;
+  }
+  ssize_t got = oi ? sys_fd_pread(in, buf, len, from) : read(in, buf, len);
+  if (got <= 0) return got < 0 ? R(-1) : 0;
+  ssize_t put = 0;
+  int err = 0;
+  while (put < got) {
+    ssize_t w = tmpfs_write(out, buf + put, got - put, NULL, 0, to + put, oo != NULL);
+    if (w <= 0) { err = w < 0 ? lerr(errno) : 5; break; }
+    put += w;
+  }
+  if (put < got && !oi && S_ISREG(si.st_mode)) lseek(in, put - got, SEEK_CUR);
+  if (!put) return -err;
+  if (oi) { from += put; memcpy(oi, &from, sizeof from); }
+  if (oo) { to += put; memcpy(oo, &to, sizeof to); }
+  return put;
+}
 
 // A directory's stream by its host fd. Host fds are the engine's, every guest process's in one: thousands of them
 // in a big program, so the table grows with the highest one listed. The table's lock only finds, adds and takes

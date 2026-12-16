@@ -437,6 +437,21 @@ extension Engine {
             #expect(g.call(62, fd, 500, 0) == 500)
             #expect(g.call(71, fd, src, g.u64(6), 4) == 4)  // sendfile
             #expect(mapped(500, 4) == "6789")
+            // splice uses guest fds in x0 and x2 and checks both offset pointers before moving data.
+            let pipe = g.alloc(8)
+            #expect(g.call(59, pipe, 0o4000) == 0)
+            let r = reg(g.load(pipe, as: Int32.self))
+            let w = reg(g.load(pipe + 4, as: Int32.self))
+            let from = g.u64(300)
+            let to = g.u64(600)
+            g.host(s + 300).copyMemory(from: "ijk", byteCount: 3)
+            #expect(g.call(76, fd, 0x5000_0000, w, 0, 3, 2) == -14)
+            #expect(g.call(76, fd, from, w, 0, 3, 2) == 3)
+            #expect(g.load(from, as: UInt64.self) == 303)
+            #expect(g.call(76, r, 0, fd, 0x5000_0000, 3, 2) == -14)
+            #expect(g.call(76, r, 0, fd, to, 3, 2) == 3)
+            #expect(g.load(to, as: UInt64.self) == 603 && mapped(600, 3) == "ijk")
+            #expect(g.call(76, r, 0, 9999, 0, 3, 2) == -9)
             // truncations clear what the mapping holds past them
             #expect(g.call(46, fd, 1000) == 0)  // ftruncate
             #expect(mapped(999, 2) == ".\0")

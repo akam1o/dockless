@@ -85,6 +85,33 @@ private func whiteout(_ path: String) {
     chflags(path, UInt32(UF_OPAQUE))
 }
 
+extension Engine {
+    @Test func spliceReadsAnImageFile() throws {
+        let store = Store()
+        let image = store.tar("image", [("data", "0123456789")])
+        try #require(store.importLayer(nil, image, as: "base") == nil)
+        let box = Box()
+        dkl_test_overlay_open(store.chain("base"))
+        defer { dkl_test_overlay_close() }
+        let src = box.open("/data")
+        try #require(src >= 65536)  // read directly from a layer
+        defer { _ = sys_fd_close(src) }
+        let (r, w) = pipePair(nonblocking: true)
+        defer {
+            close(r)
+            close(w)
+        }
+        let off = box.buf(8)
+        off.storeBytes(of: Int64(6), as: Int64.self)
+        #expect(dkl_test_syscall_fds(76, 5, reg(src), 0, reg(w), 0, 2, 0) == 2)
+        #expect(dkl_test_syscall_fds(76, 5, reg(src), addr(off), reg(w), 0, 2, 0) == 2)
+        #expect(off.load(as: Int64.self) == 8)
+        #expect(dkl_test_syscall_fds(76, 5, reg(src), 0, reg(w), 0, 2, 0) == 2)
+        let data = box.buf(6)
+        #expect(sys(63, reg(r), addr(data), 6) == 6 && cstring(data, 6) == "016723")
+    }
+}
+
 @Suite struct LayerTests {
     @Test func exportReconstructsDiffWithoutDuplicatingFileBodies() throws {
         let s = Store()

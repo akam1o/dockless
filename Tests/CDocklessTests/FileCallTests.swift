@@ -717,6 +717,97 @@ extension Engine {
             sys_close(d)
         }
 
+        @Test func spliceKeepsInputWhenOutputCannotAcceptIt() {
+            let b = Box()
+            let (r, w) = pipePair()
+            let (other, out) = pipePair()
+            let (full, blocked) = pipePair(nonblocking: true)
+            defer {
+                for fd in [r, w, out, full, blocked] { close(fd) }
+            }
+            close(other)
+            while write(blocked, "x", 1) == 1 {}
+            #expect(write(w, "abc", 3) == 3)
+            #expect(fcntl(r, F_SETFL, O_NONBLOCK) == 0)
+            #expect(sys(76, reg(r), 0, reg(blocked), 0, 3, 0) == -11)
+            #expect(sys(76, reg(r), 0, reg(out), 0, 3, 0) == -32)
+            #expect(sys(76, reg(r), 0, reg(out), 0, 3, 2) == -32)
+            let data = b.buf(3)
+            #expect(read(r, data, 3) == 3)
+            #expect(cstring(data, 3) == "abc")
+        }
+
+        // GNU grep uses splice to drain a pipe after a match with stdout redirected to /dev/null.
+        @Test func spliceMovesThroughAPipe() {
+            let b = Box()
+            b.file("/src", "0123456789")
+            let src = b.open("/src")
+            let dst = b.open("/dst", 0o102)  // O_CREAT | O_RDWR
+            let (r, w) = pipePair()
+            let off = b.buf(8)
+            off.storeBytes(of: Int64(4), as: Int64.self)
+            #expect(sys(76, reg(src), addr(off), reg(w), 0, 3, 1) == 3 && off.load(as: Int64.self) == 7)  // a file at an offset into the pipe
+            #expect(lseek(src, 0, SEEK_CUR) == 0)
+            #expect(sys(76, reg(src), 0, reg(w), 0, 2, 0) == 2 && lseek(src, 0, SEEK_CUR) == 2)  // from the fd's offset, which moves
+            #expect(sys(76, reg(r), 0, reg(dst), 0, 100, 0) == 5)  // the pipe into a file: what the pipe has
+            #expect(b.text(b.host("/dst")) == "45601")
+            off.storeBytes(of: Int64(1), as: Int64.self)
+            _ = "ab".withCString { write(w, $0, 2) }
+            #expect(sys(76, reg(r), 0, reg(dst), addr(off), 100, 0) == 2 && off.load(as: Int64.self) == 3)  // at an offset
+            #expect(b.text(b.host("/dst")) == "4ab01")
+            let null = b.open("/dev/null", 1)
+            _ = "xyz".withCString { write(w, $0, 3) }
+            #expect(sys(76, reg(r), 0, reg(null), 0, 65536, 1) == 3)  // grep's: the rest to /dev/null
+            #expect(sys(76, reg(r), 0, reg(null), 0, 65536, 2) == -11)  // SPLICE_F_NONBLOCK, nothing there: EAGAIN
+            #expect(sys(76, reg(src), 0, reg(dst), 0, 3, 0) == -22)  // no pipe
+            #expect(sys(76, reg(r), addr(off), reg(dst), 0, 3, 0) == -29)  // a pipe has no offset: ESPIPE
+            #expect(sys(76, reg(r), 0, reg(dst), 0, 3, 16) == -22)  // flags
+            #expect(sys(76, reg(w), 0, reg(dst), 0, 3, 0) == -9)  // the pipe's write end is no input
+            #expect(sys(76, reg(r), 0, reg(dst), 0, 0, 0) == 0)
+            #expect(sys(76, reg(r), 0, reg(w), 0, 3, 2) == -22)  // one pipe's two ends
+            var sv: [Int32] = [0, 0]
+            socketpair(AF_UNIX, SOCK_STREAM, 0, &sv)
+            #expect(sys(76, reg(r), 0, reg(sv[0]), 0, 3, 0) == -22)  // a pipe into a socket: the caller's to move
+            close(sv[0])
+            close(sv[1])
+            mkfifo(b.host("/fifo"), 0o644)
+            let fr = b.open("/fifo", 0o4000)  // O_RDONLY | O_NONBLOCK
+            let fw = b.open("/fifo", 1)
+            #expect(sys(76, reg(fr), 0, reg(fw), 0, 3, 0) == -22)  // and a named FIFO's
+            sys_close(fr)
+            sys_close(fw)
+            let app = b.open("/dst", 0o2001)  // O_WRONLY | O_APPEND
+            #expect(sys(76, reg(r), 0, reg(app), 0, 3, 0) == -22)  // an append-mode file
+            sys_close(app)
+            b.file("/big", String(repeating: "z", count: 4096))
+            let big = b.open("/big")
+            #expect(sys(76, reg(big), 0, reg(w), 0, 4096, 2) == 512)  // SPLICE_F_NONBLOCK into a pipe: what cannot wait
+            #expect(sys(76, reg(r), 0, reg(null), 0, 4096, 0) == 512)  // (and out again)
+            let (nr, nw) = pipePair(nonblocking: true)
+            while write(nw, "zzzzzzzz", 8) > 0 {}  // full
+            #expect(sys(76, reg(big), 0, reg(nw), 0, 4096, 0) == -11 && lseek(big, 0, SEEK_CUR) == 512)  // a full nonblocking pipe out: EAGAIN, nothing read
+            close(nr)
+            close(nw)
+            sys_close(big)
+            close(w)
+            #expect(sys(76, reg(r), 0, reg(dst), 0, 3, 0) == 0)  // its writer gone: the end
+            let (r2, w2) = pipePair()
+            _ = "abc".withCString { write(w2, $0, 3) }
+            let (r3, w3) = pipePair(nonblocking: true)
+            #expect(sys(76, reg(r2), 0, reg(w3), 0, 3, 2) == 3)
+            let data = b.buf(3)
+            #expect(sys(63, reg(r3), addr(data), 3) == 3 && cstring(data, 3) == "abc")
+            close(r3)
+            close(w3)
+            #expect(sys(77, reg(r), reg(w2), 3, 0) == -22)  // tee
+            close(r)
+            close(r2)
+            close(w2)
+            sys_close(null)
+            sys_close(src)
+            sys_close(dst)
+        }
+
         // a memfd: a file in dockless's private directory while any descriptor is open (so /proc/self/fd
         // opens it anew), unlinked as it closes
         @Test func memfdUnlinkedAsItCloses() {

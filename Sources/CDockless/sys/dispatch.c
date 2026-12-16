@@ -766,6 +766,8 @@ void sys_dispatch(ctx_t *c) {
       if (po) *po = pos; else lseek((int)A1, pos, SEEK_SET);
       r = total ? total : err ? -lerr(err) : 0; break;
     }
+    case 76: r = do_splice((int)A0, A1 ? PTR(A1) : NULL, (int)A2, A3 ? PTR(A3) : NULL, A4, (unsigned)A5); break;
+    case 77: r = -22; break;  // tee: Darwin cannot copy pipe contents without consuming them
     case 73: { // ppoll
       // the timeout: vm/'s copy of it (what is left of it written back by vm/), else the guest's
       int64_t gts[2] = {0, 0};
@@ -1206,8 +1208,8 @@ void sys_dispatch(ctx_t *c) {
     }
   }
   // what changed a file's contents: a non-root guest's write takes its set-ID bits away (identity.c)
-  if (r > 0 ? nr == 64 || nr == 66 || nr == 68 || nr == 70 || nr == 287 || nr == 71 || nr == 285 : r == 0 && (nr == 46 || nr == 47))
-    setid_written((int)(nr == 285 ? A2 : A0));
+  if (r > 0 ? nr == 64 || nr == 66 || nr == 68 || nr == 70 || nr == 287 || nr == 71 || nr == 76 || nr == 285 : r == 0 && (nr == 46 || nr == 47))
+    setid_written((int)(nr == 76 || nr == 285 ? A2 : A0));
   sun_done();  // (a long unix path's directory: this thread's working directory no more)
   DBG("  -> %lld\n", (long long)r);
   x[0] = (uint64_t)r;

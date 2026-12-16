@@ -1086,6 +1086,20 @@ import Testing
             """, options: ["--build-arg", "BUILDKIT_INLINE_CACHE=1", "--build-context", "features=" + features.path])
     }
 
+    // GNU grep drains a matching pipe with splice when stdout is /dev/null. BusyBox skips that path.
+    @Test func buildKitGnuGrepToDevNull() throws {
+        let server = try Self.startServer()
+        defer { Self.stopServer(server) }
+        try Self.build(
+            "",
+            """
+            FROM ubuntu:24.04
+            RUN printf '2.106.0\\n2.107.0\\n2.108.0\\n' | grep '^2\\.107\\.0$' >/dev/null 2>&1
+            RUN seq 60000 | grep '^1$' >/dev/null
+            RUN echo abc | grep xyz >/dev/null; test "$?" = 1
+            """, options: ["--build-arg", "BUILDKIT_INLINE_CACHE=1", "--no-cache"])
+    }
+
     @Test func buildKitUlimit() throws {
         let server = try Self.startServer()
         defer { Self.stopServer(server) }

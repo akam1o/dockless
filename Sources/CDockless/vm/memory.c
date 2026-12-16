@@ -212,7 +212,7 @@ void sobj_io(int hfd, uint64_t fileoff, uint64_t va, uint64_t len, const uint8_t
   }
   pthread_mutex_unlock(&sobj_lock);
 }
-// for calls that move file bytes in the host kernel (copy_file_range, sendfile): the bytes about to
+// for calls that move file bytes (splice, copy_file_range, sendfile): the bytes about to
 // be read, written from the object's chunks to the file first; the bytes written, read back into
 // them after. Only those ranges, so nothing else of the file is touched.
 void sobj_sync(int hfd, uint64_t off, uint64_t len, int reload) {
