@@ -652,6 +652,14 @@ import Testing
         #expect(r.stderr.contains("FEX reset 50\n"))
     }
 
+    @Test func i386ProgramsRunWithFEX() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/i386"], env: ["DKL_TEST_FEX_RESET": "1"])
+        #expect(r.status == 0 && r.stdout.split(separator: "\n") == ["i686 renamed", "i386 ok"], "\(r.stderr.suffix(300))")
+        #expect(r.stderr.contains("FEX reset 1\n"))
+        let mixed = try F.dockless(["/bin/sh", "-c", "/tmp/dockless-tests/i386 child && /tmp/dockless-tests/x86 child && uname -m"])
+        #expect(mixed.status == 0 && mixed.stdout.split(separator: "\n") == ["i686 /tmp/dockless-tests/i386", "child /tmp/dockless-tests/x86", "aarch64"])
+    }
+
     @Test func x86ProgramsRunWithFEX() throws {
         let r = try F.dockless(["/tmp/dockless-tests/x86"])
         let lines = r.stdout.split(separator: "\n")

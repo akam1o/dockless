@@ -1442,7 +1442,14 @@ diff --git a/FEXCore/Source/Interface/Core/JIT/MiscOps.cpp b/FEXCore/Source/Inte
 diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 --- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
-@@ -61,24 +61,7 @@
+@@ -38,3 +38,6 @@
+ void OpDispatchBuilder::SyscallOp(OpcodeArgs, bool IsSyscallInst) {
++  // The syscall leaves the block. A second exit would put the x87
++  // stack stores after the dispatcher's non-returning branch.
++  BlockSetRIP = true;
+   // Calculate flags early.
+   CalculateDeferredFlags();
+@@ -61,24 +64,7 @@
    _Syscall();
  }
  
@@ -1468,7 +1475,7 @@ diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source
  
  void OpDispatchBuilder::LEAOp(OpcodeArgs) {
    // LEA specifically ignores segment prefixes
-@@ -666,14 +649,23 @@
+@@ -666,14 +652,23 @@
    }
 
    FlushRegisterCache();
@@ -1494,7 +1501,7 @@ diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source
      auto Cond = DecodeNZCVCondition(OP);
      if (Cond) {
        CondJump_ = CondJumpNZCV(*Cond);
-@@ -708,7 +700,7 @@
+@@ -708,7 +703,7 @@
        StartNewBlock();
 
        // Leave block & store the new RIP
@@ -1503,7 +1510,7 @@ diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source
      }
    }
  }
-@@ -725,7 +717,7 @@
+@@ -725,7 +720,7 @@
  
    Ref CondReg = LoadGPRRegister(X86State::REG_RCX, JcxGPRSize);
  
@@ -1512,7 +1519,7 @@ diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source
    auto FalseBlock = JumpTargets.find(Op->PC + Op->InstSize);
  
    auto CurrentBlock = GetCurrentBlock();
-@@ -797,7 +789,7 @@
+@@ -797,7 +792,7 @@
    }
  
    CalculateDeferredFlags();
@@ -1521,7 +1528,7 @@ diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source
    auto FalseBlock = JumpTargets.find(Op->PC + Op->InstSize);
  
    {
-@@ -863,3 +855,3 @@
+@@ -863,3 +858,3 @@
    if (Multiblock) {
 -    auto JumpBlock = JumpTargets.find(TargetRIP);
 +    auto JumpBlock = TargetRIP > Op->PC ? JumpTargets.find(TargetRIP) : JumpTargets.end();

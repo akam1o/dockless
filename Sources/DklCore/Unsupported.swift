@@ -5,7 +5,7 @@ import Foundation
 
 public enum Unsupported {
     public struct Entry: Equatable {
-        public var kind: String  // syscall, ioctl, fcntl, prctl, sockopt, sockopt-kept, mmap-shared, amd64-syscall
+        public var kind: String  // syscall, ioctl, fcntl, prctl, sockopt, sockopt-kept, mmap-shared, amd64-syscall, i386-syscall
         public var code: String  // the number(s) asked (a socket option's level:name)
         public var name: String  // what Linux calls it; empty when the engine does not know
         public var processes: [String]  // the names of the processes that asked, as the engines saw them first

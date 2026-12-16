@@ -22,9 +22,9 @@ import Testing
         let empty = try compile(#"{"defaultAction":"SCMP_ACT_ALLOW"}"#)
         #expect(try compile(#"{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":["no_such_call"],"action":"SCMP_ACT_ERRNO"}]}"#) == empty)
         #expect(try compile(#"{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":["getpid"],"action":"SCMP_ACT_ALLOW"}]}"#) == empty)
-        // arch_prctl: x86-64's alone (in its part only)
+        // arch_prctl exists on both x86 ABIs.
         let x86 = try compile(#"{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":["arch_prctl"],"action":"SCMP_ACT_ERRNO"}]}"#)
-        #expect(x86.count == empty.count + 3 * 8)  // (its JEQ and JA, and its RET)
+        #expect(x86.count == empty.count + 6 * 8)
     }
 
     // a rule's includes and excludes: the container's capabilities, its architecture, the kernel
@@ -62,10 +62,18 @@ import Testing
         }
     }
 
-    // a program's answer for an arm64 call nr with its arguments (classic BPF, as the engine runs it)
-    func run(_ d: Data, nr: Int, _ args: [UInt64]) -> UInt32 {
+    @Test func auditArchitectureSelectsOriginalNumbers() throws {
+        let d = try compile(#"{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":["getpid"],"action":"SCMP_ACT_ERRNO"}]}"#)
+        for (arch, nr) in [(UInt32(0x4000_0003), 20), (0xC000_003E, 39), (0xC000_00B7, 172)] {
+            #expect(run(d, nr: nr, [], arch: arch) == 0x0005_0001)
+            #expect(run(d, nr: nr + 1, [], arch: arch) == 0x7fff_0000)
+        }
+        #expect(run(d, nr: 20, [], arch: 0) == 0)
+    }
+
+    func run(_ d: Data, nr: Int, _ args: [UInt64], arch: UInt32 = 0xC000_00B7) -> UInt32 {
         let b = [UInt8](d)
-        var words: [UInt32] = [UInt32(nr), 0xC000_00B7, 0, 0]
+        var words: [UInt32] = [UInt32(nr), arch, 0, 0]
         for k in 0..<6 {
             let v = k < args.count ? args[k] : 0
             words += [UInt32(truncatingIfNeeded: v), UInt32(truncatingIfNeeded: v >> 32)]

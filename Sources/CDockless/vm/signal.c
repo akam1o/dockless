@@ -341,7 +341,9 @@ again:
   }
   if (t->fex) {
     if (restart && (flags & 0x10000000)) fex_restart(t->fex);
-    if (!fex_signal(t->fex, sig, handler, flags, (flags & 0x04000000) ? restorer : X86_LIMIT - PG,
+    uint64_t tramp = mm_stack_top(t->mm);
+    if (t->mm->x86 == X86_32 && !(flags & 4)) tramp += 8;  // the legacy sigreturn stub pops the signal number
+    if (!fex_signal(t->fex, sig, handler, flags, (flags & 0x04000000) ? restorer : tramp,
                     old, t->alt_sp, t->alt_size, f->siginfo)) return 0;
     pthread_mutex_lock(&proc_lock); proc_exit_locked(p, 11); pthread_mutex_unlock(&proc_lock);
     return 1;

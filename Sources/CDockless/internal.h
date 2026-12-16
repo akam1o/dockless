@@ -26,13 +26,19 @@ extern int dkl_debug;
 
 // A guest address space is mirrored at a host window (vm/memory.c), 1 GB region by region: gx() turns a guest
 // address of the process the current thread serves into the host address of the same byte.
-extern __thread int sys_x86;               // vm/: the calling process an x86-64 program's
+enum { X86_64 = 1, X86_32 = 2 };  // mm.x86 and proc.x86, zero on arm64
+extern __thread int sys_x86;               // the calling process's x86 mode, if any
 extern __thread int sys_old_getdents;
 extern __thread const int64_t *sys_utime;  // converted legacy x86 timestamps for utimensat
 extern char dkl_x86_cpuinfo[4096];         // the x86-64 CPU's /proc/cpuinfo lines for one processor
 extern __thread const char *dkl_cwd;  // the current process's working directory (host path)
 extern __thread const char *dkl_gcwd;  // the same, its guest path
 uint64_t vm_gx(uint64_t a);
+// Linux arm64's struct stat, shared with the x86 ABI converters.
+struct lstat {
+  uint64_t dev, ino; uint32_t mode, nlink, uid, gid; uint64_t rdev, pad1; int64_t size; int32_t blksize, pad2;
+  int64_t blocks, atime, atime_ns, mtime, mtime_ns, ctime, ctime_ns; uint32_t unused[2];
+};
 extern __thread struct mm *dkl_mm;
 int user_write(struct mm *m, uint64_t va, const void *in, size_t n);  // n bytes into guest memory, -EFAULT where not writable
 int user_read(struct mm *m, uint64_t va, void *out, size_t n);  // guest memory copied out, -EFAULT where not readable
@@ -79,7 +85,7 @@ int seccomp_load(const char *path);  // vm/seccomp.c: --seccomp's file, a classi
 int rlim_option(const char *spec);  // vm/limits.c: --ulimit NAME=SOFT:HARD (-1 unlimited), a limit the container starts with (0, or -1 said)
 
 // sys/unsupported.c: what the container asked for that dockless lacks, recorded (--unsupported FILE)
-enum { U_SYSCALL, U_IOCTL, U_FCNTL, U_PRCTL, U_SOCKOPT, U_MMAP_SHARED, U_AMD64_SYSCALL, U_SOCKOPT_KEPT, U_KINDS };
+enum { U_SYSCALL, U_IOCTL, U_FCNTL, U_PRCTL, U_SOCKOPT, U_MMAP_SHARED, U_AMD64_SYSCALL, U_SOCKOPT_KEPT, U_I386_SYSCALL, U_KINDS };
 int unsupported_open(const char *path);  // before the sandbox (DOCKLESS_UNIMPL=1: the lines on stderr too)
 void unsupported_note(int kind, int64_t a, int64_t b);  // a: the number asked (b: a socket option's name)
 void vm_task_comm(char *out, size_t n);  // vm/task.c: the calling task's process's name ("?" outside one)

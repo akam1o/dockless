@@ -38,6 +38,7 @@ static int span_ok(mm_t *m, uint64_t va, uint64_t len) {
 }
 static int prefault(mm_t *m, uint64_t va, uint64_t len, int write) {
   if (!va || !len) return 0;
+  if (va >= I386_ARGS && m->x86 == X86_32) return i386_buffer(va, len) ? 0 : -EFAULT;
   if (!span_ok(m, va, len)) return -EFAULT;
   if (len > (64ull << 20)) len = 64ull << 20;
   for (uint64_t p = PG_TRUNC(va); p < va + len; p += PG) {
@@ -52,6 +53,7 @@ static int prefault(mm_t *m, uint64_t va, uint64_t len, int write) {
 }
 // a guest range host code reads and writes directly: present and writable, or -EFAULT
 static int user_rw(mm_t *m, uint64_t va, uint64_t len, int write) {
+  if (va >= I386_ARGS && m->x86 == X86_32) return i386_buffer(va, len) ? 0 : -EFAULT;
   if (!va || !span_ok(m, va, len)) return -EFAULT;
   for (uint64_t p = PG_TRUNC(va); p < va + len; p += PG) if (fault_in(m, p, write)) return -EFAULT;
   return 0;
@@ -64,6 +66,12 @@ static void *page_host(mm_t *m, uint64_t p) { return (void *)vm_gh(m, p); }
 // whose window slots are not next to each other too): -EFAULT if not. Each page is read with the address
 // space locked from its fault to its copy: another thread's munmap waits, never leaves the host a hole
 int user_read(mm_t *m, uint64_t va, void *out, size_t n) {
+  if (va >= I386_ARGS && m->x86 == X86_32) {
+    void *p = i386_buffer(va, n);
+    if (!p) return -EFAULT;
+    memcpy(out, p, n);
+    return 0;
+  }
   for (size_t k = 0; k < n;) {
     uint64_t p = va + k;
     if (!va || !span_ok(m, p, 1)) return -EFAULT;
@@ -81,6 +89,12 @@ int user_read(mm_t *m, uint64_t va, void *out, size_t n) {
 // n bytes from in into guest memory, as user_read reads it (each page written with the address space locked
 // from its fault to its copy): -EFAULT where not writable
 int user_write(mm_t *m, uint64_t va, const void *in, size_t n) {
+  if (va >= I386_ARGS && m->x86 == X86_32) {
+    void *p = i386_buffer(va, n);
+    if (!p) return -EFAULT;
+    memcpy(p, in, n);
+    return 0;
+  }
   for (size_t k = 0; k < n;) {
     uint64_t p = va + k;
     if (!va || !span_ok(m, p, 1)) return -EFAULT;
@@ -243,17 +257,18 @@ static int strict_args(mm_t *m, int nr, const uint64_t *a) {
     case 208: return a[4] && (uint32_t)a[4] <= 0x7fffffff && user_rw(m, a[3], (uint32_t)a[4] < 264 ? (uint32_t)a[4] : 264, 0) ? -EFAULT : 0;
     case 209: {
       if (user_rw(m, a[4], 4, 1)) return -EFAULT;
-      int32_t l = *(int32_t *)WA(m, a[4]);
+      int32_t l = *(int32_t *)gx(a[4]);
       return l > 0 && user_rw(m, a[3], (uint64_t)(l < 264 ? l : 264), 1) ? -EFAULT : 0;
     }
     case 441: return a[3] && user_rw(m, a[3], 16, 0) ? -EFAULT : 0;  // epoll_pwait2's timeout
     case 285: return (a[1] && user_rw(m, a[1], 8, 1)) || (a[3] && user_rw(m, a[3], 8, 1)) ? -EFAULT : 0;  // copy_file_range
-    case 29: {  // ioctl on a socket: the interface requests sys/ answers itself (sys/file.c), a struct ifreq of 40 bytes
+    case 29: {  // ioctl on a socket: the interface requests sys/ answers itself (sys/file.c)
                 // (on what is not a socket they are ENOTTY, the pointer unread)
       struct stat st;
       if (fstat((int)a[0], &st) || !S_ISSOCK(st.st_mode)) return 0;
       switch (a[1]) {
-        case 0x8910: case 0x8913: case 0x8915: case 0x8919: case 0x891b: case 0x8921: case 0x8927: case 0x8933: return user_rw(m, a[2], 40, 1);
+        case 0x8910: case 0x8913: case 0x8915: case 0x8919: case 0x891b: case 0x8921: case 0x8927: case 0x8933: case 0x8942:
+          return user_rw(m, a[2], m->x86 == X86_32 ? 32 : 40, 1);
       }
       return 0;
     }
@@ -264,14 +279,14 @@ static int prefault_iov(mm_t *m, uint64_t iov, uint64_t n, int write) {
   if (n > 1024) return 0;  // sys/ refuses it
   if (prefault(m, iov, n * 16, 0)) return -EFAULT;
   for (uint64_t k = 0; k < n; k++) {
-    uint64_t *v = (uint64_t *)WA(m, iov + 16 * k);
+    uint64_t *v = (uint64_t *)gx(iov + 16 * k);
     if (prefault(m, v[0], v[1], write)) return -EFAULT;
   }
   return 0;
 }
 static int prefault_msg(mm_t *m, uint64_t msg, int write) {
   if (prefault(m, msg, 56, write)) return -EFAULT;
-  uint64_t *h = (uint64_t *)WA(m, msg);  // name, namelen, iov, iovlen, control, controllen, flags
+  uint64_t *h = (uint64_t *)gx(msg);  // name, namelen, iov, iovlen, control, controllen, flags
   if (prefault(m, h[0], (uint32_t)h[1], write) || prefault_iov(m, h[2], h[3], write) || prefault(m, h[4], h[5], write)) return -EFAULT;
   return 0;
 }
@@ -550,11 +565,29 @@ int vm_syscall(vtask_t *t) {
   memcpy(x86_orig, a, sizeof x86_orig);
   uint64_t x86_nr = a[8] - DKL_X86;  // (an x86-64 call's own number, before x86_call makes it arm64's)
   int is_x86 = t->fex != NULL;
+  int compat = is_x86 && m->x86 == X86_32;
+  uint64_t guest_nr = x86_nr;
   if (is_x86 && t->sc_mode) {
     int64_t sr;
-    int sc = seccomp_entry(t, AUDIT_ARCH_X86_64, (int)x86_nr, a, c->pc, &sr);
+    int sc = seccomp_entry(t, compat ? AUDIT_ARCH_I386 : AUDIT_ARCH_X86_64, (int)guest_nr, a, c->pc, &sr);
     if (sc >= 2) return sc - 1;
     if (sc == 1) { fex_result(t->fex, sr); return 0; }
+  }
+  if (compat) {
+    DBG("i386 sys %llu (%llx, %llx, %llx, %llx, %llx, %llx) tid %d\n", guest_nr, a[0], a[1], a[2], a[3], a[4], a[5], t->tid);
+    if (guest_nr == 243 || guest_nr == 244) {
+      fex_result(t->fex, fex_thread_area(t->fex, a[0], guest_nr == 243));
+      return 0;
+    }
+    int n = i386_call(t, guest_nr, a);
+    if (n < 0) {
+      if (n == -38) unsupported_note(U_I386_SYSCALL, guest_nr, 0);
+      t->last_nr = -1;
+      fex_result(t->fex, n);
+      return 0;
+    }
+    x86_nr = n;
+    a[8] = DKL_X86 + n;
   }
   if (is_x86 && x86_nr == 37) {  // alarm
     int64_t next[4] = {0, 0, (unsigned)a[0], 0}, prev[4];
@@ -564,7 +597,7 @@ int vm_syscall(vtask_t *t) {
   }
   if (is_x86 && x86_nr == 201) {  // time
     int64_t now = time(NULL);
-    fex_result(t->fex, a[0] && user_write(m, a[0], &now, 8) ? -EFAULT : now);
+    fex_result(t->fex, a[0] && user_write(m, a[0], &now, compat ? 4 : 8) ? -EFAULT : now);
     return 0;
   }
   if (is_x86 && x86_nr == 213 && (int)a[0] <= 0) {
@@ -576,7 +609,7 @@ int vm_syscall(vtask_t *t) {
     return 0;
   }
   if (is_x86 && x86_nr == 15) {
-    uint64_t mask, alt, size;
+    uint64_t mask, alt = t->alt_sp, size = t->alt_size;
     int bad = fex_sigreturn(t->fex, &mask, &alt, &size);
     pthread_mutex_lock(&proc_lock);
     if (bad) proc_exit_locked(p, 11);
@@ -585,7 +618,7 @@ int vm_syscall(vtask_t *t) {
     return bad != 0;
   }
   if (is_x86 && x86_call(a, &x86) < 0) {  // an x86-64 program's (vm/x86.c)
-    unsupported_note(U_AMD64_SYSCALL, (int64_t)x86_nr, 0);  // (one it has no answer for: recorded, sys/unsupported.c)
+    unsupported_note(compat ? U_I386_SYSCALL : U_AMD64_SYSCALL, (int64_t)guest_nr, 0);
     t->last_nr = -1;
     fex_result(t->fex, (uint64_t)-38);  // ENOSYS (Linux's)
     return 0;
@@ -690,12 +723,12 @@ int vm_syscall(vtask_t *t) {
       }
       if (a[0] == 36) { pthread_mutex_lock(&proc_lock); p->subreaper = a[1] != 0; pthread_mutex_unlock(&proc_lock); r = 0; break; }
       if (a[0] == 37) { int32_t v = p->subreaper; r = user_write(m, a[1], &v, sizeof v); break; }
-      if (a[0] == 40) { uint64_t v = t->clear_tid; r = user_write(m, a[1], &v, sizeof v); break; }  // PR_GET_TID_ADDRESS
+      if (a[0] == 40) { uint64_t v = t->clear_tid; r = user_write(m, a[1], &v, compat ? 4 : 8); break; }  // PR_GET_TID_ADDRESS
       goto through;
     prctl_done:
       break;
     case 92:  // personality: the task's own, returned as it was (0xffffffff only reads it); ENOSYS before
-      if ((uint32_t)a[0] != 0xffffffff && (a[0] & 0xff) == 0x0008) { r = -EINVAL; break; }  // PER_LINUX32: no AArch32 here, as arm64 Linux without it
+      if (!is_x86 && (a[0] & 0xff) == 8) { r = -EINVAL; break; }  // PER_LINUX32: no AArch32 here
       r = t->persona;
       if ((uint32_t)a[0] != 0xffffffff) t->persona = (uint32_t)a[0];
       break;
@@ -959,7 +992,7 @@ int vm_syscall(vtask_t *t) {
     }
     case 29: {  // ioctl: a terminal's (vm/tty.c); FIONREAD on an inotify fd is the size of its queued records
       if (gpu_ioctl(t, (int)a[0], a[1], a[2], &r)) break;  // the GPU's node, a sync file (vm/gpu.c)
-      if (a[1] == 0x8912) {  // SIOCGIFCONF on a socket: lo and eth0 as sys/file.c answers for them, a 40-byte struct ifreq
+      if (a[1] == 0x8912) {  // SIOCGIFCONF on a socket: lo and eth0 as sys/file.c answers for them, a struct ifreq
                              // each; struct ifconf {int len; char *buf} read once, the buffer checked as it is used
         pthread_mutex_lock(&proc_lock);
         int h = fd_host(p, (int)a[0]);
@@ -970,23 +1003,28 @@ int vm_syscall(vtask_t *t) {
         int sock = !fstat(h, &st) && S_ISSOCK(st.st_mode);
         pthread_mutex_lock(&proc_lock); href_put(h); pthread_mutex_unlock(&proc_lock);
         if (!sock) { r = -ENOTTY; break; }
-        if (user_rw(m, a[2], 16, 1)) { r = -EFAULT; break; }
+        int stride = compat ? 32 : 40;
+        if (user_rw(m, a[2], compat ? 8 : 16, 1)) { r = -EFAULT; break; }
         struct { int32_t len, pad; uint64_t buf; } c;
-        memcpy(&c, (void *)gx(a[2]), sizeof c);
+        if (compat) {
+          uint32_t in[2];
+          memcpy(in, (void *)gx(a[2]), sizeof in);
+          c.len = (int32_t)in[0]; c.buf = in[1];
+        } else memcpy(&c, (void *)gx(a[2]), sizeof c);
         uint32_t ip = net_my_ip();
         int nif = ip ? 2 : 1, k = 0;
-        if (!c.buf) c.len = nif * 40;
+        if (!c.buf) c.len = nif * stride;
         else {
-          int fits = c.len < 0 ? 0 : c.len / 40 < nif ? c.len / 40 : nif;
-          if (fits && user_rw(m, c.buf, (uint64_t)fits * 40, 1)) { r = -EFAULT; break; }
+          int fits = c.len < 0 ? 0 : c.len / stride < nif ? c.len / stride : nif;
+          if (fits && user_rw(m, c.buf, (uint64_t)fits * stride, 1)) { r = -EFAULT; break; }
           for (; k < fits; k++) {
             char ifr[40] = {0};
             strcpy(ifr, k ? "eth0" : "lo");
             *(uint16_t *)(ifr + 16) = 2;  // AF_INET
             *(uint32_t *)(ifr + 20) = htonl(k ? ip : 0x7f000001);
-            memcpy((void *)gx(c.buf + 40 * (uint64_t)k), ifr, 40);
+            memcpy((void *)gx(c.buf + stride * (uint64_t)k), ifr, stride);
           }
-          c.len = k * 40;
+          c.len = k * stride;
         }
         *(int32_t *)gx(a[2]) = c.len;
         r = 0; break;
@@ -1084,7 +1122,12 @@ int vm_syscall(vtask_t *t) {
     case 103: r = do_setitimer(p, (int)a[0], a[1] ? (int64_t *)gx(a[1]) : NULL, a[2] ? (int64_t *)gx(a[2]) : NULL); break;
     case 107: {  // timer_create(clock, sigevent, &id)
       int notify = 0, signo = 14, tid = t->tid; uint64_t value = 0;
-      if (a[1]) { uint8_t *ev = (uint8_t *)gx(a[1]); value = *(uint64_t *)ev; signo = *(int32_t *)(ev + 8); notify = *(int32_t *)(ev + 12); if (notify == 4) tid = *(int32_t *)(ev + 16); }
+      if (a[1]) {
+        size_t width = compat ? 4 : 8;
+        int32_t ev[3];
+        if (user_read(m, a[1], &value, width) || user_read(m, a[1] + width, ev, sizeof ev)) { r = -EFAULT; break; }
+        signo = ev[0]; notify = ev[1]; if (notify == 4) tid = ev[2];
+      }
       if (notify == 2 || (notify != 1 && (signo < 1 || signo > 64))) { r = -EINVAL; break; }  // SIGEV_THREAD is libc's own
       pthread_mutex_lock(&proc_lock);
       int i = vtimer_new(p, notify, signo, tid, a[1] ? value : 0);
@@ -1400,7 +1443,7 @@ int vm_syscall(vtask_t *t) {
         sys_pollfds = hpf;
       }
       dkl_cwd = p->cwd;
-      sys_x86 = is_x86;
+      sys_x86 = is_x86 ? m->x86 : 0;
       sys_old_getdents = is_x86 && x86_nr == 78;
       dkl_gcwd = p->gcwd;
       // a buffer the host kernel will write: registered under proc_lock before it is made writable, so a
@@ -1574,7 +1617,8 @@ call_done:
   if (r < 0) DBG("vm sys %d tid %d -> %lld\n", nr, t->tid, r);
   if (vm_log && r == -14) fprintf(stderr, "[dockless] tid %d: call %d (%llx, %llx, %llx, %llx) -> EFAULT\n", t->tid, nr, c->x[0], c->x[1], c->x[2], c->x[3]);
   if (vm_log && r < 0 && (nr == 134 || nr == 132 || nr == 135)) fprintf(stderr, "[dockless] tid %d: call %d (%llx, %llx, %llx) -> %lld pc %llx lr %llx\n", t->tid, nr, a[0], a[1], a[2], r, c->pc, c->x[30]);
-  if (x86) r = x86_post(x86, m, x86_orig, r);  // (x86-64's results and structures)
+  if (x86 && !(compat && (x86 == X86_STAT1 || x86 == X86_STAT2))) r = x86_post(x86, t, x86_orig, r);
+  if (compat) r = i386_post(m, guest_nr, x86_orig, r);
   if (is_x86) fex_result(t->fex, r); else vcpu_set_x(&t->vcpu, 0, (uint64_t)r);
   c->x[0] = (uint64_t)r;  // (read by nothing else: where tests, which have no vCPU, find the result)
   t->restartable = r != -4 || filtered ? 0 : never_restarted(nr, a) ? 2 : 1;  // (a filter's EINTR: never)

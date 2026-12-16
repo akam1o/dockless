@@ -164,7 +164,8 @@ int seccomp_entry(vtask_t *t, uint32_t arch, int nr, const uint64_t args[6], uin
   int mode = __atomic_load_n(&t->sc_mode, __ATOMIC_ACQUIRE);
   if (!mode) return 0;
   if (mode == 1) {  // strict: read, write, exit, rt_sigreturn (the architecture's numbers)
-    int ok = arch == AUDIT_ARCH_X86_64 ? (nr == 0 || nr == 1 || nr == 60 || nr == 15) : (nr == 63 || nr == 64 || nr == 93 || nr == 139);
+    int ok = arch == AUDIT_ARCH_I386 ? (nr == 3 || nr == 4 || nr == 1 || nr == 119 || nr == 173) :
+             arch == AUDIT_ARCH_X86_64 ? (nr == 0 || nr == 1 || nr == 60 || nr == 15) : (nr == 63 || nr == 64 || nr == 93 || nr == 139);
     return ok ? 0 : end_with(t, 9, 0);
   }
   uint32_t d[16];
@@ -269,7 +270,11 @@ static int64_t set_filter(vtask_t *t, unsigned flags, uint64_t uargs) {
   if (flags & ~0x3fu) return -EINVAL;
   if (flags & FLAG_NEW_LISTENER) return -EINVAL;
   struct { uint16_t len; uint16_t pad[3]; uint64_t filter; } prog;
-  if (user_read(t->mm, uargs, &prog, sizeof prog)) return -EFAULT;
+  if (t->mm->x86 == X86_32) {
+    struct { uint16_t len, pad; uint32_t filter; } p;
+    if (user_read(t->mm, uargs, &p, sizeof p)) return -EFAULT;
+    prog.len = p.len; prog.filter = p.filter;
+  } else if (user_read(t->mm, uargs, &prog, sizeof prog)) return -EFAULT;
   if (!prog.len || prog.len > BPF_MAXINSNS) return -EINVAL;
   pthread_mutex_lock(&dkl_ids_mu);
   int nnp = t->ids.no_new_privs;  // (the thread's own, as Linux's)

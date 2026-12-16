@@ -214,6 +214,12 @@ void files_put(files_t *f) {
 }
 
 int64_t do_clone(vtask_t *t, uint64_t flags, uint64_t newsp, uint64_t ptid, uint64_t tls, uint64_t ctid) {
+  fex_tls desc;
+  int tls32 = (flags & 0x80000) && t->mm->x86 == X86_32;
+  if (tls32) {
+    int r = fex_read_tls(t->fex, tls, &desc, 0);
+    if (r) return r;
+  }
   regs_t *r = malloc(sizeof *r);
   vcpu_get_regs(&t->vcpu, r);
   r->x[0] = 0;
@@ -270,6 +276,7 @@ int64_t do_clone(vtask_t *t, uint64_t flags, uint64_t newsp, uint64_t ptid, uint
   nt->blocked = t->blocked;
   nt->tso = t->tso;
   if (t->fex) x86_start(nt, r, t, flags, newsp, tls);
+  if (tls32) fex_set_tls(nt->fex, &desc);
   nt->persona = t->persona;
   if (np == p) memcpy(nt->comm, t->comm, sizeof nt->comm);
   if (np == p) { nt->alt_sp = 0; nt->alt_size = 0; } else { nt->alt_sp = t->alt_sp; nt->alt_size = t->alt_size; }
@@ -299,8 +306,8 @@ static int64_t copy_strv(mm_t *m, uint64_t gv, char ***out, int *n, uint64_t *bu
   char **v = calloc(cap + 1, sizeof *v), *buf = malloc(131072);
   int64_t r = 0;
   for (; gv; k++) {
-    uint64_t p;
-    if ((r = user_read(m, gv + 8ull * k, &p, 8)) || !p) break;
+    uint64_t p = 0, width = m->x86 == X86_32 ? 4 : 8;
+    if ((r = user_read(m, gv + width * k, &p, width)) || !p) break;
     if ((r = user_str(m, p, buf, 131072))) { if (r == -36) r = -7; break; }
     size_t need = strlen(buf) + 1 + 8;
     if (need > *budget) { r = -7; break; }  // E2BIG, before the host holds more than the stack would
@@ -384,7 +391,7 @@ int64_t do_execve_path(vtask_t *t, const char *gp, uint64_t gargv, uint64_t genv
   p->x86 = m->x86;
   t->alt_sp = t->alt_size = 0;
   pthread_mutex_unlock(&proc_lock);
-  t->tso = m->x86;
+  t->tso = !!m->x86;
   if (vcpu_set_tso(&t->vcpu, t->tso) && t->tso) DIE("hardware TSO unavailable");
   t->clear_tid = 0;
   dkl_mm = m;

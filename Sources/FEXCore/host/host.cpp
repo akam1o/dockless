@@ -60,6 +60,7 @@ struct fex_thread {
   Frame *frame;
   CacheSet *table[table_chunks];
   U base, number;
+  CPU::gdt_segment *gdt = nullptr;  // host alias of this thread's i386 GDT
   U watch_seq = 0;
   bool active = false;
   size_t chunks = 1;
@@ -171,6 +172,7 @@ struct CacheRange { U lines, start; };
 constexpr size_t max_ranges = (page - 16) / sizeof(CacheRange) - 1; // leave a zero terminator
 struct fex_context {
   mm *space;
+  bool compat;
   Calls calls;
   FEXCore::SignalDelegator signals{};
   CPU::gdt_segment gdt[8192]{};
@@ -189,6 +191,7 @@ struct fex_context {
   std::set<U> translated_pages; // conservative until the arena is reset
   U reset_count = 0, reset_start = 0;
   U next_code = code, next_task = tasks;
+  U task_size() const { return stride + (compat ? sizeof gdt : 0); }
   Impl *core() { return static_cast<Impl *>(ctx.get()); }
 
   // mm.lock protects admission and retirement. Only a restart from the
@@ -380,13 +383,23 @@ static void tell_cpuinfo(Context *ctx) {
   if (n > 0) strlcpy(dkl_x86_cpuinfo, text, 4096);
 }
 
-fex_context *fex_create(mm *m) {
+fex_context *fex_create(mm *m, int compat) {
   static std::once_flag once;
   std::call_once(once, configure);
   auto c = new fex_context{};
   c->space = m;
+  c->compat = compat;
   static const GuestCPU cpu;
-  c->ctx = Context::CreateNewContext(cpu.host);
+  auto features = cpu.host;
+  features.ProcessFeatures.Is64BitMode = !compat;
+  c->ctx = Context::CreateNewContext(features);
+  // The process-wide option stays constant. Different address spaces can
+  // compile 32- and 64-bit code concurrently, including on opposite sides of exec.
+  if (compat) {
+    FEXCore::Config::Value<bool> &mode = c->core()->Config.Is64BitMode;
+    mode = false;
+    c->core()->Config.VirtualMemSize = 1ULL << 32;
+  }
   c->ctx->SetCPUIDHostFeatures(cpu.registers);
   c->ctx->SetHardwareTSOSupport(true);
   c->ctx->SetSignalDelegator(&c->signals);
@@ -397,9 +410,16 @@ fex_context *fex_create(mm *m) {
   auto &d = *c->core()->Dispatcher;
   if (d.GuestSize() > vectors - dispatcher) std::abort();
   c->publish(dispatcher, reinterpret_cast<void *>(d.GuestStart()), d.GuestSize(), PROT_READ | PROT_EXEC);
-  auto cs = &c->gdt[CPU::DEFAULT_USER_CS];
+  auto cs = &c->gdt[compat ? 4 : CPU::DEFAULT_USER_CS];
   CPU::SetGDTLimit(cs, 0xfffff);
-  cs->L = 1;
+  cs->L = !compat;
+  if (compat) {
+    cs->D = cs->G = cs->P = cs->S = 1;
+    cs->DPL = 3;
+    cs->Type = 11;
+    c->gdt[5] = *cs;
+    c->gdt[5].Type = 3;
+  }
   c->publish(segments, c->gdt, sizeof c->gdt, PROT_READ);
   return c;
 }
@@ -435,11 +455,12 @@ fex_thread *fex_start(fex_context *c, regs_t *r, fex_thread *parent, U flags, U 
   auto jit = c->ctx->CreateThread(nullptr);
   auto &host = *jit->CurrentFrame;
   host.State.segment_arrays[0] = host.State.segment_arrays[1] = c->gdt;
-  host.State.cs_idx = CPU::DEFAULT_USER_CS << 3;
+  host.State.cs_idx = c->compat ? 0x23 : CPU::DEFAULT_USER_CS << 3;
+  if (c->compat) host.State.ds_idx = host.State.es_idx = host.State.ss_idx = 0x2b;
   U base;
   if (c->free_slots.empty()) {
     base = c->next_task;
-    c->next_task += stride;
+    c->next_task += c->task_size();
   } else {
     base = c->free_slots.back();
     c->free_slots.pop_back();
@@ -456,7 +477,7 @@ fex_thread *fex_start(fex_context *c, regs_t *r, fex_thread *parent, U flags, U 
   if (parent) {
     s.gregs[REG_RAX] = 0;
     if (sp) s.gregs[REG_RSP] = sp;
-    if (flags & 0x80000) s.fs_cached = tls;
+    if ((flags & 0x80000) && !c->compat) s.fs_cached = tls;
   } else {
     s.rip = r->pc;
     s.gregs[REG_RSP] = r->sp;
@@ -464,6 +485,13 @@ fex_thread *fex_start(fex_context *c, regs_t *r, fex_thread *parent, U flags, U 
   t->map_table(c->space, 1);
   s.callret_sp = 0;
   s.segment_arrays[0] = s.segment_arrays[1] = reinterpret_cast<CPU::gdt_segment *>(segments);
+  if (c->compat) {
+    // mov %ax,%gs loads the base from this table in generated code. Keep
+    // all 8192 selector offsets clear of other tasks, even invalid ones.
+    t->gdt = static_cast<CPU::gdt_segment *>(fex_map(c->space, base + stride, PROT_READ));
+    memcpy(t->gdt, parent ? parent->gdt : c->gdt, chunk);
+    s.segment_arrays[0] = reinterpret_cast<CPU::gdt_segment *>(base + stride);
+  }
   auto &p = frame->Pointers;
   auto &hp = host.Pointers;
   auto &d = *c->core()->Dispatcher;
@@ -497,7 +525,7 @@ fex_thread *fex_start(fex_context *c, regs_t *r, fex_thread *parent, U flags, U 
     using namespace FEXCore::IR;
     size_t count = i == INDEXED_NAMED_VECTOR_DPPS_MASK ? 16 : i == INDEXED_NAMED_VECTOR_DPPD_MASK ? 4 : 256;
     p.IndexedNamedVectorConstantPointers[i] = vectors + i * page;
-    if (base == tasks && c->next_task == tasks + stride)
+    if (base == tasks && c->next_task == tasks + c->task_size())
       c->publish(vectors + i * page, reinterpret_cast<void *>(hp.IndexedNamedVectorConstantPointers[i]), count * 16, PROT_READ);
   }
   c->live.push_back(t);
@@ -551,6 +579,7 @@ void fex_invalidate(fex_context *c, U begin, U end) {
 // A single read-only page makes every decoder byte and range query verifiable.
 struct Translation {
   U pc, end, entry, low;
+  bool compat;
   std::vector<uint8_t> input, arm;
   std::vector<FEXCore::Core::DebugData::DirectExit> exits;
   std::vector<FEXCore::Core::DebugDataGuestOpcode> ops;
@@ -569,14 +598,14 @@ struct TranslationSlot {
     std::lock_guard guard(mutex());
     return block.get();
   }
-  void save(U pc, U end, U entry, uint8_t *arm, U size, const FEXCore::Core::DebugData &debug) {
+  void save(bool compat, U pc, U end, U entry, uint8_t *arm, U size, const FEXCore::Core::DebugData &debug) {
     auto &d = decoding;
     if (d.crossed || d.writable || d.low >= d.high || end > d.base + page) return;
     auto &exits = debug.DirectExits;
     auto &ops = debug.GuestOpcodes;
     if (size + d.high - d.low + exits.size() * sizeof(exits[0]) + ops.size() * sizeof(ops[0]) > 2048) return;
     auto copy = std::unique_ptr<Translation>(new Translation{
-      pc, end, entry, d.low, {d.bytes + d.low, d.bytes + d.high}, {arm, arm + size},
+      pc, end, entry, d.low, compat, {d.bytes + d.low, d.bytes + d.high}, {arm, arm + size},
       {exits.begin(), exits.end()}, {ops.begin(), ops.end()}});
     std::lock_guard guard(mutex());
     if (!block) block.swap(copy);
@@ -647,9 +676,9 @@ static int lookup(fex_thread *t, regs_t *r) {
         for (U site : in->second) c->patch(site, target);
       for (auto [rip, site] : it->second.exits) c->incoming[rip].push_back(site);
     };
-    auto &slot = TranslationSlot::at(pc);
+    auto &slot = TranslationSlot::at(c->compat ? pc ^ 0x2000 : pc);
     const Translation *saved = slot.get();
-    if (!decoding.writable && saved && saved->pc == pc &&
+    if (!decoding.writable && saved && saved->compat == c->compat && saved->pc == pc &&
         !memcmp(saved->input.data(), decoding.bytes + saved->low, saved->input.size())) {
       reused.add(start);
       auto arm = saved->arm; // private copy for branch patching
@@ -673,7 +702,7 @@ static int lookup(fex_thread *t, regs_t *r) {
       if (vm_stats && c->compiled.insert(pc).second) __atomic_fetch_add(&distinct, 1, __ATOMIC_RELAXED);
       U end = std::max(pc + 1, result.StartAddr + result.Length);
       U offset = entry->second - b.BlockBegin;
-      if (!saved) slot.save(pc, end, offset, b.BlockBegin, b.Size, *result.DebugData);
+      if (!saved) slot.save(c->compat, pc, end, offset, b.BlockBegin, b.Size, *result.DebugData);
       publish(end, offset, b.BlockBegin, b.Size, result.DebugData->DirectExits, result.DebugData->GuestOpcodes);
     }
     decoding = {};
@@ -762,14 +791,17 @@ int fex_svc(fex_thread *t, int op, regs_t *r, U *addr) {
 U fex_call(fex_thread *t, U *args, U *sp) {
   auto &s = t->cpu();
   constexpr int regs[] = {REG_RDI, REG_RSI, REG_RDX, REG_R10, REG_R8, REG_R9};
-  for (int i = 0; i < 6; i++) args[i] = s.gregs[regs[i]];
-  *sp = s.gregs[REG_RSP];
-  t->number = s.gregs[REG_RAX];
-  s.rip += 2;
+  constexpr int regs32[] = {REG_RBX, REG_RCX, REG_RDX, REG_RSI, REG_RDI, REG_RBP};
+  auto map = t->owner->compat ? regs32 : regs;
+  U mask = t->owner->compat ? UINT32_MAX : UINT64_MAX;
+  for (int i = 0; i < 6; i++) args[i] = s.gregs[map[i]] & mask;
+  *sp = s.gregs[REG_RSP] & mask;
+  t->number = s.gregs[REG_RAX] & mask;
+  s.rip = (s.rip + 2) & mask;
   args[6] = s.rip;
   return t->number;
 }
-void fex_result(fex_thread *t, U value) { t->cpu().gregs[REG_RAX] = value; }
+void fex_result(fex_thread *t, U value) { t->cpu().gregs[REG_RAX] = t->owner->compat ? uint32_t(value) : value; }
 void fex_restart(fex_thread *t) {
   t->cpu().rip -= 2;
   fex_result(t, t->number);
@@ -783,6 +815,56 @@ int fex_arch_prctl(fex_thread *t, U op, U arg) {
   base = arg;
   return 0;
 }
+
+// Three per-thread Linux TLS slots. Clone first snapshots the caller's
+// descriptor, then installs it in the child before the child can run.
+static constexpr uint32_t first_tls = 6, end_tls = first_tls + 3;
+static bool clear_tls(const fex_tls &d) {
+  return !d.base && !d.limit && (!d.flags || d.flags == 0x28);
+}
+int fex_read_tls(fex_thread *t, U addr, fex_tls *d, int allocate) {
+  if (user_read(t->owner->space, addr, d, sizeof *d)) return -14;
+  d->flags &= 0x7f;
+  if (!clear_tls(*d) && (!(d->flags & 1) || (d->flags & 0x24))) return -22;
+  if (d->entry == UINT32_MAX && allocate) {
+    for (d->entry = first_tls; d->entry < end_tls; ++d->entry)
+      if (!t->gdt[d->entry].P) return user_write(t->owner->space, addr, &d->entry, 4);
+    return -3;
+  }
+  return d->entry >= first_tls && d->entry < end_tls ? 0 : -22;
+}
+void fex_set_tls(fex_thread *t, const fex_tls *d) {
+  auto &g = t->gdt[d->entry];
+  g = {};
+  if (!clear_tls(*d)) {
+    CPU::SetGDTBase(&g, d->base);
+    CPU::SetGDTLimit(&g, d->limit);
+    g.D = g.P = g.S = 1;
+    g.DPL = 3;
+    g.Type = 1 | ((d->flags & 2) << 1) | ((d->flags & 8) ? 0 : 2);
+    g.G = !!(d->flags & 16);
+    g.AVL = !!(d->flags & 64);
+  }
+  auto &s = t->cpu();
+  if ((s.gs_idx >> 3) == d->entry) s.gs_cached = d->base;
+  if ((s.fs_idx >> 3) == d->entry) s.fs_cached = d->base;
+}
+int fex_thread_area(fex_thread *t, U addr, int set) {
+  fex_tls d{};
+  if (set) {
+    int r = fex_read_tls(t, addr, &d, 1);
+    if (!r) fex_set_tls(t, &d);
+    return r;
+  }
+  auto m = t->owner->space;
+  if (user_read(m, addr, &d.entry, 4)) return -14;
+  if (d.entry < first_tls || d.entry >= end_tls) return -22;
+  auto g = t->gdt[d.entry];
+  d.base = CPU::CalculateGDTBase(g);
+  d.limit = CPU::CalculateGDTLimit(g);
+  d.flags = g.D | ((g.Type & 4) >> 1) | ((g.Type & 2) ? 0 : 8) | (g.G << 4) | (!g.P << 5) | (g.AVL << 6);
+  return user_write(m, addr, &d, sizeof d);
+}
 namespace Frame64 {  // the kernel's x86-64 layouts
   constexpr size_t UC_MCONTEXT = 40, UC_SIGMASK = 296, UC_SIZE = 304;
   constexpr size_t FRAME_SIZE = 8 + UC_SIZE + 128;  // pretcode, ucontext, siginfo
@@ -792,21 +874,41 @@ namespace Frame64 {  // the kernel's x86-64 layouts
   constexpr int ORDER[] = {8, 9, 10, 11, 12, 13, 14, 15, REG_RDI, REG_RSI, REG_RBP, REG_RBX, REG_RDX, REG_RAX, REG_RCX, REG_RSP};
 } // namespace Frame64
 
+// FEX indexes the physical x87 register file. FXSAVE stores it in stack
+// order, but the tag bits still identify physical registers.
+static uint16_t x87_status(const CPU &s) {
+  uint16_t sw = (s.flags[X87FLAG_TOP_LOC] & 7) << 11;
+  for (unsigned i = 0; i < 16; ++i)
+    if (i < 11 || i > 13) sw |= (s.flags[X87FLAG_BASE + i] & 1) << i;
+  return sw;
+}
+static void set_x87_status(CPU &s, uint16_t sw) {
+  s.flags[X87FLAG_TOP_LOC] = (sw >> 11) & 7;
+  for (unsigned i = 0; i < 16; ++i)
+    if (i < 11 || i > 13) s.flags[X87FLAG_BASE + i] = (sw >> i) & 1;
+}
 void fxsave(FEXCore::Core::CPUState& S, uint8_t* fx) {
   memset(fx, 0, 512);
   memcpy(fx, &S.FCW, 2);
+  uint16_t sw = x87_status(S);
+  memcpy(fx + 2, &sw, 2);
   fx[4] = S.AbridgedFTW;
+  memcpy(fx + 8, &S.FIP, 8);
   memcpy(fx + 24, &S.mxcsr, 4);
   uint32_t mask = 0xffff;
   memcpy(fx + 28, &mask, 4);
-  for (int i = 0; i < 8; i++) memcpy(fx + 32 + 16 * i, S.mm[i], 16);
+  for (int i = 0; i < 8; i++) memcpy(fx + 32 + 16 * i, S.mm[(S.flags[X87FLAG_TOP_LOC] + i) & 7], 16);
   for (int i = 0; i < 16; i++) memcpy(fx + 160 + 16 * i, S.xmm.sse.data[i], 16);
 }
 void fxrstor(FEXCore::Core::CPUState& S, const uint8_t* fx) {
   memcpy(&S.FCW, fx, 2);
+  uint16_t sw;
+  memcpy(&sw, fx + 2, 2);
+  set_x87_status(S, sw);
   S.AbridgedFTW = fx[4];
+  memcpy(&S.FIP, fx + 8, 8);
   memcpy(&S.mxcsr, fx + 24, 4);
-  for (int i = 0; i < 8; i++) memcpy(S.mm[i], fx + 32 + 16 * i, 16);
+  for (int i = 0; i < 8; i++) memcpy(S.mm[(S.flags[X87FLAG_TOP_LOC] + i) & 7], fx + 32 + 16 * i, 16);
   for (int i = 0; i < 16; i++) memcpy(S.xmm.sse.data[i], fx + 160 + 16 * i, 16);
 }
 
@@ -879,7 +981,159 @@ void fex_spill(fex_thread *t, regs_t *r) {
   resume(t, r);
 }
 
+namespace Frame32 {
+using Word = uint32_t;
+struct Machine {
+  Word gs, fs, es, ds, regs[8], trap, error, ip, cs, flags, sp, ss, fp, mask, cr2;
+};
+struct User {
+  Word flags, link, stack, status, size;
+  Machine mc;
+  Word mask[2];
+};
+struct Legacy {
+  Word ret, sig;
+  Machine mc;
+  uint8_t unused[624];  // sizeof(_fpstate_32), retained for extramask's offset
+  Word high;
+  uint8_t code[8];
+};
+struct Realtime {
+  Word ret, sig, pinfo, puc;
+  Word info[32];
+  User uc;
+  uint8_t code[8];
+};
+static_assert(sizeof(Machine) == 88 && sizeof(Legacy) == 732 && sizeof(Realtime) == 268);
+constexpr int order[] = {REG_RDI, REG_RSI, REG_RBP, REG_RSP, REG_RBX, REG_RDX, REG_RCX, REG_RAX};
+// On i386 the 64-byte-aligned XSAVE area is preceded by the i387 environment.
+constexpr size_t prefix = 112;
+constexpr Word fp_size = prefix + XState::TOTAL;
+static int deliver(fex_thread *t, int sig, U handler, U flags, U restorer, U mask, U alt, U size, const void *info) {
+  auto &s = t->cpu();
+  auto m = t->owner->space;
+  bool rt = flags & 4;  // SA_SIGINFO
+  U rsp = uint32_t(s.gregs[REG_RSP]);
+  bool on_alt = size && rsp > alt && rsp - alt <= size;
+  U top = (flags & 0x08000000) && size && !on_alt ? alt + size : rsp;
+  size_t bytes = rt ? sizeof(Realtime) : sizeof(Legacy);
+  U fp = ((top - XState::TOTAL) & ~63ULL) - prefix;
+  U sp = ((fp - bytes + 4) & ~15ULL) - 4;
+  if (top > I386_LIMIT || sp >= top || (on_alt && sp < alt)) return -1;
+  Word env[fp_size / 4]{};
+  auto fx = reinterpret_cast<uint8_t *>(env) + prefix;
+  xsave(s, fx);
+  memcpy(fx + XState::SW + 4, &fp_size, 4);
+  env[0] = 0xffff0000 | s.FCW;
+  env[1] = 0xffff0000 | x87_status(s);
+  env[2] = 0xffff0000;
+  env[3] = s.FIP;
+  env[4] = s.cs_idx;
+  env[6] = 0xffff0000 | s.ds_idx;
+  env[27] = env[1] & 0xffff;  // status and FXSR magic
+  for (unsigned i = 0; i < 8; ++i) {
+    unsigned exponent = s.mm[i][1] & 0x7fff;
+    U significand = s.mm[i][0];
+    unsigned tag = 3;  // empty
+    if (s.AbridgedFTW & (1 << i)) {
+      if (!exponent && !significand) tag = 1;  // zero
+      else tag = exponent && exponent != 0x7fff && (significand >> 63) ? 0 : 2;
+    }
+    env[2] |= tag << (i * 2);
+    memcpy(reinterpret_cast<uint8_t *>(env) + 28 + 10 * i, fx + 32 + 16 * i, 10);
+  }
+  Machine mc{};
+  mc.gs = s.gs_idx; mc.fs = s.fs_idx; mc.es = s.es_idx; mc.ds = s.ds_idx;
+  for (int i = 0; i < 8; ++i) mc.regs[i] = s.gregs[order[i]];
+  mc.ip = s.rip; mc.cs = s.cs_idx; mc.flags = flags_of(t); mc.sp = rsp; mc.ss = s.ss_idx;
+  mc.fp = fp; mc.mask = mask;
+  if (sig == 11) memcpy(&mc.cr2, static_cast<const uint8_t *>(info) + 16, 4);
+  if (user_write(m, fp, env, sizeof env)) return -1;
+  Word pinfo = 0, puc = 0;
+  if (rt) {
+    Realtime f{};
+    f.ret = restorer; f.sig = sig;
+    f.pinfo = pinfo = sp + offsetof(Realtime, info);
+    f.puc = puc = sp + offsetof(Realtime, uc);
+    auto src = static_cast<const uint8_t *>(info);
+    memcpy(f.info, src, 12);
+    memcpy(f.info + 3, src + 16, 112);
+    if (sig == 31 && f.info[2] == 1) memcpy(f.info + 4, src + 24, 8);  // SIGSYS
+    f.uc.flags = 1;
+    f.uc.stack = alt; f.uc.status = size ? on_alt : 2; f.uc.size = size;
+    f.uc.mc = mc;
+    memcpy(f.uc.mask, &mask, 8);
+    memcpy(f.code, "\xb8\xad\0\0\0\xcd\x80", 8);
+    if (user_write(m, sp, &f, sizeof f)) return -1;
+  } else {
+    Legacy f{};
+    f.ret = restorer; f.sig = sig; f.mc = mc; f.high = mask >> 32;
+    memcpy(f.code, "\x58\xb8\x77\0\0\0\xcd\x80", 8);
+    if (user_write(m, sp, &f, sizeof f)) return -1;
+  }
+  s.gregs[REG_RSP] = sp;
+  s.gregs[REG_RAX] = sig;
+  s.gregs[REG_RDX] = pinfo;
+  s.gregs[REG_RCX] = puc;
+  s.rip = handler;
+  set_flags(t, mc.flags & ~0x700U);
+  return 0;
+}
+
+static int restore(fex_thread *t, U *mask, U *alt, U *size) {
+  auto &s = t->cpu();
+  auto m = t->owner->space;
+  U sp = uint32_t(s.gregs[REG_RSP]);
+  Machine mc;
+  if (t->number == 173) {
+    User uc;
+    if (sp < 4 || user_read(m, sp - 4 + offsetof(Realtime, uc), &uc, sizeof uc)) return -1;
+    mc = uc.mc;
+    memcpy(mask, uc.mask, 8);
+    *alt = uc.stack;
+    *size = uc.status & 2 ? 0 : uc.size;
+  } else {
+    Word high;
+    if (sp < 8 || user_read(m, sp, &mc, sizeof mc) || user_read(m, sp - 8 + offsetof(Legacy, high), &high, 4)) return -1;
+    *mask = mc.mask | (U(high) << 32);
+  }
+  if (mc.fp) {
+    uint8_t buf[fp_size]{};
+    auto fx = buf + prefix;
+    if (user_read(m, mc.fp, buf, prefix + 512)) return -1;
+    Word magic;
+    memcpy(&magic, fx + XState::SW, 4);
+    if (magic == XState::MAGIC1 && user_read(m, U(mc.fp) + prefix + 512, fx + 512, XState::TOTAL - 512)) return -1;
+    // The handler can edit the i387 fields in the legacy prefix.
+    memcpy(fx, buf, 2);
+    memcpy(fx + 2, buf + 4, 2);
+    memcpy(fx + 8, buf + 12, 4);
+    memset(fx + 12, 0, 4);
+    uint16_t tags;
+    memcpy(&tags, buf + 8, 2);
+    fx[4] = 0;
+    for (int i = 0; i < 8; ++i) {
+      if (((tags >> (2 * i)) & 3) != 3) fx[4] |= 1 << i;
+      memcpy(fx + 32 + 16 * i, buf + 28 + 10 * i, 10);
+    }
+    xrstor(s, fx);
+  }
+  for (int i = 0; i < 8; ++i) s.gregs[order[i]] = mc.regs[i];
+  s.gs_idx = mc.gs; s.fs_idx = mc.fs; s.es_idx = mc.es; s.ds_idx = mc.ds;
+  auto base = [&](uint16_t selector) {
+    unsigned i = selector >> 3;
+    return !(selector & 4) && i >= first_tls && i < end_tls ? CPU::CalculateGDTBase(t->gdt[i]) : 0U;
+  };
+  s.gs_cached = base(s.gs_idx); s.fs_cached = base(s.fs_idx);
+  s.es_cached = base(s.es_idx); s.ds_cached = base(s.ds_idx);
+  s.rip = mc.ip;
+  set_flags(t, mc.flags);
+  return 0;
+}
+} // namespace Frame32
+
 int fex_signal(fex_thread *t, int sig, U handler, U flags, U restorer, U mask, U alt, U size, const void *info) {
+  if (t->owner->compat) return Frame32::deliver(t, sig, handler, flags, restorer, mask, alt, size, info);
   using namespace Frame64;
   auto &s = t->cpu();
   auto m = t->owner->space;
@@ -916,6 +1170,7 @@ int fex_signal(fex_thread *t, int sig, U handler, U flags, U restorer, U mask, U
 }
 
 int fex_sigreturn(fex_thread *t, U *mask, U *alt, U *size) {
+  if (t->owner->compat) return Frame32::restore(t, mask, alt, size);
   using namespace Frame64;
   auto &s = t->cpu();
   auto m = t->owner->space;

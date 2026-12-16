@@ -481,6 +481,19 @@ static size_t rta(unsigned char *b, size_t off, uint16_t type, const void *data,
   memcpy(b + off + 4, data, n);
   return off + ((4 + n + 3) & ~3u);
 }
+// nl_answer uses just the request header. It may straddle two vectors.
+int64_t nl_writev(int i, const struct iovec *v, int count) {
+  char header[16];
+  size_t total = 0;
+  for (int k = 0; k < count; ++k) {
+    size_t n = v[k].iov_len;
+    if (n > INT64_MAX - total) return -EINVAL;
+    if (n && total < sizeof header) memcpy(header + total, v[k].iov_base, n < sizeof header - total ? n : sizeof header - total);
+    total += n;
+  }
+  nl_answer(i, header, total < sizeof header ? total : sizeof header);
+  return (int64_t)total;
+}
 void nl_answer(int i, const char *req, size_t n) {
   if (n < 16) return;
   uint16_t type = *(uint16_t *)(req + 4);

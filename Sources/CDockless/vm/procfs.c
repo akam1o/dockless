@@ -183,7 +183,7 @@ static void maps_lines(FILE *f, proc_t *p, int smaps) {
   for (vma_t *v = m->vmas; v; v = v->next) {
     char path[4096] = "";
     if (v->fd >= 0) sys_fd_guest(v->fd, path, sizeof path);  // (a memfd's "/memfd:NAME (deleted)" too)
-    else if (v->start <= STACK_TOP - 1 && v->end >= STACK_TOP) strcpy(path, "[stack]");
+    else if (v->start < mm_stack_top(m) && v->end >= mm_stack_top(m)) strcpy(path, "[stack]");
     else if (v->start >= m->brk_base && v->start < PG_ROUND(m->brk_cur) + PG) strcpy(path, "[heap]");
     else if (v->tramp) strcpy(path, "[vdso]");
     fprintf(f, "%010llx-%010llx %c%c%c%c %08llx 00:00 0 %s%s\n", v->start, v->end, v->prot & PROT_READ ? 'r' : '-', v->prot & PROT_WRITE ? 'w' : '-',

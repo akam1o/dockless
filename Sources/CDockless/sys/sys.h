@@ -66,10 +66,6 @@
 #define dc_gen (*dcg)
 #define NFA AT_SYMLINK_NOFOLLOW_ANY
 
-struct lstat {
-  uint64_t dev, ino; uint32_t mode, nlink, uid, gid; uint64_t rdev, pad1; int64_t size; int32_t blksize, pad2;
-  int64_t blocks, atime, atime_ns, mtime, mtime_ns, ctime, ctime_ns; uint32_t unused[2];
-};
 #define OWNER_XATTR "dev.tnayuki.dockless.owner"
 #define XC_SIZE 16384
 #define MODE_XATTR "dev.tnayuki.dockless.mode"
@@ -190,6 +186,7 @@ int64_t perm_gate(ctx_t *c);  // a call refused as Linux's permissions refuse it
 uint32_t sys_perm_gen(void);  // owners' and modes' generation, and the paths' (path.c)
 void sys_perm_changed(void);  // a chmod or a chown done
 int perm_moves(int nr);  // whether call nr may change what perm.c has cached (perm.c)
+size_t linux_dirent(char *dst, size_t space, uint64_t ino, uint64_t next, int type, const char *name);
 int64_t do_getdents64(int fd, char *buf, size_t n);
 void fd_closed(int fd);
 int efd_index(int fd);
@@ -236,6 +233,7 @@ int msgf_l2d(int f);
 struct iovec *iov_in(uint64_t p, int n, struct iovec *buf, int cap);
 int nl_index(int fd);
 void nl_answer(int i, const char *req, size_t n);
+int64_t nl_writev(int i, const struct iovec *v, int count);
 int64_t do_msg(int fd, struct lmsghdr *lm, int flags, int send);
 // AF_UNIX SOCK_SEQPACKET on stream sockets (seqpacket.c)
 extern int sp_count;

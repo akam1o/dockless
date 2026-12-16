@@ -1,5 +1,5 @@
 // What the integration tests run on: a built dockless (bin/dockless, or $DOCKLESS), an Alpine root filesystem in
-// .test-data (fetched once), and the guest programs in Guest/ built for linux/arm64 with zig.
+// .test-data (fetched once), and the guest programs in Guest/ built for arm64, amd64 and i386 with zig.
 import Foundation
 
 enum Fixture {
@@ -56,6 +56,7 @@ enum Fixture {
                 chmod("\(out)/\(name)", 0o755)
             }
             try check(run(zig, ["cc", "-O2", "-target", "x86_64-linux-musl", "-static", "-o", "\(out)/x86", "\(guest)/x86.c"]), "building x86")
+            try check(run(zig, ["cc", "-O2", "-target", "x86-linux-musl", "-static", "-o", "\(out)/i386", "\(guest)/i386.c"]), "building i386")
             try? FileManager.default.removeItem(atPath: pristine)
             try check(run("/bin/cp", ["-c", "-R", root, pristine]), "cloning the root")
             return .success(())

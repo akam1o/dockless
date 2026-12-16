@@ -5,10 +5,12 @@
 #include <pthread.h>
 #include "vcpu.h"
 #define X86_LIMIT (1ull << 47)
+#define I386_LIMIT 0xfffff000ull  // leave the Linux error-pointer range unmapped
 #define FEX_BASE 0xb00000000000ull
 #define FEX_CHUNK 16384
 typedef struct fex_context fex_context;
 typedef struct fex_thread fex_thread;
+typedef struct { uint32_t entry, base, limit, flags; } fex_tls;  // i386 user_desc
 // Exported from FEXCore, whose own definitions are hidden (Sources/FEXCore/SwiftPM.h)
 #define FEX_API __attribute__((visibility("default")))
 #ifdef __cplusplus
@@ -23,7 +25,7 @@ int fex_watch(mm_t *m, uint64_t pc, uint64_t *seen);
 const uint8_t *fex_fetch(mm_t *m, uint64_t va, int *writable);
 int user_read(mm_t *m, uint64_t va, void *data, size_t n);
 int user_write(mm_t *m, uint64_t va, const void *data, size_t n);
-FEX_API fex_context *fex_create(mm_t *m);
+FEX_API fex_context *fex_create(mm_t *m, int compat);
 FEX_API void fex_destroy(fex_context *c);
 FEX_API fex_thread *fex_start(fex_context *c, regs_t *r, fex_thread *parent, uint64_t flags, uint64_t sp, uint64_t tls);
 FEX_API void fex_stop(fex_thread *t);
@@ -37,6 +39,9 @@ FEX_API uint64_t fex_call(fex_thread *t, uint64_t *args, uint64_t *sp);
 FEX_API void fex_result(fex_thread *t, uint64_t value);
 FEX_API void fex_restart(fex_thread *t);
 FEX_API int fex_arch_prctl(fex_thread *t, uint64_t op, uint64_t arg);
+FEX_API int fex_read_tls(fex_thread *t, uint64_t addr, fex_tls *desc, int allocate);
+FEX_API void fex_set_tls(fex_thread *t, const fex_tls *desc);
+FEX_API int fex_thread_area(fex_thread *t, uint64_t addr, int set);
 FEX_API int fex_signal(fex_thread *t, int sig, uint64_t handler, uint64_t flags, uint64_t restorer,
                uint64_t mask, uint64_t alt, uint64_t size, const void *info);
 FEX_API int fex_sigreturn(fex_thread *t, uint64_t *mask, uint64_t *alt, uint64_t *size);

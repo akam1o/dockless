@@ -475,6 +475,11 @@ static size_t cmsg_d2l(int fd, struct cmsghdr *h, int *lv, int *ty, uint8_t *out
     int t = so_ts(fd);  // as asked: SO_TIMESTAMP's a timeval, SO_TIMESTAMPNS's a timespec (and their _NEW)
     *ty = t ? t : 29;
     int64_t v[2] = {tv.tv_sec, t == 35 || t == 64 ? (int64_t)tv.tv_usec * 1000 : tv.tv_usec};
+    if (sys_x86 == X86_32 && *ty < 63) {
+      int32_t old[2] = {(int32_t)v[0], (int32_t)v[1]};
+      memcpy(out, old, 8);
+      return 8;
+    }
     memcpy(out, v, 16);
     return 16;
   }
@@ -536,7 +541,18 @@ static void rights_sending(int fd, const char *to, struct msghdr *m, int sent) {
   }
 }
 
+// Linux cmsghdr starts with a size_t and rounds each record to that width.
+static size_t write_control(char *p, int lv, int ty, const void *data, size_t len, size_t word) {
+  size_t size = word + 8 + len;
+  memcpy(p, &size, word);
+  memcpy(p + word, &lv, 4);
+  memcpy(p + word + 4, &ty, 4);
+  memcpy(p + word + 8, data, len);
+  return (size + word - 1) & ~(word - 1);
+}
+
 int64_t do_msg(int fd, struct lmsghdr *lm, int flags, int send) {
+  size_t word = sys_x86 == X86_32 ? 4 : 8, header = word + 8;
   if (!send && (flags & 0x2000)) return -11;  // MSG_ERRQUEUE: nothing is ever queued there
   struct iovec iovb[1024];
   struct msghdr m = {0};
@@ -562,16 +578,18 @@ int64_t do_msg(int fd, struct lmsghdr *lm, int flags, int send) {
   if (!m.msg_iov && lm->iovlen) return -22;
   if (send && lm->control && lm->controllen) {  // translate SCM_RIGHTS
     char *p = (char *)gx(lm->control), *end = p + lm->controllen; size_t o = 0;
-    while (p + 16 <= end) {
-      uint64_t len = *(uint64_t *)p; int lv = *(int *)(p + 8), ty = *(int *)(p + 12);
-      if (len < 16 || len > (uint64_t)(end - p)) return -22;     // within what the guest handed over
-      size_t dlen = len - 16;
+    while (p + header <= end) {
+      uint64_t len = 0;
+      memcpy(&len, p, word);
+      int lv = *(int *)(p + word), ty = *(int *)(p + word + 4);
+      if (len < header || len > (uint64_t)(end - p)) return -22;
+      size_t dlen = len - header, next = (len + word - 1) & ~(word - 1);
       if (o + CMSG_SPACE(dlen) > sizeof cbuf) return -105;         // within our buffer (ENOBUFS)
       int dlv, dty;
-      if (!cmsg_l2d(lv, ty, &dlv, &dty)) { p += (len + 7) & ~7ull; continue; }
+      if (!cmsg_l2d(lv, ty, &dlv, &dty)) { p += next; continue; }
       struct cmsghdr *h = (void *)(cbuf + o);
       h->cmsg_len = (socklen_t)CMSG_LEN(dlen); h->cmsg_level = dlv; h->cmsg_type = dty;
-      memcpy(CMSG_DATA(h), p + 16, dlen);
+      memcpy(CMSG_DATA(h), p + header, dlen);
       if (lv == 1 && ty == 1) {  // SCM_RIGHTS: guest numbers to host fds, in our copy only
         int *fds = (int *)CMSG_DATA(h);
         for (size_t k = 0; k < dlen / 4; k++) if ((fds[k] = host_fd(fds[k])) < 0) return -9;
@@ -581,7 +599,7 @@ int64_t do_msg(int fd, struct lmsghdr *lm, int flags, int send) {
         dlen = (size_t)nf * 4; h->cmsg_len = (socklen_t)CMSG_LEN(dlen);
       }
       o += CMSG_SPACE(dlen);
-      p += (len + 7) & ~7ull;
+      p += next;
     }
     if (o) { m.msg_control = cbuf; m.msg_controllen = (socklen_t)o; }  // (none left, SCM_CREDENTIALS alone: no control at all, as Darwin refuses an empty one)
   } else if (!send) { m.msg_control = cbuf; m.msg_controllen = sizeof cbuf; }  // (none asked for: what comes is dropped here)
@@ -604,9 +622,10 @@ int64_t do_msg(int fd, struct lmsghdr *lm, int flags, int send) {
         int rights = h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_RIGHTS;
         if (rights && dkl_rights_hook) dkl_rights_hook(fd, NULL, (int *)CMSG_DATA(h), (int)(dlen / 4), 0);  // here now, taken or not
         if (rights) dlen = (size_t)sockaddr_abs_received((int *)CMSG_DATA(h), (int)(dlen / 4), flags & MSG_PEEK) * 4;
-        if (o + 16 + dlen > lm->controllen) {
+        // Other messages may shrink in conversion (an i386 timestamp, for example).
+        if (rights && o + header + dlen > lm->controllen) {
           // (dropped, the guest's buffer too small: received and closed, so an eventfd it was the last fd of is over)
-          if (rights) for (size_t k = 0; k < dlen / 4; k++) { efd_adopt(((int *)CMSG_DATA(h))[k]); sys_close(((int *)CMSG_DATA(h))[k]); }
+          for (size_t k = 0; k < dlen / 4; k++) { efd_adopt(((int *)CMSG_DATA(h))[k]); sys_close(((int *)CMSG_DATA(h))[k]); }
           m.msg_flags |= MSG_CTRUNC;
           continue;
         }
@@ -625,21 +644,19 @@ int64_t do_msg(int fd, struct lmsghdr *lm, int flags, int send) {
         if (!rights) {  // (one turned: no larger than Darwin's but for a timestamp, made to fit as Linux's)
           size_t n = cmsg_d2l(fd, h, &llv, &lty, ld);
           if (n == (size_t)-1) continue;
-          if (o + 16 + n > lm->controllen) { m.msg_flags |= MSG_CTRUNC; continue; }
+          if (o + header + n > lm->controllen) { m.msg_flags |= MSG_CTRUNC; continue; }
           dlen = n; data = ld;
         }
-        *(uint64_t *)(out + o) = 16 + dlen; *(int *)(out + o + 8) = llv; *(int *)(out + o + 12) = lty;
-        memcpy(out + o + 16, data, dlen);
-        o += (16 + dlen + 7) & ~7ul;
+        o += write_control(out + o, llv, lty, data, dlen, word);
       }
       // TCP_INQ: what is left to read, after each read (a cmsg of its own, as Linux's)
       if (so_kept(fd, 6, 36)) {
         int q = 0;
         ioctl(fd, FIONREAD, &q);
-        if (o + 20 <= lm->controllen) { *(uint64_t *)(out + o) = 20; *(int *)(out + o + 8) = 6; *(int *)(out + o + 12) = 36; memcpy(out + o + 16, &q, 4); o += 24; }
+        if (o + header + 4 <= lm->controllen) o += write_control(out + o, 6, 36, &q, 4, word);
         else m.msg_flags |= MSG_CTRUNC;
       }
-      lm->controllen = o;
+      if (o < lm->controllen) lm->controllen = o;
     } else rights_dropped(fd, &m, flags & MSG_PEEK);  // no buffer for it: descriptors closed, as Linux drops them (MSG_CTRUNC)
     lm->flags = msgf_d2l(m.msg_flags);
   }

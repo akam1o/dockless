@@ -90,7 +90,7 @@ static const char *const call_names[462] = {
 static const char *const kinds[] = {
   [U_SYSCALL] = "syscall", [U_IOCTL] = "ioctl", [U_FCNTL] = "fcntl", [U_PRCTL] = "prctl",
   [U_SOCKOPT] = "sockopt", [U_MMAP_SHARED] = "mmap-shared", [U_AMD64_SYSCALL] = "amd64-syscall",
-  [U_SOCKOPT_KEPT] = "sockopt-kept",
+  [U_SOCKOPT_KEPT] = "sockopt-kept", [U_I386_SYSCALL] = "i386-syscall",
 };
 _Static_assert(sizeof kinds / sizeof *kinds == U_KINDS, "a name for every kind");
 

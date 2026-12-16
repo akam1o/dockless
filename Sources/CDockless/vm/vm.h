@@ -122,7 +122,10 @@ struct mm {
   int objs;              // an object area was made here (io_plan then pins object pages)
   int skews;             // a skew area was made here (vma_t skew): host addresses of a page then looked up (vm_gh)
 };
-static inline uint64_t mm_limit(const mm_t *m) { return m->x86 ? X86_LIMIT : VA_SIZE; }
+static inline uint64_t mm_limit(const mm_t *m) {
+  return m->x86 == X86_32 ? I386_LIMIT : m->x86 ? X86_LIMIT : VA_SIZE;
+}
+static inline uint64_t mm_stack_top(const mm_t *m) { return mm_limit(m) - PG; }
 #define WA(m, va) win_va((m), (va), 1)
 #define WIN_POOL 8
 
@@ -527,6 +530,7 @@ int user_ok(mm_t *m, uint64_t va, uint64_t len);
 // done; 3: the whole process), by its architecture's AUDIT_ARCH_* and its number there
 #define AUDIT_ARCH_AARCH64 0xC00000B7u
 #define AUDIT_ARCH_X86_64 0xC000003Eu
+#define AUDIT_ARCH_I386 0x40000003u
 int seccomp_entry(vtask_t *t, uint32_t arch, int nr, const uint64_t args[6], uint64_t ip, int64_t *ret);
 int64_t do_seccomp(vtask_t *t, unsigned op, unsigned flags, uint64_t uargs);
 int64_t seccomp_prctl(vtask_t *t, int option, uint64_t a1, uint64_t a2);
@@ -540,7 +544,12 @@ int vm_syscall(vtask_t *t);
 #define DKL_X86 0x10000  // x8 = DKL_X86 + an x86-64 system call's number: internal to vm/x86.c
 enum { X86_SAME_FD = 1, X86_STAT1, X86_STAT2, X86_UNAME, X86_GETFL };  // x86_post's
 int x86_call(uint64_t *a, int *post);
-int64_t x86_post(int post, mm_t *m, const uint64_t *orig, int64_t r);
+int i386_call(vtask_t *t, uint64_t n, uint64_t *a);
+int64_t i386_post(mm_t *m, uint64_t n, const uint64_t *orig, int64_t r);
+// ABI conversion buffers are local to the host thread, outside all guest address spaces.
+#define I386_ARGS (1ull << 60)
+void *i386_buffer(uint64_t va, size_t n);
+int64_t x86_post(int post, vtask_t *task, const uint64_t *orig, int64_t r);
 int vm_proc(const char *guest, char *out, int follow, const char *dir);
 int vm_adopt(const int *h, int n, int *g);
 int vm_fd(int g);

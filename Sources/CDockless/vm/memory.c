@@ -341,6 +341,10 @@ uint64_t vm_gh(mm_t *m, uint64_t va) {
 uint64_t vm_gx(uint64_t a) {
   mm_t *m = dkl_mm;
   if (!m) return a;
+  if (a >= I386_ARGS && m->x86 == X86_32) {
+    void *p = i386_buffer(a, 1);
+    if (p) return (uint64_t)p;
+  }
   uint64_t h = win_va(m, a, 0);
   if (h) return h;
   pthread_mutex_lock(&m->lock);

@@ -701,11 +701,20 @@ void sys_dispatch(ctx_t *c) {
         r = eventfd_write(ei, &v, A2);
         break;
       }
+      // BusyBox ip writes its netlink request with write, then waits with recvmsg.
+      int nli = nnl ? nl_index((int)A0) : -1;
+      if (nli >= 0) {
+        struct iovec one = {PTR(A1), A2};
+        r = nl_writev(nli, sys_io_iov ? sys_io_iov : &one, sys_io_iov ? sys_io_n : 1);
+        break;
+      }
       r = R(tmpfs_write((int)A0, PTR(A1), A2, sys_io_iov, sys_io_n, 0, 0)); break; }
     case 65: { struct iovec v[1024], *pv = sys_io_iov ? sys_io_iov : iov_in(A1, (int)A2, v, 1024);
       int n = sys_io_iov ? sys_io_n : (int)A2;
       r = !pv ? -22 : so_unix((int)A0) ? recv_plain((int)A0, pv, n, 0, NULL, NULL) : R(readv((int)A0, pv, n)); break; }
     case 66: { struct iovec v[1024], *pv = sys_io_iov ? sys_io_iov : iov_in(A1, (int)A2, v, 1024);
+      int nli = nnl ? nl_index((int)A0) : -1;
+      if (nli >= 0 && pv) { r = nl_writev(nli, pv, sys_io_iov ? sys_io_n : (int)A2); break; }
       r = pv ? R(tmpfs_write((int)A0, NULL, 0, pv, sys_io_iov ? sys_io_n : (int)A2, 0, 0)) : -22; break; }
     case 67: r = sys_io_iov ? R(preadv((int)A0, sys_io_iov, sys_io_n, (off_t)A3)) : R(pread((int)A0, PTR(A1), A2, A3)); break;
     case 68: r = R(tmpfs_write((int)A0, PTR(A1), A2, sys_io_iov, sys_io_n, A3, 1)); break;

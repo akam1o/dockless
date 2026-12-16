@@ -73,7 +73,8 @@ static void page_init(vma_t *v, uint64_t va, uint64_t pa) {
       if (sys_fd_pread(v->fd, pa_host(pa), n, v->off + rel) < 0) DBG("vm: page read failed: %s\n", strerror(errno));
     }
   }
-  if (v->tramp == 2) memcpy(pa_host(pa), "\xb8\x0f\0\0\0\x0f\x05", 7);  // mov eax,15; syscall
+  if (v->tramp == 3) memcpy(pa_host(pa), "\xb8\xad\0\0\0\xcd\x80\0\x58\xb8\x77\0\0\0\xcd\x80", 16);  // int 0x80: rt_sigreturn, sigreturn
+  else if (v->tramp == 2) memcpy(pa_host(pa), "\xb8\x0f\0\0\0\x0f\x05", 7);  // mov eax,15; syscall
   else if (v->tramp) { uint32_t *c = pa_host(pa); c[0] = 0xD2801168; c[1] = 0xD4000001; }  // mov x8, #139; svc #0
   sys_icache_invalidate(pa_host(pa), PG);
 }

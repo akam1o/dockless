@@ -3,10 +3,9 @@
 // what runc makes of one through libseccomp. Its rules for the system calls it names, in the profile's order,
 // each with its action (ERRNO with its errnoRet, else EPERM) when every argument it tests holds; another call,
 // or one no rule took, the default action. A rule counts where its includes hold and its excludes do not: the
-// container's capabilities, the architecture (arm64, amd64) and the kernel (6.8, as dockless's uname says).
-// A container's processes are arm64 programs and, under FEX, x86-64 ones: the program has a part for each
-// (AUDIT_ARCH_AARCH64 with arm64's numbers, AUDIT_ARCH_X86_64 with x86-64's), and kills a call of another
-// architecture, as libseccomp's does.
+// container's capabilities, the architecture and the kernel (6.8, as dockless's uname says).
+// A process can exec programs of different architectures. Select their original syscall
+// numbers by audit architecture at entry, before any ABI translation.
 import Foundation
 
 enum SeccompProfile {
@@ -18,7 +17,7 @@ enum SeccompProfile {
     // classic BPF and seccomp's values
     private static let ldAbs: UInt16 = 0x20, jeq: UInt16 = 0x15, jgt: UInt16 = 0x25, jge: UInt16 = 0x35, ja: UInt16 = 0x05
     private static let andK: UInt16 = 0x54, retK: UInt16 = 0x06
-    private static let archAArch64: UInt32 = 0xC000_00B7, archX86_64: UInt32 = 0xC000_003E
+    private static let archAArch64: UInt32 = 0xC000_00B7, archX86_64: UInt32 = 0xC000_003E, archI386: UInt32 = 0x4000_0003
     private static let retKillThread: UInt32 = 0, retKillProcess: UInt32 = 0x8000_0000, retTrap: UInt32 = 0x0003_0000
     private static let retErrno: UInt32 = 0x0005_0000, retTrace: UInt32 = 0x7ff0_0000, retLog: UInt32 = 0x7ffc_0000, retAllow: UInt32 = 0x7fff_0000
 
@@ -105,16 +104,20 @@ enum SeccompProfile {
         }
         let a64 = try part(SyscallNames.aarch64, arch: "arm64")
         let x64 = try part(SyscallNames.x86_64, arch: "amd64")
+        let i386 = try part(SyscallNames.i386, arch: "386")
         var prog: [Insn] = [
             Insn(code: ldAbs, k: 4),  // arch
             Insn(code: jeq, jt: 0, jf: 1, k: archAArch64),
-            Insn(code: ja, k: 3),
+            Insn(code: ja, k: 5),
             Insn(code: jeq, jt: 0, jf: 1, k: archX86_64),
-            Insn(code: ja, k: UInt32(1 + a64.count)),
+            Insn(code: ja, k: UInt32(3 + a64.count)),
+            Insn(code: jeq, jt: 0, jf: 1, k: archI386),
+            Insn(code: ja, k: UInt32(1 + a64.count + x64.count)),
             Insn(code: retK, k: retKillThread),  // another architecture's: killed, as libseccomp's
         ]
         prog += a64
         prog += x64
+        prog += i386
         guard prog.count <= 4096 else { throw Failure("the profile makes a program of \(prog.count) instructions, more than 4096") }
         var d = Data(capacity: prog.count * 8)
         for i in prog {

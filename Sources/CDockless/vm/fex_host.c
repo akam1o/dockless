@@ -59,7 +59,7 @@ int fex_watch(mm_t *m, uint64_t pc, uint64_t *seen) {
 }
 
 const uint8_t *fex_fetch(mm_t *m, uint64_t va, int *writable) {
-  if (va >= X86_LIMIT) return NULL;
+  if (va >= mm_limit(m)) return NULL;
   vma_t *v = vma_find(m, va);
   if (!v || !(v->prot & PROT_EXEC)) return NULL;
   if (writable) *writable = !!(v->prot & PROT_WRITE) || !!v->obj;
@@ -74,7 +74,7 @@ const uint8_t *fex_fetch(mm_t *m, uint64_t va, int *writable) {
 void x86_start(vtask_t *t, regs_t *r, vtask_t *parent, uint64_t flags, uint64_t sp, uint64_t tls) {
   mm_t *m = t->mm;
   pthread_mutex_lock(&m->lock);
-  if (!m->fex) m->fex = fex_create(m);
+  if (!m->fex) m->fex = fex_create(m, m->x86 == X86_32);
   t->fex = fex_start(m->fex, r, parent ? parent->fex : NULL, flags, sp, tls);
   t->tso = 1;
   pthread_mutex_unlock(&m->lock);

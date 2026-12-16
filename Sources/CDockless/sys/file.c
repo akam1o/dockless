@@ -77,6 +77,21 @@ static void dir_release(dirstream_t *ds) {
   pthread_mutex_unlock(&ds->lock);
   dir_put(ds);
 }
+// Host directories and directories still in the image use the same Linux records.
+// getdents puts the type at the very end, getdents64 just before the name.
+size_t linux_dirent(char *dst, size_t space, uint64_t ino, uint64_t next, int type, const char *name) {
+  size_t word = sys_old_getdents && sys_x86 == X86_32 ? 4 : 8;
+  size_t header = 2 * word + 2, len = strlen(name) + 1;
+  size_t size = (header + 1 + len + word - 1) & ~(word - 1);
+  if (size > space) return 0;
+  uint16_t reclen = (uint16_t)size;
+  memcpy(dst, &ino, word);
+  memcpy(dst + word, &next, word);
+  memcpy(dst + 2 * word, &reclen, 2);
+  dst[sys_old_getdents ? size - 1 : header] = (char)type;
+  memcpy(dst + header + !sys_old_getdents, name, len);
+  return size;
+}
 int64_t do_getdents64(int fd, char *buf, size_t n) {
   if (fd < 0) return -9;
   int64_t err = 0;
@@ -90,15 +105,9 @@ int64_t do_getdents64(int fd, char *buf, size_t n) {
     errno = 0;
     struct dirent *e = readdir(dp);
     if (!e) { if (errno) err = R(-1); break; }  // (an error, not the end: what was read first, else the error)
-    size_t nl = strlen(e->d_name);
-    size_t rec = (19 + nl + 1 + 7) & ~7ul;
-    if (off + rec > n) { seekdir(dp, pos); if (!off) err = -22; break; }
-    char *r = buf + off;
-    *(uint64_t *)r = e->d_ino;
-    *(int64_t *)(r + 8) = telldir(dp);
-    *(uint16_t *)(r + 16) = rec;
-    r[sys_old_getdents ? rec - 1 : 18] = node && e->d_ino == node ? DT_CHR : e->d_type;
-    memcpy(r + (sys_old_getdents ? 18 : 19), e->d_name, nl + 1);
+    int type = node && e->d_ino == node ? DT_CHR : e->d_type;
+    size_t rec = linux_dirent(buf + off, n - off, e->d_ino, telldir(dp), type, e->d_name);
+    if (!rec) { seekdir(dp, pos); if (!off) err = -22; break; }
     off += rec;
   }
   dir_release(ds);
@@ -141,7 +150,7 @@ static int64_t if_ioctl(int fd, unsigned long req, uint64_t arg) {
   else if (!strncmp(r, "eth0", 16)) k = 1;
   if (k < 0 || k >= nif) return -19;  // ENODEV
   if (req == 0x8910) { memset(r, 0, 16); strcpy(r, k ? "eth0" : "lo"); return 0; }
-  memset(r + 16, 0, 24);
+  memset(r + 16, 0, sys_x86 == X86_32 ? 16 : 24);
   uint32_t addr = k ? ip : 0x7f000001, mask = k ? 0xffff0000 : 0xff000000;
   switch (req) {
     case 0x8913: *(int16_t *)(r + 16) = k ? 0x1043 : 0x49; break;  // SIOCGIFFLAGS: UP|BROADCAST|RUNNING|MULTICAST; UP|LOOPBACK|RUNNING
@@ -157,6 +166,7 @@ static int64_t if_ioctl(int fd, unsigned long req, uint64_t arg) {
       if (k) { r[18] = 0x02; r[19] = 0x42; uint32_t be = htonl(ip); memcpy(r + 20, &be, 4); }
       break;
     case 0x8933: *(int32_t *)(r + 16) = k + 1; break;  // SIOCGIFINDEX
+    case 0x8942: break;  // SIOCGIFTXQLEN: no transmit queue
   }
   return 0;
 }
@@ -171,7 +181,7 @@ int64_t sys_fioasync(int h, int on) {
 }
 int64_t do_ioctl(int fd, unsigned long req, uint64_t arg) {
   switch (req) {
-    case 0x8910: case 0x8913: case 0x8915: case 0x8919: case 0x891b: case 0x8921: case 0x8927: case 0x8933:
+    case 0x8910: case 0x8913: case 0x8915: case 0x8919: case 0x891b: case 0x8921: case 0x8927: case 0x8933: case 0x8942:
       return if_ioctl(fd, req, arg);
     case 0x541B: { int v; if (ioctl(fd, FIONREAD, &v) < 0) return R(-1); *(int *)gx(arg) = v; return 0; }
     case 0x5421: return R(ioctl(fd, FIONBIO, (void *)gx(arg)));

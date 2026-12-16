@@ -37,6 +37,9 @@ using X86Tables::OpToIndex;
 #define OpcodeArgs [[maybe_unused]] FEXCore::X86Tables::DecodedOp Op
 
 void OpDispatchBuilder::SyscallOp(OpcodeArgs, bool IsSyscallInst) {
+  // The syscall leaves the block. A second exit would put the x87
+  // stack stores after the dispatcher's non-returning branch.
+  BlockSetRIP = true;
   // Calculate flags early.
   CalculateDeferredFlags();
 

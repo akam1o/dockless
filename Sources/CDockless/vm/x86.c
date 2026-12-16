@@ -134,8 +134,9 @@ int x86_call(uint64_t *a, int *post) {
 
 // after the arm64 call (its result r; orig: x0..x5 as the program gave them): x86-64's result and
 // structures
-int64_t x86_post(int post, mm_t *m, const uint64_t *orig, int64_t r) {
+int64_t x86_post(int post, vtask_t *task, const uint64_t *orig, int64_t r) {
   if (r < 0) return r;
+  mm_t *m = task->mm;
   switch (post) {
     case X86_SAME_FD: return (int64_t)orig[0];  // (dup2 of an open fd to itself)
     case X86_STAT1: case X86_STAT2: {  // arm64's struct stat (128 bytes) where x86-64's (144) goes
@@ -157,7 +158,8 @@ int64_t x86_post(int post, mm_t *m, const uint64_t *orig, int64_t r) {
     }
     case X86_GETFL: return (int64_t)oflags((uint64_t)r, 0);
     case X86_UNAME: {  // struct utsname: 6 fields of 65 bytes, machine the fifth
-      char mach[65] = "x86_64";
+      char mach[65] = {0};
+      strcpy(mach, m->x86 == X86_32 || (task->persona & 0xff) == 8 ? "i686" : "x86_64");
       return user_write(m, orig[0] + 4 * 65, mach, sizeof mach) ? -EFAULT : r;
     }
   }

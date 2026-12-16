@@ -20,12 +20,35 @@ static int load_elf(mm_t *m, const char *guest, uint64_t want_base, image_t *im,
   sys_fd_close(fd);
   return r;
 }
+// Normalize the two on-disk layouts before doing address arithmetic or mapping segments.
+typedef struct {
+  uint8_t ident[16];
+  uint16_t type, machine;
+  uint32_t version, entry, phoff, shoff, flags;
+  uint16_t ehsize, phentsize, phnum, shentsize, shnum, shstrndx;
+} ehdr32_t;
+typedef struct { uint32_t type, offset, vaddr, paddr, filesz, memsz, flags, align; } phdr32_t;
+
+static int read_headers(int fd, int x86, ehdr_t *eh, phdr_t ph[64]) {
+  if (x86 == X86_32) {
+    ehdr32_t h;
+    phdr32_t p[64];
+    if (sys_fd_pread(fd, &h, sizeof h, 0) != sizeof h || memcmp(h.ident, "\177ELF\1\1", 6) || h.machine != 3 ||
+        !h.phnum || h.phnum > 64 || h.phentsize != sizeof *p ||
+        sys_fd_pread(fd, p, h.phnum * sizeof *p, h.phoff) != (ssize_t)(h.phnum * sizeof *p)) return -ENOEXEC;
+    *eh = (ehdr_t){.e_type = h.type, .e_entry = h.entry, .e_phoff = h.phoff, .e_phnum = h.phnum};
+    for (int i = 0; i < h.phnum; ++i)
+      ph[i] = (phdr_t){p[i].type, p[i].flags, p[i].offset, p[i].vaddr, p[i].paddr, p[i].filesz, p[i].memsz, p[i].align};
+  } else if (sys_fd_pread(fd, eh, sizeof *eh, 0) != sizeof *eh || memcmp(eh->e_ident, "\177ELF\2\1", 6) ||
+             eh->e_machine != (x86 ? 62 : 183) || !eh->e_phnum || eh->e_phnum > 64 || eh->e_phentsize != sizeof *ph ||
+             sys_fd_pread(fd, ph, eh->e_phnum * sizeof *ph, eh->e_phoff) != (ssize_t)(eh->e_phnum * sizeof *ph)) return -ENOEXEC;
+  return eh->e_type == 2 || eh->e_type == 3 ? 0 : -ENOEXEC;
+}
+
 // from an open file: the one exec checked (vma_add maps what it needs while the file is open)
 static int load_elf_fd(mm_t *m, int fd, uint64_t want_base, image_t *im, char *interp, size_t ilen) {
   ehdr_t eh; phdr_t ph[64];
-  if (sys_fd_pread(fd, &eh, sizeof eh, 0) != sizeof eh || memcmp(eh.e_ident, "\177ELF", 4) || eh.e_machine != (m->x86 ? 62 : 183) ||
-      !eh.e_phnum || eh.e_phnum > 64 || eh.e_phentsize != sizeof *ph ||
-      sys_fd_pread(fd, ph, eh.e_phnum * sizeof *ph, eh.e_phoff) != (ssize_t)(eh.e_phnum * sizeof *ph)) return -ENOEXEC;
+  if (read_headers(fd, m->x86, &eh, ph)) return -ENOEXEC;
   uint64_t lo = ~0ull, hi = 0, phdr = 0;
   if (interp) interp[0] = 0;
   for (int i = 0; i < eh.e_phnum; i++) {
@@ -58,7 +81,7 @@ static int load_elf_fd(mm_t *m, int fd, uint64_t want_base, image_t *im, char *i
         phdr = ph[i].p_vaddr + (eh.e_phoff - ph[i].p_offset);
   im->bias = bias; im->entry = eh.e_entry + bias; im->phdr = phdr + bias; im->phnum = eh.e_phnum;
   uint64_t end = PG_ROUND(hi + bias);
-  if (end > m->brk_base) m->brk_base = end;
+  if (end > m->brk_base && (interp || m->x86 != X86_32)) m->brk_base = end;
   return 0;
 }
 
@@ -130,8 +153,10 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
     free(nv);
     return r;
   }
-  m->x86 = hn >= 20 && !memcmp(head, "\177ELF", 4) && *(uint16_t *)(head + 18) == 62;
-  if (m->x86) m->mmap_top = X86_LIMIT - (1ull << 31);
+  int machine = hn >= 20 && !memcmp(head, "\177ELF", 4) ? (unsigned char)head[18] | (unsigned char)head[19] << 8 : 0;
+  m->x86 = machine == 62 ? X86_64 : machine == 3 ? X86_32 : 0;
+  int compat = m->x86 == X86_32;
+  if (m->x86) m->mmap_top = compat ? 0xf7000000 : X86_LIMIT - (1ull << 31);
   // a setuid or setgid program runs as its owner (as Linux, not a script: its interpreter is what runs;
   // setgid only with group execute, and neither once no_new_privs is set); the saved ids follow the
   // effective ones
@@ -150,12 +175,12 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
   // name only where the descriptor tells none
   if (ran && sys_fd_guest(fd, ran, rn) < 0) strlcpy(ran, path, rn);
   image_t exe, ld = {0};
-  uint64_t stack_top = m->x86 ? X86_LIMIT - PG : STACK_TOP;
+  uint64_t stack_top = mm_stack_top(m);
   vma_add(m, stack_top - STACK_SIZE, stack_top, PROT_READ | PROT_WRITE, MAP_PRIVATE, -1, 0, 0);
   vma_add(m, stack_top, stack_top + PG, PROT_READ | PROT_EXEC, MAP_PRIVATE, -1, 0, 0);
-  vma_find(m, stack_top)->tramp = m->x86 ? 2 : 1;
+  vma_find(m, stack_top)->tramp = compat ? 3 : m->x86 ? 2 : 1;
   load_gnu_stack = -1;
-  r = load_elf_fd(m, fd, m->x86 ? 0x555555554000ull : 0xAAAAAAAA0000ull, &exe, interp, sizeof interp);
+  r = load_elf_fd(m, fd, compat ? 0x56555000 : m->x86 ? 0x555555554000ull : 0xAAAAAAAA0000ull, &exe, interp, sizeof interp);
   sys_fd_close(fd);
   if (r) return r;
   // the stack executable as Linux makes it: PT_GNU_STACK's X; without one, personality's READ_IMPLIES_EXEC
@@ -197,20 +222,31 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
   for (int i = argc - 1; i >= 0; i--) aptr[i] = PUSH(argv[i], strlen(argv[i]) + 1);
   uint8_t rnd[16]; arc4random_buf(rnd, 16);
   uint64_t rndp = PUSH(rnd, 16);
-  uint64_t platform = PUSH(m->x86 ? "x86_64" : "aarch64", m->x86 ? 7 : 8);
+  const char *arch = compat ? "i686" : m->x86 ? "x86_64" : "aarch64";
+  uint64_t platform = PUSH(arch, strlen(arch) + 1);
   sp &= ~15ull;
-  uint64_t aux[] = {3, exe.phdr, 4, sizeof(phdr_t), 5, (uint64_t)exe.phnum, 6, PG, 7, interp[0] ? ld.bias : 0, 8, 0, 9, exe.entry,
+  uint64_t aux[] = {3, exe.phdr, 4, compat ? sizeof(phdr32_t) : sizeof(phdr_t), 5, (uint64_t)exe.phnum, 6, PG, 7, interp[0] ? ld.bias : 0, 8, 0, 9, exe.entry,
                     11, ids->r_uid, 12, ids->e_uid, 13, ids->r_gid, 14, ids->e_gid, 15, platform,
-                    16, m->x86 ? 6 : (1 << 0) | (1 << 1) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8),
+                    16, compat ? 0x078bfbff : m->x86 ? 6 : (1 << 0) | (1 << 1) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8),
                     17, 100, 23, ids->e_uid != ids->r_uid || ids->e_gid != ids->r_gid, 25, rndp, 26, 0, 31, execfn,
                     0, 0};
   size_t words = 1 + (argc + 1) + (envc + 1) + sizeof aux / 8;
-  if (words & 1) sp -= 8;
-  PUSH(aux, sizeof aux);
-  PUSH(eptr, (envc + 1) * 8);
-  PUSH(aptr, (argc + 1) * 8);
-  uint64_t a = argc;
-  PUSH(&a, 8);
+  size_t width = compat ? 4 : 8;
+  sp = (sp - words * width) & ~15ull;
+  void *stack = (void *)WA(m, sp);
+  if (compat) {
+    uint32_t *w = stack;
+    *w++ = argc;
+    for (int i = 0; i <= argc; ++i) *w++ = (uint32_t)aptr[i];
+    for (int i = 0; i <= envc; ++i) *w++ = (uint32_t)eptr[i];
+    for (size_t i = 0; i < sizeof aux / sizeof *aux; ++i) *w++ = (uint32_t)aux[i];
+  } else {
+    uint64_t *w = stack;
+    *w++ = argc;
+    memcpy(w, aptr, (argc + 1) * 8); w += argc + 1;
+    memcpy(w, eptr, (envc + 1) * 8); w += envc + 1;
+    memcpy(w, aux, sizeof aux);
+  }
 #undef PUSH
   free(aptr); free(eptr);
   *sp_out = sp;

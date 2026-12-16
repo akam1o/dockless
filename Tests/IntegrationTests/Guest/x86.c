@@ -37,6 +37,7 @@
 #include <string.h>
 #include <sys/syscall.h>
 #include <ucontext.h>
+#include <sys/personality.h>
 #include <sys/utsname.h>
 #include <errno.h>
 #include <sys/wait.h>
@@ -584,7 +585,9 @@ int main(int argc, char **argv) {
   }
   if (argc > 1 && !strcmp(argv[1], "ids")) { printf("r=%d e=%d\n", getuid(), geteuid()); return 0; }  // (a set-ID copy's)
   struct utsname u;
-  uname(&u);
+  int saved = personality(PER_LINUX32);
+  if (saved < 0 || personality(0xffffffff) != PER_LINUX32 || uname(&u) || strcmp(u.machine, "i686")) return 1;
+  if (personality(saved) != PER_LINUX32 || uname(&u) || strcmp(u.machine, "x86_64")) return 1;
   pthread_t t;
   pthread_create(&t, 0, count, 0);
   count(0);

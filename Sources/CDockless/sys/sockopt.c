@@ -282,23 +282,28 @@ static int64_t tcp_info(int fd, void *v, uint32_t *len) {
   return 0;
 }
 
-static int64_t timeo_set(int fd, int dopt, const void *v, uint32_t len) {
-  if (len < 16) return -22;
+static int64_t timeo_set(int fd, int dopt, const void *v, uint32_t len, int narrow) {
+  if (len < (narrow ? 8 : 16)) return -22;
   int64_t t[2];
-  memcpy(t, v, 16);
+  if (narrow) {
+    int32_t in[2]; memcpy(in, v, 8);
+    t[0] = in[0]; t[1] = in[1];
+  } else memcpy(t, v, 16);
   if (t[1] < 0 || t[1] >= 1000000) return -33;  // EDOM
   struct timeval tv = {t[0] < 0 ? 0 : t[0], (int)t[1]};
   if (t[0] < 0) tv.tv_usec = 1;  // (Linux's: a negative one returns at once)
   return darwin_set(fd, SOL_SOCKET, dopt, &tv, sizeof tv);
 }
-static int64_t timeo_get(int fd, int dopt, void *v, uint32_t *len) {
+static int64_t timeo_get(int fd, int dopt, void *v, uint32_t *len, int narrow) {
   struct timeval tv; socklen_t n = sizeof tv;
   int64_t r = R(getsockopt(fd, SOL_SOCKET, dopt, &tv, &n));
   if (r) return r;
   if ((int32_t)*len < 0) return -22;
   int64_t t[2] = {tv.tv_sec, tv.tv_usec};
-  uint32_t m = *len < 16 ? *len : 16;
-  memcpy(v, t, m);
+  int32_t old[2] = {(int32_t)tv.tv_sec, tv.tv_usec};
+  uint32_t size = narrow ? sizeof old : sizeof t;
+  uint32_t m = *len < size ? *len : size;
+  memcpy(v, narrow ? (void *)old : (void *)t, m);
   *len = m;
   return 0;
 }
@@ -364,7 +369,8 @@ static int64_t sol_socket(int set, int fd, struct sk *k, int o, void *v, uint32_
     }
     case 20: case 21: case 66: case 67: {  // SO_RCVTIMEO, SO_SNDTIMEO (old and new: the same on arm64)
       int d = o == 20 || o == 66 ? SO_RCVTIMEO : SO_SNDTIMEO;
-      return set ? timeo_set(fd, d, v, len) : timeo_get(fd, d, v, lenp);
+      int narrow = sys_x86 == X86_32 && (o == 20 || o == 21);
+      return set ? timeo_set(fd, d, v, len, narrow) : timeo_get(fd, d, v, lenp, narrow);
     }
     case 29: case 35: case 63: case 64: {  // SO_TIMESTAMP{,NS}{,_NEW}: Darwin's SO_TIMESTAMP, its cmsg turned (sys/socket.c)
       if (!set) return put_int(v, lenp, so_ts(fd) == o, 0);

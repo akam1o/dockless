@@ -393,14 +393,8 @@ static int64_t vf_getdents(struct vfile *v, char *buf, size_t n) {
   size_t off = 0;
   while (v->pos < (uint64_t)v->nlist) {
     const struct ov_dent *d = &v->list[v->pos];
-    size_t nl = strlen(d->name), rec = (19 + nl + 1 + 7) & ~7ul;
-    if (off + rec > n) { if (!off) return -22; break; }
-    char *r = buf + off;
-    *(uint64_t *)r = d->ino;
-    *(int64_t *)(r + 8) = (int64_t)v->pos + 1;
-    *(uint16_t *)(r + 16) = (uint16_t)rec;
-    r[18] = (char)d->type;
-    memcpy(r + 19, d->name, nl + 1);
+    size_t rec = linux_dirent(buf + off, n - off, d->ino, v->pos + 1, d->type, d->name);
+    if (!rec) { if (!off) return -22; break; }
     off += rec;
     v->pos++;
   }
