@@ -40,7 +40,9 @@ sources go to `.build/tini`. dockless looks for it beside itself only, and
 SwiftPM compiles [FEXCore](Sources/FEXCore/README.md), its dependencies and the host bridge
 as one C/C++ target for Apple Silicon. Both the CLI and apps using `DocklessKit` link it
 through `CDockless`. A normal build works offline with Xcode alone, including the first build.
-See [x86-64 execution](docs/x86.md).
+See [x86 execution](docs/x86.md). The integration suite builds static Linux guests for
+`x86_64-linux-musl` and `x86-linux-musl` with Zig. The BuildKit tests run both guests in
+scratch images and check output for `linux/arm64`, `linux/amd64` and `linux/386`.
 
 ### Updating FEXCore
 

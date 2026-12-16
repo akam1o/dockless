@@ -8,7 +8,7 @@ let version = "0.4.1"
 func usage(_ code: Int32) -> Int32 {
     warn(
         """
-        dockless \(version): Linux arm64 containers on macOS, each in a VM with no kernel: dockless is their kernel
+        dockless \(version) runs Linux arm64, amd64 and 386 containers on macOS
 
         Docker's own tools (docker, docker compose, devcontainers, Testcontainers) run containers on dockless
         through the Docker Engine API it serves:

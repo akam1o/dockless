@@ -56,7 +56,7 @@ final class BuildCoordinator: @unchecked Sendable {
             $0.id = "dockless"
             $0.labels = ["org.mobyproject.buildkit.worker.snapshotter": "dockless", "org.mobyproject.buildkit.worker.moby.host-gateway-ip": API.gateway]
             $0.version = version
-            $0.platforms = ["arm64", "amd64"].map { arch in
+            $0.platforms = Registry.arches.map { arch in
                 Bk_Platform.with {
                     $0.arch = arch
                     $0.os = "linux"
@@ -678,7 +678,7 @@ final class BuildCoordinator: @unchecked Sendable {
                 images[output] = id
             }
         }
-        guard let id = images["arm64"] ?? images.values.first else { throw Failure("missing build image") }
+        guard let id = Registry.preferredImage(images) else { throw Failure("missing build image") }
         return Output(id: id, names: names, images: images, metadata: resultMetadata, definition: resultDefinition)
     }
 }

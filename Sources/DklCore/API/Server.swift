@@ -400,7 +400,7 @@ extension API {
         let iid: String
         let arch: String
         if let pl = r.q("platform"), !pl.isEmpty {
-            guard let want = Registry.arch(platform: pl) else { throw APIError(400, "dockless runs linux/arm64 and linux/amd64 images (asked for \(pl))") }
+            guard let want = Registry.arch(platform: pl) else { throw APIError(400, "dockless runs \(Registry.platforms) images (asked for \(pl))") }
             let ref = image.hasPrefix("sha256:") ? String(image.dropFirst(7)) : image  // (an id, as imageID takes one)
             guard let d = Store.imageDir(ref, arch: want) else { throw APIError(404, "No such image: \(image) (for \(pl))") }
             (iid, arch) = ((d as NSString).lastPathComponent, want)

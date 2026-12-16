@@ -2,8 +2,8 @@
 
 **Docker on your Mac without a Linux VM.** No Linux kernel to boot, no memory to set aside for it,
 no disk image to grow, no file sharing layer. The docker CLI, docker compose, devcontainers and
-Testcontainers talk to dockless as they would to Docker; Linux arm64 programs run natively on Apple
-Silicon, and dockless is their kernel.
+Testcontainers talk to dockless as they would to Docker. Linux arm64 programs run natively on Apple
+Silicon. The built-in FEXCore translator runs 64-bit and 32-bit Linux x86 programs.
 
 > [!IMPORTANT]
 > If a program fails to run under dockless, please
@@ -51,8 +51,8 @@ Nothing to boot, nothing to size in advance, and a stopped container's memory is
 dockless is an early prototype, for development. A runtime with a real Linux kernel in a VM
 ([Related work](#related-work)) is the one to choose when you need:
 
-- **amd64 images that start many programs or generate code at runtime.** The built-in
-  [FEXCore translator](docs/x86.md) translates x86-64 code as each program runs. Repeated
+- **x86 images that start many programs or generate code at runtime.** The built-in
+  [FEXCore translator](docs/x86.md) translates x86 code as each program runs. Repeated
   launches and JIT compilation can be costly. Prefer a linux/arm64 image when available.
 - **A real Linux kernel**: privileged containers, namespaces, cgroups, iptables, FUSE, ptrace,
   io_uring.
@@ -96,7 +96,7 @@ docker compose up -d && docker compose logs -f
 docker build -t app .
 ```
 
-- Images come from any OCI registry, linux/arm64 and linux/amd64 ones (layers gzip- or
+- Images come from any OCI registry, for linux/arm64, linux/amd64 and linux/386 (layers gzip- or
   zstd-compressed), into `~/.dockless` (`$DOCKLESS_HOME`): each layer's files once (`layers/`), the
   tree up to each layer as a table (`chains/`), and containers, each a directory of what it changed
   over its image. The path is kept short because a container's unix sockets become host paths, which
@@ -116,13 +116,14 @@ docker build -t app .
   (`store.noindex/`) wherever `$DOCKLESS_HOME` is.
 - Experimental [GPU support](docs/gpu.md) exposes `/dev/dri/renderD128` with `--gpus all` or
   `--device /dev/dri`. Use trusted images only. The renderer runs outside the engine sandbox.
-- linux/amd64 images run with `--platform linux/amd64`, or when an image has no arm64 one: their x86-64
-  programs run through [FEXCore](docs/x86.md). The engine translates x86-64 instructions and
-  handles Linux system calls. The VM executes the translated blocks in hardware TSO mode.
-  dockless chooses this path from the ELF machine type on each exec. A set-ID x86-64
-  program runs as its caller (as binfmt_misc without its C flag runs one). Builds default to arm64. As in
-  Docker's containerd image store, a tag keeps the image of each platform pulled under it:
-  `docker images` lists it once for each, and `--platform` picks one (arm64 when none is asked for).
+- Use `--platform linux/amd64` for 64-bit x86 or `--platform linux/386` for 32-bit x86.
+  For example, `docker run --rm --platform linux/386 alpine:3.22 uname -m` prints `i686`.
+  On each exec, dockless checks the ELF class and machine type. You can run a 32-bit Linux
+  executable inside an amd64 image if it includes the executable's interpreter and libraries.
+  [FEXCore](docs/x86.md) translates both x86 modes. The VM runs the translated blocks with
+  hardware TSO. A set-ID x86 program runs as its caller.
+- Builds default to arm64. A tag keeps each platform pulled under it. Without an explicit
+  platform, dockless prefers arm64, then amd64, then 386 among the available images.
 - `--init` (compose's `init: true`) runs the command under `docker-init` as Docker does: tini, at the
   version Docker's is, read-only at `/sbin/docker-init` as the container's first process, which reaps
   the orphans that end up under it. It comes with dockless, beside it (a build from source makes it
@@ -160,7 +161,7 @@ Unset `DOCKER_BUILDKIT` and `COMPOSE_BAKE` if you disabled them for an earlier r
 
 ```sh
 docker build -t app .
-docker buildx build --platform linux/arm64,linux/amd64 -t app .
+docker buildx build --platform linux/arm64,linux/amd64,linux/386 -t app .
 docker buildx bake
 docker compose build
 ```
@@ -168,7 +169,7 @@ docker compose build
 On first use dockless pulls a digest-pinned version of Docker's official `docker/dockerfile:1`
 frontend. It runs as a Linux arm64 program and translates the Dockerfile into BuildKit's LLB
 graph. The Swift solver runs each target platform separately and updates the local tag after
-all platforms succeed. The engine runs amd64 commands through its built-in FEXCore translator.
+all platforms succeed. The engine runs amd64 and 386 commands through its built-in FEXCore translator.
 
 Use the default Buildx `docker` driver with the dockless context. Both the CLI and
 Compose can use the built-in builder. Workflows that create a separate builder with
@@ -217,7 +218,7 @@ to remove the remaining build cache entries. Prune filters are unsupported.
 To export the final filesystem to the client,
 use `docker buildx build -o type=local,dest=out .` or
 `docker buildx build -o type=tar,dest=out.tar .`. The tar contains the files of the final stage.
-For multiple platforms the output includes `linux_arm64/` and `linux_amd64/` directories.
+Multi-platform outputs have one directory per target, such as `linux_arm64/`, `linux_amd64/` and `linux_386/`.
 Merging platforms with `platform-split=false` is unsupported.
 
 Use `docker buildx build -o type=oci,dest=image.tar .` for an OCI image archive or
@@ -360,7 +361,7 @@ container's kernel (sandboxed to the container's files, its signals taken, its o
 container is an engine process the app spawns. The app's own executable can be that engine: it calls
 `Engine.runIfInvoked()` first thing in `main` and is signed with the `com.apple.security.hypervisor`
 entitlement (`signing/dockless.entitlements`). SwiftPM links [FEXCore](docs/x86.md) statically
-through `DocklessKit`, so the app can run x86-64 programs without a separate FEX installation.
+through `DocklessKit`, so the app can run 64-bit and 32-bit x86 programs without a separate FEX installation.
 
 ```swift
 import DocklessKit

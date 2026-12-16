@@ -15,16 +15,20 @@ public enum Registry {
     static let maxDoc = 16 << 20  // manifests, configs, tokens
     static let maxBlob: UInt64 = 8 << 30  // one layer
 
-    // the architectures dockless runs, in the order an index's are preferred: arm64 natively, amd64 with
-    // FEX (CDockless's vm/elf.c, Sources/FEXCore)
-    public static let arches = ["arm64", "amd64"]
+    // Prefer native arm64, then 64-bit and 32-bit x86 under FEX.
+    public static let arches = ["arm64", "amd64", "386"]
+    static let platforms = arches.map { "linux/\($0)" }.joined(separator: ", ")
+    static func preferredImage(_ images: [String: String]) -> String? {
+        arches.lazy.compactMap { images[$0] }.first ?? images.keys.sorted().first.flatMap { images[$0] }
+    }
     // a platform as Docker writes it (linux/amd64, linux/arm64/v8, linux/x86_64) as one of arches, or nil
     public static func arch(platform p: String) -> String? {
-        let parts = p.lowercased().split(separator: "/").map(String.init)
-        guard parts.count >= 2, parts[0] == "linux" else { return nil }
+        let parts = p.lowercased().split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard (2...3).contains(parts.count), parts[0] == "linux" else { return nil }
         switch parts[1] {
         case "arm64", "aarch64": return parts.count == 2 || parts[2] == "v8" ? "arm64" : nil
         case "amd64", "x86_64": return parts.count == 2 || parts[2] == "v1" ? "amd64" : nil  // (v1: the baseline; v2 and up need more of the CPU than FEX may give)
+        case "386", "i386": return parts.count == 2 ? "386" : nil
         default: return nil
         }
     }
@@ -316,19 +320,19 @@ public enum Registry {
         let digest = "sha256:" + Store.sha256(g.body)
         guard var m = try? JSONSerialization.jsonObject(with: g.body) as? [String: Any] else { throw Failure("\(refstr): unreadable manifest") }
         var allowed = want.map { [$0] } ?? arches  // what the image's config may say it is
-        if let list = m["manifests"] as? [[String: Any]] {  // an index: the architecture asked for, else arm64, else amd64
+        if let list = m["manifests"] as? [[String: Any]] {  // an index: the architecture asked for, else in preference order
             let entry = allowed.lazy.compactMap { a in
                 list.first { e in
                     let p = e["platform"] as? [String: Any]
                     let v = p?["variant"] as? String ?? ""
                     // arm64 whatever its variant, as before amd64 was; amd64's v2 and later need CPU features
                     // FEX may not give
-                    return p?["os"] as? String == "linux" && p?["architecture"] as? String == a && (a == "arm64" || v.isEmpty || v == "v1")
+                    return p?["os"] as? String == "linux" && p?["architecture"] as? String == a && (a == "arm64" || v.isEmpty || (a == "amd64" && v == "v1"))
                 }
             }.first
             let pick = entry?["digest"] as? String
             guard let pick else {
-                throw Failure("\(refstr) has no linux/\(want ?? "arm64 or linux/amd64") image")
+                throw Failure("\(refstr) has no image for \(allowed.map { "linux/\($0)" }.joined(separator: " or "))")
             }
             allowed = [((entry?["platform"] as? [String: Any])?["architecture"] as? String) ?? ""]
             guard Store.validDigest(pick) else { throw Failure("\(refstr): bad manifest digest") }
@@ -379,7 +383,7 @@ public enum Registry {
         let a = j["architecture"] as? String ?? ""
         let v = j["variant"] as? String ?? ""
         let said = "\(j["os"] as? String ?? "linux")/\(a)" + (v.isEmpty ? "" : "/\(v)")
-        guard j["os"] as? String ?? "linux" == "linux", allowed.contains(a), a != "amd64" || v.isEmpty || arch(platform: said) != nil else {
+        guard j["os"] as? String ?? "linux" == "linux", allowed.contains(a), a == "arm64" || v.isEmpty || arch(platform: said) != nil else {
             throw Failure("the image is \(said), not \(allowed.map { "linux/\($0)" }.joined(separator: " or "))")
         }
     }

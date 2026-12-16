@@ -96,7 +96,15 @@ final class FakeRegistry: @unchecked Sendable {
         #expect(Registry.arch(platform: "linux") == nil && Registry.arch(platform: "linux/s390x") == nil)
         // an image's config (a manifest pulled directly): amd64 of v1 or none said; arm64 whatever its variant
         func config(_ j: [String: String]) -> Data { try! JSONSerialization.data(withJSONObject: j) }
-        let all = ["arm64", "amd64"]
+        let all = Registry.arches
+        #expect(all == ["arm64", "amd64", "386"])
+        #expect(Registry.preferredImage(["amd64": "x64", "386": "x32"]) == "x64")
+        #expect(Registry.preferredImage(["386": "x32", "arm64": "native", "amd64": "x64"]) == "native")
+        #expect(Registry.preferredImage(["386": "x32"]) == "x32")
+        #expect(Registry.arch(platform: "linux/386") == "386" && Registry.arch(platform: "linux/i386") == "386")
+        #expect(Registry.arch(platform: "linux/386/v1") == nil && Registry.arch(platform: "windows/386") == nil)
+        #expect((try? Registry.checkArch(config(["os": "linux", "architecture": "386"]), all)) != nil)
+        #expect((try? Registry.checkArch(config(["os": "linux", "architecture": "386"]), ["amd64"])) == nil)
         #expect((try? Registry.checkArch(config(["os": "linux", "architecture": "amd64"]), all)) != nil)
         #expect((try? Registry.checkArch(config(["os": "linux", "architecture": "amd64", "variant": "v1"]), all)) != nil)
         #expect((try? Registry.checkArch(config(["os": "linux", "architecture": "amd64", "variant": "v3"]), all)) == nil)

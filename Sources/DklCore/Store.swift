@@ -273,7 +273,7 @@ public enum Store {
     // a reference naming these images (none: the reference goes)
     static func writeRef(_ ref: String, _ images: [String: String]) {
         let path = refPath(ref)
-        guard let def = images["arm64"] ?? images.keys.sorted().first.flatMap({ images[$0] }) else {
+        guard let def = Registry.preferredImage(images) else {
             unlink(path)
             return
         }
@@ -355,7 +355,7 @@ public enum Store {
     }
 
     // ---- images as layers
-    // the image's architecture, as its config says (arm64 or amd64; arm64 when it does not say)
+    // the image's architecture, as its config says (arm64 when it does not say)
     public static func arch(ofImage dir: String) -> String {
         let data = FileManager.default.contents(atPath: "\(dir)/config.json") ?? Data()
         return ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["architecture"] as? String ?? "arm64"

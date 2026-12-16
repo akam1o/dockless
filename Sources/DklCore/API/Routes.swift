@@ -136,7 +136,7 @@ extension API {
             if let t = r.q("tag"), !t.isEmpty { from += t.hasPrefix("sha256:") ? "@\(t)" : ":\(t)" }
             var arch: String? = nil
             if let pl = r.q("platform"), !pl.isEmpty {
-                guard let a = Registry.arch(platform: pl) else { throw APIError(400, "dockless runs linux/arm64 and linux/amd64 images (asked for \(pl))") }
+                guard let a = Registry.arch(platform: pl) else { throw APIError(400, "dockless runs \(Registry.platforms) images (asked for \(pl))") }
                 arch = a
             }
             conn.startChunked()

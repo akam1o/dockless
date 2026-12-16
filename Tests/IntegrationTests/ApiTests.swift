@@ -1146,21 +1146,51 @@ import Testing
         }
     }
 
-    @Test func buildKitAMD64Run() throws {
+    static func run386(_ image: String, _ args: [String] = []) throws -> String {
+        let tools = "\(Fixture.data)/tools"
+        let run = Fixture.run(
+            "\(tools)/docker", ["--host", "unix://" + sock, "run", "--rm", "--pull=never", "--platform=linux/386", image] + args,
+            env: ["DOCKER_CONFIG": "\(tools)/config"])
+        try Fixture.check(run, "running \(image) on linux/386")
+        return run.stdout
+    }
+
+    @Test func buildKitX86Run() throws {
         let server = try Self.startServer()
         defer {
             _ = try? Self.call("DELETE", "/images/amd64-run:1")
+            _ = try? Self.call("DELETE", "/images/386-run:1")
             Self.stopServer(server)
         }
-        // A scratch image with a static x86-64 ELF exercises the translator during RUN.
-        let program = URL(fileURLWithPath: Fixture.root + "/tmp/dockless-tests/x86")
+        for (arch, binary) in [("amd64", "x86"), ("386", "i386")] {
+            let program = URL(fileURLWithPath: Fixture.root + "/tmp/dockless-tests/" + binary)
+            let recipe = """
+                FROM scratch
+                COPY \(binary) /program
+                RUN ["/program", "child"]
+                """
+            try Self.build("\(arch)-run:1", recipe, options: ["--platform=linux/\(arch)", "--no-cache"], executable: program)
+            #expect(try Self.json("GET", "/images/\(arch)-run:1/json")["Architecture"] as? String == arch)
+        }
+        #expect(try Self.run386("386-run:1", ["/program"]) == "i686 renamed\ni386 ok\n")
+    }
+
+    @Test func buildKitLinux386Image() throws {
+        let server = try Self.startServer()
+        defer {
+            _ = try? Self.call("DELETE", "/images/386-alpine:1")
+            Self.stopServer(server)
+        }
+        try Self.alpine()
         let recipe = """
-            FROM scratch
-            COPY x86 /x86
-            RUN ["/x86", "child"]
+            FROM alpine:3.22
+            ARG TARGETARCH
+            RUN test "$TARGETARCH" = 386 && uname -m > /built && echo abc | grep abc >/dev/null
+            CMD ["sh", "-ec", "cat /built && uname -m"]
             """
-        try Self.build("amd64-run:1", recipe, options: ["--platform=linux/amd64", "--no-cache"], executable: program)
-        #expect(try Self.json("GET", "/images/amd64-run:1/json")["Architecture"] as? String == "amd64")
+        try Self.build("386-alpine:1", recipe, options: ["--platform=linux/386", "--no-cache", "--build-arg", "BUILDKIT_INLINE_CACHE=1"])
+        #expect(try Self.run386("386-alpine:1") == "i686\ni686\n")
+        #expect(try Self.json("GET", "/images/alpine:3.22/json")["Architecture"] as? String == "arm64")
     }
 
     @Test func buildKitPlatformOutputs() throws {
@@ -1170,8 +1200,8 @@ import Testing
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: root) }
         let recipe = "FROM scratch\nARG TARGETARCH\nCOPY $TARGETARCH /arch"
-        let platforms = ["--platform", "linux/arm64,linux/amd64", "-o"]
-        let files = ["arm64": "arm64", "amd64": "amd64"]
+        let platforms = ["--platform", "linux/arm64,linux/amd64,linux/386", "-o"]
+        let files = ["arm64": "arm64", "amd64": "amd64", "386": "386"]
         try Self.build("", recipe, options: platforms + ["type=local,dest=\(root.path)/local"], files: files)
         try Self.build("", recipe, options: platforms + ["type=tar,dest=\(root.path)/out.tar"], files: files)
         try Fixture.check(Fixture.run("/usr/bin/tar", ["-xf", root.path + "/out.tar", "-C", root.path]), "extracting multi-platform tar")
