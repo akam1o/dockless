@@ -1,28 +1,8 @@
-import CryptoKit
 import Darwin
 import DocklessKit
 import Foundation
 
 extension Build.Builder {
-    // what a mount adds to the step's key: its spec, and for a bind the contents it shows (the context's
-    // files, or the stage's key); a cache's contents and a secret's value never
-    func mountKey(_ m: Mount) throws -> String {
-        var k = "\(m.type)|\(m.target)|\(m.source)|\(m.from ?? "")|\(m.id)|\(m.sharing)|\(m.readonly)|\(m.mode.map { String($0, radix: 8) } ?? "")"
-        k += "|\(m.uid.map(String.init) ?? "")|\(m.gid.map(String.init) ?? "")|\(m.required)|\(m.env ?? "")|\(m.targetGiven)"
-        if m.type == "bind" {
-            let (root, key, _) = try sourceRoot(m.from)
-            if m.from == nil {
-                var h = SHA256()
-                let rel = String(Self.cleanPath(m.source).dropFirst())
-                try copyTree(try Self.inside(root, m.source), "", rel: rel, xrel: "", CopyOpts(fromContext: true), &h)
-                k += "|" + Store.hex(h.finalize())
-            } else {
-                k += "|" + key
-            }
-        }
-        return k
-    }
-
     // One lock per ID across both layouts. Shared users release it as soon as the cache is ready.
     func cacheMount(_ m: Mount, undo: inout [() -> Void]) throws -> String {
         let paths = Store.cachePaths(m.id)
@@ -71,8 +51,8 @@ extension Build.Builder {
         var published = false
         defer { if !published { Store.removeRoot(tmp) } }
         var copied = false
-        if let from = m.from {
-            let src = try sourceRoot(from)
+        if let input = m.input {
+            let src = try mountRoot(input)
             try Layers.volume(lower: src.lower, upper: nil, m.source, at: tmp)
             copied = try src.lower != nil && Store.isDir(Self.inside(src.root, m.source))
         } else if !Layers.createStore(tmp, dev: false) {
@@ -119,18 +99,16 @@ extension Build.Builder {
         for m in mounts {
             switch m.type {
             case "bind":
-                let (root, _, _) = try sourceRoot(m.from)
-                let src = try Self.inside(root, m.source)
+                guard let input = m.input else { throw Failure("LLB: empty bind mount") }
+                let src = try Self.inside(mountRoot(input).root, m.source)
                 guard Store.exists(src) else { throw Failure("--mount source=\(m.source): not found") }
-                if !m.readonly || (m.from == nil && !ignore.isEmpty) {
-                    // writable (writes are discarded) or the context without what .dockerignore leaves out: a clone
+                if !m.readonly {
                     let c = scratch("m")
                     if clonefile(src, c, UInt32(CLONE_NOOWNERCOPY)) != 0 && Store.run("/bin/cp", ["-R", "-p", src, c], quiet: true) != 0 {
                         throw Failure("--mount source=\(m.source): cannot copy")
                     }
                     undo.append { Store.rmrf(c) }
-                    if m.from == nil { prune(c, rel: String(Self.cleanPath(m.source).dropFirst())) }
-                    vols.append("\(c):\(m.target)\(m.readonly ? ":ro" : "")")
+                    vols.append("\(c):\(m.target)")
                 } else {
                     vols.append("\(src):\(m.target):ro")
                 }

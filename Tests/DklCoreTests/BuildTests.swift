@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 
 @testable import DklCore
@@ -13,14 +14,14 @@ import Testing
         #expect(B.cleanPath(".", base: "/") == "/")
     }
 
-    @Test func urlDestinations() {
-        #expect(B.urlFileName("https://example.com/dl/tool-1.2.tar.gz?sig=x") == "tool-1.2.tar.gz")
-        #expect(B.urlFileName("https://example.com/") == "__unnamed__")
-        #expect(B.urlDest("https://example.com/a/b.txt", dest: "/opt/", workdir: "/") == "/opt/b.txt")
-        #expect(B.urlDest("https://example.com/a/b.txt", dest: "c.txt", workdir: "/w") == "/w/c.txt")
-        #expect(B.urlDest("https://example.com/a/b.txt", dest: "/opt", workdir: "/", isDir: true) == "/opt/b.txt")
-        #expect(B.isGitSource("https://github.com/moby/buildkit.git#v0.10.1") && B.isGitSource("git@github.com:a/b.git"))
-        #expect(!B.isGitSource("https://example.com/file.tar.gz"))
+    @Test func httpSourceNames() throws {
+        let url = try #require(URL(string: "https://example.com/dl/tool-1.2.tar.gz?sig=x"))
+        #expect(try B.httpFileName(url, override: nil) == "tool-1.2.tar.gz")
+        #expect(try B.httpFileName(url, override: "context") == "context")
+        #expect(try B.httpFileName(URL(string: "https://example.com/")!, override: nil) == "download")
+        for name in ["", ".", "..", "dir/file", "bad\0name"] {
+            #expect(throws: Failure.self) { try B.httpFileName(url, override: name) }
+        }
     }
 
     @Test func ignorePatterns() {

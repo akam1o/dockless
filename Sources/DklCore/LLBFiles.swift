@@ -146,14 +146,17 @@ extension Build.Builder {
         let change = try symbolic.isEmpty ? nil : CopyMode(symbolic)
         let paths = try item.int(9) == 0 ? [path] : Self.copyPaths(path, chain: src.lower, first: first, allowEmpty: item.int(10) != 0)
         for match in paths {
-            let source = try Layers.copySource(src.lower, match, firstLayer: first, dry: false)
+            // Excluded entries must exist, but need not be representable in a
+            // scratch layer. Keep walking directories for pattern exceptions.
+            let base = (match as NSString).lastPathComponent
+            let excluded = Self.matches(exclude, base)
+            let source = try Layers.copySource(src.lower, match, firstLayer: first && !excluded, dry: false)
             guard !source.directory || item.int(6) != 0 else { throw Failure("LLB: directory copy needs dirCopyContents") }
             if item.int(5) != 0 {
                 let type = try Self.stageStore(src).mode(match) & UInt32(S_IFMT)
                 guard type != UInt32(S_IFLNK) else { throw Failure("LLB: following a source symlink is unsupported") }
             }
-            let base = (match as NSString).lastPathComponent
-            if !source.directory && Self.matches(exclude, base) { continue }
+            if excluded && !source.directory { continue }
             if item.int(7) != 0 && !source.directory {
                 let tar = scratch("archive")
                 defer { unlink(tar) }

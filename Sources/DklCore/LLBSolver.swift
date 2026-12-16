@@ -1,4 +1,3 @@
-import CryptoKit
 import Darwin
 import DocklessKit
 import Foundation
@@ -49,12 +48,12 @@ extension Build.Builder {
                     try payload.check([1])
                     let reference = String(source.dropFirst("dockless-ref://".count))
                     guard let producer = links[reference] else { throw Failure("unknown linked build result") }
-                    st = try fromStage(producer.value(), name: nil, arch: arch, snapshot: true)
+                    st = try fromStage(producer.value(), arch: arch, snapshot: true)
                 } else if source.hasPrefix("dockless-image://") {
                     try payload.check([1])
                     let id = String(source.dropFirst("dockless-image://".count))
                     guard Store.isID(id) else { throw Failure("invalid build snapshot") }
-                    st = try fromStage(id, name: nil, arch: arch, snapshot: true)
+                    st = try fromStage(id, arch: arch, snapshot: true)
                 } else if source.hasPrefix("oci-layout://") {
                     guard let buildSession else { throw Failure("LLB: missing OCI layout session") }
                     let attrs = try Bk_SourceOp(serializedBytes: op.one(3)).attrs
@@ -64,7 +63,7 @@ extension Build.Builder {
                     let ref = String(source.dropFirst("oci-layout://".count))
                     let image = try OCIInput.load(ref, store: store, platform: arch, session: buildSession)
                     let id = Store.sha256(image.config)
-                    st = try fromStage(id, name: nil, arch: Store.arch(ofImage: Store.home + "/i/" + id), snapshot: true)
+                    st = try fromStage(id, arch: Store.arch(ofImage: Store.home + "/i/" + id), snapshot: true)
                 } else if source.hasPrefix("docker-image://") {
                     for attr in payload.all(2) {
                         let pair = try LLBMessage(attr)
@@ -74,7 +73,7 @@ extension Build.Builder {
                     let image = String(source.dropFirst("docker-image://".count))
                     guard !image.isEmpty else { throw Failure("LLB: missing image reference") }
                     let checked = checkedImages[vertex.digest]
-                    st = try fromStage(checked ?? image, name: nil, arch: arch, snapshot: checked != nil)
+                    st = try fromStage(checked ?? image, arch: arch, snapshot: checked != nil)
                 } else if source.hasPrefix("http://") || source.hasPrefix("https://") {
                     var attrs: [String: String] = [:]
                     for entry in payload.all(2) {
@@ -86,8 +85,8 @@ extension Build.Builder {
                         attrs[key] = try pair.text(2)
                     }
                     guard let url = URL(string: source), url.host != nil, url.user == nil, url.password == nil else { throw Failure("LLB: invalid HTTP URL") }
-                    let name = attrs["http.filename"] ?? (url.path.isEmpty || url.path == "/" ? "download" : url.lastPathComponent)
-                    guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.utf8.contains(0),
+                    let name = try Self.httpFileName(url, override: attrs["http.filename"])
+                    guard
                         let mode = mode_t(attrs["http.perm"] ?? "0600", radix: 8), mode <= 0o7777,
                         let uid = UInt32(attrs["http.uid"] ?? "0"), let gid = UInt32(attrs["http.gid"] ?? "0")
                     else { throw Failure("LLB: invalid HTTP file attributes") }
@@ -101,7 +100,7 @@ extension Build.Builder {
                     let fd = open(file, O_RDONLY | O_CLOEXEC)
                     guard fd >= 0 else { throw Failure("LLB: cannot read HTTP download") }
                     defer { close(fd) }
-                    st = try fromStage("scratch", name: nil, arch: arch)
+                    st = try fromStage("scratch", arch: arch)
                     guard try Self.stageStore(st).file("/" + name, from: fd, mode: mode, uid: Int(uid), gid: Int(gid)) == 0 else {
                         throw Failure("LLB: cannot store HTTP download")
                     }
@@ -117,7 +116,7 @@ extension Build.Builder {
                     } else {
                         throw Failure("LLB: missing source provider")
                     }
-                    ignore = []
+                    var ignore: [Pattern] = []
                     for attr in payload.all(2) where source.hasPrefix("local://") {
                         let entry = try LLBMessage(attr)
                         let key = try entry.text(1)
@@ -129,10 +128,8 @@ extension Build.Builder {
                         default: throw Failure("LLB: unsupported local attribute \(key)")
                         }
                     }
-                    ignoreHasExceptions = ignore.contains { $0.negate }
-                    st = try fromStage("scratch", name: nil, arch: arch)
-                    var hash = SHA256()
-                    try copyTree(root, "/", rel: "", xrel: "", CopyOpts(fromContext: true, store: Self.stageStore(st)), &hash)
+                    st = try fromStage("scratch", arch: arch)
+                    try Self.importContext(root, into: Self.stageStore(st), excluding: ignore)
                     try Self.commit(&st)
                     // The staging tar includes the time of each copy. Use the
                     // COPY checksum of the filtered tree so later builds can
@@ -258,11 +255,11 @@ extension Build.Builder {
             let source = item.int(1)
             if source != -1 {
                 guard inputs.indices.contains(source) else { throw Failure("LLB: invalid mount input") }
-                mount.from = String(inputs[source])
+                mount.input = inputs[source]
             }
             switch item.int(6) {
             case 0:
-                guard mount.from != nil else { throw Failure("LLB: empty bind mount") }
+                guard mount.input != nil else { throw Failure("LLB: empty bind mount") }
             case 1:
                 let secret = try item.message(21)
                 mount.type = "secret"
@@ -275,7 +272,7 @@ extension Build.Builder {
                 mount.gid = secret.int(3)
                 mount.required = secret.int(5) == 0
             case 2:
-                guard source == -1, mount.from == nil else { throw Failure("LLB: invalid SSH source") }
+                guard source == -1, mount.input == nil else { throw Failure("LLB: invalid SSH source") }
                 let ssh = try item.message(22)
                 try ssh.check([1], [2, 3, 4, 5])
                 guard let mode = mode_t(exactly: ssh.int(4)), mode <= 0o777, UInt32(exactly: ssh.int(2)) != nil, UInt32(exactly: ssh.int(3)) != nil else {
@@ -296,7 +293,7 @@ extension Build.Builder {
                 mount.sharing = sharing[cache.int(2)]
             case 4:
                 mount.type = "tmpfs"
-                guard mount.from == nil, !mount.readonly else { throw Failure("LLB: unsupported tmpfs input") }
+                guard mount.input == nil, !mount.readonly else { throw Failure("LLB: unsupported tmpfs input") }
                 if !item.all(19).isEmpty {
                     let options = try item.message(19)
                     try options.check([], [1])

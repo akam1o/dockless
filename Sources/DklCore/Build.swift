@@ -1,5 +1,4 @@
 // Per-solve state shared by the LLB operations.
-import CryptoKit
 import Darwin
 import DocklessKit
 import Foundation
@@ -26,9 +25,8 @@ enum Build {
     struct Stage {
         var arch = "arm64"
         var pin = "build"
-        var name = ""
         var root = ""
-        var env = Vars(), args = Vars()
+        var env = Vars()
         var workdir = "", user = ""
         var entry: [String]?, cmd: [String]?, shell: [String]?
         var exposed: [String] = []  // "80/tcp"
@@ -36,8 +34,6 @@ enum Build {
         var volumes: [String] = []
         var healthcheck: [String: Any]?  // as the config has it: Test, Interval, ...
         var stopSignal = ""
-        var onbuild: [String] = []  // this image's triggers
-        var triggers: [String] = []  // the base's, run right after FROM and not passed on
         var key = ""  // cache key of the last step
         var snap = ""  // cache key of the last step that made the root (FROM, RUN, COPY, ADD): its snapshot
         var chain: String?  // the parent of the next layer, nil until the first commit
@@ -59,7 +55,6 @@ enum Build {
         var targetArch = "arm64"
         var spawn: ([String], [String], String) throws -> Int32 = { try Run.spawnSelf($0, env: $1, in: $2) }
         var stages: [Stage] = []
-        var ignore: [Pattern] = [], ignoreHasExceptions = false
         var secretProvider: ((String) throws -> Data?)?
         var downloads: [String: (path: String, digest: String)] = [:]  // ADD's URLs, fetched once a build
         var buildSession: BuildStream?

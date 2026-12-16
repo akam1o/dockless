@@ -11,30 +11,14 @@ extension Build.Builder {
         return j["config"] as? [String: Any]
     }
 
-    func fromStage(_ image: String, name: String?, arch: String? = nil, snapshot: Bool = false) throws -> Stage {
+    func fromStage(_ image: String, arch: String? = nil, snapshot: Bool = false) throws -> Stage {
         var st = Stage(arch: arch ?? targetArch, pin: pin)
-        if let b = stages.first(where: { $0.name == image.lowercased() }) {  // an earlier stage: all it set
-            st = b
-            st.args = Build.Vars()
-            st.triggers = b.onbuild
-            st.onbuild = []
-            st.name = name?.lowercased() ?? ""
-            st.root = "\(sdir)/\(stages.count)"
-            if let i = stages.firstIndex(where: { $0.name == image.lowercased() }) {  // its changes a layer first, then over the same chain
-                try Self.commit(&stages[i])
-                st.chain = stages[i].chain
-                st.diffs = stages[i].diffs
-            }
-            try Self.resetRoot(&st)
-        } else if image == "scratch" {
-            st.name = name?.lowercased() ?? ""
-            st.root = "\(sdir)/\(stages.count)"
+        st.root = "\(sdir)/\(stages.count)"
+        if image == "scratch" {
             try Self.resetRoot(&st)
             st.key = "scratch"
             Self.keyNext(&st.key, "")
         } else {
-            st.name = name?.lowercased() ?? ""
-            st.root = "\(sdir)/\(stages.count)"
             let idir: String
             if snapshot {
                 idir = Store.home + "/i/" + image
@@ -70,7 +54,6 @@ extension Build.Builder {
                 st.volumes = ((c["Volumes"] as? [String: Any]) ?? [:]).keys.sorted()
                 st.healthcheck = c["Healthcheck"] as? [String: Any]
                 st.stopSignal = c["StopSignal"] as? String ?? ""
-                st.triggers = (c["OnBuild"] as? [Any])?.compactMap { $0 as? String } ?? []
             }
             st.key = (idir as NSString).lastPathComponent
         }
@@ -97,7 +80,6 @@ extension Build.Builder {
         }
         if !st.stopSignal.isEmpty { cfg["StopSignal"] = st.stopSignal }
         if let hc = st.healthcheck { cfg["Healthcheck"] = hc }
-        if !st.onbuild.isEmpty { cfg["OnBuild"] = st.onbuild }
         if let sh = st.shell { cfg["Shell"] = sh }
         var doc: [String: Any] = [
             "architecture": st.arch, "os": "linux", "created": created, "config": cfg,

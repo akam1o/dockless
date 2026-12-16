@@ -309,16 +309,71 @@ import Testing
         #expect(Store.exists(Store.home + "/layers/" + shared.dropFirst(7)))
     }
 
+    // FileActionCopy from solver/pb/ops.proto. These tests supply the LLB operation
+    // that a frontend would send, so the worker decodes the options and selects the input.
+    private func fileCopy(
+        _ b: Build.Builder, _ stage: Build.Stage, _ path: String, _ destination: String,
+        mode: Int = -1, owner: (Int, Int)? = nil, unpack: Bool = false, wildcard: Bool = false,
+        exclude: [String] = [], include: [String] = [], required: [String] = []
+    ) throws {
+        func varint(_ value: Int) -> Data {
+            var n = UInt64(bitPattern: Int64(value))
+            var bytes = Data()
+            while n >= 128 {
+                bytes.append(UInt8(n & 127) | 128)
+                n >>= 7
+            }
+            bytes.append(UInt8(n))
+            return bytes
+        }
+        func number(_ field: Int, _ value: Int) -> Data { varint(field << 3) + varint(value) }
+        func bytes(_ field: Int, _ value: Data) -> Data { varint(field << 3 | 2) + varint(value.count) + value }
+
+        var op = bytes(1, Data(path.utf8)) + bytes(2, Data(destination.utf8))
+        if let (uid, gid) = owner { op += bytes(3, bytes(1, number(2, uid)) + bytes(2, number(2, gid))) }
+        op += number(4, mode)
+        op += number(6, 1)  // dirCopyContents
+        if unpack { op += number(7, 1) }
+        op += number(8, 1)  // createDestPath
+        if wildcard { op += number(9, 1) }
+        op += number(11, -1)  // timestamp
+        for p in include { op += bytes(12, Data(p.utf8)) }
+        for p in exclude { op += bytes(13, Data(p.utf8)) }
+        for p in required { op += bytes(16, Data(p.utf8)) }
+        let action = number(1, -1) + number(2, 0) + bytes(4, op)
+        if b.dir.isEmpty { b.dir = TestEnv.dir("fileop") }
+        try b.applyFiles([action], inputs: [0], to: stage)
+    }
+
+    // Freeze the fixture in an input layer, independently of the destination store.
+    private func localInput(_ b: Build.Builder, file: String? = nil) throws {
+        var root = b.ctx
+        if let file {
+            root = TestEnv.dir("input")
+            try FileManager.default.copyItem(atPath: b.ctx + "/" + file, toPath: root + "/" + file)
+        }
+        let diff = try fixtureLayer(root)
+        let chain = Store.home + "/chains/" + diff
+        var src = Build.Stage(root: TestEnv.dir("source") + "/root", chain: chain, diffs: ["sha256:" + diff])
+        try Build.Builder.resetRoot(&src)
+        b.stages = [src]
+    }
+
+    private func unpack(_ b: Build.Builder, _ stage: Build.Stage, _ file: String, into destination: String) throws {
+        try localInput(b, file: file)
+        try fileCopy(b, stage, "/" + file, destination, unpack: true)
+    }
+
     @Test func scratchCache() throws {
         let b = Build.Builder()
         b.dir = TestEnv.dir("scratch")
         b.sdir = b.dir
-        b.stages = [try b.fromStage("scratch", name: "base")]
+        b.stages = [try b.fromStage("scratch")]
         var old = "scratch"
         Build.Builder.keyNext(&old, "")
         #expect(b.stages[0].key != old)
-        var st = try b.fromStage("base", name: nil)
-        let src = try b.sourceRoot("base")
+        var st = try b.fromStage("scratch")
+        let src = try b.mountRoot(0)
         #expect(src.lower == nil)
         #expect(try FileManager.default.contentsOfDirectory(atPath: src.root).isEmpty)
         #expect(Layers.isStore(st.root) && Layers.isStore(b.stages[0].root))
@@ -326,8 +381,7 @@ import Testing
         defer { Store.unpin("build") }
         try Build.Builder.cacheStore(&st)
         #expect(read(Build.Builder.cachePath(st.key)) == "-\n")
-        var hash = SHA256()
-        try b.copy(st, ["--from=base", "/", "/out"], add: false, dry: false, &hash)
+        try fileCopy(b, st, "/", "/out")
         #expect(try Build.Builder.stageStore(st).mode("/out") & 0o777 == 0o755)
         let hit = try Build.Builder.cacheHit(&st)
         try #require(hit)
@@ -340,12 +394,15 @@ import Testing
         let b = Build.Builder()
         b.ctx = context(["f": "payload"])
         b.sdir = TestEnv.dir("owners")
-        let st = try b.fromStage("scratch", name: nil)
-        var hash = SHA256()
-        for spec in ["-1:0", "0:-1", "4294967296", "0:4294967296", "99999999999999999999"] {
-            #expect(throws: Failure.self) { try b.copy(st, ["--chown=\(spec)", "f", "/f"], add: false, dry: false, &hash) }
+        let st = try b.fromStage("scratch")
+        defer { Store.unpin("build") }
+        try localInput(b)
+        let max = Int(UInt32.max)
+        for owner in [(-1, 0), (0, -1), (max + 1, 0), (0, max + 1), (Int.max, 0)] {
+            #expect(throws: Failure.self) { try fileCopy(b, st, "/f", "/f", owner: owner) }
         }
-        #expect(try b.ownerIDs("4294967295:0", st)?.uid == Int(UInt32.max))
+        try fileCopy(b, st, "/f", "/f", owner: (max, 0))
+        #expect(Layers.read(lower: st.lower, upper: st.root, "/f") == "payload")
         var mount = Build.Mount(type: "cache", target: "/x")
         mount.gid = Int(UInt32.max) + 1
         #expect(throws: Failure.self) { try b.makeCache(mount, at: b.sdir + "/cache") }
@@ -354,7 +411,7 @@ import Testing
     @Test func workdirHostPathLimit() throws {
         let b = Build.Builder()
         b.sdir = TestEnv.dir("workdir")
-        let st = try b.fromStage("scratch", name: nil)
+        let st = try b.fromStage("scratch")
         let prefix = String(repeating: "/" + String(repeating: "a", count: 99), count: 8)
         let path = prefix + "/" + String(repeating: "b", count: Int(PATH_MAX) - st.root.utf8.count - prefix.utf8.count - 2)
         #expect(Layers.up(lower: st.lower, upper: st.root, path, mkdirs: true) == st.root + path)
@@ -364,7 +421,7 @@ import Testing
     @Test func deepStoreWalks() throws {
         let b = Build.Builder()
         b.sdir = TestEnv.dir("deep")
-        let stage = try b.fromStage("scratch", name: nil)
+        let stage = try b.fromStage("scratch")
         let root = stage.root
         let lower = stage.lower
         let path = "/tree" + String(repeating: "/d", count: 200)
@@ -401,13 +458,12 @@ import Testing
         let b = Build.Builder()
         b.ctx = context(["tool": "payload"])
         b.sdir = TestEnv.dir("scratch")
-        var st = try b.fromStage("scratch", name: nil)
+        var st = try b.fromStage("scratch")
         let plain = context(["tool": "payload"])
         try #require(chmod(plain + "/tool", 0o755) == 0)
         try #require(setxattr(plain + "/tool", "dev.tnayuki.dockless.owner", "42:43", 5, 0, XATTR_NOFOLLOW) == 0)
-        var hash = SHA256()
-        let args = ["--chmod=755", "--chown=42:43", "tool", "/tool"]
-        try b.copy(st, args, add: false, dry: false, &hash)
+        try localInput(b)
+        try fileCopy(b, st, "/tool", "/tool", mode: 0o755, owner: (42, 43))
         // COPY timestamps a new file at creation. Compare the two tar streams at the same second.
         let file = try #require(Layers.stat(lower: st.lower, upper: st.root, "/tool"))
         var times = Array(repeating: timeval(tv_sec: Int(file.mtime), tv_usec: 0), count: 2)
@@ -424,7 +480,7 @@ import Testing
         let b = Build.Builder()
         b.dir = TestEnv.dir("copy")
         b.sdir = b.dir
-        var src = try b.fromStage("scratch", name: "src")
+        var src = try b.fromStage("scratch")
         let input = TestEnv.dir("input")
         Store.mkdirs(input + "/files")
         let file = input + "/files/x"
@@ -439,10 +495,8 @@ import Testing
         try Build.Builder.resetRoot(&src)
         b.stages = [src]
         let plain = context(["out/x": "same", "out/y": "same"])
-        var st = try b.fromStage("scratch", name: nil)
-        var hash = SHA256()
-        let args = ["--from=src", "/files", "/out"]
-        try b.copy(st, args, add: false, dry: false, &hash)
+        var st = try b.fromStage("scratch")
+        try fileCopy(b, st, "/files", "/out")
         let lower = st.lower
         for name in ["/out/x", "/out/y", "/out"] {
             let entry = try #require(Layers.stat(lower: lower, upper: st.root, name))
@@ -460,17 +514,15 @@ import Testing
         b.dir = TestEnv.dir("copy")
         b.sdir = b.dir
         defer { Store.unpin("build") }
-        let src = try b.fromStage("scratch", name: "src")
+        var src = try b.fromStage("scratch")
         let store = try Build.Builder.stageStore(src)
         try #require(store.mkdir("/private", mode: 0o700) == 0)
         try #require(store.mkdir("/private/sub", mode: 0o710) == 0)
+        try Build.Builder.commit(&src)
         b.stages = [src]
-        let st = try b.fromStage("scratch", name: nil)
+        let st = try b.fromStage("scratch")
         _ = try Build.Builder.layerDir(st, "/app/sub")
-        var hash = SHA256()
-        for dest in ["/app", "/new"] {
-            try b.copy(st, ["--from=src", "/private", dest], add: false, dry: false, &hash)
-        }
+        for dest in ["/app", "/new"] { try fileCopy(b, st, "/private", dest) }
         let dst = try Build.Builder.stageStore(st)
         #expect(dst.mode("/app") & 0o777 == 0o755)
         #expect(dst.mode("/app/sub") & 0o777 == 0o755)
@@ -488,9 +540,8 @@ import Testing
         let plain = TestEnv.dir("archive")
         try #require(Store.run("/usr/bin/tar", ["-xf", b.ctx + "/files.tar", "-C", plain, "--no-same-owner"]) == 0)
         let diff = try fixtureLayer(plain)
-        var st = try b.fromStage("scratch", name: nil)
-        var hash = SHA256()
-        try b.copy(st, ["files.tar", "/"], add: true, dry: false, &hash)
+        var st = try b.fromStage("scratch")
+        try unpack(b, st, "files.tar", into: "/")
         try Build.Builder.commit(&st)
         #expect(st.diffs == ["sha256:" + diff])
     }
@@ -521,7 +572,7 @@ import Testing
         let b = Build.Builder()
         b.dir = TestEnv.dir("copy")
         b.sdir = b.dir
-        var src = try b.fromStage("scratch", name: "src")
+        var src = try b.fromStage("scratch")
         let tar = entries + Data(count: 1024)
         let diff = Store.hex(SHA256.hash(data: tar))
         let blob = b.dir + "/source.tar"
@@ -541,12 +592,11 @@ import Testing
         b.ctx = TestEnv.dir("devices")
         b.sdir = TestEnv.dir("scratch")
         defer { Store.unpin("build") }
-        var st = try b.fromStage("scratch", name: nil)
+        var st = try b.fromStage("scratch")
         let tar = entry("3", "", name: "null") + entry("4", "", name: "disk") + Data(count: 1024)
         try tar.write(to: URL(fileURLWithPath: b.ctx + "/devices.tar"))
         for dir in ["/first", "/later"] {
-            var hash = SHA256()
-            try b.copy(st, ["devices.tar", dir + "/"], add: true, dry: false, &hash)
+            try unpack(b, st, "devices.tar", into: dir + "/")
             try Build.Builder.commit(&st)
             let chain = try #require(st.chain)
             for (name, offset) in [("null", 0), ("disk", 512)] {
@@ -573,13 +623,14 @@ import Testing
         b.sdir = TestEnv.dir("cache")
         let tar = entry("3", "", name: "null") + Data(count: 1024)
         try tar.write(to: URL(fileURLWithPath: b.ctx + "/devices.tar"))
-        let base = try b.fromStage("unit/build-base:1", name: nil)
+        let base = try b.fromStage("unit/build-base:1")
         try #require(base.chain != nil)
-        var hash = SHA256()
-        try b.copy(base, ["devices.tar", "/dev/"], add: true, dry: true, &hash)
+        defer { Store.unpin("build") }
+        try localInput(b, file: "devices.tar")
+        let digest = try Layers.copySource(b.stages[0].lower, "/", firstLayer: false, dry: true).digest
         var st = base
-        st.key = Store.hex(hash.finalize())
-        try b.copy(st, ["devices.tar", "/dev/"], add: true, dry: false, &hash)
+        Build.Builder.keyNext(&st.key, Store.hex(digest))
+        try fileCopy(b, st, "/devices.tar", "/dev/", unpack: true)
         try Build.Builder.cacheStore(&st)
         #expect(try Build.Builder.cacheHit(&st))
         let chain = try #require(st.chain)
@@ -590,17 +641,14 @@ import Testing
         let tar = entry("0", "payload", name: "dev/file") + entry("3", "", name: "dev/null") + entry("4", "", name: "dev/disk")
         for base in ["scratch", "unit/build-base:1"] {
             let (b, _) = try copyBuilder(tar)
-            let st = try b.fromStage(base, name: nil)
+            let st = try b.fromStage(base)
             let lower = try Store.effectiveLower(st.chain)
-            var options = [["--exclude=null", "--exclude=disk"]]
-            if st.chain != nil { options += [["--exclude=null"], [], ["--parents"]] }
-            for (i, flags) in options.enumerated() {
-                for dry in [true, false] {
-                    var hash = SHA256()
-                    try b.copy(st, ["--from=src"] + flags + ["/dev/*", "/out\(i)/"], add: false, dry: dry, &hash)
-                    try b.copy(st, ["--from=src", "--exclude=null", "/dev/null", "/out\(i)/"], add: false, dry: dry, &hash)
-                }
-                let out = "/out\(i)" + (flags.contains("--parents") ? "/dev" : "")
+            var options = [["null", "disk"]]
+            if st.chain != nil { options += [["null"], []] }
+            for (i, exclude) in options.enumerated() {
+                let out = "/out\(i)"
+                try fileCopy(b, st, "/dev/*", out + "/", wildcard: true, exclude: exclude)
+                try fileCopy(b, st, "/dev/null", out + "/", exclude: ["null"])
                 #expect(Layers.read(lower: lower, upper: st.root, out + "/file") == "payload")
                 for name in ["null", "disk"] { #expect(Layers.stat(lower: lower, upper: st.root, out + "/" + name) == nil) }
             }
@@ -609,13 +657,11 @@ import Testing
 
     @Test func scratchCopyExcludedPipe() throws {
         let (b, _) = try copyBuilder(entry("0", "payload", name: "tree/file") + entry("6", "", name: "tree/pipe"))
-        let st = try b.fromStage("scratch", name: nil)
-        for dry in [true, false] {
-            for path in ["/tree/*", "/tree/pipe"] {
-                var hash = SHA256()
-                try b.copy(st, ["--from=src", "--exclude=pipe", path, "/out/"], add: false, dry: dry, &hash)
-            }
-        }
+        let st = try b.fromStage("scratch")
+        try fileCopy(b, st, "/tree/*", "/out/", wildcard: true, exclude: ["pipe"])
+        try fileCopy(b, st, "/tree/pipe", "/out/", exclude: ["pipe"])
+        #expect(throws: Failure.self) { try fileCopy(b, st, "/tree/missing", "/out/", exclude: ["missing"]) }
+        #expect(throws: Failure.self) { try fileCopy(b, st, "/tree/pipe", "/out/") }
         let lower = try Store.effectiveLower(st.chain)
         #expect(Layers.read(lower: lower, upper: st.root, "/out/file") == "payload")
         #expect(Layers.stat(lower: lower, upper: st.root, "/out/pipe") == nil)
@@ -624,17 +670,14 @@ import Testing
     @Test func scratchCopyWildcard() throws {
         let tar = entry("0", "bad", name: "files/", suffix: [0xff]) + entry("0", "valid", name: "files/\u{fffd}")
         let (b, _) = try copyBuilder(tar)
-        let st = try b.fromStage("scratch", name: nil)
-        for dry in [true, false] {
-            var hash = SHA256()
-            do {
-                try b.copy(st, ["--from=src", "/files/*", "/out/"], add: false, dry: dry, &hash)
-                Issue.record("matched an invalid UTF-8 filename")
-            } catch {
-                #expect(String(describing: error).contains("invalid UTF-8 filename in /files"))
-            }
-            try b.copy(st, ["--from=src", "/files/\u{fffd}*", "/out/"], add: false, dry: dry, &hash)
+        let st = try b.fromStage("scratch")
+        do {
+            try fileCopy(b, st, "/files/*", "/out/", wildcard: true)
+            Issue.record("matched an invalid UTF-8 filename")
+        } catch {
+            #expect(String(describing: error).contains("invalid UTF-8 filename in /files"))
         }
+        try fileCopy(b, st, "/files/\u{fffd}*", "/out/", wildcard: true)
         #expect(Layers.read(lower: try Store.effectiveLower(st.chain), upper: st.root, "/out/\u{fffd}") == "valid")
     }
 
@@ -642,26 +685,19 @@ import Testing
         var tar = entry("0", "payload", name: "tree/file")
         for type: Character in ["3", "4", "6"] { tar += entry(type, "", name: "tree/\(type)") }
         let (b, diff) = try copyBuilder(tar)
-        let st = try b.fromStage("scratch", name: nil)
+        let st = try b.fromStage("scratch")
         let lower = try Store.effectiveLower(st.chain)
-        func copy(_ path: String, _ options: [String] = [], dry: Bool) throws {
-            var hash = SHA256()
-            try b.copy(st, ["--from=src"] + options + [path, options == ["--exclude=other"] ? "/filtered" : "/out"], add: false, dry: dry, &hash)
-        }
-        for options in [[], ["--parents"], ["--exclude=other"]] {
-            for dry in [true, false] {
-                for type in ["3", "4", "6"] {
-                    let path = "/tree/" + type
-                    do {
-                        try copy(path, options, dry: dry)
-                        Issue.record("copied unsupported source \(path)")
-                    } catch {
-                        #expect(String(describing: error).contains("\(path): unsupported file type"))
-                    }
+        for (out, exclude) in [("/out", []), ("/out/tree", []), ("/filtered", ["other"])] {
+            for type in ["3", "4", "6"] {
+                let path = "/tree/" + type
+                do {
+                    try fileCopy(b, st, path, out, exclude: exclude)
+                    Issue.record("copied unsupported source \(path)")
+                } catch {
+                    #expect(String(describing: error).contains("\(path): unsupported file type"))
                 }
-                try copy("/tree", options, dry: dry)
             }
-            let out = options.isEmpty ? "/out" : (options == ["--parents"] ? "/out/tree" : "/filtered")
+            try fileCopy(b, st, "/tree", out, exclude: exclude)
             #expect(Layers.read(lower: lower, upper: st.root, out + "/file") == "payload")
             for type in ["3", "4", "6"] {
                 #expect(Layers.stat(lower: lower, upper: st.root, out + "/" + type) == nil)
@@ -669,9 +705,9 @@ import Testing
         }
 
         // The layer becomes short between hashing the tree and writing its archive.
-        try copy("/tree", dry: true)
+        _ = try Layers.copySource(b.stages[0].lower, "/tree", firstLayer: true, dry: true)
         try #require(truncate(b.dir + "/layers/" + diff, 16 * 1024 + 3) == 0)
-        #expect(throws: Failure.self) { try copy("/tree", dry: false) }
+        #expect(throws: Failure.self) { try fileCopy(b, st, "/tree", "/out") }
         #expect(Layers.read(lower: lower, upper: st.root, "/out/file") == "payload")
     }
 
@@ -694,13 +730,12 @@ import Testing
         b.ctx = TestEnv.dir("sparse")
         b.sdir = TestEnv.dir("scratch")
         defer { Store.unpin("build") }
-        let st = try b.fromStage("scratch", name: nil)
+        let st = try b.fromStage("scratch")
         let pax = entry("x", "24 GNU.sparse.size=4096\n") + entry("0", "")
         for tar in [entry("S", ""), pax, entry("V", "")] {
             try (tar + Data(count: 1024)).write(to: URL(fileURLWithPath: b.ctx + "/hole.tar"))
-            var hash = SHA256()
             do {
-                try b.copy(st, ["hole.tar", "/"], add: true, dry: false, &hash)
+                try unpack(b, st, "hole.tar", into: "/")
                 Issue.record("accepted an unsupported tar entry")
             } catch {
                 #expect(String(describing: error).contains(tar[156] == UInt8(ascii: "V") ? "unsupported tar entry" : "unsupported GNU sparse"))
@@ -712,9 +747,11 @@ import Testing
         let b = Build.Builder()
         b.ctx = context(["dir/keep": "data", "dir/omit": "skip"])
         b.sdir = TestEnv.dir("stage")
-        let st = try b.fromStage("scratch", name: nil)
-        var hash = SHA256()
-        try b.copy(st, ["--parents", "--exclude=omit", "dir", "/out/"], add: false, dry: false, &hash)
+        let st = try b.fromStage("scratch")
+        defer { Store.unpin("build") }
+        try localInput(b)
+        try fileCopy(b, st, "/", "/out", exclude: ["dir/omit"], include: ["dir"], required: ["/dir"])
+        #expect(throws: Failure.self) { try fileCopy(b, st, "/", "/out", include: ["missing"], required: ["/missing"]) }
         #expect(Layers.read(lower: st.lower, upper: st.root, "/out/dir/keep") == "data")
         let store = try Build.Builder.stageStore(st)
         #expect(store.mode("/out/dir/omit") == 0)
@@ -735,8 +772,9 @@ import Testing
         st.root = b.ctx + "/root"
         try Build.Builder.resetRoot(&st)
         try FileManager.default.removeItem(atPath: st.root + "/names.db")
-        var hash = SHA256()
-        #expect(throws: Failure.self) { try b.copy(st, ["file", "/out/file"], add: false, dry: false, &hash) }
+        defer { Store.unpin("build") }
+        try localInput(b, file: "file")
+        #expect(throws: Failure.self) { try fileCopy(b, st, "/file", "/out/file") }
         #expect(throws: Failure.self) { try b.prepareMounts(st, []) }
         #expect(throws: Failure.self) { try Build.Builder.cacheStore(&st) }
         #expect(!Store.exists(st.root + "/out"))
@@ -747,6 +785,7 @@ import Testing
         let lower = try #require(Store.imageDir("unit/build-base:1").flatMap { Store.lower(ofImage: $0) })
         let b = Build.Builder()
         b.ctx = context([:])
+        defer { Store.unpin("build") }
         var bytes = Data(count: 140000)
         bytes.withUnsafeMutableBytes { arc4random_buf($0.baseAddress!, $0.count) }
         try bytes.write(to: URL(fileURLWithPath: b.ctx + "/file"))
@@ -780,8 +819,7 @@ import Testing
                 }
                 try members.write(to: URL(fileURLWithPath: src))
             }
-            var hash = SHA256()
-            try b.copy(st, [name, "/\(ext)/"], add: true, dry: false, &hash)
+            try unpack(b, st, name, into: "/\(ext)/")
             #expect(Layers.stat(lower: lower, upper: st.root, "/\(ext)/BZhello")?.size == 1)
             let file = try #require(Layers.stat(lower: lower, upper: st.root, "/\(ext)/file"))
             #expect(file.mode & 0o777 == 0o751 && file.size == 140000)
@@ -793,12 +831,26 @@ import Testing
             try #require(stat(src, &sb) == 0)
             if ext == "tar.xz" {
                 try #require(truncate(src, sb.st_size - 1) == 0)
-                #expect(throws: Failure.self) { try b.copy(st, [name, "/padding/"], add: true, dry: false, &hash) }
+                #expect(throws: Failure.self) { try unpack(b, st, name, into: "/padding/") }
                 sb.st_size -= 4
             }
-            try #require(truncate(src, ext == "tar" ? 16 : sb.st_size - 4) == 0)
-            #expect(throws: Failure.self) { try b.copy(st, [name, "/bad/"], add: true, dry: false, &hash) }
+            // Keep the signature. LLB treats an unrecognizable header as a plain file.
+            try #require(truncate(src, ext == "tar" ? 300 : sb.st_size - 4) == 0)
+            #expect(throws: Failure.self) { try unpack(b, st, name, into: "/bad/") }
         }
+    }
+
+    @Test func unrecognizedArchiveIsCopied() throws {
+        let b = Build.Builder()
+        b.sdir = TestEnv.dir("scratch")
+        let name = "short.tar"
+        let payload = "0123456789abcdef"
+        b.ctx = context([name: payload])
+        defer { Store.unpin("build") }
+        let stage = try b.fromStage("scratch")
+        #expect(throws: Failure.self) { try Layers.put(lower: stage.lower, upper: stage.root, "/", tar: b.ctx + "/" + name) }
+        try unpack(b, stage, name, into: "/plain/")
+        #expect(Layers.read(lower: stage.lower, upper: stage.root, "/plain/" + name) == payload)
     }
 
     @Test func cacheOrder() {
@@ -919,8 +971,8 @@ import Testing
         defer { b.endSolve() }
         do {
             defer { a.endSolve() }
-            a.stages = [try a.fromStage("unit/build-base:1", name: nil)]
-            b.stages = [try b.fromStage("unit/build-base:1", name: nil)]
+            a.stages = [try a.fromStage("unit/build-base:1")]
+            b.stages = [try b.fromStage("unit/build-base:1")]
             #expect(a.dir != b.dir && a.sdir != b.sdir)
             #expect(a.stages[0].pin != b.stages[0].pin)
         }
@@ -971,7 +1023,7 @@ import Testing
         let b = Build.Builder()
         b.beginSolve()
         defer { b.endSolve() }
-        var st = try b.fromStage("unit/ids-base:1", name: nil)
+        var st = try b.fromStage("unit/ids-base:1")
         b.stages.append(st)
         for (user, ids) in [("33", "33:33:33:34:34:34"), ("web:www", "33:33:33:50:50:50"), ("33:50", "33:33:33:50:50:50")] {
             st.user = user

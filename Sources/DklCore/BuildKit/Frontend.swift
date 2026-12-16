@@ -49,7 +49,7 @@ final class DockerfileFrontend: @unchecked Sendable {
         let host = Build.Builder()
         host.beginSolve()
         defer { host.endSolve() }
-        let stage = try host.fromStage(Self.image, name: nil)
+        let stage = try host.fromStage(Self.image)
         host.stages.append(stage)
         var pair: [Int32] = [0, 0]
         guard socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { throw Failure("frontend socketpair") }

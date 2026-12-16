@@ -34,7 +34,7 @@ struct SBOMScanner {
         builder.beginSolve()
         defer { builder.endSolve() }
         let checked = try policy?.checkImage(generator, arch: "arm64")
-        var scanner = try builder.fromStage(checked ?? generator, name: nil, arch: "arm64", snapshot: checked != nil)
+        var scanner = try builder.fromStage(checked ?? generator, arch: "arm64", snapshot: checked != nil)
         let args = (scanner.entry ?? []) + (scanner.cmd ?? [])
         guard !args.isEmpty else { throw Failure("SBOM generator has no command") }
         let root = try sources.snapshot(image)

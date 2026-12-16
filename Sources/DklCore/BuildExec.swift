@@ -27,7 +27,6 @@ extension Build.Builder {
         a += try API.ulimits(["Ulimits": limits])
         for v in volumes { a += ["-v", v] }
         var env: [String] = []
-        for k in st.args.keys where st.env[k] == nil { env.append("\(k)=\(st.args[k]!)") }  // ARG values are visible to RUN
         for k in st.env.keys { env.append("\(k)=\(st.env[k]!)") }
         env += extra
         a += ["--lower", st.lower]

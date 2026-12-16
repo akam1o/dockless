@@ -90,19 +90,13 @@ extension Build.Builder {
         return "\(dir)/\(prefix)\(serial)"
     }
 
-    // a --from: an earlier stage (by name or number) or an image; its root, and what to key a step on
-    // (and its chain, where it has one: a name store's COPY --from reads it, not the tree written out)
-    func sourceRoot(_ from: String?, export: Bool = true) throws -> (root: String, key: String, lower: String?) {
-        guard let from else { return (ctx, "", nil) }
-        if let s = stages.firstIndex(where: { $0.name == from.lowercased() }) ?? Int(from).flatMap({ $0 >= 0 && $0 < stages.count ? $0 : nil }) {
-            try Self.commit(&stages[s])  // (its tree written out from its chain)
-            if let lw = stages[s].chain { return (export ? try Self.chainRoot(lw, in: dir) : "", stages[s].key, lw) }
-            return (try Self.emptyRoot(in: dir), stages[s].key, nil)
-        }
-        let idir = try Registry.image(from, arch: targetArch)
-        guard let lw = Store.lower(ofImage: idir) else { return (try Self.emptyRoot(in: dir), (idir as NSString).lastPathComponent, nil) }
-        return (export ? try Self.chainRoot(lw, in: dir) : "", (idir as NSString).lastPathComponent, lw)
+    func mountRoot(_ index: Int) throws -> (root: String, lower: String?) {
+        guard stages.indices.contains(index) else { throw Failure("LLB: invalid mount input") }
+        try Self.commit(&stages[index])
+        guard let lower = stages[index].chain else { return (try Self.emptyRoot(in: dir), nil) }
+        return (try Self.chainRoot(lower, in: dir), lower)
     }
+
     // a path inside such a root, refusing ".." and links on the way and at the end (a stage's link must
     // not mount or copy the Mac's files)
     static func inside(_ root: String, _ path: String) throws -> String {

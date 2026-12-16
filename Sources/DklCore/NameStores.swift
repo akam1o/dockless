@@ -36,11 +36,11 @@ extension Layers {
         return ns_chmod(s, UInt64(NS_ROOT), UInt32(mode)) == 0 && ns_chown(s, UInt64(NS_ROOT), uid, gid) == 0
     }
     // an archive extracted into the directory at path, as docker cp's daemon does
-    static func put(lower: String, upper: String, _ path: String, tar: String, owner: (uid: Int, gid: Int)? = nil, fileMode: mode_t? = nil, keepDirModes: Bool = false) throws {
+    static func put(lower: String, upper: String, _ path: String, tar: String, owner: (uid: Int, gid: Int)? = nil, keepDirModes: Bool = false) throws {
         var err = [CChar](repeating: 0, count: 1024)
         let uid = Int64(owner?.uid ?? -1)
         let gid = Int64(owner?.gid ?? -1)
-        guard dkl_store_put(lower, upper, path, tar, uid, gid, fileMode.map { Int32($0) } ?? -1, keepDirModes ? 1 : 0, &err, err.count) == 0 else {
+        guard dkl_store_put(lower, upper, path, tar, uid, gid, -1, keepDirModes ? 1 : 0, &err, err.count) == 0 else {
             throw Failure(storeError(err))
         }
     }

@@ -3,7 +3,7 @@ import Foundation
 extension Build {
     // RUN --mount=...: what is mounted where; target is absolute and clean (resolved against WORKDIR)
     struct Mount: Equatable {
-        var type = "bind", target = "", source = "", from: String?, id = ""
+        var type = "bind", target = "", source = "", input: Int?, id = ""
         var sharing = "shared"
         var readonly = true
         var mode: mode_t?, uid: Int?, gid: Int?
@@ -27,24 +27,6 @@ extension Build.Builder {
             parts.append(c)
         }
         return "/" + parts.joined(separator: "/")
-    }
-
-    // ---- ADD <url>
-    static func isURL(_ s: String) -> Bool { s.hasPrefix("https://") || s.hasPrefix("http://") }
-    static func isGitSource(_ s: String) -> Bool {
-        if s.hasPrefix("git@") || s.hasPrefix("git://") || s.hasPrefix("ssh://") { return true }
-        guard isURL(s), let u = URL(string: s) else { return false }
-        return u.path.hasSuffix(".git") || u.path.contains(".git/")
-    }
-    // the name a download gets in a directory: the URL path's last component (BuildKit's rule)
-    static func urlFileName(_ url: String) -> String {
-        let base = (URL(string: url)?.path ?? "").split(separator: "/").last.map(String.init) ?? ""
-        return base.isEmpty || base == "." ? "__unnamed__" : base
-    }
-    // where it goes: into dest when dest ends with / (or is a directory), else dest itself
-    static func urlDest(_ url: String, dest: String, workdir: String, isDir: Bool = false) -> String {
-        let abs = dest.hasPrefix("/") ? dest : "\(workdir)/\(dest)"
-        return abs.hasSuffix("/") || isDir ? cleanPath("\(abs)/\(urlFileName(url))") : cleanPath(abs)
     }
 
     // ---- .dockerignore and --exclude patterns: moby's patternmatcher. A pattern matches a path or any of
