@@ -3,6 +3,8 @@
 // given, and re-executing dockless.
 #include "run.h"
 #include <sys/un.h>
+#include "sys/sys.h"
+extern char root[1024];  // (sys/path.c: the root as the engine has it, which names its shared memory)
 
 static void sandbox_fail(const char *why);
 static void sbpl_quote(char *out, size_t n, const char *s);
@@ -31,13 +33,14 @@ static void nofirmlink(const char *path, char *out, size_t n) {
   if (fd >= 0) close(fd);
 }
 
-void enter_sandbox(const char *root, const char *self) {
+void enter_sandbox(const char *rootdir, const char *self) {
   if (getenv("DOCKLESS_NO_SANDBOX")) return;
   if (sandbox_check(getpid(), NULL, 0) == 1) return;  // a re-executed dockless keeps its parent's
-  char qroot[2100], qself[2100], qpriv[2100], qnet[2100], prof[65536], alt[PATH_MAX], qroot2[2100], qself2[2100];
-  sbpl_quote(qroot, sizeof qroot, root);
+  static char prof[262144];  // (a rule or two for each bind mount and volume: room for many of them)
+  char qroot[2100], qself[2100], qpriv[2100], qnet[2100], alt[PATH_MAX], qroot2[2100], qself2[2100];
+  sbpl_quote(qroot, sizeof qroot, rootdir);
   sbpl_quote(qself, sizeof qself, self);
-  nofirmlink(root, alt, sizeof alt); sbpl_quote(qroot2, sizeof qroot2, alt);
+  nofirmlink(rootdir, alt, sizeof alt); sbpl_quote(qroot2, sizeof qroot2, alt);
   nofirmlink(self, alt, sizeof alt); sbpl_quote(qself2, sizeof qself2, alt);
   // the sandbox matches resolved paths: /var/folders is /private/var/folders
   char rpriv[PATH_MAX], rnet[PATH_MAX];
@@ -53,7 +56,7 @@ void enter_sandbox(const char *root, const char *self) {
            "(version 1)(deny default)"
            "(allow process-fork)(allow process-exec (literal %s) (literal %s))(allow signal (target same-sandbox) (target children))"
            "(allow file-map-executable (literal %s) (literal %s) (subpath \"/usr/lib\") (subpath \"/System\"))"
-           "(allow sysctl-read)(allow dynamic-code-generation)(allow ipc-posix-shm*)(allow ipc-sysv*)"
+           "(allow sysctl-read)(allow dynamic-code-generation)"
            "(allow mach-lookup (global-name \"com.apple.FSEvents\"))"
            "(allow file-read* (subpath \"/usr/lib\") (subpath \"/System/Library\") (subpath \"/System/Cryptexes\")"
            "  (subpath \"/private/var/db/dyld\") (literal \"/\") (literal %s) (literal %s))"
@@ -94,6 +97,22 @@ void enter_sandbox(const char *root, const char *self) {
     nofirmlink(h, alt2, sizeof alt2); sbpl_quote(q2, sizeof q2, alt2);
     int rn = snprintf(rule, sizeof rule, "(allow file-read* file-write* (subpath %s) (subpath %s))(allow network* (local unix-socket (subpath %s) (subpath %s)) (remote unix-socket (subpath %s) (subpath %s)))", q, q2, q, q2, q, q2);
     if (rn < 0 || rn >= (int)sizeof rule) sandbox_fail("rule too long");
+    if (strlcat(prof, rule, sizeof prof) >= sizeof prof) sandbox_fail("profile too long");
+  }
+  // POSIX shared memory only by the names of this root's and its volumes' generations, path caches and
+  // event rings (sys/path.c), so a compromised engine cannot open another container's; no SysV IPC (the
+  // guest's is the engine's own, vm/shm.c)
+  for (int t = 0; t <= ov_tree_count(); t++) {
+    const char *dir = t ? ov_tree_host(t, NULL) : root[0] ? root : rootdir;
+    char rule[100 + 60 * ROOT_SHM_KINDS] = "(allow ipc-posix-shm*";
+    for (int kind = 0; kind < ROOT_SHM_KINDS; kind++) {
+      char name[40], q[100], one[130];
+      root_shm_name(dir, kind, name);
+      sbpl_quote(q, sizeof q, name);
+      snprintf(one, sizeof one, " (ipc-posix-name %s)", q);
+      strlcat(rule, one, sizeof rule);
+    }
+    strlcat(rule, ")", sizeof rule);
     if (strlcat(prof, rule, sizeof prof) >= sizeof prof) sandbox_fail("profile too long");
   }
   if (sys_lower_path()) {  // the image read as a layer (sys/overlay.c)

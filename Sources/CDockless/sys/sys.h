@@ -136,8 +136,9 @@ int adopt(const int *h, int n, int *g);
 int host_fd(int fd);
 int proc_path(const char *guest, char *out, int follow);
 int read_only(const char *host);
-enum root_shm { ROOT_PATH, ROOT_OVERLAY, ROOT_EVENTS };
+enum root_shm { ROOT_PATH, ROOT_OVERLAY, ROOT_EVENTS, ROOT_SHM_KINDS };
 int root_shm_open(const char *dir, enum root_shm kind, int flags);
+void root_shm_name(const char *dir, enum root_shm kind, char name[40]);  // the POSIX shared memory name of dir's kind
 void dc_setup(void);
 void sys_dc_invalidate(void);
 int resolve_at(const char *base_host, const char *guest, char *out, int follow, int depth);

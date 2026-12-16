@@ -74,8 +74,9 @@ mounted read-only still accepts connections.
   See the [boundary tests](../Tests/IntegrationTests/Guest/boundary.c).
 - Before running guest code, the engine enters a Seatbelt profile. It allows
   the container root, bind mounts with their requested permissions, the network
-  directory, private scratch space and read-only system libraries. It allows
-  execution of dockless itself. If the profile cannot be installed in full,
+  directory, private scratch space and read-only system libraries, and POSIX
+  shared memory only by the names of its own root's and volumes' caches (no
+  SysV IPC on the Mac). It allows execution of dockless itself. If the profile cannot be installed in full,
   startup fails. The [GPU](gpu.md) and [audio](audio.md) helpers run outside
   this profile.
 - The engine allows Unix sockets in the root and bind mounts. A container can

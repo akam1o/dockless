@@ -63,22 +63,22 @@ static int dc_on;  // only for a root dockless owns (a container's, a build stag
 int dc_wanted = 0;
 void sys_path_cache(int on) { dc_wanted = on; }  // (set up once the root is known: sys_init)
 // dir as the engine has it (resolved before entering the sandbox)
-static void shm_name(char name[40], const char *dir, enum root_shm kind) {
+void root_shm_name(const char *dir, enum root_shm kind, char name[40]) {
   static const char *prefix[] = { [ROOT_PATH] = "dkl", [ROOT_OVERLAY] = "dklo", [ROOT_EVENTS] = "dkle" };
   snprintf(name, 40, "/%s.%016llx", prefix[kind], (unsigned long long)dc_hash(dir));
 }
 void dkl_test_root_name(const char *dir, int kind, char name[40]) {
-  if (kind >= ROOT_PATH && kind <= ROOT_EVENTS) shm_name(name, dir, kind);
+  if (kind >= ROOT_PATH && kind <= ROOT_EVENTS) root_shm_name(dir, kind, name);
 }
 int root_shm_open(const char *dir, enum root_shm kind, int flags) {
   char name[40];
-  shm_name(name, dir, kind);
+  root_shm_name(dir, kind, name);
   return shm_open(name, flags, 0600);
 }
 void dkl_root_destroy(const char *dir) {
   char name[40];
   for (int i = ROOT_PATH; i <= ROOT_EVENTS; i++) {
-    shm_name(name, dir, i);
+    root_shm_name(dir, i, name);
     shm_unlink(name);
   }
 }
