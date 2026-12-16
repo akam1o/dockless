@@ -26,9 +26,16 @@ uint64_t chunk_alloc(void) {
   if (!pa) DIE("guest memory exhausted");
   return pa;
 }
+static void tlb_reclaim(void);
+static size_t nquar;
 uint64_t chunk_try_alloc(void) {
   pthread_mutex_lock(&ram_lock);
   uint64_t pa;
+  if (!nfree && ram_next + CH > RAM_SIZE && nquar) {  // (all of it in use, some only waiting for a flush)
+    pthread_mutex_unlock(&ram_lock);
+    tlb_reclaim();
+    pthread_mutex_lock(&ram_lock);
+  }
   if (nfree) pa = free_chunks[--nfree];
   else {
     if (ram_next + CH > RAM_SIZE) { pthread_mutex_unlock(&ram_lock); return 0; }
@@ -52,10 +59,22 @@ static void chunk_free_locked(uint64_t pa) {
 int tlb_quarantine;
 static uint64_t tlb_issued, tlb_done;
 static struct { uint64_t pa, gen; } *quar;
-static size_t nquar, cap_quar;
+static size_t cap_quar;
+static uint64_t tlb_need;  // completed must reach it before the chunks waiting now go
+static uint64_t tlb_must;  // chunks went without that: every vCPU flushes before it runs until completed reaches it
+int vcpus_in_guest;
 uint64_t tlb_flush_issue(void) { return __atomic_add_fetch(&tlb_issued, 1, __ATOMIC_SEQ_CST); }
 uint64_t tlb_flush_current(void) { return __atomic_load_n(&tlb_issued, __ATOMIC_SEQ_CST); }
 uint64_t tlb_flush_completed(void) { return __atomic_load_n(&tlb_done, __ATOMIC_ACQUIRE); }
+uint64_t tlb_flush_needed(void) { return __atomic_load_n(&tlb_need, __ATOMIC_SEQ_CST); }
+uint64_t tlb_flush_required(void) { return __atomic_load_n(&tlb_must, __ATOMIC_SEQ_CST); }
+// a flush issued but never seen through (its vCPU gone): one issued after now is needed instead
+void tlb_flush_lost(void) {
+  pthread_mutex_lock(&ram_lock);
+  uint64_t g = __atomic_load_n(&tlb_issued, __ATOMIC_SEQ_CST) + 1;
+  if (nquar && __atomic_load_n(&tlb_need, __ATOMIC_SEQ_CST) < g) __atomic_store_n(&tlb_need, g, __ATOMIC_SEQ_CST);
+  pthread_mutex_unlock(&ram_lock);
+}
 void tlb_flush_done(uint64_t gen) {
   uint64_t d = __atomic_load_n(&tlb_done, __ATOMIC_ACQUIRE);
   while (d < gen && !__atomic_compare_exchange_n(&tlb_done, &d, gen, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
@@ -76,10 +95,35 @@ static void chunk_drop(uint64_t pa, uint64_t amount) {
   pthread_mutex_lock(&ram_lock);
   if (tlb_quarantine) {
     if (nquar == cap_quar) { cap_quar = cap_quar ? cap_quar * 2 : 1024; quar = realloc(quar, cap_quar * sizeof *quar); }
+    uint64_t g = __atomic_load_n(&tlb_issued, __ATOMIC_SEQ_CST);
     quar[nquar].pa = pa;
-    quar[nquar++].gen = __atomic_load_n(&tlb_issued, __ATOMIC_SEQ_CST);
+    quar[nquar++].gen = g;
+    // (a flush issued from now on lets it go: the next vCPU to run asks for one if none comes otherwise,
+    // a release that changed no valid entry included)
+    if (__atomic_load_n(&tlb_need, __ATOMIC_SEQ_CST) < g + 1) __atomic_store_n(&tlb_need, g + 1, __ATOMIC_SEQ_CST);
   } else chunk_free_locked(pa);
   pthread_mutex_unlock(&ram_lock);
+}
+
+// Guest memory is all in use and some of it only waits for a flush: every vCPU is kicked out, so it flushes
+// as it goes back in and its next exit reports that done. With no vCPU in guest code at all, the waiting
+// chunks go at once: each vCPU flushes before it runs again (task.c) until a flush after this completes.
+static void tlb_reclaim(void) {
+  for (int k = 0; k < 20000; k++) {  // (a second at most: a vCPU leaves guest code within microseconds of a kick)
+    pthread_mutex_lock(&ram_lock);
+    size_t waiting = nquar;
+    if (waiting && !__atomic_load_n(&vcpus_in_guest, __ATOMIC_SEQ_CST)) {
+      __atomic_store_n(&tlb_must, __atomic_load_n(&tlb_issued, __ATOMIC_SEQ_CST) + 1, __ATOMIC_SEQ_CST);
+      for (size_t j = 0; j < nquar; j++) chunk_free_locked(quar[j].pa);
+      nquar = 0;
+      waiting = 0;
+    }
+    size_t freeable = nfree;
+    pthread_mutex_unlock(&ram_lock);
+    if (!waiting || freeable) return;
+    vcpu_kick_all();
+    usleep(50);
+  }
 }
 
 void chunk_put(uint64_t pa) { chunk_drop(pa, 1); }

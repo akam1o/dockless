@@ -50,12 +50,20 @@ int vcpu_set_tso(vcpu_t *cpu, int tso) {
   return hv_vcpu_set_sys_reg(cpu->id, HV_SYS_REG_ACTLR_EL1, tso ? 2 : 0) != HV_SUCCESS;
 }
 
+// every live vCPU, for vcpu_kick_all
+static pthread_mutex_t live_lock = PTHREAD_MUTEX_INITIALIZER;
+static hv_vcpu_t live[VCPU_SLOTS + 8];
+static uint32_t nlive;
+
 void vcpu_create(vcpu_t *cpu, mm_t *m, int tso) {
   hv_vcpu_t c;
   hv_vcpu_exit_t *exit;
   HV(hv_vcpu_create(&c, &exit, NULL));
   cpu->state = exit;
   __atomic_store_n(&cpu->id, c, __ATOMIC_RELEASE);
+  pthread_mutex_lock(&live_lock);
+  if (nlive < sizeof live / sizeof *live) live[nlive++] = c;
+  pthread_mutex_unlock(&live_lock);
   HV(hv_vcpu_set_sys_reg(c, HV_SYS_REG_MAIR_EL1, 0x00FF));  // attr0 normal write-back, attr1 device
   // T0SZ=T1SZ=16 (48-bit), 4 KB granules, inner-shareable write-back walks, 40-bit IPA, 16-bit ASIDs
   uint64_t tcr = 16 | (1ull << 8) | (1ull << 10) | (3ull << 12) | (16ull << 16) | (1ull << 24) | (1ull << 26) | (3ull << 28) |
@@ -75,9 +83,19 @@ void vcpu_create(vcpu_t *cpu, mm_t *m, int tso) {
 }
 
 void vcpu_destroy(vcpu_t *cpu) {
+  pthread_mutex_lock(&live_lock);
+  for (uint32_t k = 0; k < nlive; k++) if (live[k] == cpu->id) { live[k] = live[--nlive]; break; }
+  pthread_mutex_unlock(&live_lock);
   hv_vcpu_destroy(cpu->id);
   cpu->state = NULL;
-  cpu->flush_gen = 0;  // (an unfinished flush: the task asks again, park)
+  if (cpu->flush_gen) tlb_flush_lost();  // (an unfinished flush: the task asks again, park; and the next vCPU to run)
+  cpu->flush_gen = 0;
+}
+
+void vcpu_kick_all(void) {
+  pthread_mutex_lock(&live_lock);
+  if (nlive) hv_vcpus_exit(live, nlive);
+  pthread_mutex_unlock(&live_lock);
 }
 
 // A kick racing park needs only the handle, never the owner's exit record.

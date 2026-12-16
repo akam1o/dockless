@@ -371,6 +371,10 @@ uint64_t tlb_flush_issue(void);  // a flush about to be requested: its generatio
 void tlb_flush_done(uint64_t gen);  // that flush completed on every vCPU
 uint64_t tlb_flush_current(void);  // the latest flush issued
 uint64_t tlb_flush_completed(void);  // the latest flush completed on every vCPU
+uint64_t tlb_flush_needed(void);  // freed chunks wait: a vCPU about to run flushes while none issued reaches this
+void tlb_flush_lost(void);  // a vCPU went with its flush unfinished
+uint64_t tlb_flush_required(void);  // chunks freed early: every vCPU about to run flushes while completed is below this
+extern int vcpus_in_guest;  // (__atomic) tasks inside vcpu_run now (task.c)
 int align_emulate(vtask_t *t, uint64_t pc, uint64_t *addr, int *code);
 int insn_at(mm_t *m, uint64_t pc, uint32_t *insn);  // an executable instruction through the page tables: 0 or -EFAULT  // an alignment fault in FEX's code performed (align.c): 0, -ENOSYS, -EFAULT
 sobj_t *sobj_file(int fd, uint64_t phase);  // the file's object (made with this phase if it has none yet)

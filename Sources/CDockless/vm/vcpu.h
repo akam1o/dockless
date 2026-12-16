@@ -25,6 +25,7 @@ int vcpu_set_tso(vcpu_t *cpu, int tso);  // 0 on success
 vcpu_exit_t vcpu_run(vcpu_t *cpu);  // retry: run again before delivering signals
 void vcpu_kick(vcpu_t *cpu);
 void vcpu_flush(vcpu_t *cpu);  // invalidate translations before resuming EL0; tlb_flush_done once every vCPU has
+void vcpu_kick_all(void);  // every vCPU out of guest code once (memory pressure: their flushes, memory.c)
 
 void vcpu_get_regs(vcpu_t *cpu, regs_t *r);
 void vcpu_set_regs(vcpu_t *cpu, const regs_t *r);

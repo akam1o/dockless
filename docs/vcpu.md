@@ -63,13 +63,18 @@ Another vCPU can hold a stale translation until the flush runs. A chunk whose la
 goes therefore waits in a quarantine, tagged with the latest flush generation from
 `tlb_flush_issue`. `vcpu_flush` takes a new generation, and the backend calls `tlb_flush_done`
 once that flush has completed on every vCPU. Chunks released before it then return to the
-allocator. This is Linux's order: flush, then free.
+allocator. This is Linux's order: flush, then free. A release that asks for no flush (the entries
+already invalid, a pin let go) or a flush lost with its vCPU still gets one: while chunks wait and
+no flush issued since covers them, the next vCPU to run flushes first. With all of guest memory in
+use and some of it waiting, the allocator kicks every vCPU out so each flushes going back in and
+reports it at its next exit; with none in guest code at all, the waiting chunks go at once and
+every vCPU flushes before it runs again until a later flush completes.
 
 ## Hypervisor.framework
 
 HVF maps RAM read/write/execute. TTBR0 selects the mm's root and ASID. ASIDs are 16 bits; a
-dead mm's ASID is queued with the flush generation of its release and handed out again once the
-65535 fresh ones are used. If no flush has completed since, the new mm's first task flushes the
+dead mm's ASID is queued, in a ring, with the flush generation of its release and handed out
+again once the 65535 fresh ones are used. If no flush has completed since, the new mm's first task flushes the
 TLBs before it runs, so the old entries cannot serve it. TTBR1 maps a single
 EL1 vector page at KERNEL_VA, also used for VBAR. Creation configures 4 KB page walks,
 memory attributes, EL0 FP/SIMD and counter access, a zero virtual timer offset and, for

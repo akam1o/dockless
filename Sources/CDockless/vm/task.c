@@ -366,7 +366,13 @@ static void task_run(vtask_t *t) {
     }
     uint64_t g0 = vm_stats ? now_ns() : 0;
     __atomic_store_n(&t->in_guest, 1, __ATOMIC_SEQ_CST);
+    // (after counting itself in: memory.c frees waiting chunks at once only while no vCPU runs, every one
+    // flushing before it runs again while some wait; a flush lost with a vCPU is asked again here too)
+    __atomic_add_fetch(&vcpus_in_guest, 1, __ATOMIC_SEQ_CST);
+    uint64_t need = tlb_flush_needed(), done = tlb_flush_completed();
+    if (!t->vcpu.flush_gen && ((done < need && tlb_flush_current() < need) || done < tlb_flush_required())) vcpu_flush(&t->vcpu);
     vcpu_exit_t ex = vcpu_run(&t->vcpu);
+    __atomic_sub_fetch(&vcpus_in_guest, 1, __ATOMIC_SEQ_CST);
     __atomic_store_n(&t->in_guest, 0, __ATOMIC_SEQ_CST);
     __atomic_add_fetch(&t->guest_runs, 1, __ATOMIC_SEQ_CST);
     uint64_t g1 = vm_stats ? now_ns() : 0;
