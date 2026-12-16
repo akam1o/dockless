@@ -2,7 +2,7 @@
 # Build the GPU's two Mac libraries: scripts/build-gpu.sh [DIR] (default: bin, beside bin/dockless;
 # make gpu). gfxstream replays the guest's Vulkan on KosmicKrisp, Mesa's Vulkan on Metal. dockless
 # loads them by path. protobuf and abseil are linked into gfxstream, LLVM into build tools only.
-# Needs Xcode, cmake, meson, ninja, pkg-config and python3, and for Mesa Homebrew's llvm,
+# Needs Xcode, cmake, meson, ninja, pkg-config and Python 3.10+, and for Mesa Homebrew's llvm,
 # spirv-llvm-translator, libclc, spirv-tools, glslang and bison (or their prefixes in MESA_DEPS).
 # Sources, build and signed libraries are kept in .build/gpu.
 set -eu
@@ -49,7 +49,15 @@ fi
 need() {
   command -v "$1" >/dev/null || { echo "build-gpu: $1 is needed" >&2; exit 1; }
 }
-for t in cmake meson ninja pkg-config python3 curl tar patch xcrun install_name_tool codesign otool; do need "$t"; done
+for t in cmake meson ninja pkg-config curl tar patch xcrun install_name_tool codesign otool; do need "$t"; done
+# Xcode's Python 3.9 can precede Homebrew on PATH. Mesa needs its modules
+# installed in the same Python 3.10+ environment that runs its generators.
+python=python3
+python_ok() { "$python" -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; }
+if ! python_ok; then
+  if command -v brew >/dev/null; then python="$(brew --prefix)/bin/python3"; fi
+  python_ok || { echo "build-gpu: Python 3.10 or later is needed" >&2; exit 1; }
+fi
 DEPS=${MESA_DEPS:-}
 if [ -z "$DEPS" ]; then
   need brew
@@ -77,7 +85,7 @@ fetch() { # fetch URL SHA256 DIR
 }
 
 
-python3 -m venv "$WORK/venv"
+"$python" -m venv "$WORK/venv"
 "$WORK/venv/bin/python" -m pip install --quiet --no-cache-dir mako pyyaml packaging
 export PATH="$WORK/venv/bin:$PATH"
 

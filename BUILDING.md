@@ -60,7 +60,8 @@ for Mesa's build-time compilers only):
 brew install cmake meson ninja pkgconf python llvm spirv-llvm-translator libclc spirv-tools glslang bison
 ```
 
-The script installs Mako, PyYAML and packaging in its own Python environment. It keeps the sources,
+The script needs Python 3.10 or later and checks Homebrew's Python if the one on
+`PATH` is too old. It installs Mako, PyYAML and packaging in its own environment. It keeps the sources,
 build and signed libraries in `.build/gpu` and copies the libraries from there on subsequent runs
 until the script or a patch in `scripts/gpu/` changes. It refreshes the four license texts in
 `LICENSES/` from the same sources on every run. dockless looks for the libraries beside itself, and

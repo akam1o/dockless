@@ -270,7 +270,7 @@ final class FakeRegistry: @unchecked Sendable {
             var errors: [String] = []
         }
         let out = Out()
-        DispatchQueue.concurrentPerform(iterations: 2) { k in
+        DispatchQueue.concurrentPerform(iterations: 2) { [refs] k in
             do {
                 let id = try Registry.pull(refs[k])
                 out.lock.lock()

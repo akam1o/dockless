@@ -61,7 +61,7 @@ public enum Serve {
         }
         let program = launchd ? programStamp() : nil
         if idle != nil || program != nil {
-            Thread.detachNewThread {
+            Thread.detachNewThread { [idle] in
                 while true {
                     sleep(1)
                     let now = program != nil ? programStamp() : nil

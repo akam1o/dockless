@@ -81,7 +81,7 @@ jobs:
           set -euo pipefail
           missing=()
           command -v meson >/dev/null || missing+=(meson)
-          command -v python3 >/dev/null || missing+=(python)
+          python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' || missing+=(python)
           command -v pkg-config >/dev/null || missing+=(pkgconf)
           for formula in llvm spirv-llvm-translator libclc spirv-tools glslang bison; do
             [ -d "$(brew --prefix "$formula")" ] || missing+=("$formula")

@@ -134,7 +134,7 @@ static int64_t if_ioctl(int fd, unsigned long req, uint64_t arg) {
   if (fstat(fd, &st) || !S_ISSOCK(st.st_mode)) return -25;  // ENOTTY: not a socket
   uint32_t ip = net_my_ip();
   int nif = ip ? 2 : 1;
-  char *r = gx(arg);
+  char *r = (char *)gx(arg);
   int k = -1;
   if (req == 0x8910) k = *(int32_t *)(r + 16) - 1;  // SIOCGIFNAME: by index
   else if (!strncmp(r, "lo", 16)) k = 0;
