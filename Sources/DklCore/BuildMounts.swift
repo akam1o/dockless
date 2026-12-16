@@ -41,6 +41,24 @@ extension Build.Builder {
         return paths.store
     }
 
+    // LLB inputs are committed snapshots. Check the selector in the index
+    // before exporting a bind or seeding a cache directly from the layers.
+    private func mountSource(_ index: Int, _ source: String) throws -> (chain: String?, path: String, directory: Bool) {
+        guard stages.indices.contains(index) else { throw Failure("LLB: invalid mount input") }
+        let stage = stages[index]
+        let path = Self.cleanPath(source)
+        let store = try Self.stageStore(stage)
+        var prefix = ""
+        for component in path.split(separator: "/") {
+            prefix += "/" + component
+            let type = store.mode(prefix) & UInt32(S_IFMT)
+            guard type != UInt32(S_IFLNK), prefix == path || type == 0 || type == UInt32(S_IFDIR) else {
+                throw Failure("\(source): invalid mount source")
+            }
+        }
+        return (stage.chain, path, store.mode(path) & UInt32(S_IFMT) == UInt32(S_IFDIR))
+    }
+
     // Publish the cache after its contents, mode and owner are in place.
     func makeCache(_ m: Mount, at path: String) throws {
         let tmp = path + "." + UUID().uuidString
@@ -52,9 +70,9 @@ extension Build.Builder {
         defer { if !published { Store.removeRoot(tmp) } }
         var copied = false
         if let input = m.input {
-            let src = try mountRoot(input)
-            try Layers.volume(lower: src.lower, upper: nil, m.source, at: tmp)
-            copied = try src.lower != nil && Store.isDir(Self.inside(src.root, m.source))
+            let src = try mountSource(input, m.source)
+            try Layers.volume(lower: src.chain, upper: nil, src.path, at: tmp)
+            copied = src.chain != nil && src.directory
         } else if !Layers.createStore(tmp, dev: false) {
             throw failure
         }
@@ -100,8 +118,14 @@ extension Build.Builder {
             switch m.type {
             case "bind":
                 guard let input = m.input else { throw Failure("LLB: empty bind mount") }
-                let src = try Self.inside(mountRoot(input).root, m.source)
-                guard Store.exists(src) else { throw Failure("--mount source=\(m.source): not found") }
+                let selection = try mountSource(input, m.source)
+                let src: String
+                if let chain = selection.chain {
+                    src = try Self.chainRoot(chain, in: dir, path: selection.path)
+                } else {
+                    guard selection.path == "/" else { throw Failure("--mount source=\(m.source): not found") }
+                    src = try Self.emptyRoot(in: dir)
+                }
                 if !m.readonly {
                     let c = scratch("m")
                     if clonefile(src, c, UInt32(CLONE_NOOWNERCOPY)) != 0 && Store.run("/bin/cp", ["-R", "-p", src, c], quiet: true) != 0 {

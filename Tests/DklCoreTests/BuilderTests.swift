@@ -373,9 +373,11 @@ import Testing
         Build.Builder.keyNext(&old, "")
         #expect(b.stages[0].key != old)
         var st = try b.fromStage("scratch")
-        let src = try b.mountRoot(0)
-        #expect(src.lower == nil)
-        #expect(try FileManager.default.contentsOfDirectory(atPath: src.root).isEmpty)
+        let bind = Build.Mount(target: "/mnt", input: 0)
+        let volumes = try b.prepareMounts(st, [bind])
+        defer { volumes.undo.reversed().forEach { $0() } }
+        let root = String(try #require(volumes.volumes.first).prefix { $0 != ":" })
+        #expect(try FileManager.default.contentsOfDirectory(atPath: root).isEmpty)
         #expect(Layers.isStore(st.root) && Layers.isStore(b.stages[0].root))
         st.key = UUID().uuidString
         defer { Store.unpin("build") }
@@ -851,6 +853,44 @@ import Testing
         #expect(throws: Failure.self) { try Layers.put(lower: stage.lower, upper: stage.root, "/", tar: b.ctx + "/" + name) }
         try unpack(b, stage, name, into: "/plain/")
         #expect(Layers.read(lower: stage.lower, upper: stage.root, "/plain/" + name) == payload)
+    }
+
+    @Test func selectedMountSources() throws {
+        let b = Build.Builder()
+        b.dir = TestEnv.dir("mounts")
+        b.sdir = TestEnv.dir("stages")
+        b.ctx = context(["src/keep": "one", "other/omit": "two"])
+        try #require(symlink("src", b.ctx + "/link") == 0)
+        defer { Store.unpin("build") }
+        try localInput(b)
+        let st = try b.fromStage("scratch")
+        let cache = Build.Mount(type: "cache", target: "/cache", source: "/src", input: 0)
+        let cacheRoot = b.sdir + "/cache"
+        try b.makeCache(cache, at: cacheRoot)
+        #expect(Layers.read(lower: st.lower, upper: cacheRoot, "/keep") == "one")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: b.dir).isEmpty)
+
+        func mount(_ source: String, readonly: Bool = true) throws -> (path: String, undo: [() -> Void]) {
+            let m = Build.Mount(target: "/mnt", source: source, input: 0, readonly: readonly)
+            let result = try b.prepareMounts(st, [m])
+            let spec = try #require(result.volumes.first)
+            #expect(spec.hasSuffix(readonly ? ":/mnt:ro" : ":/mnt"))
+            return (String(spec.prefix { $0 != ":" }), result.undo)
+        }
+        let dir = try mount("/src").path
+        #expect(try FileManager.default.contentsOfDirectory(atPath: dir) == ["keep"])
+        #expect(try mount("src/").path == dir)
+        // Exporting the entire layer would leave this sibling on disk.
+        #expect(!Store.exists((dir as NSString).deletingLastPathComponent + "/other"))
+        #expect(read(try mount("/src/keep").path) == "one")
+        let writable = try mount("/src", readonly: false)
+        try "changed".write(toFile: writable.path + "/keep", atomically: true, encoding: .utf8)
+        #expect(read(dir + "/keep") == "one")
+        writable.undo.reversed().forEach { $0() }
+        #expect(!Store.exists(writable.path))
+        for source in ["/missing", "/link", "/link/keep", "/src/keep/child"] {
+            #expect(throws: Failure.self) { try mount(source) }
+        }
     }
 
     @Test func cacheOrder() {

@@ -10,15 +10,20 @@ extension Build.Builder {
         guard chmod(root, 0o755) == 0 else { throw Failure("cannot set stage root mode at \(root)") }
         return root
     }
-    // a chain's tree as a directory (a COPY --from's source), written out once per build
-    static func chainRoot(_ lw: String, in dir: String) throws -> String {
-        let out = "\(dir)/chain-\((lw as NSString).lastPathComponent.prefix(16))"
-        if Store.exists("\(out)/.done") { return "\(out)/root" }
+    // Retain one immutable host copy per selection. The selector can name a
+    // file, so only create its parent and let the layer reader create the root.
+    static func chainRoot(_ lower: String, in dir: String, path: String = "/") throws -> String {
+        let key = Store.sha256(Data((lower + "\0" + path).utf8))
+        let out = "\(dir)/chain-\(key)"
+        let root = out + "/root"
+        if Store.exists(out + "/.done") { return root }
         Store.rmrf(out)
-        Store.mkdirs("\(out)/root")
-        guard Layers.export(lower: lw, upper: nil, "/", to: "\(out)/root") else { throw Failure("\(lw): could not be written out") }
-        FileManager.default.createFile(atPath: "\(out)/.done", contents: nil)
-        return "\(out)/root"
+        Store.mkdirs(out)
+        guard Layers.export(lower: lower, upper: nil, path, to: root), Store.exists(root) else {
+            throw Failure("\(path): could not be read from its stage")
+        }
+        try Data().write(to: URL(fileURLWithPath: out + "/.done"))
+        return root
     }
     // a step's result, by its key: the stage's chain and diff IDs (lines: the chain's ID or "-", then the diff IDs)
     static func cachePath(_ key: String) -> String { "\(Store.home)/b/lcache/\(key)" }
@@ -88,13 +93,6 @@ extension Build.Builder {
     func scratch(_ prefix: String) -> String {
         serial += 1
         return "\(dir)/\(prefix)\(serial)"
-    }
-
-    func mountRoot(_ index: Int) throws -> (root: String, lower: String?) {
-        guard stages.indices.contains(index) else { throw Failure("LLB: invalid mount input") }
-        try Self.commit(&stages[index])
-        guard let lower = stages[index].chain else { return (try Self.emptyRoot(in: dir), nil) }
-        return (try Self.chainRoot(lower, in: dir), lower)
     }
 
     // a path inside such a root, refusing ".." and links on the way and at the end (a stage's link must
