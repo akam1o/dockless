@@ -156,6 +156,7 @@ final class Ctr: @unchecked Sendable {
     var imageID: String
     var config: [String: Any]  // Docker's Config, the image's filled in
     var hostConfig: [String: Any]
+    let mounts: [ContainerMount]
     var networks: [String: Endpoint] = [:]
     var ip = ""
     var ports: [(guest: Int, proto: String, host: Int)] = []
@@ -219,6 +220,7 @@ final class Ctr: @unchecked Sendable {
         self.imageID = imageID
         self.config = config
         self.hostConfig = hostConfig
+        self.mounts = ContainerMount.parse(hostConfig)
         self.created = API.now()
     }
 

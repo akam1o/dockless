@@ -160,42 +160,6 @@ extension API {
         return Set(Run.capNames.indices.filter { caps >> UInt64($0) & 1 == 1 }.map { "CAP_" + Run.capNames[$0] })
     }
 
-    static func readOnly(_ options: String) -> Bool { options.split(separator: ",").contains("ro") }
-
-    // HostConfig's Binds, Mounts and Tmpfs as the engine's HOST:GUEST[:ro]
-    static func mounts(_ c: Ctr) throws -> [String] {
-        var out: [String] = []
-        func add(_ src: String, _ dst: String, ro: Bool) throws {
-            let host = try Run.volumeSource(src, guest: dst, rootfs: c.rootfs, startwd: "/", lower: c.lower)
-            out.append("\(host):\(dst)\(ro ? ":ro" : "")")
-        }
-        for b in c.hostConfig["Binds"] as? [String] ?? [] {
-            let p = b.split(separator: ":").map(String.init)
-            guard p.count >= 2 else { throw APIError(400, "invalid bind \(b)") }
-            try add(p[0], p[1], ro: p.count > 2 && readOnly(p[2]))
-        }
-        for m in c.hostConfig["Mounts"] as? [[String: Any]] ?? [] {
-            guard let dst = m["Target"] as? String else { continue }
-            let ro = m["ReadOnly"] as? Bool ?? false
-            switch m["Type"] as? String ?? "volume" {
-            case "bind":
-                let src = m["Source"] as? String ?? ""
-                guard let path = Run.bindPath(src, startwd: "/") else { throw APIError(400, "invalid bind source \(src)") }
-                out.append("\(path):\(dst)\(ro ? ":ro" : "")")
-            case "volume":
-                let name = m["Source"] as? String ?? ""  // (an anonymous one was named at create)
-                try ensureVolume(name, labels: [:], anonymous: (c.hostConfig["DklAnonymousVolumes"] as? [String] ?? []).contains(name))
-                try add(name, dst, ro: ro)
-            case "tmpfs": out.append("\(tmpfsDir(c, dst)):\(dst)\(ro ? ":ro" : "")")
-            default: throw APIError(400, "mount type \(m["Type"] ?? "") is not supported")
-            }
-        }
-        for (dst, options) in c.hostConfig["Tmpfs"] as? [String: String] ?? [:] {
-            out.append("\(tmpfsDir(c, dst)):\(dst)\(readOnly(options) ? ":ro" : "")")
-        }
-        return out
-    }
-    static func tmpfsDir(_ c: Ctr, _ dst: String) -> String { "\(c.cdir)/tmpfs/\(Store.sha256(Data(dst.utf8)).prefix(12))" }
     static func dim(_ n: Int) -> UInt16 { UInt16(clamping: max(1, n)) }
 
     struct Child {
@@ -405,11 +369,6 @@ extension API {
         guard let s = h["ConsoleSize"] as? [Int], s.count == 2, s[0] > 0, s[1] > 0 else { return nil }
         return (s[0], s[1])
     }
-    static func tmpfsDirs(_ c: Ctr) -> [String] {
-        ((c.hostConfig["Mounts"] as? [[String: Any]] ?? []).filter { $0["Type"] as? String == "tmpfs" }.compactMap { $0["Target"] as? String }
-            + Array((c.hostConfig["Tmpfs"] as? [String: String] ?? [:]).keys)).map { tmpfsDir(c, $0) }
-    }
-
     // lock held: the server follows a running container's monitor, for Docker's events
     static func watch(_ c: Ctr) {
         guard !c.watching, let fd = connect(c.socket) else { return }

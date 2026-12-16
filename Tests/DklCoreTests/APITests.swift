@@ -351,6 +351,29 @@ enum Wire {
         for name in ["unit-data", "unit-cache"] { #expect(Wire.call("DELETE", "/volumes/" + name).status == 409) }
     }
 
+    @Test func mountParsingKeepsOrderAndErrors() throws {
+        let config: [String: Any] = [
+            "Binds": ["bad", "/src:/repeat:rro", "old:/repeat:cached,ro"],
+            "Mounts": [
+                ["Source": "named", "Target": "/repeat"],
+                ["Type": "bind", "Source": "unresolved", "Target": "/invalid"],
+                ["Type": "other", "Target": "/other"],
+                ["Source": "ignored"],
+            ],
+        ]
+        let c = Ctr(id: "mounts", name: "test", image: "", imageID: "", config: [:], hostConfig: config)
+        let info = API.mountsInfo(c)
+        #expect(info.compactMap { $0["Destination"] as? String } == ["/repeat", "/repeat", "/repeat", "/invalid", "/other"])
+        #expect(info.compactMap { $0["RW"] as? Bool } == [true, false, true, true, true])
+        try #require(info.count == 5)
+        #expect(info[0]["Propagation"] as? String == "rprivate")
+        #expect(info[1]["Mode"] as? String == "cached,ro")
+        #expect(c.mounts.compactMap(\.volumeName) == ["old", "named"])
+        #expect(throws: APIError.self) { try API.mounts(c) }
+        let restored = try #require(Ctr.from(c.record))
+        #expect(restored.mounts.compactMap(\.volumeName) == ["old", "named"])
+    }
+
     @Test func volumes() {
         let v = Wire.call("POST", "/volumes/create", ["Name": "unit-vol", "Labels": ["k": "v"]])
         #expect(v.status == 201 && (v.json["Mountpoint"] as? String ?? "").hasSuffix("/store.noindex/v/unit-vol"))

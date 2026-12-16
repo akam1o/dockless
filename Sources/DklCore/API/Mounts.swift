@@ -1,0 +1,118 @@
+// Docker keeps the original HostConfig for inspect. Decode its three mount
+// formats together so launch, inspect and volume removal agree on each entry.
+import Foundation
+
+struct ContainerMount {
+    enum Source {
+        case bind(String, path: String?, legacy: Bool)
+        case volume(String, explicit: Bool)
+        case tmpfs
+        case unsupported(String)
+        case malformed(String)
+    }
+
+    let source: Source
+    let target: String
+    let mode: String
+    let readOnly: Bool
+
+    private init(_ source: Source, _ target: String, mode: String = "", readOnly: Bool? = nil) {
+        self.source = source
+        self.target = target
+        self.mode = mode
+        self.readOnly = readOnly ?? mode.split(separator: ",").contains("ro")
+    }
+
+    static func parse(_ config: [String: Any]) -> [ContainerMount] {
+        var mounts: [ContainerMount] = []
+        for spec in config["Binds"] as? [String] ?? [] {
+            let fields = spec.split(separator: ":").map(String.init)
+            guard fields.count >= 2 else {
+                mounts.append(Self(.malformed(spec), ""))
+                continue
+            }
+            let source: Source
+            if let path = Run.bindPath(fields[0], startwd: "/") {
+                source = .bind(fields[0], path: path, legacy: true)
+            } else {
+                source = .volume(fields[0], explicit: false)
+            }
+            mounts.append(Self(source, fields[1], mode: fields.count > 2 ? fields[2] : ""))
+        }
+        for m in config["Mounts"] as? [[String: Any]] ?? [] {
+            guard let target = m["Target"] as? String else { continue }
+            let name = m["Source"] as? String ?? ""
+            let source: Source
+            switch m["Type"] as? String ?? "volume" {
+            case "bind": source = .bind(name, path: Run.bindPath(name, startwd: "/"), legacy: false)
+            case "volume": source = .volume(name, explicit: true)
+            case "tmpfs": source = .tmpfs
+            case let type: source = .unsupported(type)
+            }
+            mounts.append(Self(source, target, readOnly: m["ReadOnly"] as? Bool ?? false))
+        }
+        for (target, options) in config["Tmpfs"] as? [String: String] ?? [:] {
+            mounts.append(Self(.tmpfs, target, mode: options))
+        }
+        return mounts
+    }
+
+    var volumeName: String? {
+        if case .volume(let name, _) = source { return name }
+        return nil
+    }
+
+    var info: [String: Any]? {
+        let type: String
+        var path = ""
+        var propagation = ""
+        switch source {
+        case .bind(let raw, let resolved, let legacy):
+            type = "bind"
+            path = resolved ?? raw
+            if legacy { propagation = "rprivate" }
+        case .volume(let name, _):
+            type = "volume"
+            path = Store.volume(name)
+        case .tmpfs: type = "tmpfs"
+        case .unsupported(let name): type = name
+        case .malformed: return nil
+        }
+        return [
+            "Type": type, "Name": volumeName ?? "", "Source": path, "Destination": target,
+            "Mode": mode, "RW": !readOnly, "Propagation": propagation,
+        ]
+    }
+}
+
+extension API {
+    static func mountsInfo(_ c: Ctr) -> [[String: Any]] { c.mounts.compactMap(\.info) }
+
+    static func mounts(_ c: Ctr) throws -> [String] {
+        let anonymous = c.hostConfig["DklAnonymousVolumes"] as? [String] ?? []
+        return try c.mounts.map { mount in
+            let host: String
+            switch mount.source {
+            case .bind(let raw, let path, _):
+                guard let path else { throw APIError(400, "invalid bind source \(raw)") }
+                host = path
+            case .volume(let name, let explicit):
+                if explicit { try ensureVolume(name, labels: [:], anonymous: anonymous.contains(name)) }
+                host = try Run.volumeSource(name, guest: mount.target, rootfs: c.rootfs, startwd: "/", lower: c.lower)
+            case .tmpfs: host = tmpfsDir(c, mount.target)
+            case .unsupported(let type): throw APIError(400, "mount type \(type) is not supported")
+            case .malformed(let spec): throw APIError(400, "invalid bind \(spec)")
+            }
+            return "\(host):\(mount.target)\(mount.readOnly ? ":ro" : "")"
+        }
+    }
+
+    static func tmpfsDir(_ c: Ctr, _ dst: String) -> String { "\(c.cdir)/tmpfs/\(Store.sha256(Data(dst.utf8)).prefix(12))" }
+
+    static func tmpfsDirs(_ c: Ctr) -> [String] {
+        c.mounts.compactMap { mount in
+            guard case .tmpfs = mount.source else { return nil }
+            return tmpfsDir(c, mount.target)
+        }
+    }
+}
