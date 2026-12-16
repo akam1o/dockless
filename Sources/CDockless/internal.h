@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <sys/uio.h>
 
 // What sys/ sees of a system call: the caller's registers (x[8] is the number, x[0] gets the result).
 typedef struct ctx {
@@ -18,22 +19,20 @@ typedef struct ctx {
   uint64_t tid;
   uint64_t sigmask, pending;
   pthread_t host;
+  struct guest_io *io;  // only for the duration of sys_dispatch_fds
+  const struct sys_args *args;
 } ctx_t;
 
 extern int dkl_debug;
 #define DBG(...) do { if (dkl_debug) { fprintf(stderr, "[dockless %d] ", getpid()); fprintf(stderr, __VA_ARGS__); } } while (0)
 #define DIE(...) do { fprintf(stderr, "[dockless] fatal: " __VA_ARGS__); fputc('\n', stderr); abort(); } while (0)
 
-// A guest address space is mirrored at a host window (vm/memory.c), 1 GB region by region: gx() turns a guest
-// address of the process the current thread serves into the host address of the same byte.
 enum { X86_64 = 1, X86_32 = 2 };  // mm.x86 and proc.x86, zero on arm64
 extern __thread int sys_x86;               // the calling process's x86 mode, if any
-extern __thread int sys_old_getdents;
-extern __thread const int64_t *sys_utime;  // converted legacy x86 timestamps for utimensat
+extern __thread int sys_x86_nr;            // x86 syscall number after i386 widening, before arm64 translation
 extern char dkl_x86_cpuinfo[4096];         // the x86-64 CPU's /proc/cpuinfo lines for one processor
 extern __thread const char *dkl_cwd;  // the current process's working directory (host path)
 extern __thread const char *dkl_gcwd;  // the same, its guest path
-uint64_t vm_gx(uint64_t a);
 // Linux arm64's struct stat, shared with the x86 ABI converters.
 struct lstat {
   uint64_t dev, ino; uint32_t mode, nlink, uid, gid; uint64_t rdev, pad1; int64_t size; int32_t blksize, pad2;
@@ -42,18 +41,54 @@ struct lstat {
 extern __thread struct mm *dkl_mm;
 int user_write(struct mm *m, uint64_t va, const void *in, size_t n);  // n bytes into guest memory, -EFAULT where not writable
 int user_read(struct mm *m, uint64_t va, void *out, size_t n);  // guest memory copied out, -EFAULT where not readable
+int user_str(struct mm *m, uint64_t va, char *buf, size_t n);
+int user_ok(struct mm *m, uint64_t va, uint64_t len);
+
+// In sys/, use the address space of the calling task. The standalone sys/ tests pass native buffers.
+int copy_from_guest(uint64_t va, void *dst, size_t n);
+int copy_to_guest(uint64_t va, const void *src, size_t n);
+int guest_str(uint64_t va, char *dst, size_t n);
+int guest_writable(uint64_t va, size_t n);
+
+// A call's host vectors. Small transfers need no allocation. Larger ones may also need one
+// contiguous snapshot (mapped file writes) or a gather/scatter buffer (too many fragments).
+typedef struct { uint64_t pa; struct sobj *blob; } guest_pin_t;
+typedef struct guest_io {
+  struct iovec *iov, small[8], flat;
+  int n, cap, write;
+  size_t size;
+  guest_pin_t *pins, local[8];
+  int npins, cap_pins;
+} guest_io_t;
+static inline struct iovec *io_vec(guest_io_t *io) { return io->flat.iov_base ? &io->flat : io->iov; }
+static inline int io_count(const guest_io_t *io) { return io->flat.iov_base ? 1 : io->n; }
+int guest_io_build(guest_io_t *io, struct mm *m, uint64_t addr, uint64_t len, int vector, int write, int fd, int64_t at);
+int io_plan(struct mm *m, int nr, const uint64_t *a, guest_io_t *io);
+int guest_io_flatten(guest_io_t *io);
+void guest_io_copy(guest_io_t *io, void *buf, size_t n);
+void guest_io_deliver(guest_io_t *io, int64_t result);
+void guest_io_done(guest_io_t *io, int64_t result);
+int sys_record_socket(int fd);
+
+// Inputs shared by permission checks, dispatch, and file coherence. path[k] is x[k]'s copy.
+// At most two paths in one call. Keep their storage on the host thread's stack.
+typedef struct sys_args {
+  const char *path[4];
+  union {
+    char names[2][4096];
+    _Alignas(8) uint8_t addr[128];  // bind or connect, also used by peer credential tracking
+    uint32_t namelen;  // recvfrom, before the payload can overwrite the length
+  };
+  int64_t times[4], in, out;
+} sys_args_t;
+int sys_prepare_args(sys_args_t *args, int nr, const uint64_t *x);
 extern __thread struct pollfd *sys_pollfds;  // vm/: a ppoll's host copy
 
-// vm/: a read's or write's buffers as host iovecs, what of them is ready (vm/syscall.c, io_plan); sys/ hands
-// the host these and nothing else of the guest's buffers (NULL: none planned, the guest's as they are)
-extern __thread struct iovec *sys_io_iov;
-extern __thread int sys_io_n;
 int64_t vfd_left(int h, int64_t at);  // an image's file: what is left of it past at (-1: its position); -1 not one
 extern __thread int sys_poll_now;            // vm/: ppoll and epoll_pwait look without waiting (a signal pending)
 extern __thread int sys_poll_timed;          // vm/: ppoll's timeout read already: 1 none, 2 sys_poll_ts (0: not read)
 extern __thread int64_t sys_poll_ts[2];
 int sys_poll_each(struct pollfd *pf, unsigned int n, int now, const int64_t *to);
-static inline uint64_t gx(uint64_t a) { return a ? vm_gx(a) : 0; }
 
 // vm/tty.c: the caller's terminal as the container's (-t), opened before the sandbox; and execs' (-t)
 int dkl_tty_open(void);
@@ -160,8 +195,8 @@ int sys_fd_fstat(int h, struct stat *st);
 int sys_fd_getfl(int h);
 int sys_fd_cloexec(int h);
 int sys_fd_path(int h, char *out);
-extern __thread char dkl_call_name[256];  // sys/dispatch.c: memfd_create's name as the VM copied it from guest memory
-extern __thread int dkl_call_name_set;     // (set: that copy, for this call; not: tests, guest memory read here)
+
+
 const char *sys_fd_anon(int h);  // an eventfd's or timerfd's /proc link: anon_inode:[eventfd], [timerfd]; NULL else
 int sys_fd_guest(int h, char *out, size_t n);  // its guest path: the place it was opened through (a directory mounted twice)
 void sys_fd_place(int h, const char *hp, char *out, size_t n);  // the same, its host path hp given

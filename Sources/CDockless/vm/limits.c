@@ -198,7 +198,7 @@ int64_t do_mlock(vtask_t *t, int nr, const uint64_t *a) {
   uint64_t start = a[0] & ~(PG - 1), len = PG_ROUND(a[1] + (a[0] & (PG - 1)));
   if (start + len < start) return -EINVAL;
   if (!len) return 0;
-  if (!va_range_ok(start, len)) return -ENOMEM;
+  if (!mm_range_ok(m, start, len)) return -ENOMEM;
   pthread_mutex_lock(&m->lock);
   int64_t r = 0;
   if (nr != 229 && !cap) {

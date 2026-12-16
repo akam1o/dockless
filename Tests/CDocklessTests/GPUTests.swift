@@ -85,7 +85,7 @@ private extension GuestProcess {
         for off in chunkOffsets {
             try #require(fault_in(m, blobVA + off, 1) == 0)
             #expect(load(blobVA + off, as: UInt8.self) == 0)
-            host(blobVA + off).storeBytes(of: UInt8(77), as: UInt8.self)
+            store(blobVA + off, UInt8(77))
         }
         try #require(call(215, blobVA, blobBytes) == 0)
     }
@@ -269,7 +269,7 @@ extension Engine {
                 let p = try #require(dkl_test_gpu_buffer(1))
                 for off in chunkOffsets {
                     try #require(fault_in(g.m, blobVA + off, 1) == 0)
-                    g.host(blobVA + off).storeBytes(of: UInt8(42), as: UInt8.self)
+                    g.store(blobVA + off, UInt8(42))
                     #expect(p[Int(off)] == 42)
                 }
                 try g.exec(3, fd: 1)
@@ -326,9 +326,9 @@ extension Engine {
             #expect(g.drm(0, 64, g.alloc(64)) == -5)
             let poll = g.u64(0x1_0000_0001, 0x1_0000_0002)
             #expect(g.call(73, poll, 2, g.u64(0, 0), 0, 8) == 2)
-            g.host(blobVA).storeBytes(of: UInt8(71), as: UInt8.self)
+            g.store(blobVA, UInt8(71))
             #expect(g.load(blobVA, as: UInt8.self) == 71)
-            g.host(image).storeBytes(of: UInt8(72), as: UInt8.self)
+            g.store(image, UInt8(72))
             #expect(g.load(image, as: UInt8.self) == 72)
             #expect(g.call(215, blobVA, blobBytes + 16384) == 0)
         }
@@ -400,7 +400,7 @@ extension Engine {
                     while offset < n {
                         let length = g.load(st + offset + 16, as: UInt16.self)
                         try #require(length >= 20)
-                        names.append(cstring(g.host(st + offset + 19)))
+                        names.append(guestString(g.m, st + offset + 19))
                         offset += UInt64(length)
                     }
                     #expect(names.sorted() == [".", "..", entry])
@@ -473,7 +473,7 @@ extension Engine {
                 // Only RESOURCE_INFO's 16 bytes fit at the end of GuestProcess's mapping.
                 let end: UInt64 = 0x1010_0000 - 16
                 try #require(fault_in(g.m, end, 1) == 0)
-                g.host(end).storeBytes(of: UInt32(2), as: UInt32.self)
+                g.store(end, UInt32(2))
                 #expect(g.drm(0x45, 32, end) == 0)
                 #expect(g.load(end + 4, as: UInt32.self) == 2)
                 #expect(g.drm(0xff, 0, 0) == -25)
@@ -515,7 +515,7 @@ extension Engine {
                 let host = try #require(dkl_test_gpu_buffer(1))
                 #expect(addr(host) % 16384 == 0)
                 try #require(fault_in(g.m, va, 1) == 0)
-                g.host(va).storeBytes(of: UInt8(42), as: UInt8.self)
+                g.store(va, UInt8(42))
                 #expect(host[0] == 42)
                 #expect(g.gemClose(1) == 0)
                 #expect(dkl_test_gpu_calls(DKL_GPU_DETACH) == 1)
@@ -529,6 +529,27 @@ extension Engine {
                 #expect(dkl_test_gpu_calls(DKL_GPU_UNREF) == 1)
                 #expect(dkl_test_gpu_resources() == 0)
                 #expect(g.gemClose(1) == -22)
+            }
+        }
+
+        @Test func blobHeldDuringRead() throws {
+            try withGPU { g in
+                try g.startGPU()
+                try g.blob(bytes: blobBytes)
+                try #require(g.mapBlob() == Int64(blobVA))
+                try #require(g.gemClose(1) == 0)
+                try #require(g.call(57, 0) == 0)
+                try whileReading(g, at: blobVA + 16380) {
+                    #expect(vm_mmap(g.m, blobVA, blobBytes, 3, 0x32, -1, 0) == Int64(blobVA))
+                    g.store(blobVA + 16380, UInt64(42))
+                    dkl_test_gpu_drain()
+                    #expect(dkl_test_gpu_calls(DKL_GPU_UNMAP) == 0)
+                    #expect(dkl_test_gpu_resources() == 1)
+                }
+                dkl_test_gpu_drain()
+                #expect(g.load(blobVA + 16380, as: UInt64.self) == 42)
+                #expect(dkl_test_gpu_calls(DKL_GPU_UNMAP) == 1)
+                #expect(dkl_test_gpu_resources() == 0)
             }
         }
 
@@ -559,7 +580,7 @@ extension Engine {
                         let host = try #require(dkl_test_gpu_buffer(1))
                         for off in chunkOffsets {
                             try #require(fault_in(g.m, blobVA + off, 1) == 0)
-                            g.host(blobVA + off).storeBytes(of: UInt8(42), as: UInt8.self)
+                            g.store(blobVA + off, UInt8(42))
                             #expect(host[Int(off)] == 42)
                             host[Int(off) + 1] = 99
                             #expect(g.load(blobVA + off + 1, as: UInt8.self) == 99)
@@ -678,7 +699,7 @@ extension Engine {
                     let va = blobVA + UInt64(index) * blobBytes
                     try #require(g.call(222, va, blobBytes, 3, 0x11, alias.0, alias.1) == Int64(va))
                     try #require(fault_in(g.m, va, 1) == 0)
-                    g.host(va).storeBytes(of: UInt8(index + 1), as: UInt8.self)
+                    g.store(va, UInt8(index + 1))
                     #expect(g.load(blobVA, as: UInt8.self) == UInt8(index + 1))
                 }
                 #expect(dkl_test_gpu_buffer(2)?[0] == 3)
@@ -709,7 +730,7 @@ extension Engine {
                 dkl_test_gpu_drain()
                 #expect(dkl_test_gpu_resources() == 1)
                 try #require(fault_in(g.m, blobVA, 1) == 0)
-                g.host(blobVA).storeBytes(of: UInt8(73), as: UInt8.self)
+                g.store(blobVA, UInt8(73))
                 #expect(dkl_test_gpu_buffer(1)?[16384] == 73)
                 try #require(g.call(215, blobVA, 16384) == 0)
                 dkl_test_gpu_drain()

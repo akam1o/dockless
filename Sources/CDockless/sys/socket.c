@@ -387,6 +387,7 @@ int64_t sockaddr_l2d(const void *la, socklen_t len, struct sockaddr_storage *ss,
 }
 void sockaddr_d2l(struct sockaddr_storage *ss, socklen_t dl, void *la, uint32_t *llen) {
   if (!la || !llen) return;
+  if (dl > sizeof *ss) dl = sizeof *ss;
   struct sockaddr *s = (void *)ss;
   if (s->sa_family == AF_UNIX && dl > 2) {  // an abstract socket's file: its name (before a file's guest path)
     uint8_t ab[2 + 108];
@@ -446,16 +447,31 @@ static int msgf_d2l(int d) {
 }
 int dkl_test_msgf_d2l(int d) { return msgf_d2l(d); }  // tests only (dockless_testing.h)
 
-// a guest iovec array with its bases shifted (see gx)
-struct iovec *iov_in(uint64_t p, int n, struct iovec *buf, int cap) {
-  if (n < 0 || n > cap) return NULL;
-  struct iovec *g = (void *)gx(p);
-  for (int k = 0; k < n; k++) { buf[k].iov_base = (void *)gx((uint64_t)g[k].iov_base); buf[k].iov_len = g[k].iov_len; }
-  return buf;
+int64_t guest_sockaddr_in(uint64_t addr, uint32_t len, struct sockaddr_storage *ss, socklen_t *dl) {
+  uint8_t name[sizeof *ss];
+  if (len > sizeof name) return -22;
+  if (copy_from_guest(addr, name, len)) return -14;
+  return sockaddr_l2d(name, len, ss, dl);
 }
 
-// Enough for getifaddrs and if_nameindex: lo, and eth0 with the container's address. The socket is
-// one end of a datagram pair; a request written to it is answered on the other end.
+// Only as much as the caller can take, but report the address's full length. A netlink
+// address has no Darwin form (the pair carrying its messages is local).
+// a received datagram's or message's source with no name (an unbound or socketpair AF_UNIX peer): Linux returns
+// a name length of 0 and writes nothing
+int sockaddr_unnamed(const struct sockaddr_storage *ss, socklen_t dl) {
+  return dl < 2 || (ss->ss_family == AF_UNIX && (dl <= 2 || !((const struct sockaddr_un *)ss)->sun_path[0]));
+}
+int guest_sockaddr_out(uint64_t addr, uint32_t *len, struct sockaddr_storage *ss, socklen_t dl, uint32_t pid) {
+  uint8_t name[sizeof *ss] = {0};
+  uint32_t n = *len;
+  if (ss) sockaddr_d2l(ss, dl, name, len);
+  else {
+    name[0] = 16;
+    memcpy(name + 4, &pid, 4);
+    *len = 12;
+  }
+  return copy_to_guest(addr, name, n < *len ? n : *len);
+}
 
 // a control message the guest sends, Linux's level and type to Darwin's (0: one Darwin has not, left out)
 static int cmsg_l2d(int lv, int ty, int *dlv, int *dty) {
@@ -542,7 +558,7 @@ static void rights_sending(int fd, const char *to, struct msghdr *m, int sent) {
 }
 
 // Linux cmsghdr starts with a size_t and rounds each record to that width.
-static size_t write_control(char *p, int lv, int ty, const void *data, size_t len, size_t word) {
+static size_t write_control(uint8_t *p, int lv, int ty, const void *data, size_t len, size_t word) {
   size_t size = word + 8 + len;
   memcpy(p, &size, word);
   memcpy(p + word, &lv, 4);
@@ -551,45 +567,47 @@ static size_t write_control(char *p, int lv, int ty, const void *data, size_t le
   return (size + word - 1) & ~(word - 1);
 }
 
-int64_t do_msg(int fd, struct lmsghdr *lm, int flags, int send) {
+static int64_t message(int fd, struct lmsghdr *lm, int flags, int send, guest_io_t *io, guest_io_t *control) {
   size_t word = sys_x86 == X86_32 ? 4 : 8, header = word + 8;
-  if (!send && (flags & 0x2000)) return -11;  // MSG_ERRQUEUE: nothing is ever queued there
-  struct iovec iovb[1024];
-  struct msghdr m = {0};
-  struct sockaddr_storage ss; socklen_t dl = 0;
-  char cbuf[1024];
+  struct msghdr m = {.msg_iov = io_vec(io), .msg_iovlen = io_count(io)};
+  struct sockaddr_storage ss = {0}; socklen_t dl = 0;
+  _Alignas(8) char cbuf[1024] = {0};
   int nli = nnl ? nl_index(fd) : -1;
-  if (nli >= 0 && send) {  // a netlink request
-    struct iovec *v = (void *)gx(lm->iov);
-    if (lm->iovlen) nl_answer(nli, (void *)gx((uint64_t)v[0].iov_base), v[0].iov_len);
-    size_t t = 0; for (uint64_t k = 0; k < lm->iovlen; k++) t += v[k].iov_len;
-    return t;
-  }
-  if (nli >= 0 && !send) {  // answers come from the kernel: nl_pid 0
-    if (lm->name && lm->namelen >= 12) { memset((void *)gx(lm->name), 0, 12); *(uint16_t *)gx(lm->name) = 16; lm->namelen = 12; }
-    ssize_t n = recvmsg(fd, &(struct msghdr){.msg_iov = iov_in(lm->iov, (int)lm->iovlen, iovb, 1024), .msg_iovlen = (int)lm->iovlen}, msgf_l2d(flags));
+  if (nli >= 0 && send) { nl_request(nli, io); return io->size; }
+  if (nli >= 0) {
+    int64_t n = R(recvmsg(fd, &m, msgf_l2d(flags)));
+    if (n >= 0 && lm->name && guest_sockaddr_out(lm->name, &lm->namelen, NULL, 0, 0)) return -14;
     lm->controllen = 0; lm->flags = 0;
-    return n < 0 ? R(-1) : n;
+    return n;
   }
-  if (send && lm->name) { int64_t e = sockaddr_l2d((void *)gx(lm->name), lm->namelen, &ss, &dl); if (e) return e; if (net_dest(fd, &ss)) { size_t t = 0; struct iovec *v = (void *)gx(lm->iov); for (uint64_t k = 0; k < lm->iovlen; k++) t += v[k].iov_len; return t; }
-    m.msg_name = &ss; m.msg_namelen = dl; }
+  if (send && lm->name) {
+    int64_t e = guest_sockaddr_in(lm->name, lm->namelen, &ss, &dl);
+    if (e) return e;
+    if (net_dest(fd, &ss)) return io->size;
+    m.msg_name = &ss; m.msg_namelen = dl;
+  }
   if (!send && lm->name) { m.msg_name = &ss; m.msg_namelen = sizeof ss; }
-  m.msg_iov = iov_in(lm->iov, (int)lm->iovlen, iovb, 1024); m.msg_iovlen = (int)lm->iovlen;
-  if (!m.msg_iov && lm->iovlen) return -22;
   if (send && lm->control && lm->controllen) {  // translate SCM_RIGHTS
-    char *p = (char *)gx(lm->control), *end = p + lm->controllen; size_t o = 0;
-    while (p + header <= end) {
+    if (lm->controllen > INT32_MAX || lm->control + lm->controllen < lm->control) return -105;
+    size_t o = 0;
+    for (uint64_t pos = 0; pos + header <= lm->controllen;) {
+      uint8_t raw[16];
       uint64_t len = 0;
-      memcpy(&len, p, word);
-      int lv = *(int *)(p + word), ty = *(int *)(p + word + 4);
-      if (len < header || len > (uint64_t)(end - p)) return -22;
-      size_t dlen = len - header, next = (len + word - 1) & ~(word - 1);
-      if (o + CMSG_SPACE(dlen) > sizeof cbuf) return -105;         // within our buffer (ENOBUFS)
+      int lv, ty;
+      if (copy_from_guest(lm->control + pos, raw, header)) return -14;
+      memcpy(&len, raw, word);
+      memcpy(&lv, raw + word, 4);
+      memcpy(&ty, raw + word + 4, 4);
+      if (len < header || len > lm->controllen - pos) return -22;
+      size_t dlen = len - header;
+      if (dlen > sizeof cbuf || o + CMSG_SPACE(dlen) > sizeof cbuf) return -105;
+      uint64_t data = lm->control + pos + header;
+      pos += (len + word - 1) & ~(word - 1);
       int dlv, dty;
-      if (!cmsg_l2d(lv, ty, &dlv, &dty)) { p += next; continue; }
+      if (!cmsg_l2d(lv, ty, &dlv, &dty)) continue;
       struct cmsghdr *h = (void *)(cbuf + o);
       h->cmsg_len = (socklen_t)CMSG_LEN(dlen); h->cmsg_level = dlv; h->cmsg_type = dty;
-      memcpy(CMSG_DATA(h), p + header, dlen);
+      if (copy_from_guest(data, CMSG_DATA(h), dlen)) return -14;
       if (lv == 1 && ty == 1) {  // SCM_RIGHTS: guest numbers to host fds, in our copy only
         int *fds = (int *)CMSG_DATA(h);
         for (size_t k = 0; k < dlen / 4; k++) if ((fds[k] = host_fd(fds[k])) < 0) return -9;
@@ -599,7 +617,6 @@ int64_t do_msg(int fd, struct lmsghdr *lm, int flags, int send) {
         dlen = (size_t)nf * 4; h->cmsg_len = (socklen_t)CMSG_LEN(dlen);
       }
       o += CMSG_SPACE(dlen);
-      p += next;
     }
     if (o) { m.msg_control = cbuf; m.msg_controllen = (socklen_t)o; }  // (none left, SCM_CREDENTIALS alone: no control at all, as Darwin refuses an empty one)
   } else if (!send) { m.msg_control = cbuf; m.msg_controllen = sizeof cbuf; }  // (none asked for: what comes is dropped here)
@@ -614,9 +631,14 @@ int64_t do_msg(int fd, struct lmsghdr *lm, int flags, int send) {
     return n;
   }
   if (!send) {
-    if (lm->name) { uint32_t ll = lm->namelen; sockaddr_d2l(&ss, m.msg_namelen, (void *)gx(lm->name), &ll); lm->namelen = ll; }
+    if (lm->name && sockaddr_unnamed(&ss, m.msg_namelen)) lm->namelen = 0;
+    else if (lm->name && guest_sockaddr_out(lm->name, &lm->namelen, &ss, m.msg_namelen, 0)) {
+      rights_dropped(fd, &m, flags & MSG_PEEK);
+      return -14;
+    }
     if (lm->control) {
-      size_t o = 0; char *out = (char *)gx(lm->control);
+      size_t o = 0;
+      _Alignas(8) uint8_t out[2048] = {0};  // room for Linux's larger headers and TCP_INQ
       for (struct cmsghdr *h = CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m, h)) {
         size_t dlen = h->cmsg_len - CMSG_LEN(0);
         int rights = h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_RIGHTS;
@@ -656,10 +678,32 @@ int64_t do_msg(int fd, struct lmsghdr *lm, int flags, int send) {
         if (o + header + 4 <= lm->controllen) o += write_control(out + o, 6, 36, &q, 4, word);
         else m.msg_flags |= MSG_CTRUNC;
       }
-      if (o < lm->controllen) lm->controllen = o;
-    } else rights_dropped(fd, &m, flags & MSG_PEEK);  // no buffer for it: descriptors closed, as Linux drops them (MSG_CTRUNC)
+      if (o > lm->controllen) o = lm->controllen;
+      guest_io_deliver(io, n);
+      guest_io_copy(control, out, o);
+      lm->controllen = o;
+    } else {
+      rights_dropped(fd, &m, flags & MSG_PEEK);
+      lm->controllen = 0;
+    }
     lm->flags = msgf_d2l(m.msg_flags);
   }
   return n;
 }
 
+int64_t do_msg(int fd, struct lmsghdr *lm, int flags, int send) {
+  if (!send && (flags & 0x2000)) return -11;  // MSG_ERRQUEUE: nothing is ever queued there
+  // (the name is written after the receive, as far as there is one: an unnamed peer's leaves the buffer untouched)
+  guest_io_t io, control = {0};
+  int64_t r = guest_io_build(&io, dkl_mm, lm->iov, lm->iovlen, 1, !send, fd, -1);
+  // Pin the destination before taking any descriptors. After adopt the copy cannot fail.
+  if (!r && !send && lm->control && lm->controllen) {
+    if (lm->controllen > 2048) lm->controllen = 2048;
+    r = guest_io_build(&control, dkl_mm, lm->control, lm->controllen, 0, 1, fd, -1);
+    if (!r && control.size < lm->controllen) r = -14;
+  }
+  if (!r) r = message(fd, lm, flags, send, &io, &control);
+  guest_io_done(&io, r);
+  guest_io_done(&control, 0);
+  return r;
+}

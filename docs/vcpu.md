@@ -79,9 +79,9 @@ which runs `tlbi vmalle1is`, `dsb ish`, `isb` and `eret`.
 ## A translating backend
 
 An arm64-to-arm64 translator can keep the register image in host memory and select the
-mm's host window on creation and exec. It must handle noncontiguous window slots, guest
-4 KB permissions within host 16 KB pages, copy-on-write faults and skew mappings that
-require page-table access. It must reconstruct precise guest PCs and registers at exits,
+mm's page tables on creation and exec. It must handle 4 KB guest permissions within
+16 KB host pages, copy-on-write faults and noncontiguous frames as described in
+[guest memory](memory.md). It must reconstruct precise guest PCs and registers at exits,
 synthesize the same syndromes and fault addresses, and expose consistent counters and ID
 registers. A kick must reach even a tight guest loop. Flushes must cover cached address
 translations and any translated code that depends on invalidated mappings. TSO requires

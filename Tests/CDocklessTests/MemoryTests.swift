@@ -1,4 +1,4 @@
-// Address spaces without a VM (vm/memory.c, vm/mm.c, vm/elf.c): areas, page tables, the host window,
+// Address spaces without a VM (vm/memory.c, vm/mm.c, vm/elf.c): areas, page tables, guest copies,
 // copy-on-write fork, shared objects, and programs loaded with their initial stack.
 import CDockless
 import Foundation
@@ -10,17 +10,11 @@ private let anonShared: Int32 = 0x21
 
 /// a byte of guest memory, faulted in first as the guest's access would be
 private func poke(_ m: OpaquePointer, _ va: UInt64, _ v: UInt8) {
-    #expect(fault_in(m, va, 1) == 0)
-    UnsafeMutableRawPointer(bitPattern: UInt(win_va(m, va, 0)))!.storeBytes(of: v, as: UInt8.self)
+    guestStore(m, va, v)
 }
 
-private func peek<T>(_ m: OpaquePointer, _ va: UInt64, as: T.Type = UInt8.self) -> T {
-    #expect(fault_in(m, va, 0) == 0)
-    return UnsafeRawPointer(bitPattern: UInt(win_va(m, va, 0)))!.load(as: T.self)
-}
-
-private func guestString(_ m: OpaquePointer, _ va: UInt64) -> String {
-    String(cString: UnsafeRawPointer(bitPattern: UInt(win_va(m, va, 0)))!.assumingMemoryBound(to: CChar.self))
+private func peek<T: FixedWidthInteger>(_ m: OpaquePointer, _ va: UInt64, as: T.Type = UInt8.self) -> T {
+    guestLoad(m, va, as: T.self)
 }
 
 private struct Area: Equatable {
@@ -118,7 +112,7 @@ extension Engine {
     @Suite struct MemoryTests {
         init() { dkl_test_vm_memory() }
 
-        @Test func anonymousMemoryThroughTheWindow() {
+        @Test func anonymousMemoryThroughPageTables() {
             let m = mm_new()!
             defer { mm_put(m) }
             let a = UInt64(bitPattern: vm_mmap(m, 0, 3 * 4096, rw, anonPrivate, -1, 0))
@@ -130,16 +124,47 @@ extension Engine {
             #expect(peek(m, a + 4096 + 7) == 0)  // the chunk's other pages: zero
             let p = pte(m, a)
             #expect(p?.refs == 1 && p?.valid == 1 && p?.writable == 1 && p?.cow == 0)
-            #expect(dkl_test_gx(m, a + 5) == win_va(m, a + 5, 0))
-            #expect(win_guest(m, win_va(m, a + 5, 0)) == a + 5)
-            #expect(win_guest(m, 0) == UInt64.max)
-            #expect(dkl_test_gx(nil, 1234) == 1234)  // no address space: the identity
-            let nowhere = dkl_test_gx(m, 0x7000_0000)
-            #expect(nowhere != 0 && win_guest(m, nowhere) == UInt64.max)  // past the window: the host says EFAULT
+            var x: UInt8 = 0
+            #expect(user_read(m, 0x7000_0000, &x, 1) == -14)
+            #expect(user_read(m, a | (1 << 48), &x, 1) == -14)
+            #expect(user_write(m, UInt64.max, &x, 2) == -14)
+            #expect(user_read(m, 0, nil, 0) == 0)
             #expect(fault_in(m, 0x1000, 0) == -14)
             #expect(user_ok(m, a, 100) == 0)
             #expect(user_ok(m, 0, 1) == -14)
             #expect(user_ok(m, 0x1000, 1) == -14)
+        }
+
+        @Test func copiesAcrossChunksAndProtectionChanges() {
+            let m = mm_new()!
+            defer { mm_put(m) }
+            let a: UInt64 = (1 << 30) - 16384
+            #expect(vm_mmap(m, a, 32768, rw, anonPrivate | 0x10, -1, 0) == Int64(a))
+            // Fault the second chunk first. Adjacent VAs cannot be treated as one host span.
+            poke(m, a + 16384, 1)
+            let edge = a + 16384 - 3
+            #expect(user_write(m, edge, "abcdef", 7) == 0)
+            #expect(guestString(m, edge) == "abcdef")
+            var text = [CChar](repeating: 0, count: 7)
+            #expect(user_str(m, edge, &text, 6) == -36)
+            #expect(vm_mprotect(m, a + 16384, 4096, 0) == 0)
+            #expect(user_str(m, edge, &text, 7) == -14)
+            #expect(user_read(m, edge, &text, 4) == -14)
+            #expect(user_write(m, edge, "ok", 3) == 0)
+            #expect(guestString(m, edge) == "ok")
+            #expect(vm_mprotect(m, a + 16384, 4096, 1) == 0)
+            #expect(user_write(m, a + 16384, "x", 1) == -14)
+            #expect(guestString(m, a + 16384) == "def")
+            #expect(vm_mmap(m, a + 16384, 4096, rw, anonPrivate | 0x10, -1, 0) == Int64(a + 16384))
+            #expect(peek(m, a + 16384) == 0)
+            // A warm leaf must observe fork protection and subsequent ownership changes.
+            let c = mm_fork(m)!
+            defer { mm_put(c) }
+            poke(m, a + 16384, 9)
+            #expect(peek(c, a + 16384) == 0)
+            #expect(peek(m, a + 16384) == 9)
+            munmap(m, a + 16384, 4096)
+            #expect(user_read(m, a + 16384, &text, 1) == -14)
         }
 
         @Test func mmapArguments() {
@@ -155,9 +180,11 @@ extension Engine {
             #expect(vm_mmap(m, 0x1000_0000, 8192, 1, anonPrivate | 0x10, -1, 0) == 0x1000_0000)  // MAP_FIXED replaces
             #expect(area(m, 0x1000_0000)?.prot == 1)
             #expect(vm_mmap(m, 0, 4096, rw, 0x02, 9999, 0) == -9)  // a file mapping of no file
-            #expect(va_range_ok(0, 4096) == 1)
-            #expect(va_range_ok(1 << 48, 1) == 0)
-            #expect(va_range_ok(UInt64.max - 10, 100) == 0)
+            let limit: UInt64 = 1 << 48
+            #expect(vm_mmap(m, limit - 4096, 4096, rw, anonPrivate | 0x10, -1, 0) == Int64(limit - 4096))
+            #expect(vm_mmap(m, limit - 4096, 4097, rw, anonPrivate | 0x10, -1, 0) == -22)
+            #expect(vm_mmap(m, limit, 1, rw, anonPrivate | 0x10, -1, 0) == -22)
+            #expect(vm_mmap(m, UInt64.max - 4095, 8192, rw, anonPrivate | 0x10, -1, 0) == -22)
             let top = vma_gap(m, 4096)
             #expect(top > 0 && top < 0xFFFF_8000_0000)
             #expect(vma_gap(m, 1 << 47) == 0 || vma_gap(m, 1 << 47) < top)
@@ -474,7 +501,13 @@ extension Engine {
             #expect(frame >= 1 << 47 && pte(m, frame)?.writable == 1)
             #expect(pte(m, pc)?.executable == 0 && pte(m, target)?.executable == 1 && pte(m, frame)?.executable == 0)
             #expect(area(m, target) == nil && area(m, frame) == nil)
+            // The engine's own PTEs are present but outside the program's address range.
+            var byte: UInt8 = 0
+            #expect(user_read(m, target, &byte, 1) == -14)
+            #expect(user_ok(m, frame, 1) == -14)
             #expect(vm_mmap(m, frame, 4096, rw, anonPrivate | 0x10, -1, 0) < 0)
+            #expect(vm_mmap(m, frame, 4096, rw, anonPrivate | 0x10_0000, -1, 0) < 0)
+            #expect(vm_mmap(m, (1 << 47) - 4096, 8192, rw, anonPrivate | 0x10, -1, 0) < 0)
             let child = mm_fork(m)!
             defer { mm_put(child) }
             #expect(pte(child, frame) == nil && pte(child, target) == nil)

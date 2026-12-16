@@ -1,0 +1,155 @@
+# How dockless reaches guest memory
+
+The VM uses 48-bit virtual addresses. Arm64 programs can use the full range. The
+[x86 translator](x86.md) limits amd64 programs to addresses below 2^47 and i386 programs
+to addresses below `0xfffff000`. The CPU and dockless use the same guest page tables.
+A reservation costs a virtual memory area (VMA). Touching a page can
+allocate page tables and backing, wherever the page lies. Two addresses a terabyte apart need
+no intervening host mappings.
+
+```text
+guest virtual address
+        |
+        |  four levels of 512 entries, 4 KiB pages
+        v
+page table entry (PTE) + offset within the page
+        |
+        v
+intermediate physical address (IPA)
+        |                              |
+        |  pa_host                     |  Hypervisor.framework stage 2
+        v                              v
+host pointer for dockless          memory accessed by the guest CPU
+```
+
+The two paths reach the same bytes. The VM has 16 GiB of RAM starting at IPA 4 GiB. The
+allocator hands out 16 KiB chunks, one host page each. Four guest pages or four page tables fit
+in a chunk. A further 32 GiB of IPA space can hold read-only image layer data. `pa_host` adds
+the offset in either range to its host base. A GPU blob can supply the backing for a RAM chunk.
+The Mach remap in [gpu.c](../Sources/CDockless/vm/gpu.c) installs that backing at the chunk's
+physical location and the renderer holds it until release.
+
+There is no per-process host window or limit on the number of 1 GiB regions touched. RAM still
+limits live backing and page tables. A leaf table covers 2 MiB. Scattered faults can cost more
+table memory than adjacent faults. Unmapping releases data references, while table pages stay
+with the address space until the last `mm_put`. The allocator can still exhaust guest RAM.
+
+## Access from the host
+
+The distinction that matters is how long the bytes must be accessible.
+[guest.c](../Sources/CDockless/vm/guest.c) supplies the following operations.
+
+| Need | Operation and lifetime |
+| --- | --- |
+| Scalar, struct, path or nested syscall argument | `copy_from_guest`, `copy_to_guest`, `guest_str` use the calling task's address space. Only the host copy survives a wait. |
+| A specific address space, including the stack of a new executable | `user_read`, `user_write`, `user_str` take an explicit `mm_t`. |
+| Permission check before a side effect | `user_rw`, `user_ok`, `guest_writable` check the requested bytes. A later copy checks again. |
+| Atomic access or an internal page move | `guest_pa_locked` returns an IPA or zero. `guest_ptr_locked` returns a pointer or NULL. Both require the mm lock or exclusive construction and cover only the rest of that page. |
+| File or socket data that Darwin can hold while the task sleeps | `guest_io_build` on a call-local `guest_io_t`, then `guest_io_done` on every exit, including a failed build. |
+
+A small copy checks the program's address limit before adding lengths, takes the mm lock and walks one
+page at a time. An inaccessible byte returns `-EFAULT`. A copy can already have transferred
+a prefix. A string stops at the first NUL, even at the last byte before a hole. Running out of
+space first returns Linux `-ENAMETOOLONG`. The standalone `sys/` tests pass native buffers
+with no current mm. VM tasks always set the current mm, including after exec.
+
+The per-thread software TLB caches eight **leaf table pointers**. Its key combines a unique mm
+serial with the virtual address above bit 20. A recycled mm pointer, root chunk or hardware ASID
+cannot turn a previous entry into a hit. Table pages stay put while the mm lives. A hit still
+reads the current PTE and checks validity and write permission under the lock. Unmap, protection
+changes and fork therefore take effect on the next lookup. The hardware TLB follows the separate
+`tlb_changed` and `vcpu_flush` path when a valid PTE changes.
+
+`sys_prepare_args` snapshots arguments needed more than once. For instance, permission checks,
+relative `/proc` lookups and the actual open see the same pathname. The structures passed to
+Darwin contain host buffers or pinned vectors. Linux fd numbers, times, offsets and pointer
+fields are decoded from local copies. The guest can still change the contents of its memory
+concurrently. The lock stabilizes mappings, and a pin stabilizes storage. Neither freezes the
+bytes against stores by a running guest CPU.
+
+## Faults and writes
+
+[fault_in_locked](../Sources/CDockless/vm/mm.c) checks the VMA on a miss or protection fault.
+It populates the chunk and installs the permitted PTEs. For an ordinary file read fault it can
+also populate up to three following chunks in the same area. An aligned private mapping can
+initially use the layer's own immutable pages. Guest CPU faults and host copies share this
+logic. An unresolved CPU fault goes through guest signal delivery. A failed host lookup returns
+an error directly. Host SIGSEGV and SIGBUS play no part in translation.
+
+An invalid entry with `PTE_SWF` retains a frame, for example during `PROT_NONE`. Its contents
+remain available for an internal `mremap` or fork. A user access still requires permission.
+`mincore` inspects VMAs and PTEs without faulting in the queried pages and returns one byte per
+4 KiB guest page. Walks of sparse ranges skip missing subtrees with `pte_skip`.
+
+A host write, including a file read into guest memory, asks for write access **before** it gets
+a pointer. `PTE_COW` or read-only permission sends it through the fault path. A writable private
+VMA gets a copy if another owner still needs the original. A sole owner can recover write
+permission in place. A layer page always needs a private copy. A read-only VMA fails. All
+ordinary pages of the affected chunk get PTEs consistent with their own protections.
+
+Shared mappings name a `sobj_t`. Each view reaches the same object offset, including a fixed
+4 KiB mapping whose boundaries do not line up with the object's 16 KiB chunks. Such pages carry
+`PTE_SINGLE` and own a reference individually. A private replacement next to a pinned page can
+also use an independent frame. This lets an old read finish on its original storage without
+overwriting the replacement or losing writes to neighbors that stayed mapped.
+
+## Blocking I/O
+
+1. [io_plan](../Sources/CDockless/vm/syscall.c) runs after fd translation. The message paths
+   also use the builder for nested iovecs and receive control data. A vector is a single
+   snapshot of up to 1,024 Linux pairs of 64-bit base and length. The builder checks the total,
+   observes the Linux transfer limit and resolves writes before taking pins.
+2. With the mm locked, extend a run only over individually accessible, physically consecutive
+   pages in the same chunk. Pin each backing chunk before unlocking. Adjacent host runs can
+   share one Darwin iovec. An immutable layer is live for the VM's lifetime. A GPU chunk also
+   needs a reference to its object, since releasing the object restores ordinary RAM at its IPA.
+3. Drop the mm lock before the call can block. A stream can transfer a valid prefix ending at a
+   hole. A datagram or SEQPACKET operation rejects an incomplete buffer before sending or taking
+   the record. If the vector exceeds Darwin's limit, or reaches it on a record socket, gather
+   or scatter through one temporary buffer. This leaves room for SEQPACKET framing.
+   A write to a file with shared mappings takes
+   a snapshot so the file and its mapped copies get the same bytes even when they overlap.
+4. Finish the call using the original plan. Scatter only the returned bytes, bounded by capacity
+   even with `MSG_TRUNC`. Release all chunk and device references and any allocated arrays.
+   A concurrent `munmap` or `MAP_FIXED` cannot redirect a completed transfer to a new mapping.
+
+The low 32 bits of each chunk's atomic count track owners. The high 32 bits track I/O pins.
+Only a decrement that leaves both counts zero returns a chunk to the allocator. A pin by
+itself never triggers COW. Large, fragmented transfers can need temporary storage proportional
+to the transfer size. Regular file coherence, including the existing limitation on simultaneous
+uses of one file offset, is described under [Shared files](usage.md#shared-files).
+
+## Fork and futexes
+
+`mm_fork` holds the parent mm lock, duplicates the sorted VMAs and builds child page tables
+directly from resident entries. Untouched pages remain lazy. Shared mappings retain their
+object even if first touched after fork. Ordinary private chunks gain an owner and COW bits in
+both tables, including retained entries. A private chunk held by an in-flight call gets an
+immediate copy in the child. This keeps the parent's pinned destination valid while isolating
+the child from a late write. Independent private pages are copied individually. The parent
+requests a hardware TLB flush before resuming.
+
+[futex.c](../Sources/CDockless/vm/futex.c) keys private operations by mm and guest address.
+A shared operation on private memory uses the same pair with a distinct tag so COW cannot
+strand its waiter. On shared memory the key is the resolved frame IPA plus the word offset.
+Aliases in different processes or at different addresses therefore agree. The waiter retains
+the shared object until removal from the queue, preventing reuse of its frame as a different
+key. The mm lock precedes the bucket lock. WAIT checks the aligned word and enqueues under
+both locks, then drops the mm lock before sleeping. WAKE_OP resolves its second word for
+writing before the atomic update. No translated pointer is needed across sleep.
+
+## Staged removal of the host window
+
+The dependency order below also gives the checks for changes to each part. All four stages
+are in effect.
+
+| Stage | Change | Check |
+| --- | --- | --- |
+| A | Introduce locked translation, the leaf cache and checked copies. | Cross discontiguous pages and a protection change, then reuse an mm address. |
+| B | Make faults and read-ahead populate only backing and PTEs. | Touch more than 512 widely spaced regions. Check read-ahead, layer COW and holes. |
+| C | Move bulk transfers to pinned plans. | Block in a pipe, fork, remap part of the destination and resume. Check a fragmented datagram, fd passing and GPU release. |
+| D | Convert the remaining structures, atomics, ELF stack and fork. Delete aliases, region bookkeeping, the reservation pool and host fault retry. | Exercise the real syscall dispatcher with guest addresses, shared futex aliases and a fresh executable stack. |
+
+The memory tests use `dockless_testing.h` without a vCPU. From the repository root, for example,
+run `timeout 300 swift test --filter 'GuestAccessTests|MemoryTests'`. The real container checks
+also exercise the hardware page tables, signal delivery and vCPU transitions.

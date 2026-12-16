@@ -55,8 +55,17 @@ void dkl_test_overlay_open(const char *lower) {
 
 int64_t dkl_test_syscall_fds(int nr, uint8_t mask, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
   ctx_t c = {0};
+  struct pollfd *saved_pollfds = sys_pollfds;
+  if (nr == 73) sys_pollfds = (struct pollfd *)a0;  // already host fds, as vm_syscall passes them
   c.x[0] = a0; c.x[1] = a1; c.x[2] = a2; c.x[3] = a3; c.x[4] = a4; c.x[5] = a5; c.x[8] = (uint64_t)nr;
-  sys_dispatch_fds(&c, mask);
+  guest_io_t io;
+  sys_args_t args;
+  int err = io_plan(NULL, nr, c.x, &io);
+  if (!err) err = sys_prepare_args(&args, nr, c.x);
+  if (err) c.x[0] = (uint64_t)err;
+  else { c.args = &args; c.io = &io; sys_dispatch_fds(&c, mask); }
+  guest_io_done(&io, (int64_t)c.x[0]);
+  sys_pollfds = saved_pollfds;
   return (int64_t)c.x[0];
 }
 

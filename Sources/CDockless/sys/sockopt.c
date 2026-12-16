@@ -139,6 +139,12 @@ static int sk_of(int fd, struct sk *k) {
           : (k->fam == 2 || k->fam == 10) && k->type == 2 && (k->proto == 17 || !k->proto) ? 'U' : 'o';
   return 0;
 }
+// A hole in the input of a datagram or a SEQPACKET send must not turn it into a shorter record.
+int sys_record_socket(int fd) {
+  if (sp_is(fd)) return 1;
+  struct sk k;
+  return !sk_of(fd, &k) && k.type != SOCK_STREAM;
+}
 // a socket come by SCM_RIGHTS: what it is, noted (so_unix's)
 void so_note(int fd) {
   struct sk k;

@@ -18,48 +18,36 @@ static void vma_merge(mm_t *m, uint64_t start, uint64_t end);
 
 static pthread_mutex_t asid_lock = PTHREAD_MUTEX_INITIALIZER;
 
-// Windows are 513 GB reservations: making and dropping one per address space was most of what a fork
-// cost. A torn-down address space's window goes back here, its used slots emptied, for the next.
-static uint64_t win_pool[WIN_POOL];
-static int nwin_pool;
-static os_unfair_lock win_pool_lock = OS_UNFAIR_LOCK_INIT;
-
 mm_t *mm_new(void) {
   mm_t *m = calloc(1, sizeof *m);
-  pthread_mutexattr_t a;
-  pthread_mutexattr_init(&a);
-  pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
-  pthread_mutex_init(&m->lock, &a);
+  pthread_mutex_init(&m->lock, NULL);
   m->root = table_alloc(m);
-  // one more region of nothing past the end: a host copy running off the last slot faults there
-  os_unfair_lock_lock(&win_pool_lock);
-  m->window = nwin_pool ? win_pool[--nwin_pool] : 0;
-  os_unfair_lock_unlock(&win_pool_lock);
-  if (!m->window) {
-    void *w = mmap(NULL, WIN_SIZE + (1ull << REGION_BITS), PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
-    if (w == MAP_FAILED) DIE("window: %s", strerror(errno));
-    m->window = (uint64_t)w;
-  }
   pthread_mutex_lock(&asid_lock);
+  static uint64_t serial;
+  m->serial = ++serial;
   m->asid = next_asid++;  // 16-bit ASIDs; reuse comes with process exit
   pthread_mutex_unlock(&asid_lock);
   m->mmap_top = 0xFFFF80000000ull;
-  m->slot_lock = OS_UNFAIR_LOCK_INIT;
   m->users = 1;
   return m;
 }
 
 vma_t *vma_find(mm_t *m, uint64_t va) {
-  for (vma_t *v = m->vmas; v && v->start <= va; v = v->next) if (va < v->end) return v;  // (in address order)
+  // Fault-around and sequential copies usually stay in one area. The list is sorted.
+  vma_t *v = m->last_vma;
+  if (!v || v->start > va) v = m->vmas;
+  for (; v && v->start <= va; v = v->next)
+    if (va < v->end) { m->last_vma = v; return v; }
   return NULL;
 }
 
-// the chunk behind va16 in this mm, if any of its four pages is in (a skew area's pages are each their own: not)
+// The common chunk behind va16, if any. A page with its own reference is independent of
+// the other pages at this address, even when they happen to be in the same physical chunk.
 uint64_t chunk_of(mm_t *m, uint64_t va16, uint64_t **ptes) {
   uint64_t *e = pte_walk(m, m->root, va16, 0);
   if (ptes) *ptes = e;
   if (!e) return 0;
-  for (int k = 0; k < 4; k++) if (has_frame(e[k]) && !(e[k] & PTE_SKEW)) return (e[k] & PTE_ADDR) - k * PG;
+  for (int k = 0; k < 4; k++) if (has_frame(e[k]) && !(e[k] & PTE_SINGLE)) return (e[k] & PTE_ADDR) - k * PG;
   return 0;
 }
 
@@ -99,9 +87,9 @@ void unmap_range(mm_t *m, uint64_t start, uint64_t end) {
     uint64_t *e;
     uint64_t pa = chunk_of(m, va16, &e);
     if (!e) { va16 = pte_skip(m, va16) - CH; continue; }  // no table here: nothing in it, as far as one is missing
-    for (int k = 0; k < 4; k++) {  // a skew area's pages: each its object chunk's reference
+    for (int k = 0; k < 4; k++) {  // independent pages hold one reference apiece
       uint64_t va = va16 + k * PG;
-      if (va < start || va >= end || !(e[k] & PTE_SKEW) || !has_frame(e[k])) continue;
+      if (va < start || va >= end || !(e[k] & PTE_SINGLE) || !has_frame(e[k])) continue;
       if (e[k] & PTE_VALID) tlb_changed(m);
       uint64_t c = CH_TRUNC(e[k] & PTE_ADDR);
       e[k] = 0;
@@ -112,7 +100,7 @@ void unmap_range(mm_t *m, uint64_t start, uint64_t end) {
       uint64_t va = va16 + k * PG;
       if (va >= start && va < end && has_frame(e[k])) { if (e[k] & PTE_VALID) tlb_changed(m); e[k] = 0; }
     }
-    if (!chunk_of(m, va16, NULL)) { win_unmap(m, va16); chunk_put(pa); }
+    if (!chunk_of(m, va16, NULL)) chunk_put(pa);
   }
 }
 
@@ -150,6 +138,7 @@ void writeback(mm_t *m, uint64_t start, uint64_t end) {
 // cut [start, end) out of the area list
 void vma_cut(mm_t *m, uint64_t start, uint64_t end) {
   fex_invalidate(m->fex, start, end);
+  m->last_vma = NULL;
   vma_t **pp = &m->vmas;
   while (*pp) {
     vma_t *v = *pp;
@@ -214,7 +203,7 @@ static vma_t *vma_split(vma_t *v, uint64_t at) {
 }
 
 // the chunk at va16 an object's (a lined-up area's pages in it, sharing it whole) made a skew area's pages instead:
-// each the object's 4 KB page with a reference of its own, the window's view of the chunk let go. A private page
+// each the object's 4 KB page with a reference of its own. A private page
 // about to go in beside them then gets a chunk of its own; copy-on-write would have copied the object's whole,
 // its pages here no longer the other views' (a MAP_FIXED private page in what an area placed at its lead left)
 static void chunk_unline(mm_t *m, uint64_t va16) {
@@ -227,30 +216,27 @@ static void chunk_unline(mm_t *m, uint64_t va16) {
     any = 1;
   }
   if (!any) return;
-  __atomic_store_n(&m->skews, 1, __ATOMIC_RELEASE);
   uint64_t *e;
   uint64_t pa16 = chunk_of(m, va16, &e);
   if (!pa16) return;  // (an untouched area's pages will fault in skew)
   for (int k = 0; k < 4; k++) {
-    if (!has_frame(e[k]) || (e[k] & PTE_SKEW)) continue;
+    if (!has_frame(e[k]) || (e[k] & PTE_SINGLE)) continue;
     __atomic_add_fetch(refs(pa16), 1, __ATOMIC_SEQ_CST);  // (a reference a page, as a skew page's fault takes)
-    e[k] |= PTE_SKEW;
+    e[k] |= PTE_SINGLE;
   }
-  win_unmap(m, va16);
-  chunk_put(pa16);  // (the chunk's own, which the window's view held)
+  chunk_put(pa16);  // the reference that covered all four pages
 }
 
 static void vma_add_x(mm_t *m, uint64_t start, uint64_t end, int prot, int flags, int fd, uint64_t off, uint64_t filesz,
                       sobj_t *o, uint64_t obj_off, int skew) {
   writeback(m, start, end);
+  unmap_range(m, start, end);  // clear the PTEs before dropping a device object's last VMA reference
   vma_cut(m, start, end);
-  unmap_range(m, start, end);
   vma_t *v = calloc(1, sizeof *v);
   v->start = start; v->end = end; v->prot = prot; v->flags = flags;
   v->fd = fd >= 0 ? sys_fd_dup(fd) : -1; v->off = off; v->filesz = filesz;
   v->obj = o; v->obj_off = obj_off; v->skew = skew;  // (the caller's reference to o becomes the area's)
-  if (o) __atomic_store_n(&m->objs, 1, __ATOMIC_RELEASE);
-  if (skew) __atomic_store_n(&m->skews, 1, __ATOMIC_RELEASE);
+  if (o && o->release) m->blobs = 1;
   v->locked = m->lock_future;  // (mlockall's MCL_FUTURE)
   vma_insert(m, v);
   if (o) return;  // (an object's pages are its own, given as they are touched: none of a neighbour's chunk)
@@ -259,9 +245,22 @@ static void vma_add_x(mm_t *m, uint64_t start, uint64_t end, int prot, int flags
   for (int k = 0; k < 2; k++) {
     if (k && edges[1] == edges[0]) break;
     chunk_unline(m, edges[k]);  // (an object's chunk: its pages left the object's, this one's its own)
-    uint64_t pa16 = chunk_of(m, edges[k], NULL);
+    uint64_t *e;
+    uint64_t pa16 = chunk_of(m, edges[k], &e);
     if (!pa16) continue;
-    if (*refs(pa16) > 1) { cow_break(m, edges[k]); pa16 = chunk_of(m, edges[k], NULL); }
+    if (chunk_pinned(pa16)) {
+      // A late read may still write the old pages. Leave their neighbours where they are
+      // (some of them may be in that same read) and give each replacement a fresh frame.
+      for (int i = 0; i < 4; i++) {
+        uint64_t va = edges[k] + i * PG;
+        if (va < start || va >= end) continue;
+        uint64_t pa = chunk_alloc();
+        page_init(v, va, pa);
+        e[i] = pa | PTE_SWF | PTE_SINGLE;
+      }
+      continue;
+    }
+    if (chunk_owners(pa16) > 1) { cow_break(m, edges[k]); pa16 = chunk_of(m, edges[k], NULL); }
     chunk_populate(m, edges[k], pa16);
   }
 }
@@ -272,8 +271,6 @@ void vma_add_obj(mm_t *m, uint64_t start, uint64_t end, int prot, sobj_t *o, uin
   vma_add_x(m, start, end, prot, MAP_SHARED, -1, 0, 0, o, obj_off, skew);
 }
 
-// the highest free range of len below mmap_top: one pass over the areas, kept in address order (it
-// rescanned from the head at every clash, which with a few thousand areas was most of a Ruby run)
 // mremap: shrink in place; grow in place where the pages after the mapping are free; else, with
 // MREMAP_MAYMOVE (or MREMAP_FIXED), a new mapping of the same kind (anonymous, or the same file at the
 // same offset) with the old pages' contents copied over, the pages never touched left to fault in.
@@ -281,10 +278,9 @@ void vma_add_obj(mm_t *m, uint64_t start, uint64_t end, int prot, sobj_t *o, uin
 int64_t vm_mremap(mm_t *m, uint64_t old, uint64_t olen, uint64_t nlen, int flags, uint64_t naddr) {
   enum { MAYMOVE = 1, FIXED = 2 };
   if ((old & (PG - 1)) || !olen || !nlen || (flags & ~(MAYMOVE | FIXED)) || ((flags & FIXED) && !(flags & MAYMOVE))) return -EINVAL;
+  if (!mm_range_ok(m, old, olen) || olen > mm_limit(m) - PG || nlen > mm_limit(m) - PG) return -EINVAL;
   olen = PG_ROUND(olen); nlen = PG_ROUND(nlen);
-  if (old >= mm_limit(m) || nlen >= mm_limit(m) || olen > mm_limit(m) - old) return -EINVAL;
-  if (!olen || !nlen || olen >= VA_SIZE || nlen >= VA_SIZE || !va_range_ok(old, olen)) return -EINVAL;
-  if ((flags & FIXED) && ((naddr & (PG - 1)) || naddr >= mm_limit(m) || nlen > mm_limit(m) - naddr || (naddr < old + olen && old < naddr + nlen))) return -EINVAL;
+  if ((flags & FIXED) && ((naddr & (PG - 1)) || !mm_range_ok(m, naddr, nlen) || (naddr < old + olen && old < naddr + nlen))) return -EINVAL;
   vma_t *v = vma_find(m, old);
   if (!v) return -EFAULT;
   if (v->obj || (v->flags & 3) == MAP_SHARED) return -ENOMEM;
@@ -292,7 +288,7 @@ int64_t vm_mremap(mm_t *m, uint64_t old, uint64_t olen, uint64_t nlen, int flags
   for (vma_t *w = v; old + olen > w->end; w = w->next)
     if (!w->next || w->next->start != w->end || w->fd >= 0 || w->next->fd >= 0 || w->next->obj || w->next->prot != w->prot || w->next->flags != w->flags || w->next->locked != w->locked) return -EFAULT;  // (locked and not: two areas, as Linux's)
   if (!(flags & FIXED) && nlen <= olen) {
-    if (nlen < olen) { vma_cut(m, old + nlen, old + olen); unmap_range(m, old + nlen, old + olen); }
+    if (nlen < olen) { unmap_range(m, old + nlen, old + olen); vma_cut(m, old + nlen, old + olen); }
     return old;
   }
   int prot = v->prot, vflags = v->flags, locked = v->locked;  // (locked or not: the new pages as the area, as Linux's VM_LOCKED goes with it, MCL_FUTURE's or not)
@@ -318,13 +314,15 @@ int64_t vm_mremap(mm_t *m, uint64_t old, uint64_t olen, uint64_t nlen, int flags
     uint64_t n = olen < nlen ? olen : nlen;
     for (uint64_t k = 0; k < n; k += PG) {
       uint64_t *e = pte_walk(m, m->root, old + k, 0);
-      if (!e || !has_frame(*e)) continue;
-      if (fault_in(m, dst + k, 1)) { r = (uint64_t)-ENOMEM; vma_cut(m, dst, dst + nlen); unmap_range(m, dst, dst + nlen); goto out; }
-      memcpy((void *)WA(m, dst + k), (void *)WA(m, old + k), PG);
+      if (!e) { k = pte_skip(m, old + k) - old - PG; continue; }
+      if (!has_frame(*e)) continue;
+      void *to = guest_ptr_locked(m, dst + k, 1);
+      if (!to) { r = (uint64_t)-ENOMEM; unmap_range(m, dst, dst + nlen); vma_cut(m, dst, dst + nlen); goto out; }
+      memcpy(to, pa_host(*e & PTE_ADDR), PG);  // including a retained PROT_NONE source
     }
     if (prot != (prot | PROT_READ | PROT_WRITE)) vm_mprotect(m, dst, nlen, prot);
-    vma_cut(m, old, old + olen);
     unmap_range(m, old, old + olen);
+    vma_cut(m, old, old + olen);
     r = dst;
   }
 out:
@@ -332,12 +330,12 @@ out:
   return (int64_t)r;
 }
 
+// The highest free range of len below mmap_top in one pass over the sorted areas.
 uint64_t vma_gap(mm_t *m, uint64_t len) {
   const uint64_t top = m->mmap_top, low = 0x10000;
   if (top < len + low) return 0;
   uint64_t best = 0, prev_end = low;
-  // (a shared object's area has the chunks it is in whole: the rest of one is not a gap, its pages being the
-  // object's too, in the window)
+  // Keep neighbouring private allocations out of a shared object's partially used chunks.
   for (vma_t *v = m->vmas; v; v = v->next) {
     uint64_t hi = v->start < top ? (v->obj ? CH_TRUNC(v->start) : v->start) : top;
     if (hi >= prev_end + len) best = PG_TRUNC(hi - len);  // (a later gap is a higher one)
@@ -355,36 +353,31 @@ static void cow_break(mm_t *m, uint64_t va16) {
   uint64_t old = chunk_of(m, va16, &e), pa = old;
   if ((e[0] | e[1] | e[2] | e[3]) & PTE_FEX)
     fex_invalidate(m->fex, va16, va16 + CH);
-  if (__atomic_load_n(refs(old), __ATOMIC_SEQ_CST) > 1) {
+  if (chunk_owners(old) > 1) {
     pa = chunk_alloc();
     memcpy(pa_host(pa), pa_host(old), CH);
-    win_map(m, va16, pa, 0);
-    chunk_put(old);
-  } else win_protect(m, va16, 0);
+  }
   for (int k = 0; k < 4; k++) {
-    if (!has_frame(e[k]) || (e[k] & PTE_SKEW)) continue;  // (a skew area's page: another chunk's, never copied)
+    if (!has_frame(e[k]) || (e[k] & PTE_SINGLE)) continue;  // (another chunk's page)
     if (e[k] & PTE_VALID) {
       vma_t *v = vma_find(m, va16 + k * PG);
       e[k] = (pa + k * PG) | program_pte(m, v ? v->prot : PROT_READ, 0);
     } else e[k] = (pa + k * PG) | PTE_SWF;
   }
   tlb_changed(m);
+  if (pa != old) chunk_put(old);
 }
 
-// make va present (and writable, for a write); 0 or -EFAULT
-// every page of a chunk that has its contents and an area that allows access becomes valid at once:
-// one fault per 16 KB rather than per 4 KB (m->lock held)
+// Make all populated, accessible pages valid together for one fault per 16 KB (m->lock held).
 static void chunk_validate(mm_t *m, uint64_t va16) {
   uint64_t *ce = pte_walk(m, m->root, va16, 0);
   if (!ce) return;
-  vma_t *last = NULL;
   for (int k = 0; k < 4; k++) {
     if (!(ce[k] & PTE_SWF)) continue;
     uint64_t pva = va16 + k * PG;
-    vma_t *v = last && pva >= last->start && pva < last->end ? last : vma_find(m, pva);
-    last = v;
+    vma_t *v = vma_find(m, pva);
     if (!v || !(v->prot & 7)) continue;
-    ce[k] = (ce[k] & (PTE_ADDR | PTE_SKEW)) | program_pte(m, v->prot, (ce[k] & PTE_COW) != 0);
+    ce[k] = (ce[k] & (PTE_ADDR | PTE_SINGLE)) | program_pte(m, v->prot, (ce[k] & PTE_COW) != 0);
   }
 }
 
@@ -392,7 +385,7 @@ static void chunk_validate(mm_t *m, uint64_t va16) {
 // four pages are exactly those: the file still the image's (sys_fd_layer) and its contents on 16 KB
 // pages of their own in the layer (they start on a 16 KB boundary: sys/index.c; zeros after their
 // end), the chunk wholly in the area and on one of those pages, and nothing in it past the area's
-// file bytes but those zeros. Read-only in the window, copy-on-write in the tables whatever the
+// file bytes but those zeros. Copy-on-write in the tables whatever the
 // area's protection (an mprotect to writable keeps it so): a write copies it (cow_break). 1 if so
 // (m->lock held)
 static int lay_chunk(mm_t *m, vma_t *v, uint64_t va16) {
@@ -412,7 +405,6 @@ static int lay_chunk(mm_t *m, vma_t *v, uint64_t va16) {
   // Why Hypervisor.framework fails there is not known: a lone vCPU, outside the sandbox, reading such
   // pages (kicked meanwhile or not) never did.
   (void)*(volatile uint8_t *)pa_host(pa16);
-  win_map(m, va16, pa16, 1);
   if (v->prot & PROT_EXEC) sys_icache_invalidate(pa_host(pa16), CH);
   for (int k = 0; k < 4; k++) e[k] = (pa16 + k * PG) | PTE_SWF | PTE_COW;
   ST_ADD(st_lay, 1);
@@ -429,34 +421,36 @@ static void fault_around(mm_t *m, vma_t *v, uint64_t va16) {
     if (chunk_of(m, c, NULL)) return;
     if (!lay_chunk(m, v, c)) {
       uint64_t pa16 = chunk_alloc();
-      win_map(m, c, pa16, 0);
       chunk_populate(m, c, pa16);
     }
     chunk_validate(m, c);
   }
 }
 
-// the same, with m->lock held (the caller reads or writes the page before letting it go: no munmap between)
+// Make va present and, for a write, writable. Keep m->lock until the caller finishes with the frame.
 int fault_in_locked(mm_t *m, uint64_t va, int write) {
+  if (va >= mm_limit(m)) return -EFAULT;
   int r = -EFAULT;
   vma_t *v = vma_find(m, va);
   if (!v || !(v->prot & (PROT_READ | PROT_WRITE | PROT_EXEC)) || (write && !(v->prot & PROT_WRITE))) goto out;
   uint64_t va16 = CH_TRUNC(va);
   uint64_t *e = pte_walk(m, m->root, va, 1);
-  if (v->obj && v->skew) {  // a skew area's page: the object's 4 KB page itself, on its own (no window)
+  if ((*e & PTE_SINGLE) || (v->obj && v->skew)) {
+    // A private replacement already has its own exclusive frame. A skew shared view
+    // takes a reference to the object's actual 4 KB page on first touch.
     if (!has_frame(*e)) {
       uint64_t o = v->obj_off + (PG_TRUNC(va) - v->start), pa16 = sobj_chunk(v->obj, o / CH);
       __atomic_add_fetch(refs(pa16), 1, __ATOMIC_SEQ_CST);  // (a reference a page: unmap_range puts it)
-      *e = (pa16 + (o & (CH - 1))) | PTE_SKEW | PTE_SWF;
+      *e = (pa16 + (o & (CH - 1))) | PTE_SINGLE | PTE_SWF;
     }
-    if (!(*e & PTE_VALID)) *e = (*e & (PTE_ADDR | PTE_SKEW)) | program_pte(m, v->prot, 0);
+    if (!(*e & PTE_VALID)) *e = (*e & (PTE_ADDR | PTE_SINGLE)) | program_pte(m, v->prot, 0);
     r = 0;
     goto out;
   }
   if (v->obj) {  // a shared object's page: the object's chunk, never copied
     if (!has_frame(*e)) {
       uint64_t pa16 = sobj_chunk(v->obj, (v->obj_off + (va16 - v->start)) / CH);
-      if (!chunk_of(m, va16, NULL)) { __atomic_add_fetch(refs(pa16), 1, __ATOMIC_SEQ_CST); win_map(m, va16, pa16, 0); }
+      if (!chunk_of(m, va16, NULL)) __atomic_add_fetch(refs(pa16), 1, __ATOMIC_SEQ_CST);
       uint64_t *ce = pte_walk(m, m->root, va16, 1);
       for (int k = 0; k < 4; k++) if (!has_frame(ce[k]) && vma_find(m, va16 + k * PG) == v) ce[k] = (pa16 + k * PG) | PTE_SWF;
     }
@@ -470,17 +464,14 @@ int fault_in_locked(mm_t *m, uint64_t va, int write) {
     uint64_t pa16 = chunk_of(m, va16, NULL);
     if (!pa16 && !write && lay_chunk(m, v, va16)) {}  // the layer's pages themselves
     else {
-      if (!pa16) { pa16 = chunk_alloc(); win_map(m, va16, pa16, 0); }
-      else if (*refs(pa16) > 1) { cow_break(m, va16); pa16 = chunk_of(m, va16, NULL); }  // shared: copy before writing new pages
+      if (!pa16) pa16 = chunk_alloc();
+      else if (chunk_owners(pa16) > 1) { cow_break(m, va16); pa16 = chunk_of(m, va16, NULL); }  // shared: copy before writing new pages
       chunk_populate(m, va16, pa16);
     }
   }
-  if (write) {  // copy a chunk still shared; one no longer shared may still be read-only in the window
+  if (write) {  // a sole owner may still have write-protected PTEs
     uint64_t pa16 = chunk_of(m, va16, NULL);
-    // A new mapping in a hole can share the host window chunk with
-    // watched pages even though its own PTE has no COW bit.
-    if ((*e & PTE_COW) || *refs(pa16) > 1 || (m->fex && !win_writable(m, va16))) cow_break(m, va16);
-    else win_protect(m, va16, 0);
+    if ((*e & PTE_COW) || chunk_owners(pa16) > 1) cow_break(m, va16);
   }
   if (!(*e & PTE_VALID)) *e = (*e & PTE_ADDR) | program_pte(m, v->prot, (*e & PTE_COW) != 0);
   chunk_validate(m, va16);
@@ -501,83 +492,61 @@ mm_t *mm_fork(mm_t *p) {
   mm_t *c = mm_new();
   c->membarrier = p->membarrier;  // (membarrier's registrations: a fork's too, as Linux's)
   pthread_mutex_lock(&p->lock);
-  c->objs = p->objs;
-  c->skews = p->skews;  // (its skew areas are the child's too: read under the lock its areas are copied under)
+  c->x86 = p->x86;
+  c->blobs = p->blobs;
+  vma_t **tail = &c->vmas;
   for (vma_t *v = p->vmas; v; v = v->next) {
     vma_t *n = malloc(sizeof *n);
     *n = *v;
     vma_hold(n);
     n->next = NULL;
     n->locked = 0;  // (a fork's memory is not locked: Linux's)
-    vma_insert(c, n);
+    *tail = n;
+    tail = &n->next;
   }
-  // Copy-on-write chunks in a row go through the window together: the parent's made read-only and the
-  // child's mapped from the parent's in one call each per run, not two per 16 KB chunk (which was most
-  // of a fork's cost for a process with some memory in use)
-  uint64_t run_start = 0, run_end = 0;
-  // the buffers other tasks of this address space have in host calls, gathered once (busy_in walked
-  // the whole process table for every chunk); proc_lock is held by the caller
-  uint64_t busy[2 * 64];
-  int nbusy = busy_ranges(p, busy, 64), busy_all = nbusy < 0;  // (more than 64: ask busy_in as before)
-#define FLUSH_RUN() do { if (run_end > run_start) { \
-      mach_vm_protect(mach_task_self(), WA(p, run_start), run_end - run_start, FALSE, VM_PROT_READ); \
-      win_ro_mark(p, run_start, run_end, 1); \
-      void *dst_ = (void *)WA(c, run_start); \
-      int kr_ = host_remap(dst_, (void *)WA(p, run_start), run_end - run_start); \
-      if (kr_) DIE("window remap (fork): %d", kr_); \
-      win_ro_mark(c, run_start, run_end, 1); /* (read-only as the parent's it was remapped from; its slot made by WA) */ \
-    } run_start = run_end = 0; } while (0)
   for (vma_t *v = p->vmas; v; v = v->next) {
     for (uint64_t va16 = CH_TRUNC(v->start); va16 < v->end; va16 += CH) {
       uint64_t *e;
       uint64_t pa16 = chunk_of(p, va16, &e);
       if (!e) { va16 = pte_skip(p, va16) - CH; continue; }  // no table here: as far as one is missing
-      for (int k = 0; k < 4; k++) {  // this area's skew pages: the object's, shared (a reference each)
+      for (int k = 0; k < 4; k++) {  // this area's independent pages
         uint64_t va = va16 + k * PG;
-        if (va < v->start || va >= v->end || !(e[k] & PTE_SKEW) || !has_frame(e[k])) continue;
-        __atomic_add_fetch(refs(CH_TRUNC(e[k] & PTE_ADDR)), 1, __ATOMIC_SEQ_CST);
-        pte_walk(c, c->root, va, 1)[0] = e[k];
+        if (va < v->start || va >= v->end || !(e[k] & PTE_SINGLE) || !has_frame(e[k])) continue;
+        uint64_t entry = e[k], frame = entry & PTE_ADDR;
+        if (v->flags & MAP_SHARED) __atomic_add_fetch(refs(frame), 1, __ATOMIC_SEQ_CST);
+        else {  // a replacement beside a pinned page, kept exclusive even through fork
+          uint64_t cp = chunk_alloc();
+          memcpy(pa_host(cp), pa_host(frame), PG);
+          entry = (entry & ~PTE_ADDR) | cp;
+        }
+        *pte_walk(c, c->root, va, 1) = entry;
       }
       if (!pa16 || chunk_of(c, va16, NULL)) continue;  // nothing there, or done for a neighbouring area
       int sharedmap = 0;  // (MAP_SHARED chunks stay shared even during a host read)
-      for (int k = 0; k < 4; k++) if (has_frame(e[k]) && !(e[k] & PTE_SKEW)) {
+      for (int k = 0; k < 4; k++) if (has_frame(e[k]) && !(e[k] & PTE_SINGLE)) {
         vma_t *pv = vma_find(p, va16 + k * PG);
         if (pv && (pv->flags & MAP_SHARED)) sharedmap = 1;
       }
-      int busy_here = 0;
-      if (busy_all) busy_here = busy_in(p, va16);
-      else for (int b = 0; b < nbusy && !busy_here; b++) busy_here = busy[2 * b + 1] > va16 && busy[2 * b] < va16 + CH;
-      if (busy_here && !sharedmap) {  // the host kernel may write this chunk any moment: the child gets its copy now
-        FLUSH_RUN();
+      if (chunk_pinned(pa16) && !sharedmap) {  // the host kernel may write this chunk any moment: the child gets its copy now
         uint64_t cp = chunk_alloc();
         memcpy(pa_host(cp), pa_host(pa16), CH);
-        win_map(c, va16, cp, 0);
         uint64_t *ce = pte_walk(c, c->root, va16, 1);
-        for (int k = 0; k < 4; k++) if (has_frame(e[k]) && !(e[k] & PTE_SKEW)) {
-          ce[k] = (cp + k * PG) | (e[k] & ~(PTE_ADDR | PTE_COW | PTE_FEX));
-          if (e[k] & PTE_FEX) ce[k] &= ~PTE_AP_RO;
+        for (int k = 0; k < 4; k++) {
+          if (!has_frame(e[k]) || (e[k] & PTE_SINGLE)) continue;
+          vma_t *pv = vma_find(p, va16 + k * PG);
+          ce[k] = (cp + k * PG) | ((e[k] & PTE_VALID) ? program_pte(c, pv->prot, 0) : PTE_SWF);
         }
         continue;
       }
       if (!is_lay(pa16)) __atomic_add_fetch(refs(pa16), 1, __ATOMIC_SEQ_CST);  // (a layer's counts no references)
-      if (sharedmap) {
-        FLUSH_RUN();
-        win_map(c, va16, pa16, 0);
-      } else {  // into the run, unless it starts a new one (a gap, or another 1 GB slot)
-        if (run_end != va16 || (va16 >> REGION_BITS) != (run_start >> REGION_BITS)) { FLUSH_RUN(); run_start = va16; }
-        run_end = va16 + CH;
-      }
       uint64_t *ce = pte_walk(c, c->root, va16, 1);
       for (int k = 0; k < 4; k++) {
-        if (!has_frame(e[k]) || (e[k] & PTE_SKEW)) continue;  // (skew pages: above)
+        if (!has_frame(e[k]) || (e[k] & PTE_SINGLE)) continue;  // (independent pages: above)
         if (!sharedmap) e[k] |= PTE_COW | ((e[k] & PTE_VALID) ? PTE_AP_RO : 0);
         ce[k] = e[k] & ~PTE_FEX;  // the child has its own translation cache
       }
     }
   }
-  FLUSH_RUN();
-#undef FLUSH_RUN
-  c->x86 = p->x86;
   c->brk_base = p->brk_base; c->brk_cur = p->brk_cur; c->mmap_top = p->mmap_top;
   tlb_changed(p);
   pthread_mutex_unlock(&p->lock);
@@ -587,25 +556,12 @@ mm_t *mm_fork(mm_t *p) {
 void mm_put(mm_t *m) {
   if (__atomic_sub_fetch(&m->users, 1, __ATOMIC_SEQ_CST)) return;
   writeback(m, 0, VA_SIZE);
-  m->dying = 1;
   fex_destroy(m->fex);
   for (size_t k = 0; k < m->njit; k++) chunk_put(m->jit_chunks[k]);
   free(m->jit_chunks);
   for (vma_t *v = m->vmas; v;) { vma_t *n = v->next; unmap_range(m, v->start, v->end); vma_release(v); free(v); v = n; }
   for (size_t k = 0; k < m->ntables; k++) chunk_put(m->tables[k]);
   free(m->tables);
-  // the slots it used, emptied a gigabyte at a time; the window then waits for the next address space
-  int clean = 1;  // (a slot that could not be emptied may still alias freed chunks: then no reuse)
-  for (int k = 0; k < WIN_SLOTS; k++)
-    if (m->slot_region[k] && mmap((void *)(m->window + ((uint64_t)k << REGION_BITS)), 1ull << REGION_BITS, PROT_NONE,
-                                  MAP_FIXED | MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0) == MAP_FAILED) clean = 0;
-  os_unfair_lock_lock(&win_pool_lock);
-  int pooled = clean && nwin_pool < WIN_POOL;
-  if (pooled) win_pool[nwin_pool++] = m->window;
-  os_unfair_lock_unlock(&win_pool_lock);
-  if (!pooled) munmap((void *)m->window, WIN_SIZE + (1ull << REGION_BITS));
-  for (unsigned k = 0; k < NREGIONS >> 10; k++) free(m->slot_tab[k]);
-  for (int k = 0; k < WIN_SLOTS; k++) free(m->win_ro[k]);
   pthread_mutex_destroy(&m->lock);
   free(m);
 }
@@ -613,6 +569,7 @@ void mm_put(mm_t *m) {
 // neighbours alike in every respect but their range become one area again: a JIT flipping the
 // protection of its code page by page would otherwise grow the list without end
 static void vma_merge(mm_t *m, uint64_t start, uint64_t end) {
+  m->last_vma = NULL;
   for (vma_t *v = m->vmas; v && v->next;) {
     vma_t *n = v->next;
     if (n->start > end) break;
@@ -629,6 +586,8 @@ static void vma_merge(mm_t *m, uint64_t start, uint64_t end) {
 
 int64_t vm_mprotect(mm_t *m, uint64_t addr, uint64_t len, int prot) {
   if (addr & (PG - 1)) return -EINVAL;
+  if (!mm_range_ok(m, addr, len)) return -ENOMEM;
+  if (!len) return 0;
   uint64_t end = PG_ROUND(addr + len);
   // every page of the range must be in some area: one walk of the sorted list
   uint64_t covered = addr;
@@ -662,8 +621,8 @@ int64_t vm_mprotect(mm_t *m, uint64_t addr, uint64_t len, int prot) {
     if (!e) { va = pte_skip(m, va) - PG; continue; }  // no table here: as far as one is missing
     if (!(*e & PTE_VALID)) continue;
     tlb_changed(m);
-    if (!prot) { *e = (*e & (PTE_ADDR | PTE_COW | PTE_SKEW)) | PTE_SWF; continue; }
-    *e = (*e & (PTE_ADDR | PTE_SKEW)) | program_pte(m, prot, (*e & PTE_COW) != 0);
+    if (!prot) { *e = (*e & (PTE_ADDR | PTE_COW | PTE_SINGLE)) | PTE_SWF; continue; }
+    *e = (*e & (PTE_ADDR | PTE_SINGLE)) | program_pte(m, prot, (*e & PTE_COW) != 0);
   }
   return 0;
 }
@@ -701,10 +660,6 @@ void vm_mlock_all(mm_t *m, int lock) {
   if (m->vmas) vma_merge(m, 0, VA_SIZE);
 }
 
-// a guest range the page tables can name: pte_walk reads only the low 48 bits, so anything above would
-// alias a low address
-int va_range_ok(uint64_t va, uint64_t len) { return va < VA_SIZE && len <= VA_SIZE - va && PG_ROUND(va + len) <= VA_SIZE; }
-
 int64_t vm_brk(mm_t *m, uint64_t want) { return vm_brk_prot(m, want, PROT_READ | PROT_WRITE); }
 // prot: the new pages' (personality's READ_IMPLIES_EXEC: executable too, as Linux's data default)
 int64_t vm_brk_prot(mm_t *m, uint64_t want, int prot) {
@@ -714,15 +669,41 @@ int64_t vm_brk_prot(mm_t *m, uint64_t want, int prot) {
     for (vma_t *v = m->vmas; v; v = v->next) if (v->start < new_end && v->end > old_end) return m->brk_cur;
     vma_add(m, old_end, new_end, prot, MAP_PRIVATE, -1, 0, 0);
   } else if (new_end < old_end) {
-    vma_cut(m, new_end, old_end);
     unmap_range(m, new_end, old_end);
+    vma_cut(m, new_end, old_end);
   }
   m->brk_cur = want;
   return want;
 }
 
+// One byte per guest page. A reservation can span terabytes. Do not allocate a page table
+// or fault in the pages being queried. Copy each batch after releasing the mm lock.
+int64_t vm_mincore(mm_t *m, uint64_t start, uint64_t len, uint64_t vec) {
+  if (start & (PG - 1)) return -EINVAL;
+  if (!mm_range_ok(m, start, len)) return -ENOMEM;
+  uint64_t end = start + len;
+  while (start < end) {
+    uint8_t buf[512];
+    size_t n = 0;
+    pthread_mutex_lock(&m->lock);
+    vma_t *v = vma_find(m, start);
+    for (; start < end && n < sizeof buf; start += PG) {
+      if (v && start >= v->end) v = v->next;
+      if (!v || start < v->start) break;
+      uint64_t *e = pte_walk(m, m->root, start, 0);
+      buf[n++] = e && has_frame(*e);
+    }
+    pthread_mutex_unlock(&m->lock);
+    if (!n) return -ENOMEM;
+    if (user_write(m, vec, buf, n)) return -EFAULT;
+    vec += n;
+  }
+  return 0;
+}
+
 // MADV_DONTNEED: private anonymous pages read as zero afterwards
 int64_t vm_madvise(mm_t *m, uint64_t addr, uint64_t len, int advice) {
+  if (!mm_range_ok(m, addr, len)) return -EINVAL;
   if (advice != 4 || (addr & (PG - 1))) return 0;
   fex_invalidate(m->fex, addr, PG_ROUND(addr + len));
   uint64_t end = PG_ROUND(addr + len);
@@ -734,7 +715,7 @@ int64_t vm_madvise(mm_t *m, uint64_t addr, uint64_t len, int advice) {
     if (!e || !has_frame(*e)) continue;  // (a page without a frame first: most of a GC's range, and no area to look up)
     if (!v || va < v->start || va >= v->end) v = vma_find(m, va);  // (the same area while the range is in it)
     if (!v || v->fd >= 0 || (v->flags & MAP_SHARED)) continue;
-    if (*refs(chunk_of(m, CH_TRUNC(va), NULL)) > 1) cow_break(m, CH_TRUNC(va));
+    if (!(*e & PTE_SINGLE) && chunk_owners(*e & PTE_ADDR) > 1) cow_break(m, CH_TRUNC(va));
     memset(pa_host(*e & PTE_ADDR), 0, PG);
   }
   return 0;

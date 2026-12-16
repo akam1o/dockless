@@ -83,9 +83,11 @@ static int legacy(void) {
   // epoll: the data given back in x86-64's packed event
   int ep = syscall(SYS_epoll_create, 1), bad = syscall(SYS_epoll_create, 0);
   struct epoll_event ev = {EPOLLIN, {.u64 = 0x1122334455667788ULL}}, out[2];
+  out[1].events = 0x12345678;
   epoll_ctl(ep, EPOLL_CTL_ADD, p[0], &ev);
   write(p[1], "y", 1);
   int n = syscall(SYS_epoll_wait, ep, out, 2, 1000);
+  if (n == 1 && out[1].events != 0x12345678) return 1;  // only one packed event was returned
   printf("epoll %d %d %d %d\n", bad, n, out[0].events == EPOLLIN, out[0].data.u64 == 0x1122334455667788ULL);
   // getdents: the old struct (its type last), every entry of a directory, a small buffer read again
   mkdir("/tmp/x86dents", 0755);
@@ -129,6 +131,30 @@ static volatile int ticks, flag;
 static void on_tick(int s) { (void)s; ticks++; flag = 1; }
 static sigjmp_buf faulted;
 static void on_segv(int s, siginfo_t *si, void *uc) { (void)s; (void)uc; siglongjmp(faulted, si->si_addr == (void *)16 ? 1 : 2); }
+
+static void fault_reason(int s, siginfo_t *si, void *uc) {
+  (void)s; (void)uc;
+  siglongjmp(faulted, si->si_code);
+}
+
+// Replacing a reservation with PROT_NONE keeps it mapped. Removing it changes si_code.
+static int decommit(void) {
+  struct sigaction sa = {.sa_sigaction = fault_reason, .sa_flags = SA_SIGINFO};
+  sigemptyset(&sa.sa_mask);
+  if (sigaction(SIGSEGV, &sa, NULL)) return 1;
+  int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+  char *p = mmap(NULL, 0x31000, PROT_NONE, flags, -1, 0);
+  if (p == MAP_FAILED || mprotect(p + 4096, 65536, PROT_READ | PROT_WRITE)) return 2;
+  volatile char *object = p + 0xc008;
+  *object = 42;
+  if (mmap(p, 0x31000, PROT_NONE, flags | MAP_FIXED, -1, 0) != p) return 3;
+  int code = sigsetjmp(faulted, 1);
+  if (!code) { (void)*object; return 4; }
+  if (code != SEGV_ACCERR || munmap(p, 0x31000)) return 5;
+  code = sigsetjmp(faulted, 1);
+  if (!code) { (void)*object; return 6; }
+  return code == SEGV_MAPERR ? 0 : 7;
+}
 
 static volatile long uc_rdi, uc_rsi, uc_rdx, uc_rsp;
 static void on_usr1(int s, siginfo_t *si, void *ucv) {
@@ -555,6 +581,7 @@ static int reset_stream(void) {
 }
 
 int main(int argc, char **argv) {
+  if (argc > 1 && !strcmp(argv[1], "decommit")) return decommit();
   if (argc > 1 && !strcmp(argv[1], "lookup")) return lookup();
   if (argc > 1 && !strcmp(argv[1], "reset")) return reset_threads();
   if (argc > 1 && !strcmp(argv[1], "stream")) return reset_stream();

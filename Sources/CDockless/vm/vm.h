@@ -2,12 +2,8 @@
 // and system calls are host code. vcpu.h supplies EL0 execution.
 //
 // Memory. Guest physical memory is one shared host region mapped at RAM_IPA, handed out in 16 KB
-// chunks (the host's page size) although the guest's pages are 4 KB. Each address space (mm) also has
-// a host window: a 512 GB reservation of 1 GB slots, each guest region given one as it comes into use
-// (a slot table translates; a region's neighbours get the neighbouring slots where those are free,
-// so a buffer across a region edge is contiguous only then, which span_ok checks). The system-call
-// layer (sys/) reaches guest memory with plain pointers through gx().
-// A window page the guest has not touched yet faults in from the host side too (host_fault).
+// chunks. A guest page is 4 KB. Host code walks the same page tables as the guest CPU and
+// accesses each frame through pa_host. vm/guest.c handles checked copies and pinned I/O.
 #pragma once
 #include "../internal.h"
 #include "vcpu.h"
@@ -39,10 +35,6 @@
 #define RAM_SIZE (16ull << 30)
 #define VA_BITS 48
 #define VA_SIZE (1ull << VA_BITS)
-#define REGION_BITS 30                       // the window maps the address space 1 GB at a time
-#define WIN_SLOTS 512                        // a 512 GB window per address space
-#define WIN_SIZE ((uint64_t)WIN_SLOTS << REGION_BITS)
-#define NREGIONS (1u << (VA_BITS - REGION_BITS))
 #define PTE_VALID 1ull
 #define PTE_TABLE 3ull
 #define PTE_PAGE 3ull
@@ -55,8 +47,8 @@
 #define PTE_UXN (1ull << 54)
 #define PTE_COW (1ull << 55)  // software: write-protected until the chunk is copied
 #define PTE_SWF (1ull << 56)  // software, in an invalid entry: the page has its frame and contents, no access yet
-#define PTE_SKEW (1ull << 57) // software: a page of a shared object's area not lined up with its chunks (vma_t skew), on
-                              // its own: its frame one 4 KB page of an object's chunk, counted per page, no window
+#define PTE_SINGLE (1ull << 57) // software: own frame reference, for a skew object page or a private page
+                                // replacing part of a chunk held by a host call
 #define PTE_FEX (1ull << 58)  // private JIT chunk, guarded until the next write
 #define PTE_ADDR 0x0000FFFFFFFFF000ull
 
@@ -71,16 +63,15 @@ typedef struct vma {
   struct sobj *obj; // MAP_SHARED file or SysV segment: its pages are the object's, shared by every mapping
   uint64_t obj_off; // object offset of start
   int skew;         // the object's area at an address its 16 KB chunks do not line up with (another 4 KB phase in a
-                    // chunk: CoreCLR's W^X views of its memfd): its pages are each the object's 4 KB page (PTE_SKEW),
-                    // one memory with the other views, but the host window cannot show them (one 16 KB host page a
-                    // chunk): host code reads and writes them through the page tables (user_read, io_plan)
+                    // chunk: CoreCLR's W^X views of its memfd): its pages are each the object's 4 KB page (PTE_SINGLE),
+                    // the same physical page as in all the other views
   struct vma *next;
 } vma_t;
 
 // A shared object: memory every MAP_SHARED mapping of one file (or one SysV segment) uses, in chunks
 // made on first touch. A file's chunks start as its bytes and go back to it on writeback.
 typedef struct sobj {
-  int refs;                 // areas mapping it, plus one for a SysV segment that still exists
+  int refs;                 // areas, live SysV segments, shared futex waiters and device I/O pins
   uint64_t dev, ino;        // a file's identity (ino 0: a segment)
   int fd;                   // the file, or -1
   int fd_old;               // a read-only fd fd replaced, kept open until the object goes (writeback may be using it)
@@ -100,34 +91,30 @@ struct mm {
   uint64_t watch_seq;  // protection changes pending a vCPU TLB flush
   uint64_t *jit_chunks;
   size_t njit, cap_jit;
-  pthread_mutex_t lock;  // recursive: a host fault may come while this thread works on the mm
-  uint64_t root;         // level-1 table PA
+  pthread_mutex_t lock;  // areas, page tables and the transition from translation to a pin
+  uint64_t root;         // root table IPA
   int asid;
-  uint64_t window;       // host address of a 512 GB reservation; each 1 GB slot holds one guest region
-  uint16_t *slot_tab[NREGIONS >> 10];  // region -> slot + 1, in blocks of 1024 regions
-  uint32_t slot_region[WIN_SLOTS];     // slot -> region + 1
-  uint64_t *win_ro[WIN_SLOTS];         // per slot, a bit per chunk: read-only in the window (NULL: none yet; win_protect)
-  int slot_hint;
-  os_unfair_lock slot_lock;
-  vma_t *vmas;
+  uint64_t serial;       // unique for the lifetime of any cached leaf table
+  vma_t *vmas, *last_vma;  // the last hit, cleared before cutting or merging areas
   uint64_t brk_base, brk_cur, mmap_top;
   uint64_t *tables;      // chunks holding page tables, freed with the mm
   size_t ntables, cap_tables;
   uint64_t table_next;   // next free 4 KB in the last table chunk (0: none)
   int users;
   int tlb_dirty;         // changes by a non-task thread or an exiting task: the next to go in flushes
-  int dying;             // being torn down: its window is reset whole afterwards, not chunk by chunk
   int lock_future;       // mlockall's MCL_FUTURE: its new areas locked (none after a fork or an exec)
   int membarrier;        // membarrier's registrations: PRIVATE_EXPEDITED 1, its SYNC_CORE 2 (none after an exec)
-  int objs;              // an object area was made here (io_plan then pins object pages)
-  int skews;             // a skew area was made here (vma_t skew): host addresses of a page then looked up (vm_gh)
+  int blobs;             // a device object has been mapped here
 };
 static inline uint64_t mm_limit(const mm_t *m) {
   return m->x86 == X86_32 ? I386_LIMIT : m->x86 ? X86_LIMIT : VA_SIZE;
 }
+// pte_walk uses only the low 48 bits. x86 programs also have to stay below
+// the engine's own stage-1 mappings. All three limits are page aligned.
+static inline int mm_range_ok(const mm_t *m, uint64_t va, uint64_t len) {
+  return va < mm_limit(m) && len <= mm_limit(m) - va;
+}
 static inline uint64_t mm_stack_top(const mm_t *m) { return mm_limit(m) - PG; }
-#define WA(m, va) win_va((m), (va), 1)
-#define WIN_POOL 8
 
 // ---- tasks: one guest thread on one host thread and one vCPU
 typedef struct proc proc_t;
@@ -176,7 +163,7 @@ typedef struct vtask {
   int last_nr, in_call;          // for the SIGINFO dump
   int rekicking;                 // a retry chain for this task is running (atomic)
   uint64_t serial;               // unique for the dockless process's life: a tid may come back
-  uint64_t busy_start, busy_end; // a buffer the host kernel may be writing while this task waits in a call
+
   int in_stop;                   // waiting while its process is stopped
   int fault_sig, fault_code;     // a synchronous signal being delivered: its siginfo
   uint64_t fault_addr;
@@ -269,7 +256,7 @@ struct proc {
 #define MAXPROC 4096
 #define FD_MAX 1048576  // guest fd numbers, as Linux's default nr_open
 
-// ---- futexes: wait queues keyed by (mm, address) for private ones, by host address for shared ones
+// ---- futexes: (mm, guest VA) for private memory, frame IPA and offset for shared memory
 typedef struct fwaiter { uint64_t key1, key2; uint32_t bits; int woken; pthread_cond_t cond; struct fwaiter *next; } fwaiter_t;
 #define FBUCKETS 256
 #define SIGBIT(n) (1ull << ((n) - 1))
@@ -317,7 +304,7 @@ extern void (*dkl_rights_hook)(int via, const char *to, const int *h, int n, int
 
 // shared between this module's files
 extern uint8_t *ram;
-extern uint32_t *chunk_refs;
+extern uint64_t *chunk_refs;
 extern int nfile_sobjs;
 extern int next_asid;
 extern __thread vtask_t *self;
@@ -356,26 +343,18 @@ void sobj_get(sobj_t *o);
 int sobj_tryget(sobj_t *o);
 void sobj_put(sobj_t *o);
 uint64_t sobj_chunk(sobj_t *o, size_t i);
-void sobj_io(int hfd, uint64_t fileoff, uint64_t va, uint64_t len, const uint8_t *src);
+void sobj_written(int hfd, uint64_t fileoff, uint64_t len, const uint8_t *src);
 void sobj_sync(int hfd, uint64_t off, uint64_t len, int reload);
 void sobj_truncate_st(const struct stat *stp, uint64_t size);
 void sobj_truncate(int hfd, uint64_t size);
 void vma_hold(vma_t *v);
 void vma_release(vma_t *v);
-uint64_t win_va(mm_t *m, uint64_t va, int alloc);
-uint64_t win_guest(mm_t *m, uint64_t h);
 uint64_t table_alloc(mm_t *m);
 uint64_t *pte_walk(mm_t *m, uint64_t root, uint64_t va, int alloc);
 uint64_t pte_skip(mm_t *m, uint64_t va);
 uint64_t pte_bits(int prot, int cow);
 // Share src's pages at the fixed address dst in this task for len bytes. Returns 0 or the Mach error code.
 int host_remap(void *dst, const void *src, uint64_t len);
-int win_protect(mm_t *m, uint64_t va16, int ro);
-void win_map(mm_t *m, uint64_t va16, uint64_t pa16, int ro);
-void win_unmap(mm_t *m, uint64_t va16);
-void win_ro_mark(mm_t *m, uint64_t start, uint64_t end, int ro);
-int win_writable(mm_t *m, uint64_t va16);  // a mapped chunk not marked read-only in the window
-  // whole chunks made read-only (or writable) in the window by hand
 mm_t *mm_new(void);
 vma_t *vma_find(mm_t *m, uint64_t va);
 uint64_t chunk_of(mm_t *m, uint64_t va16, uint64_t **ptes);
@@ -383,11 +362,6 @@ void unmap_range(mm_t *m, uint64_t start, uint64_t end);
 void writeback(mm_t *m, uint64_t start, uint64_t end);
 void vma_cut(mm_t *m, uint64_t start, uint64_t end);
 void vma_add(mm_t *m, uint64_t start, uint64_t end, int prot, int flags, int fd, uint64_t off, uint64_t filesz);
-// host code's address of guest va (present): the window's, or a skew area page's frame's (good to its page's end)
-uint64_t vm_gh(mm_t *m, uint64_t va);
-typedef struct { uint64_t pa; sobj_t *blob; } obj_pin_t;
-uint64_t obj_pin(mm_t *m, uint64_t va, obj_pin_t *pin);
-void obj_unpin(obj_pin_t pin);
 // the same for a shared object's area (o at obj_off, skew as vma_t's): the object set before any page of it is given one
 void vma_add_obj(mm_t *m, uint64_t start, uint64_t end, int prot, sobj_t *o, uint64_t obj_off, int skew);
 uint64_t vma_gap(mm_t *m, uint64_t len);
@@ -423,9 +397,9 @@ void gpu_drain(void);  // no engine locks held
 void gpu_closed(int h);  // a host fd's last reference gone
 int64_t vm_mremap(mm_t *m, uint64_t old, uint64_t olen, uint64_t nlen, int flags, uint64_t naddr);
 int64_t vm_mprotect(mm_t *m, uint64_t addr, uint64_t len, int prot);
-int va_range_ok(uint64_t va, uint64_t len);
 int64_t vm_brk(mm_t *m, uint64_t want);
 int64_t vm_brk_prot(mm_t *m, uint64_t want, int prot);
+int64_t vm_mincore(mm_t *m, uint64_t start, uint64_t len, uint64_t vec);
 int64_t vm_madvise(mm_t *m, uint64_t addr, uint64_t len, int advice);
 int vsfd_of(int h);
 int vino_of(int h);
@@ -513,8 +487,6 @@ int64_t do_shmget(int key, uint64_t size, int flags);
 int64_t do_shmat(vtask_t *t, int id, uint64_t addr, int flags);
 int64_t do_shmdt(vtask_t *t, uint64_t addr);
 int64_t do_shmctl(int id, int cmd, uint64_t buf);
-int busy_ranges(mm_t *m, uint64_t *out, int max);
-int busy_in(mm_t *m, uint64_t va16);
 void known_free(vino_t *v, int i);
 int64_t ino_init(proc_t *p, int flags);
 int64_t ino_add(proc_t *p, int fd, const char *guest, uint32_t mask);
@@ -531,7 +503,10 @@ int64_t do_waitid(vtask_t *t, int idtype, int id, uint64_t infop, int options);
 int64_t do_kill(vtask_t *t, int pid, int sig);
 int64_t do_tkill(vtask_t *by, int tgid, int tid, int sig);
 int64_t do_sigqueue(vtask_t *by, int tgid, int tid, int sig, const uint8_t info[128]);
-int user_ok(mm_t *m, uint64_t va, uint64_t len);
+// One guest byte through the PTE, with m->lock held, valid only to this page's end. NULL on fault.
+uint64_t guest_pa_locked(mm_t *m, uint64_t va, int write);
+void *guest_ptr_locked(mm_t *m, uint64_t va, int write);
+int user_rw(mm_t *m, uint64_t va, uint64_t len, int write);
 // seccomp (vm/seccomp.c): a call's judgement at its entry (0: made; 1: not, *ret its result; 2: the thread is
 // done; 3: the whole process), by its architecture's AUDIT_ARCH_* and its number there
 #define AUDIT_ARCH_AARCH64 0xC00000B7u
@@ -544,7 +519,6 @@ void seccomp_fork(vtask_t *from, vtask_t *to);
 void seccomp_start(vtask_t *t);  // the --seccomp filter (seccomp_load's) on the first process
 void seccomp_drop(vtask_t *t);
 int seccomp_status(vtask_t *t, int *filters);
-int user_str(mm_t *m, uint64_t va, char *buf, size_t n);  // a guest string copied out: -EFAULT, or -ENAMETOOLONG past n
 void fd_tables_init(void);
 int vm_syscall(vtask_t *t);
 #define DKL_X86 0x10000  // x8 = DKL_X86 + an x86-64 system call's number: internal to vm/x86.c
@@ -600,14 +574,17 @@ void limits_lines(FILE *f, proc_t *p);  // /proc/<pid>/limits
 #define LAY_IPA (RAM_IPA + RAM_SIZE)
 #define LAY_SIZE (32ull << 30)
 extern uint8_t *lay;
-extern uint32_t lay_refs;
+extern uint64_t lay_refs;
 uint64_t lay_ipa(int fd, uint64_t *len);
 extern uint64_t st_lay, st_fread;  // (DOCKLESS_STATS) file chunks given the layer's pages, and read into memory
 static inline int is_lay(uint64_t pa) { return pa >= LAY_IPA; }
 static inline void *pa_host(uint64_t pa) { return is_lay(pa) ? lay + (pa - LAY_IPA) : ram + (pa - RAM_IPA); }
-static inline uint32_t *refs(uint64_t pa) { return is_lay(pa) ? &lay_refs : &chunk_refs[(pa - RAM_IPA) / CH]; }
-// The window maps whole chunks, so the host can write any page of a mapped chunk. Every page of a
-// mapped chunk that an area covers therefore has its contents from the moment the chunk is mapped
-// (a valid entry, or an invalid one carrying the frame), and a chunk shared copy-on-write is mapped
-// read-only in the window so that a host write faults and copies it too.
+static inline uint64_t *refs(uint64_t pa) { return is_lay(pa) ? &lay_refs : &chunk_refs[(pa - RAM_IPA) / CH]; }
+// Low word: backing owners. High word: temporary I/O pins. A single atomic decrement of
+// either frees the chunk only when both counts reach zero. Pins never imply COW ownership.
+#define CHUNK_PIN (1ull << 32)
+static inline uint32_t chunk_owners(uint64_t pa) { return (uint32_t)__atomic_load_n(refs(pa), __ATOMIC_SEQ_CST); }
+static inline int chunk_pinned(uint64_t pa) { return __atomic_load_n(refs(pa), __ATOMIC_SEQ_CST) >= CHUNK_PIN; }
+void chunk_unpin(uint64_t pa);
+// An invalid PTE can retain its frame across a PROT_NONE interval.
 static inline int has_frame(uint64_t e) { return (e & PTE_VALID) || (e & PTE_SWF); }

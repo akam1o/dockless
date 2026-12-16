@@ -151,10 +151,6 @@ make clean                     # bin, .build and .test-data
 ## Debugging
 
 - `DOCKLESS_DEBUG=1` traces every system call; `DOCKLESS_VMLOG=1` the VM's exits.
-- Set `DOCKLESS_VMA_HISTORY=1` on the host engine to keep the last 4096 mapping changes
-  per address space. On a fault in an unmapped or PROT_NONE page, stderr shows the changes
-  covering that address in order. The source distinguishes x86 calls from the runner's own
-  calls. System call numbers use the engine's arm64 numbering. Protection -1 means unmapped.
 - `DOCKLESS_STATS=1` says where a container's time went: guest time, system calls by number, faults,
   parks, forks.
 - `kill -INFO` on dockless lists the container's processes and threads and what each is waiting in,

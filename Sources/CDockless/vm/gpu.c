@@ -217,6 +217,13 @@ void res_reap(void) {
     r = next;
   }
 }
+// Only a GPU blob replaces the backing of a chunk of guest RAM at its fixed IPA.
+int host_remap(void *dst, const void *src, uint64_t len) {
+  mach_vm_address_t t = (mach_vm_address_t)dst;
+  vm_prot_t cp, mp;
+  return mach_vm_remap(mach_task_self(), &t, len, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(),
+                       (mach_vm_address_t)src, FALSE, &cp, &mp, VM_INHERIT_NONE);
+}
 static int blob_remap(void *host, void *src) { return host_remap(host, src, CH); }
 int (*gpu_vm_unmap)(uint64_t, uint64_t) = vcpu_vm_unmap;
 int (*gpu_vm_map)(void *, uint64_t, uint64_t, int) = vcpu_vm_map;

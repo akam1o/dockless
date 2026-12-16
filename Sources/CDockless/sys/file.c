@@ -157,19 +157,23 @@ static void dir_release(dirstream_t *ds) {
 // Host directories and directories still in the image use the same Linux records.
 // getdents puts the type at the very end, getdents64 just before the name.
 size_t linux_dirent(char *dst, size_t space, uint64_t ino, uint64_t next, int type, const char *name) {
-  size_t word = sys_old_getdents && sys_x86 == X86_32 ? 4 : 8;
+  int old = sys_x86_nr == 78;
+  size_t word = old && sys_x86 == X86_32 ? 4 : 8;
   size_t header = 2 * word + 2, len = strlen(name) + 1;
   size_t size = (header + 1 + len + word - 1) & ~(word - 1);
-  if (size > space) return 0;
+  if (size > space) return size;
+  memset(dst, 0, size);
   uint16_t reclen = (uint16_t)size;
   memcpy(dst, &ino, word);
   memcpy(dst + word, &next, word);
   memcpy(dst + 2 * word, &reclen, 2);
-  dst[sys_old_getdents ? size - 1 : header] = (char)type;
-  memcpy(dst + header + !sys_old_getdents, name, len);
+  dst[old ? size - 1 : header] = (char)type;
+  memcpy(dst + header + !old, name, len);
   return size;
 }
-int64_t do_getdents64(int fd, char *buf, size_t n) {
+// n bytes of buf can be written, of the room the caller asked for: an entry that fits the room but not n is EFAULT
+// (the rest of the guest's buffer not mapped), as Linux faults only on the bytes it writes
+int64_t do_getdents64_room(int fd, char *buf, size_t n, size_t room) {
   if (fd < 0) return -9;
   int64_t err = 0;
   dirstream_t *ds = dir_take(fd, 1, &err);
@@ -184,12 +188,13 @@ int64_t do_getdents64(int fd, char *buf, size_t n) {
     if (!e) { if (errno) err = R(-1); break; }  // (an error, not the end: what was read first, else the error)
     int type = (node && e->d_ino == node) || snd_minor(ds->dev, e->d_ino) >= 0 ? DT_CHR : e->d_type;
     size_t rec = linux_dirent(buf + off, n - off, e->d_ino, telldir(dp), type, e->d_name);
-    if (!rec) { seekdir(dp, pos); if (!off) err = -22; break; }
+    if (rec > n - off) { seekdir(dp, pos); if (!off) err = rec > room ? -22 : -14; break; }
     off += rec;
   }
   dir_release(ds);
   return off ? (int64_t)off : err;
 }
+int64_t do_getdents64(int fd, char *buf, size_t n) { return do_getdents64_room(fd, buf, n, n); }
 void dir_rewound(int fd) {
   if (fd < 0) return;
   int64_t err;
@@ -220,14 +225,16 @@ static int64_t if_ioctl(int fd, unsigned long req, uint64_t arg) {
   if (fstat(fd, &st) || !S_ISSOCK(st.st_mode)) return -25;  // ENOTTY: not a socket
   uint32_t ip = net_my_ip();
   int nif = ip ? 2 : 1;
-  char *r = (char *)gx(arg);
+  _Alignas(8) char r[40];
+  size_t len = sys_x86 == X86_32 ? 32 : 40;
+  if (copy_from_guest(arg, r, len)) return -14;
   int k = -1;
   if (req == 0x8910) k = *(int32_t *)(r + 16) - 1;  // SIOCGIFNAME: by index
   else if (!strncmp(r, "lo", 16)) k = 0;
   else if (!strncmp(r, "eth0", 16)) k = 1;
   if (k < 0 || k >= nif) return -19;  // ENODEV
-  if (req == 0x8910) { memset(r, 0, 16); strcpy(r, k ? "eth0" : "lo"); return 0; }
-  memset(r + 16, 0, sys_x86 == X86_32 ? 16 : 24);
+  if (req == 0x8910) { memset(r, 0, 16); strcpy(r, k ? "eth0" : "lo"); return copy_to_guest(arg, r, 16); }
+  memset(r + 16, 0, len - 16);
   uint32_t addr = k ? ip : 0x7f000001, mask = k ? 0xffff0000 : 0xff000000;
   switch (req) {
     case 0x8913: *(int16_t *)(r + 16) = k ? 0x1043 : 0x49; break;  // SIOCGIFFLAGS: UP|BROADCAST|RUNNING|MULTICAST; UP|LOOPBACK|RUNNING
@@ -245,7 +252,7 @@ static int64_t if_ioctl(int fd, unsigned long req, uint64_t arg) {
     case 0x8933: *(int32_t *)(r + 16) = k + 1; break;  // SIOCGIFINDEX
     case 0x8942: break;  // SIOCGIFTXQLEN: no transmit queue
   }
-  return 0;
+  return copy_to_guest(arg + 16, r + 16, len - 16);
 }
 
 // FIOASYNC of descriptor h, on its int: a directory or a regular file (an image's too) has no async notice,
@@ -260,11 +267,15 @@ int64_t do_ioctl(int fd, unsigned long req, uint64_t arg) {
   switch (req) {
     case 0x8910: case 0x8913: case 0x8915: case 0x8919: case 0x891b: case 0x8921: case 0x8927: case 0x8933: case 0x8942:
       return if_ioctl(fd, req, arg);
-    case 0x541B: { int v; if (ioctl(fd, FIONREAD, &v) < 0) return R(-1); *(int *)gx(arg) = v; return 0; }
-    case 0x5421: return R(ioctl(fd, FIONBIO, (void *)gx(arg)));
-    case 0x5452: return sys_fioasync(fd, *(int32_t *)gx(arg));  // FIOASYNC (the VM's, its int copied: vm/syscall.c)
-    case 0x8901: case 0x8902: return R(fcntl(fd, F_SETOWN, *(int *)gx(arg)));          // FIOSETOWN, SIOCSPGRP
-    case 0x8903: case 0x8904: { int o = fcntl(fd, F_GETOWN); if (o == -1) return R(-1); *(int *)gx(arg) = o; return 0; }  // FIOGETOWN, SIOCGPGRP
+    case 0x541B: { int v; if (ioctl(fd, FIONREAD, &v) < 0) return R(-1); return copy_to_guest(arg, &v, 4); }
+    case 0x5421: case 0x5452: case 0x8901: case 0x8902: {
+      int v;
+      if (copy_from_guest(arg, &v, 4)) return -14;
+      if (req == 0x5421) return R(ioctl(fd, FIONBIO, &v));
+      if (req == 0x5452) return sys_fioasync(fd, v);
+      return R(fcntl(fd, F_SETOWN, v));  // FIOSETOWN, SIOCSPGRP
+    }
+    case 0x8903: case 0x8904: { int o = fcntl(fd, F_GETOWN); if (o == -1) return R(-1); return copy_to_guest(arg, &o, 4); }
     case 0x5451: return R(fcntl(fd, F_SETFD, FD_CLOEXEC));
     case 0x5450: return R(fcntl(fd, F_SETFD, 0));
   }

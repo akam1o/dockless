@@ -46,22 +46,28 @@ final class GuestProcess: @unchecked Sendable {
         return a
     }
 
-    func host(_ va: UInt64) -> UnsafeMutableRawPointer { UnsafeMutableRawPointer(bitPattern: UInt(win_va(m, va, 0)))! }
-
     func string(_ s: String) -> UInt64 {
-        let a = alloc(s.utf8.count + 1)
-        _ = s.withCString { strcpy(host(a).assumingMemoryBound(to: CChar.self), $0) }
+        let n = s.utf8.count + 1
+        let a = alloc(n)
+        let result = s.withCString { user_write(m, a, $0, n) }
+        #expect(result == 0)
         return a
     }
 
     func u64(_ v: UInt64...) -> UInt64 {
         let a = alloc(8 * v.count)
-        for (k, x) in v.enumerated() { host(a).storeBytes(of: x, toByteOffset: 8 * k, as: UInt64.self) }
+        #expect(user_write(m, a, v, 8 * v.count) == 0)
         return a
     }
 
-    func read(_ va: UInt64, _ n: Int) -> String { String(decoding: UnsafeRawBufferPointer(start: host(va), count: n), as: UTF8.self) }
-    func load<T>(_ va: UInt64, as: T.Type) -> T { host(va).load(as: T.self) }
+    func read(_ va: UInt64, _ n: Int) -> String {
+        var bytes = [UInt8](repeating: 0, count: n)
+        #expect(user_read(m, va, &bytes, n) == 0)
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    func load<T: FixedWidthInteger>(_ va: UInt64, as: T.Type) -> T { guestLoad(m, va, as: T.self) }
+    func store<T: FixedWidthInteger>(_ va: UInt64, _ value: T) { guestStore(m, va, value) }
 }
 
 private func bit(_ sig: Int32) -> UInt64 { 1 << UInt64(sig - 1) }
@@ -89,7 +95,7 @@ extension Engine {
             #expect(fd >= 0)
             let s = UInt64(bitPattern: g.call(222, 0, 4096, 3, 1, UInt64(fd), 0))
             #expect(fault_in(g.m, s, 1) == 0)
-            g.host(s).storeBytes(of: UInt8(ascii: "Z"), as: UInt8.self)
+            g.store(s, UInt8(ascii: "Z"))
             #expect(g.call(227, s, 4096, 4) == 0)  // msync
             #expect(b.text(f)?.hasPrefix("Za") == true)
             #expect(g.call(227, 1 << 48, 1, 4) == -12)
@@ -116,10 +122,10 @@ extension Engine {
             // root without CAP_KILL (capset dropped it): only as another uid may, though its uid is 0
             let hdr = root.alloc(8)
             let data = root.alloc(24)
-            root.host(hdr).storeBytes(of: UInt32(0x2008_0522), as: UInt32.self)
+            root.store(hdr, UInt32(0x2008_0522))
             #expect(root.call(90, hdr, data) == 0)
-            let eff = root.host(data).load(as: UInt32.self)
-            root.host(data).storeBytes(of: eff & ~(1 << 5), as: UInt32.self)  // CAP_KILL not effective
+            let eff = root.load(data, as: UInt32.self)
+            root.store(data, eff & ~(1 << 5))  // CAP_KILL not effective
             #expect(root.call(91, hdr, data) == 0)
             #expect(root.call(129, 7302, 0) == -1)
             #expect(root.call(131, 7301, 7301, 0) == -1)
@@ -232,7 +238,7 @@ extension Engine {
             #expect(g.call(120, 0) == 0)  // sched_getscheduler: SCHED_OTHER
             #expect(g.call(118, 0, 0) == -22 && g.call(119, 0, 0, 0) == -22)  // sched_setparam, sched_setscheduler: no param, EINVAL as Linux's
             let prio = g.alloc(4)
-            g.host(prio).storeBytes(of: Int32(9), as: Int32.self)
+            g.store(prio, Int32(9))
             #expect(g.call(121, 0, prio) == 0 && g.load(prio, as: Int32.self) == 0)
             let cpu = g.alloc(8)
             #expect(g.call(168, cpu, cpu + 4) == 0)  // getcpu
@@ -342,10 +348,10 @@ extension Engine {
             #expect(r == 0 && w == 1)
             #expect(g.call(64, UInt64(w), g.string("abc"), 3) == 3)
             let pfd = g.alloc(16)
-            g.host(pfd).storeBytes(of: r, as: Int32.self)
-            g.host(pfd).storeBytes(of: Int16(POLLIN), toByteOffset: 4, as: Int16.self)
-            g.host(pfd).storeBytes(of: Int32(55), toByteOffset: 8, as: Int32.self)  // not open
-            g.host(pfd).storeBytes(of: Int16(POLLIN), toByteOffset: 12, as: Int16.self)
+            g.store(pfd, r)
+            g.store(pfd + 4, Int16(POLLIN))
+            g.store(pfd + 8, Int32(55))  // not open
+            g.store(pfd + 12, Int16(POLLIN))
             let zero = g.u64(0, 0)
             #expect(g.call(73, pfd, 2, zero, 0, 8) == 2)  // ppoll
             #expect(g.load(pfd + 6, as: Int16.self) == Int16(POLLIN))
@@ -419,7 +425,7 @@ extension Engine {
             #expect(g.call(287, fd, iov, 1, reg(-1), 0) == 2)  // pwritev2 at the offset
             #expect(mapped(6, 2) == "EF")
             // what the guest wrote to the mapping is what a read returns
-            g.host(s + 300).copyMemory(from: "xyz", byteCount: 3)
+            #expect(user_write(g.m, s + 300, "xyz", 3) == 0)
             let buf = g.alloc(8)
             #expect(g.call(67, fd, buf, 3, 300) == 3)  // pread
             #expect(g.read(buf, 3) == "xyz")
@@ -442,9 +448,12 @@ extension Engine {
             #expect(g.call(59, pipe, 0o4000) == 0)
             let r = reg(g.load(pipe, as: Int32.self))
             let w = reg(g.load(pipe + 4, as: Int32.self))
-            let from = g.u64(300)
-            let to = g.u64(600)
-            g.host(s + 300).copyMemory(from: "ijk", byteCount: 3)
+            // Each loff_t crosses a guest page and a host chunk boundary.
+            let from: UInt64 = 0x1002_0000 - 4
+            let to: UInt64 = 0x1003_0000 - 4
+            g.store(from, UInt64(300))
+            g.store(to, UInt64(600))
+            #expect(user_write(g.m, s + 300, "ijk", 3) == 0)
             #expect(g.call(76, fd, 0x5000_0000, w, 0, 3, 2) == -14)
             #expect(g.call(76, fd, from, w, 0, 3, 2) == 3)
             #expect(g.load(from, as: UInt64.self) == 303)
@@ -559,15 +568,15 @@ extension Engine {
             let g = GuestProcess(b)
             let hdr = g.alloc(8)
             let data = g.alloc(24)
-            g.host(hdr).storeBytes(of: UInt32(0x2008_0522), as: UInt32.self)
+            g.store(hdr, UInt32(0x2008_0522))
             #expect(g.call(90, 0x5000_0000, data) == -14)
             #expect(g.call(90, hdr, 0x5000_0000) == -14)
             #expect(g.call(91, hdr, 0x5000_0000) == -14)
             #expect(g.call(90, hdr, data) == 0)
-            g.host(hdr).storeBytes(of: UInt32(7001), toByteOffset: 4, as: UInt32.self)
+            g.store(hdr + 4, UInt32(7001))
             #expect(g.call(91, hdr, data) == -1)  // another thread's
             #expect(g.call(91, hdr, 0x5000_0000) == -1)  // (its data not looked at)
-            g.host(hdr).storeBytes(of: UInt32(7000), toByteOffset: 4, as: UInt32.self)
+            g.store(hdr + 4, UInt32(7000))
             #expect(g.call(91, hdr, data) == 0)  // its own, by its tid
         }
 
@@ -580,15 +589,15 @@ extension Engine {
             let hdr = g.alloc(8)
             let data = g.alloc(24)
             func caps(_ tid: UInt32, from t: OpaquePointer? = nil) -> (Int64, UInt32, UInt32) {  // the result, effective and permitted (low 32)
-                g.host(hdr).storeBytes(of: UInt32(0x2008_0522), as: UInt32.self)
-                g.host(hdr).storeBytes(of: tid, toByteOffset: 4, as: UInt32.self)
+                g.store(hdr, UInt32(0x2008_0522))
+                g.store(hdr + 4, tid)
                 let r = dkl_test_vm_syscall(t ?? g.t, 90, hdr, data, 0, 0, 0, 0, nil)
-                return (r, g.host(data).load(as: UInt32.self), g.host(data).load(fromByteOffset: 4, as: UInt32.self))
+                return (r, g.load(data, as: UInt32.self), g.load(data + 4, as: UInt32.self))
             }
             let all: UInt32 = 0xffff_ffff
             #expect(caps(0) == (0, all, all))
-            g.host(hdr).storeBytes(of: UInt32(0), toByteOffset: 4, as: UInt32.self)
-            g.host(data).storeBytes(of: all & ~(1 << 5), as: UInt32.self)  // CAP_KILL not effective, in the first thread
+            g.store(hdr + 4, UInt32(0))
+            g.store(data, all & ~(1 << 5))  // CAP_KILL not effective, in the first thread
             #expect(g.call(91, hdr, data) == 0)
             #expect(caps(0) == (0, all & ~(1 << 5), all))
             #expect(caps(7601) == (0, all, all))  // the other thread's: as they were

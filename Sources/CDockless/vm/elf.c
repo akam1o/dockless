@@ -205,7 +205,7 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
     *entry = ld.entry;
   }
   m->brk_base = m->brk_cur = PG_ROUND(m->brk_base) + 0x100000;
-  // strings, then argv, envp and auxv, written through m's window after faulting the pages in
+  // strings, then argv, envp and auxv, in the new mm (the calling task still uses the old one)
   int argc = 0, envc = 0;
   while (argv[argc]) argc++;
   while (envp[envc]) envc++;
@@ -213,10 +213,10 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
   for (int i = 0; i < argc; i++) need += strlen(argv[i]) + 9;
   for (int i = 0; i < envc; i++) need += strlen(envp[i]) + 9;
   if (need > STACK_SIZE / 4) return -E2BIG;
-  for (uint64_t va = PG_TRUNC(stack_top - need - 64); va < stack_top; va += PG) if (fault_in(m, va, 1)) return -EFAULT;
   uint64_t sp = stack_top;
-#define PUSH(src, n) (sp -= (n), memcpy((void *)WA(m, sp), (src), (n)), sp)
+#define PUSH(src, n) ({ size_t len_ = (n); sp -= len_; if ((r = user_write(m, sp, (src), len_))) goto out; sp; })
   uint64_t *aptr = calloc(argc + 1, 8), *eptr = calloc(envc + 1, 8);
+  if (!aptr || !eptr) { r = -ENOMEM; goto out; }
   uint64_t execfn = PUSH(path, strlen(path) + 1);
   for (int i = envc - 1; i >= 0; i--) eptr[i] = PUSH(envp[i], strlen(envp[i]) + 1);
   for (int i = argc - 1; i >= 0; i--) aptr[i] = PUSH(argv[i], strlen(argv[i]) + 1);
@@ -233,7 +233,8 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
   size_t words = 1 + (argc + 1) + (envc + 1) + sizeof aux / 8;
   size_t width = compat ? 4 : 8;
   sp = (sp - words * width) & ~15ull;
-  void *stack = (void *)WA(m, sp);
+  void *stack = malloc(words * width);
+  if (!stack) { r = -ENOMEM; goto out; }
   if (compat) {
     uint32_t *w = stack;
     *w++ = argc;
@@ -248,9 +249,12 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
     memcpy(w, aux, sizeof aux);
   }
 #undef PUSH
+  r = user_write(m, sp, stack, words * width);
+  free(stack);
+  if (!r) *sp_out = sp;
+out:
   free(aptr); free(eptr);
-  *sp_out = sp;
-  return 0;
+  return r;
 }
 
 int setup_exec(mm_t *m, const char *path, char **argv, char **envp, uint64_t *entry, uint64_t *sp_out, struct dkl_ids *ids, char *ran, size_t rn) {

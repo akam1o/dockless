@@ -324,8 +324,7 @@ again:
   uint64_t sp = (base - sizeof(struct sigframe)) & ~15ull;
   // (a stack pointer below the frame's size wraps round: no frame, as for one that cannot be written)
   int wrapped = base < sizeof(struct sigframe) + 16 || sp >= VA_SIZE;
-  // (made here, then written as other results are, page by page through the page tables: an alternate stack in a
-  // skew area has no window)
+  // Assemble on the host, then copy across pages, including on an alternate signal stack.
   struct sigframe fr, *f = &fr;
   memset(f, 0, sizeof *f);
   sig_siginfo(f->siginfo, sig, &si);  // (who sent it, a timer's, a child's status)

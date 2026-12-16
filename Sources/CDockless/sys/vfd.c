@@ -6,7 +6,6 @@
 #include "sys.h"
 
 #define MAXVFD 65536
-#define GP(v) ((void *)gx(v))
 struct vfile {
   int refs, dir, lflags, cloexec, host, lockfd;
   int upfd;       // the file once copied into root (a write through another open): read there since
@@ -328,15 +327,6 @@ int64_t vfd_left(int h, int64_t at) {
   int64_t sz = vf_size(v);
   return sz > (int64_t)pos ? sz - (int64_t)pos : 0;
 }
-static int64_t vf_read(struct vfile *v, void *buf, size_t n, int64_t at) {
-  if (v->dir) return -21;
-  if (at >= 0) { ssize_t k = vf_pread(v, buf, n, (uint64_t)at); return k < 0 ? -5 : k; }
-  pthread_mutex_lock(&v->mu);
-  ssize_t k = vf_pread(v, buf, n, v->pos);
-  if (k > 0) v->pos += (uint64_t)k;
-  pthread_mutex_unlock(&v->mu);
-  return k < 0 ? -5 : k;
-}
 static int64_t vf_readv(struct vfile *v, const struct iovec *iov, int n, int64_t at) {
   if (at < 0) {
     pthread_mutex_lock(&v->mu);
@@ -374,7 +364,7 @@ static int64_t vf_lseek(struct vfile *v, int64_t off, int wh) {
   v->pos = (uint64_t)to;
   return to;
 }
-static int64_t vf_getdents(struct vfile *v, char *buf, size_t n) {
+static int64_t vf_getdents(struct vfile *v, char *buf, size_t n, size_t room) {
   if (!v->dir) return -20;
   if (!v->list) {
     struct ov_dent *l; int k;
@@ -394,7 +384,7 @@ static int64_t vf_getdents(struct vfile *v, char *buf, size_t n) {
   while (v->pos < (uint64_t)v->nlist) {
     const struct ov_dent *d = &v->list[v->pos];
     size_t rec = linux_dirent(buf + off, n - off, d->ino, v->pos + 1, d->type, d->name);
-    if (!rec) { if (!off) return -22; break; }
+    if (rec > n - off) { if (!off) return rec > room ? -22 : -14; break; }
     off += rec;
     v->pos++;
   }
@@ -402,7 +392,8 @@ static int64_t vf_getdents(struct vfile *v, char *buf, size_t n) {
 }
 
 // statx's record from a stat as Linux gives it
-void statx_lstat(uint8_t *o, const struct lstat *l) {
+int statx_lstat(uint64_t addr, const struct lstat *l) {
+  _Alignas(8) uint8_t o[256];
   memset(o, 0, 256);
   *(uint32_t *)(o + 0) = 0x7ff; *(uint32_t *)(o + 4) = 4096;
   *(uint32_t *)(o + 16) = l->nlink; *(uint32_t *)(o + 20) = l->uid; *(uint32_t *)(o + 24) = l->gid;
@@ -412,18 +403,20 @@ void statx_lstat(uint8_t *o, const struct lstat *l) {
   for (int k = 0; k < 4; k++) { *(int64_t *)(o + 64 + 16 * k) = t[k][0]; *(uint32_t *)(o + 72 + 16 * k) = (uint32_t)t[k][1]; }
   *(uint32_t *)(o + 128) = (uint32_t)((l->rdev >> 8) & 0xfff); *(uint32_t *)(o + 132) = (uint32_t)(l->rdev & 0xff);
   *(uint32_t *)(o + 136) = (uint32_t)((l->dev >> 8) & 0xfff); *(uint32_t *)(o + 140) = (uint32_t)(l->dev & 0xff);
+  return copy_to_guest(addr, o, sizeof o);
 }
 
 // guest fds whose host side is a vfd: answered here (0 and the result in x[0]); 1: sys_dispatch takes
 // the call as it is (a vfd as the base of a relative path); 2: this vfd's host stand-in in its place
-static int at_call_path(int nr, const uint64_t *x, int k) {  // the vfd in x[k] is a path's base, not the call's object
+static int at_call_path(int nr, const ctx_t *c, int k) {  // the vfd in x[k] is a path's base, not the call's object
+  const uint64_t *x = c->x;
   switch (nr) {
     case 56: case 33: case 34: case 35: case 48: case 439: case 53: case 78: return k == 0;
     case 36: return k == 1;
     case 37: case 38: case 276: return k == 0 || k == 2;
-    case 79: return k == 0 && !(((const char *)gx(x[1]))[0] == 0 && (x[3] & 0x1000));
-    case 291: return k == 0 && !(((const char *)gx(x[1]))[0] == 0 && (x[2] & 0x1000));
-    case 54: return k == 0 && !(((const char *)gx(x[1]))[0] == 0 && (x[4] & 0x1000));
+    case 79: return k == 0 && !(c->args->path[1][0] == 0 && (x[3] & 0x1000));
+    case 291: return k == 0 && !(c->args->path[1][0] == 0 && (x[2] & 0x1000));
+    case 54: return k == 0 && !(c->args->path[1][0] == 0 && (x[4] & 0x1000));
     case 88: return k == 0 && x[1] != 0;
   }
   return 0;
@@ -439,7 +432,8 @@ static int vf_meta_path(struct vfile *v, char *p) {  // fchmod and the like: the
 }
 // (vf_call, with a name store) fchmod, fchown, fchownat and utimensat on the entry v has open: copied up, its
 // inode's (a regular file's times: its host file's)
-static int64_t vf_ns_meta(struct vfile *v, int nr, const uint64_t *x) {
+static int64_t vf_ns_meta(struct vfile *v, int nr, const ctx_t *c) {
+  const uint64_t *x = c->x;
   char vc[4096], hp[1200];
   if (vf_canon(v, vc)) return -2;
   size_t n = strlen(vc);
@@ -457,7 +451,7 @@ static int64_t vf_ns_meta(struct vfile *v, int nr, const uint64_t *x) {
   } else {
     struct timespec tsv[2], now;
     clock_gettime(CLOCK_REALTIME, &now);
-    if (x[2]) memcpy(tsv, GP(x[2]), sizeof tsv); else tsv[0] = tsv[1] = now;
+    if (x[2]) memcpy(tsv, c->args->times, sizeof tsv); else tsv[0] = tsv[1] = now;
     for (int k = 0; k < 2; k++) { if (tsv[k].tv_nsec == (1l << 30) - 1) tsv[k] = now; else if (tsv[k].tv_nsec == (1l << 30) - 2) tsv[k].tv_nsec = UTIME_OMIT; }
     if (!hr) r = utimensat(AT_FDCWD, hp, tsv, NFA) ? -lerr(errno) : 0;
     else {
@@ -476,28 +470,28 @@ static int vf_call(ctx_t *c, uint8_t mask) {
   for (int k = 0; k < 6; k++) {
     if (!(mask & (1 << k)) || !vfd_is((int)x[k])) continue;
     any = 1;
-    if (!at_call_path(nr, x, k)) base_only = 0;
+    if (!at_call_path(nr, c, k)) base_only = 0;
   }
   if (!any || base_only) return 1;
   struct vfile *v = vf_get((int)x[0]);
   int64_t r;
   switch (nr) {
-    case 63: case 67: case 65: case 69: case 286: {  // (vm/'s plan of the buffers, if it made one)
+    case 63: case 67: case 65: case 69: case 286: {
       if (v->dir) { r = -21; break; }
       int64_t at = nr == 63 || nr == 65 || (nr == 286 && (int64_t)x[3] == -1) ? -1 : (int64_t)x[3];
-      if (sys_io_iov) { r = vf_readv(v, sys_io_iov, sys_io_n, at); break; }
-      if (nr == 63 || nr == 67) { r = vf_read(v, GP(x[1]), x[2], at); break; }
-      struct iovec iv[1024], *pv = iov_in(x[1], (int)x[2], iv, 1024);
-      if (!pv) { r = -22; break; }
-      r = vf_readv(v, pv, (int)x[2], at);
+      r = vf_readv(v, io_vec(c->io), io_count(c->io), at);
       break;
     }
     case 64: case 66: case 68: case 70: case 287: r = -9; break;  // EBADF: open for reading
     case 62: pthread_mutex_lock(&v->mu); r = vf_lseek(v, (int64_t)x[1], (int)x[2]); pthread_mutex_unlock(&v->mu); break;
-    case 61: pthread_mutex_lock(&v->mu); r = vf_getdents(v, GP(x[1]), x[2]); pthread_mutex_unlock(&v->mu); break;
-    case 80: vfd_lstat((int)x[0], GP(x[1])); r = 0; break;
-    case 79: vfd_lstat((int)x[0], GP(x[2])); r = 0; break;
-    case 291: { struct lstat l; vfd_lstat((int)x[0], &l); statx_lstat(GP(x[4]), &l); r = 0; break; }
+    case 61: pthread_mutex_lock(&v->mu); r = vf_getdents(v, c->io->flat.iov_base, c->io->size, x[2]); pthread_mutex_unlock(&v->mu); break;
+    case 80: case 79: {
+      struct lstat l;
+      vfd_lstat((int)x[0], &l);
+      r = copy_to_guest(nr == 80 ? x[1] : x[2], &l, sizeof l);
+      break;
+    }
+    case 291: { struct lstat l; vfd_lstat((int)x[0], &l); r = statx_lstat(x[4], &l); break; }
     case 21: if (!v) return 1; r = -22; break;  // epoll_ctl: epfd is not an epoll instance
     case 22: case 441: r = -22; break;  // epoll waits: same
     case 47: r = -9; break;  // fallocate: not open for writing
@@ -508,10 +502,11 @@ static int vf_call(ctx_t *c, uint8_t mask) {
       if (v->dir) { r = -22; break; }
       if (x[1]) return 1;  // explicit offset: do_splice already uses sys_fd_pread
       pthread_mutex_lock(&v->mu);
-      int64_t pos = (int64_t)v->pos;
-      r = do_splice((int)x[0], &pos, (int)x[2], x[3] ? GP(x[3]) : NULL, x[4], (unsigned)x[5]);
+      int64_t pos = (int64_t)v->pos, out = x[3] ? c->args->out : 0;
+      r = do_splice((int)x[0], &pos, (int)x[2], x[3] ? &out : NULL, x[4], (unsigned)x[5]);
       if (r > 0) v->pos = (uint64_t)pos;
       pthread_mutex_unlock(&v->mu);
+      if (r > 0 && x[3] && copy_to_guest(x[3], &out, 8)) r = -14;
       break;
     }
     case 285:  // copy_file_range: only a regular, readable input needs a stand-in
@@ -528,27 +523,33 @@ static int vf_call(ctx_t *c, uint8_t mask) {
       }
       break;
     }
-    case 29: if (x[1] == 0x541B) { int64_t sz = v->dir ? 0 : vf_size(v); *(int *)gx(x[2]) = (int)((uint64_t)sz > v->pos ? (uint64_t)sz - v->pos : 0); r = 0; } else r = -25; break;
+    case 29: {
+      if (x[1] != 0x541B) { r = -25; break; }
+      int64_t sz = v->dir ? 0 : vf_size(v);
+      int n = (int)((uint64_t)sz > v->pos ? (uint64_t)sz - v->pos : 0);
+      r = copy_to_guest(x[2], &n, 4);
+      break;
+    }
     case 44: {
       struct statfs sf;
       if (statfs(root, &sf)) { r = -lerr(errno); break; }
-      uint64_t *o = GP(x[1]); memset(o, 0, 120);
+      uint64_t o[15] = {0};
       o[0] = 0xEF53; o[1] = sf.f_bsize; o[2] = sf.f_blocks; o[3] = sf.f_bfree; o[4] = sf.f_bavail; o[5] = sf.f_files; o[6] = sf.f_ffree;
-      o[8] = 255; o[9] = sf.f_bsize; r = 0; break;
+      o[8] = 255; o[9] = sf.f_bsize; r = copy_to_guest(x[1], o, sizeof o); break;
     }
     case 7: r = -95; break;   // fsetxattr: EOPNOTSUPP
     case 10: r = -61; break;  // fgetxattr: ENODATA
     case 13: r = 0; break;   // flistxattr: none
     case 16: r = -61; break;  // fremovexattr: ENODATA
     case 52: case 55: case 54: case 88: {
-      if (sys_ns_on()) { r = vf_ns_meta(v, nr, x); break; }
+      if (sys_ns_on()) { r = vf_ns_meta(v, nr, c); break; }
       char p[8192];
       if ((r = vf_meta_path(v, p))) break;
       if (nr == 52) { r = set_mode(p, -1, (mode_t)x[1]) ? -lerr(errno) : 0; break; }
       if (nr == 55) { r = set_owner(p, -1, (int32_t)x[1], (int32_t)x[2]) ? -lerr(errno) : 0; break; }
       if (nr == 54) { r = set_owner(p, -1, (int32_t)x[2], (int32_t)x[3]) ? -lerr(errno) : 0; break; }
       struct timespec tsv[2], *tp = NULL;
-      if (x[2]) { memcpy(tsv, GP(x[2]), sizeof tsv); tp = tsv;
+      if (x[2]) { memcpy(tsv, c->args->times, sizeof tsv); tp = tsv;
         for (int k = 0; k < 2; k++) { if (tsv[k].tv_nsec == (1l << 30) - 1) tsv[k].tv_nsec = UTIME_NOW; else if (tsv[k].tv_nsec == (1l << 30) - 2) tsv[k].tv_nsec = UTIME_OMIT; } }
       r = utimensat(AT_FDCWD, p, tp, NFA) ? -lerr(errno) : 0; break;
     }
@@ -558,8 +559,7 @@ static int vf_call(ctx_t *c, uint8_t mask) {
       if (sp_is((int)x[0])) { r = -22; break; }  // to a SEQPACKET socket: bytes without messages (seqpacket.c)
       if (in->dir) { r = -22; break; }
       char buf[65536]; int64_t total = 0; size_t left = x[3];
-      int64_t *po = x[2] ? GP(x[2]) : NULL;
-      uint64_t pos = po ? (uint64_t)*po : in->pos;
+      uint64_t pos = x[2] ? (uint64_t)c->args->in : in->pos;
       int err = 0;
       while (left) {
         ssize_t k = vf_pread(in, buf, left < sizeof buf ? left : sizeof buf, pos);
@@ -569,7 +569,8 @@ static int vf_call(ctx_t *c, uint8_t mask) {
         pos += (uint64_t)w; total += w; left -= (size_t)w;
         if (w < k) break;
       }
-      if (po) *po = (int64_t)pos; else in->pos = pos;
+      if (!x[2]) in->pos = pos;
+      else if (copy_to_guest(x[2], &pos, 8)) { r = -14; break; }
       r = total ? total : err ? -lerr(err) : 0; break;
     }
     default: return 1;

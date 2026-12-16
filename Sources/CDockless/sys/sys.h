@@ -190,6 +190,8 @@ int perm_moves(int nr);  // whether call nr may change what perm.c has cached (p
 size_t linux_dirent(char *dst, size_t space, uint64_t ino, uint64_t next, int type, const char *name);
 int64_t do_getdents64(int fd, char *buf, size_t n);
 int64_t do_splice(int in, int64_t *oi, int out, int64_t *oo, size_t len, unsigned flags);
+int sockaddr_unnamed(const struct sockaddr_storage *ss, socklen_t dl);
+int64_t do_getdents64_room(int fd, char *buf, size_t n, size_t room);
 void fd_closed(int fd);
 int efd_index(int fd);
 void memfd_named(int fd, const char *name);  // memfd_create's file, its name (path.c)
@@ -232,10 +234,10 @@ int ids_cap(int cap);
 struct dkl_caps *ids_caps_cur(void);
 struct dkl_pflags *ids_pflags(void);
 int msgf_l2d(int f);
-struct iovec *iov_in(uint64_t p, int n, struct iovec *buf, int cap);
+int64_t guest_sockaddr_in(uint64_t addr, uint32_t len, struct sockaddr_storage *ss, socklen_t *dl);
+int guest_sockaddr_out(uint64_t addr, uint32_t *len, struct sockaddr_storage *ss, socklen_t dl, uint32_t pid);
 int nl_index(int fd);
-void nl_answer(int i, const char *req, size_t n);
-int64_t nl_writev(int i, const struct iovec *v, int count);
+void nl_request(int i, guest_io_t *io);
 int64_t do_msg(int fd, struct lmsghdr *lm, int flags, int send);
 // AF_UNIX SOCK_SEQPACKET on stream sockets (seqpacket.c)
 extern int sp_count;
@@ -340,5 +342,5 @@ int vfd_entry(int h, struct ovr *o);  // an image's file h has open, as ov_resol
 int vfd_open(const struct ovr *o, int lflags);
 int vfd_close(int h);
 void vfd_lstat(int h, struct lstat *l);
-void statx_lstat(uint8_t *o, const struct lstat *l);
+int statx_lstat(uint64_t addr, const struct lstat *l);
 int sys_resolve_w(const char *guest, char *out, int follow);

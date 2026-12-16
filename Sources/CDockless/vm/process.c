@@ -483,7 +483,7 @@ int64_t do_wait4(vtask_t *t, int pid, uint64_t gstatus, int options) {
   int st = 0;
   int kind = pid > 0 ? 1 : pid == -1 ? 0 : 2;
   int64_t r = do_wait(t, kind, pid > 0 ? pid : pid == 0 ? t->proc->pgid : -pid, &st, options & (1 | 2 | 8 | 0x1000000), 1);
-  if (r > 0 && gstatus) *(int32_t *)gx(gstatus) = st;
+  if (r > 0 && gstatus && user_write(t->mm, gstatus, &st, 4)) return -EFAULT;
   return r;
 }
 
@@ -498,8 +498,7 @@ int64_t do_waitid(vtask_t *t, int idtype, int id, uint64_t infop, int options) {
   int64_t r = do_wait(t, idtype, gid, &st, options & (WNOHANG_ | WNOWAIT_ | WSTOPPED_ | WCONTINUED_), (options & WEXITED_) != 0);
   if (r < 0) return r;
   if (infop) {
-    uint8_t *si = (uint8_t *)gx(infop);
-    memset(si, 0, 128);
+    _Alignas(8) uint8_t si[128] = {0};
     if (r > 0 && ((st & 0xff) == 0x7f || st == 0xffff)) {  // CLD_STOPPED with the stop signal, CLD_CONTINUED
       *(int32_t *)si = 17;
       *(int32_t *)(si + 8) = st == 0xffff ? 6 : 5;
@@ -512,6 +511,7 @@ int64_t do_waitid(vtask_t *t, int idtype, int id, uint64_t infop, int options) {
       *(int32_t *)(si + 16) = (int32_t)r;                    // si_pid
       *(int32_t *)(si + 24) = sig ? sig : (st >> 8) & 0xff;  // si_status: the exit code, or the signal
     }
+    if (user_write(t->mm, infop, si, sizeof si)) return -EFAULT;
   }
   return 0;
 }

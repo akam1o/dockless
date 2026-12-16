@@ -1,5 +1,5 @@
 // What the engine's tests share: a container root of their own, and system calls made the way vm/
-// passes them to sys/ (guest addresses are host addresses here: there is no VM).
+// passes them to sys/. Standalone sys/ calls take native addresses. GuestProcess uses guest pages.
 import CDockless
 import Foundation
 import Testing
@@ -168,4 +168,24 @@ func xattrNames(_ path: String) -> [String] {
     guard n > 0 else { return [] }
     let names = b[0..<n].split(separator: 0).map { String(decoding: $0.map { UInt8(bitPattern: $0) }, as: UTF8.self) }
     return names.filter { $0.hasPrefix("dev.tnayuki.dockless.") }
+}
+
+// The no-vCPU fixtures use the same checked copies as a task, including across a chunk boundary.
+func guestStore<T: FixedWidthInteger>(_ m: OpaquePointer, _ va: UInt64, _ value: T) {
+    let result = withUnsafeBytes(of: value) { user_write(m, va, $0.baseAddress, $0.count) }
+    #expect(result == 0)
+}
+
+func guestLoad<T: FixedWidthInteger>(_ m: OpaquePointer, _ va: UInt64, as: T.Type) -> T {
+    var value: T = 0
+    let result = withUnsafeMutableBytes(of: &value) { user_read(m, va, $0.baseAddress, $0.count) }
+    #expect(result == 0)
+    return value
+}
+
+func guestString(_ m: OpaquePointer, _ va: UInt64) -> String {
+    var buf = [CChar](repeating: 0, count: 4096)
+    let r = user_str(m, va, &buf, 4096)
+    #expect(r == 0)
+    return r == 0 ? str(buf) : ""
 }

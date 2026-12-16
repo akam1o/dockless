@@ -10,7 +10,9 @@ static int seg_nattch(sobj_t *o) {  // proc_lock held: address spaces with an at
   for (int i = 0; i < MAXPROC; i++) {
     proc_t *p = procs[i];
     if (!p || p->zombie || !p->mm) continue;
+    pthread_mutex_lock(&p->mm->lock);
     for (vma_t *v = p->mm->vmas; v; v = v->next) if (v->obj == o && !v->obj_off) { n++; break; }
+    pthread_mutex_unlock(&p->mm->lock);
   }
   return n;
 }
@@ -47,13 +49,11 @@ int64_t do_shmat(vtask_t *t, int id, uint64_t addr, int flags) {
   mm_t *m = t->mm;
   uint64_t lim = lock_with_limit(t, m, 0, 0);
   if (addr) addr = (flags & 020000) ? addr & ~(CH - 1) : addr;  // SHM_RND
-  if (addr & (CH - 1)) { pthread_mutex_unlock(&m->lock); sobj_put(o); return -EINVAL; }
+  if ((addr & (CH - 1)) || !mm_range_ok(m, addr, len)) { pthread_mutex_unlock(&m->lock); sobj_put(o); return -EINVAL; }
   if (!addr) { addr = vma_gap(m, len + CH); addr = (addr + CH - 1) & ~(CH - 1); }
-  if (!addr || addr >= mm_limit(m) || len > mm_limit(m) - addr) { pthread_mutex_unlock(&m->lock); sobj_put(o); return -12; }
+  if (!addr || !mm_range_ok(m, addr, len)) { pthread_mutex_unlock(&m->lock); sobj_put(o); return -12; }
   if (m->lock_future && !lock_room(m, lim, size)) { pthread_mutex_unlock(&m->lock); sobj_put(o); return -11; }  // (EAGAIN: MCL_FUTURE)
-  vma_add(m, addr, addr + len, (flags & 010000) ? PROT_READ : PROT_READ | PROT_WRITE, MAP_SHARED, -1, 0, 0);
-  vma_t *v = vma_find(m, addr);
-  v->obj = o; v->obj_off = 0;
+  vma_add_obj(m, addr, addr + len, (flags & 010000) ? PROT_READ : PROT_READ | PROT_WRITE, o, 0, 0);
   pthread_mutex_unlock(&m->lock);
   pthread_mutex_lock(&proc_lock);
   if (segs[id].used && segs[id].obj == o) segs[id].lpid = t->proc->pid;  // (attached: the last to, as Linux's shm_lprid; the segment still this one)
@@ -69,8 +69,8 @@ int64_t do_shmdt(vtask_t *t, uint64_t addr) {
   sobj_t *o = v->obj;
   uint64_t end = addr;
   for (vma_t *w = v; w && w->obj == o && w->start == end; w = w->next) end = w->end;
-  vma_cut(m, addr, end);
   unmap_range(m, addr, end);
+  vma_cut(m, addr, end);
   pthread_mutex_unlock(&m->lock);
   return 0;
 }
@@ -83,8 +83,7 @@ int64_t do_shmctl(int id, int cmd, uint64_t buf) {
     sobj_put(segs[id].obj);
     segs[id].used = 0;
   } else if (cmd == 2 || cmd == 13) {  // IPC_STAT, SHM_STAT: struct shmid64_ds
-    uint8_t *d = (uint8_t *)gx(buf);
-    memset(d, 0, 112);
+    _Alignas(8) uint8_t d[112] = {0};
     *(int32_t *)d = segs[id].key;
     *(uint32_t *)(d + 20) = segs[id].mode;
     *(uint64_t *)(d + 48) = segs[id].size;
@@ -92,31 +91,10 @@ int64_t do_shmctl(int id, int cmd, uint64_t buf) {
     *(int32_t *)(d + 80) = segs[id].cpid;
     *(int32_t *)(d + 84) = segs[id].lpid;
     *(uint64_t *)(d + 88) = seg_nattch(segs[id].obj);
-    if (cmd == 13) r = id;
+    if (copy_to_guest(buf, d, sizeof d)) r = -EFAULT;
+    else if (cmd == 13) r = id;
   } else if (cmd == 1) r = 0;  // IPC_SET
   else r = -EINVAL;
   pthread_mutex_unlock(&proc_lock);
   return r;
 }
-
-int busy_ranges(mm_t *m, uint64_t *out, int max) {
-  int n = 0;
-  for (int i = 0; i < MAXPROC; i++) {
-    if (!procs[i]) continue;
-    for (vtask_t *t = procs[i]->tasks; t; t = t->next)
-      if (t->mm == m && t->busy_end > t->busy_start && t != self) {
-        if (n == max) return -1;
-        out[2 * n] = t->busy_start; out[2 * n + 1] = t->busy_end; n++;
-      }
-  }
-  return n;
-}
-int busy_in(mm_t *m, uint64_t va16) {
-  for (int i = 0; i < MAXPROC; i++) {
-    if (!procs[i]) continue;
-    for (vtask_t *t = procs[i]->tasks; t; t = t->next)
-      if (t->mm == m && t->busy_end > va16 && t->busy_start < va16 + CH && t != self) return 1;
-  }
-  return 0;
-}
-

@@ -308,62 +308,61 @@ int64_t perm_gate(ctx_t *c) {
   struct who w;
   int access = nr == 48 || nr == 439;
   who_now(&w, access && !(nr == 439 && (x[3] & 0x200)));  // (access: the real ids, AT_EACCESS the fs ones)
-#define GP(v) ((const char *)gx(v))
   struct lstat l, d;
   int sp, r = 0;
   // the lookups: each directory searched, each link followed as protected_symlinks lets it (root's too)
-  int fd_only = nr == 52 || nr == 55 || (nr == 54 && !GP(x[1])[0] && (x[4] & 0x1000));
+  int fd_only = nr == 52 || nr == 55 || (nr == 54 && !c->args->path[1][0] && (x[4] & 0x1000));
   switch (nr) {
     case 5: case 6: case 8: case 9: case 11: case 12: case 14: case 15: case 43:  // (the l- ones: the link's own)
-      r = x[0] ? search_ok(&w, -100, GP(x[0]), nr != 6 && nr != 9 && nr != 12 && nr != 15) : 0; break;
-    case 78: r = x[1] ? search_ok(&w, (int)x[0], GP(x[1]), 0) : 0; break;
-    case 79: r = x[1] ? search_ok(&w, (int)x[0], GP(x[1]), !(x[3] & 0x100)) : 0; break;
-    case 291: r = x[1] ? search_ok(&w, (int)x[0], GP(x[1]), !(x[2] & 0x100)) : 0; break;
-    case 33: case 34: case 35: r = search_ok(&w, (int)x[0], GP(x[1]), 0); break;
-    case 36: r = search_ok(&w, (int)x[1], GP(x[2]), 0); break;
-    case 37: r = search_ok(&w, (int)x[0], GP(x[1]), (x[4] & 0x400) != 0); if (!r) r = search_ok(&w, (int)x[2], GP(x[3]), 0); break;
-    case 38: case 276: r = search_ok(&w, (int)x[0], GP(x[1]), 0); if (!r) r = search_ok(&w, (int)x[2], GP(x[3]), 0); break;
-    case 45: r = search_ok(&w, -100, GP(x[0]), 1); break;
-    case 48: case 439: r = search_ok(&w, (int)x[0], GP(x[1]), !((nr == 439 ? (int)x[3] : 0) & 0x100)); break;
-    case 52: case 53: case 54: case 55: r = fd_only ? 0 : search_ok(&w, (int)x[0], GP(x[1]), nr != 54 || !(x[4] & 0x100)); break;
-    case 56: r = search_ok(&w, (int)x[0], GP(x[1]), !(x[2] & 0100000) && (x[2] & 0300) != 0300); break;
-    case 88: r = x[1] ? search_ok(&w, (int)x[0], GP(x[1]), !(x[3] & 0x100)) : 0; break;
+      r = x[0] ? search_ok(&w, -100, c->args->path[0], nr != 6 && nr != 9 && nr != 12 && nr != 15) : 0; break;
+    case 78: r = x[1] ? search_ok(&w, (int)x[0], c->args->path[1], 0) : 0; break;
+    case 79: r = x[1] ? search_ok(&w, (int)x[0], c->args->path[1], !(x[3] & 0x100)) : 0; break;
+    case 291: r = x[1] ? search_ok(&w, (int)x[0], c->args->path[1], !(x[2] & 0x100)) : 0; break;
+    case 33: case 34: case 35: r = search_ok(&w, (int)x[0], c->args->path[1], 0); break;
+    case 36: r = search_ok(&w, (int)x[1], c->args->path[2], 0); break;
+    case 37: r = search_ok(&w, (int)x[0], c->args->path[1], (x[4] & 0x400) != 0); if (!r) r = search_ok(&w, (int)x[2], c->args->path[3], 0); break;
+    case 38: case 276: r = search_ok(&w, (int)x[0], c->args->path[1], 0); if (!r) r = search_ok(&w, (int)x[2], c->args->path[3], 0); break;
+    case 45: r = search_ok(&w, -100, c->args->path[0], 1); break;
+    case 48: case 439: r = search_ok(&w, (int)x[0], c->args->path[1], !((nr == 439 ? (int)x[3] : 0) & 0x100)); break;
+    case 52: case 53: case 54: case 55: r = fd_only ? 0 : search_ok(&w, (int)x[0], c->args->path[1], nr != 54 || !(x[4] & 0x100)); break;
+    case 56: r = search_ok(&w, (int)x[0], c->args->path[1], !(x[2] & 0100000) && (x[2] & 0300) != 0300); break;
+    case 88: r = x[1] ? search_ok(&w, (int)x[0], c->args->path[1], !(x[3] & 0x100)) : 0; break;
   }
   if (r) return r;
   // root's usual capabilities (CHOWN, DAC_OVERRIDE, FOWNER, FSETID): nothing more to refuse
   if (!access && (w.caps & 0x1b) == 0x1b) return 0;
   switch (nr) {
-    case 33: case 34: return create_ok(&w, (int)x[0], GP(x[1]));
-    case 36: return create_ok(&w, (int)x[1], GP(x[2]));
-    case 35: return (r = delete_ok(&w, (int)x[0], GP(x[1]), NULL, &l)) > 0 ? 0 : r;
+    case 33: case 34: return create_ok(&w, (int)x[0], c->args->path[1]);
+    case 36: return create_ok(&w, (int)x[1], c->args->path[2]);
+    case 35: return (r = delete_ok(&w, (int)x[0], c->args->path[1], NULL, &l)) > 0 ? 0 : r;
     case 37: {  // linkat: the source as protected_hardlinks has it, then a new entry
-      if (sys_stat_at((int)x[0], GP(x[1]), (x[4] & 0x400) ? 0 : 0x100, &l, &sp) || sp) return 0;
-      if (!sys_stat_at((int)x[2], GP(x[3]), 0x100, &d, &sp)) return 0;  // (there already: EEXIST)
-      return (r = link_ok(&w, &l)) ? r : create_ok(&w, (int)x[2], GP(x[3]));
+      if (sys_stat_at((int)x[0], c->args->path[1], (x[4] & 0x400) ? 0 : 0x100, &l, &sp) || sp) return 0;
+      if (!sys_stat_at((int)x[2], c->args->path[3], 0x100, &d, &sp)) return 0;  // (there already: EEXIST)
+      return (r = link_ok(&w, &l)) ? r : create_ok(&w, (int)x[2], c->args->path[3]);
     }
     case 38: case 276: {  // renameat: the old entry deleted, the new one made (or replaced); a directory
       // moved to another one, itself writable (its "..")
       struct lstat od, nd, nl;
-      if ((r = delete_ok(&w, (int)x[0], GP(x[1]), &od, &l))) return r > 0 ? 0 : r;
-      r = delete_ok(&w, (int)x[2], GP(x[3]), &nd, &nl);
+      if ((r = delete_ok(&w, (int)x[0], c->args->path[1], &od, &l))) return r > 0 ? 0 : r;
+      r = delete_ok(&w, (int)x[2], c->args->path[3], &nd, &nl);
       if (r < 0) return r;
       if (r > 0) {  // (nothing there: made)
-        if (parent_stat((int)x[2], GP(x[3]), &nd, &sp) || sp) return 0;
+        if (parent_stat((int)x[2], c->args->path[3], &nd, &sp) || sp) return 0;
         if ((r = may(&w, &nd, 3))) return r;
       }
       if (S_ISDIR(l.mode) && (od.dev != nd.dev || od.ino != nd.ino)) return may(&w, &l, 2);
       return 0;
     }
     case 45:  // truncate: write
-      return sys_stat_at(-100, GP(x[0]), 0, &l, &sp) || sp || S_ISDIR(l.mode) ? 0 : may(&w, &l, 2);
+      return sys_stat_at(-100, c->args->path[0], 0, &l, &sp) || sp || S_ISDIR(l.mode) ? 0 : may(&w, &l, 2);
     case 48: case 439: {  // faccessat: R_OK, W_OK, X_OK as the ids access asks by (F_OK: the lookup only)
       int dfd = (int)x[0], fl = nr == 439 ? (int)x[3] : 0;
-      if (sys_stat_at(dfd, GP(x[1]), (fl & 0x100) | (fl & 0x1000), &l, &sp) || sp) return 0;
+      if (sys_stat_at(dfd, c->args->path[1], (fl & 0x100) | (fl & 0x1000), &l, &sp) || sp) return 0;
       return may(&w, &l, (int)x[2] & 7);
     }
     case 52: case 53: case 54: case 55: {  // chmod, chown: the owner's (CAP_FOWNER), chown's CAP_CHOWN's
       int dfd = (int)x[0];
-      if (fd_only ? sys_stat_at(dfd, "", 0x1000, &l, &sp) : sys_stat_at(dfd, GP(x[1]), nr == 54 ? (int)(x[4] & 0x100) : 0, &l, &sp)) return 0;
+      if (fd_only ? sys_stat_at(dfd, "", 0x1000, &l, &sp) : sys_stat_at(dfd, c->args->path[1], nr == 54 ? (int)(x[4] & 0x100) : 0, &l, &sp)) return 0;
       if (sp) return 0;
       if (nr == 52 || nr == 53) {
         if (!owner_or(&w, &l)) return -1;
@@ -379,7 +378,7 @@ int64_t perm_gate(ctx_t *c) {
     }
     case 56: {  // openat: what the file is opened for (O_TRUNC writes), or (O_CREAT) a new entry
       int dfd = (int)x[0], fl = (int)x[2];
-      const char *gp = GP(x[1]);
+      const char *gp = c->args->path[1];
       if (fl & 010000000) return 0;  // O_PATH: none
       int excl = (fl & 0300) == 0300;
       r = sys_stat_at(dfd, gp, (fl & 0100000) || excl ? 0x100 : 0, &l, &sp);
@@ -392,9 +391,9 @@ int64_t perm_gate(ctx_t *c) {
     }
     case 88: {  // utimensat: now (both UTIME_NOW, or no times) the owner's or a writer's; other times the owner's
       int dfd = (int)x[0], fl = (int)x[3];
-      if (x[1] ? sys_stat_at(dfd, GP(x[1]), fl & 0x100, &l, &sp) : sys_stat_at(dfd, "", 0x1000, &l, &sp)) return 0;
+      if (x[1] ? sys_stat_at(dfd, c->args->path[1], fl & 0x100, &l, &sp) : sys_stat_at(dfd, "", 0x1000, &l, &sp)) return 0;
       if (sp || owner_or(&w, &l)) return 0;
-      const int64_t *t = sys_utime ? sys_utime : x[2] ? (const int64_t *)gx(x[2]) : NULL;
+      const int64_t *t = x[2] ? c->args->times : NULL;
       const int64_t now = (1l << 30) - 1, omit = (1l << 30) - 2;
       if (t && t[1] == omit && t[3] == omit) return 0;
       if (!t || (t[1] == now && t[3] == now)) return may(&w, &l, 2);
@@ -402,7 +401,6 @@ int64_t perm_gate(ctx_t *c) {
     }
   }
   return 0;
-#undef GP
 }
 
 // inotify_add_watch (vm/inotify.c's, its descriptor found an inotify one): path read, the directories on the

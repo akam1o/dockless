@@ -343,49 +343,33 @@ int sp_call(ctx_t *c, int64_t *r) {
   int h = (int)x[0];
   struct spsock *s = sp_get(h);
   if (!s) return 0;
-  struct iovec vb[IOV_MAX];
-  struct msghdr m = {.msg_iov = vb, .msg_iovlen = 1};
   switch (nr) {
-    case 63: case 64: case 206: case 207:  // read, write, sendto, recvfrom
-      if (nr == 63 && !x[2]) { *r = 0; return 1; }  // a read of nothing: no message taken, as Linux's
-      vb[0] = (struct iovec){(void *)gx(x[1]), x[2]};
-      if (nr == 63) *r = sp_recvmsg(h, &m, 0);
-      else if (nr == 64) *r = sp_sendmsg(h, &m, 0);
-      else if (nr == 206) *r = sp_sendmsg(h, &m, msgf_l2d((int)x[3]));
-      else {
-        *r = sp_recvmsg(h, &m, msgf_l2d((int)x[3]));
-        if (*r >= 0 && x[4] && x[5]) *(uint32_t *)gx(x[5]) = 0;  // an unnamed peer
-      }
-      return 1;
-    case 65: case 66: case 286: case 287:  // readv, writev; preadv2, pwritev2 (at -1: the same; at an offset: ESPIPE)
+    case 63: case 64: case 65: case 66: case 206: case 207: case 286: case 287: {
       if ((nr == 286 || nr == 287) && (int64_t)x[3] != -1) { *r = -29; return 1; }
-      if (nr == 286) nr = 65;
-      if (nr == 287) nr = 66;
-      if ((int)x[2] < 0 || !iov_in(x[1], (int)x[2], vb, IOV_MAX)) { *r = -22; return 1; }
-      m.msg_iovlen = (int)x[2];
-      if (nr == 65) {
-        size_t total = 0;
-        for (int k = 0; k < m.msg_iovlen; k++) total += vb[k].iov_len;
-        if (!total) { *r = 0; return 1; }
-      }
-      *r = nr == 65 ? sp_recvmsg(h, &m, 0) : sp_sendmsg(h, &m, 0);
+      if (nr == 207 && (x[3] & 0x2000)) { *r = -11; return 1; }  // MSG_ERRQUEUE
+      int flags = nr == 206 || nr == 207 ? msgf_l2d((int)x[3]) : 0;
+      int rd = nr == 63 || nr == 65 || nr == 207 || nr == 286;
+      if (rd && nr != 207 && !c->io->size) { *r = 0; return 1; }  // read of nothing takes no message
+      struct msghdr m = {.msg_iov = io_vec(c->io), .msg_iovlen = io_count(c->io)};
+      *r = rd ? sp_recvmsg(h, &m, flags) : sp_sendmsg(h, &m, flags);
+      if (*r >= 0 && nr == 207 && x[4] && copy_to_guest(x[5], &(uint32_t){0}, 4)) *r = -14;  // unnamed peer
       return 1;
+    }
     case 208:  // setsockopt: the buffers stay big enough for any message
       if (x[1] == 1 && (x[2] == 7 || x[2] == 8)) { *r = 0; return 1; }
       return 0;
     case 209: {  // getsockopt SO_TYPE: what of the int fits the caller's length, as Linux copies
       if (x[1] != 1 || x[2] != 3) return 0;
-      int32_t len = *(int32_t *)gx(x[4]), type = 5;
+      int32_t len, type = 5;
+      if (copy_from_guest(x[4], &len, 4)) { *r = -14; return 1; }
       if (len < 0) { *r = -22; return 1; }
       if (len > 4) len = 4;
-      memcpy((void *)gx(x[3]), &type, (size_t)len);
-      *(int32_t *)gx(x[4]) = len;
-      *r = 0;
+      *r = copy_to_guest(x[3], &type, (size_t)len) || copy_to_guest(x[4], &len, 4) ? -14 : 0;
       return 1;
     }
     case 29:  // ioctl FIONREAD
       if (x[1] != 0x541B) return 0;
-      { int v = 0; *r = sp_inq(h, s, &v); if (!*r) *(int *)gx(x[2]) = v; }
+      { int v = 0; *r = sp_inq(h, s, &v); if (!*r) *r = copy_to_guest(x[2], &v, 4); }
       return 1;
   }
   return 0;

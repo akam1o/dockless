@@ -1,114 +1,12 @@
-// The system call entry: guest buffers checked and prefaulted, fds translated, then the VM's own
-// calls handled here and the rest passed to sys/ (sys_dispatch).
+// The system call entry: answer the VM's own calls, translate descriptors and prepare
+// checked arguments and pinned buffers for calls passed to sys/ (sys_dispatch).
 #include "vm.h"
 #include <sys/time.h>
 #include <sys/uio.h>
 
-static int span_ok(mm_t *m, uint64_t va, uint64_t len);
-static int prefault(mm_t *m, uint64_t va, uint64_t len, int write);
-static int user_rw(mm_t *m, uint64_t va, uint64_t len, int write);
-static int strict_args(mm_t *m, int nr, const uint64_t *a);
-static int prefault_iov(mm_t *m, uint64_t iov, uint64_t n, int write);
-static int prefault_msg(mm_t *m, uint64_t msg, int write);
-static int prefault_args(mm_t *m, int nr, const uint64_t *a);
 static int fd_waits(int h, short ev);
-static int may_wait(int nr, const uint64_t *a);
+static int may_wait(int nr, const uint64_t *a, const sys_args_t *args);
 
-// The host kernel reads and writes guest buffers through the window without faulting them in (it
-// returns EFAULT instead of raising a signal), so the buffers of the calls that hand them to it are
-// made present first.
-// A buffer handed to the host is one host range: each 1 GB region it spans must sit in the next slot
-// of the window, or the host would read and write a different region (or past the window).
-static int span_ok(mm_t *m, uint64_t va, uint64_t len) {
-  if (!len) return 1;
-  if (!va_range_ok(va, len) || va >= mm_limit(m) || len > mm_limit(m) - va) return 0;
-  uint64_t r0 = va >> REGION_BITS, r1 = (va + len - 1) >> REGION_BITS;
-  if (r0 == r1) return 1;
-  if (r1 - r0 >= 64) return 0;
-  // every region it crosses into must be mapped where it starts, before any of them gets a slot:
-  // a bad buffer must not use up the window
-  pthread_mutex_lock(&m->lock);
-  int mapped = vma_find(m, va) != NULL;
-  for (uint64_t r = r0 + 1; mapped && r <= r1; r++) mapped = vma_find(m, r << REGION_BITS) != NULL;
-  pthread_mutex_unlock(&m->lock);
-  if (!mapped) return 0;
-  uint64_t h0 = WA(m, r0 << REGION_BITS);
-  for (uint64_t r = r0 + 1; r <= r1; r++) if (WA(m, r << REGION_BITS) != h0 + ((r - r0) << REGION_BITS)) return 0;
-  return 1;
-}
-static int prefault(mm_t *m, uint64_t va, uint64_t len, int write) {
-  if (!va || !len) return 0;
-  if (va >= I386_ARGS && m->x86 == X86_32) return i386_buffer(va, len) ? 0 : -EFAULT;
-  if (!span_ok(m, va, len)) return -EFAULT;
-  if (len > (64ull << 20)) len = 64ull << 20;
-  for (uint64_t p = PG_TRUNC(va); p < va + len; p += PG) {
-    uint64_t *e = pte_walk(m, m->root, p, 0);
-    if (!write && e && (*e & PTE_VALID)) continue;
-    // a page the guest may write already, its chunk writable in the window: nothing to do (an X server's
-    // receive buffer of some megabytes was otherwise a fault_in per page, every frame)
-    if (write && e && (*e & PTE_VALID) && !(*e & (PTE_AP_RO | PTE_COW)) && win_writable(m, CH_TRUNC(p))) continue;
-    fault_in(m, p, write);  // a write also leaves the window writable
-  }
-  return 0;
-}
-// a guest range host code reads and writes directly: present and writable, or -EFAULT
-static int user_rw(mm_t *m, uint64_t va, uint64_t len, int write) {
-  if (va >= I386_ARGS && m->x86 == X86_32) return i386_buffer(va, len) ? 0 : -EFAULT;
-  if (!va || !span_ok(m, va, len)) return -EFAULT;
-  for (uint64_t p = PG_TRUNC(va); p < va + len; p += PG) if (fault_in(m, p, write)) return -EFAULT;
-  return 0;
-}
-int user_ok(mm_t *m, uint64_t va, uint64_t len) { return user_rw(m, va, len, 1); }
-// the host's address of guest byte p, its page present: the window's, or for a skew area's page (no window: vma_t)
-// its frame's own, good to the end of that page only
-static void *page_host(mm_t *m, uint64_t p) { return (void *)vm_gh(m, p); }
-// n bytes of guest memory into out, page by page as each is found readable (a range across regions
-// whose window slots are not next to each other too): -EFAULT if not. Each page is read with the address
-// space locked from its fault to its copy: another thread's munmap waits, never leaves the host a hole
-int user_read(mm_t *m, uint64_t va, void *out, size_t n) {
-  if (va >= I386_ARGS && m->x86 == X86_32) {
-    void *p = i386_buffer(va, n);
-    if (!p) return -EFAULT;
-    memcpy(out, p, n);
-    return 0;
-  }
-  for (size_t k = 0; k < n;) {
-    uint64_t p = va + k;
-    if (!va || !span_ok(m, p, 1)) return -EFAULT;
-    size_t c = PG - (p & (PG - 1));
-    if (c > n - k) c = n - k;
-    pthread_mutex_lock(&m->lock);
-    int r = fault_in_locked(m, PG_TRUNC(p), 0);
-    if (!r) memcpy((char *)out + k, page_host(m, p), c);
-    pthread_mutex_unlock(&m->lock);
-    if (r) return -EFAULT;
-    k += c;
-  }
-  return 0;
-}
-// n bytes from in into guest memory, as user_read reads it (each page written with the address space locked
-// from its fault to its copy): -EFAULT where not writable
-int user_write(mm_t *m, uint64_t va, const void *in, size_t n) {
-  if (va >= I386_ARGS && m->x86 == X86_32) {
-    void *p = i386_buffer(va, n);
-    if (!p) return -EFAULT;
-    memcpy(p, in, n);
-    return 0;
-  }
-  for (size_t k = 0; k < n;) {
-    uint64_t p = va + k;
-    if (!va || !span_ok(m, p, 1)) return -EFAULT;
-    size_t c = PG - (p & (PG - 1));
-    if (c > n - k) c = n - k;
-    pthread_mutex_lock(&m->lock);
-    int r = fault_in_locked(m, PG_TRUNC(p), 1);
-    if (!r) memcpy(page_host(m, p), (const char *)in + k, c);
-    pthread_mutex_unlock(&m->lock);
-    if (r) return -EFAULT;
-    k += c;
-  }
-  return 0;
-}
 // what is left of a timeout (sec, nsec) once elapsed ns have gone, written back where it was read from
 // (ppoll's, pselect6's, as Linux's poll_select_finish writes it): seconds and nanoseconds apart, so a
 // timeout as long as a timespec holds is not overflowed; none once it is up (up: the call timed out).
@@ -125,25 +23,6 @@ static void timeout_left(mm_t *m, uint64_t va, const int64_t ts[2], uint64_t ela
   if (timeval) left[1] /= 1000;
   (void)user_write(m, va, left, sizeof left);
 }
-// a guest string into buf (n bytes, NUL included), page by page as each is found readable: -EFAULT for
-// one that is not (a null pointer too), ENAMETOOLONG for one longer than buf
-int user_str(mm_t *m, uint64_t va, char *buf, size_t n) {
-  size_t k = 0;
-  while (k < n) {
-    uint64_t p = va + k;
-    if (!va || !span_ok(m, p, 1)) return -EFAULT;
-    pthread_mutex_lock(&m->lock);  // (as user_read: the page stays while it is read)
-    if (fault_in_locked(m, PG_TRUNC(p), 0)) { pthread_mutex_unlock(&m->lock); return -EFAULT; }
-    const char *s = (const char *)page_host(m, p);
-    int end = 0;
-    for (size_t i = 0, left = PG - (p & (PG - 1)); i < left && k < n && !end; i++, k++) end = !(buf[k] = s[i]);
-    pthread_mutex_unlock(&m->lock);
-    if (end) return 0;
-  }
-  return -36;
-}
-// the small structures sys/ reads and writes directly for these calls: present (and writable where
-// written), or EFAULT before anything happens
 // a read or write on a coredump_filter's host fd h (vm/procfs.c answers each piece): a vector one a piece per
 // segment, as Linux does a file with only .read and .write; a read from the fd's offset (or the one given)
 // moves it as Linux's would; a write leaves it. proc_lock held.
@@ -152,10 +31,9 @@ static int64_t dump_io(mm_t *m, int h, int nr, const uint64_t *a) {
   if ((nr == 69 || nr == 70) && (int64_t)a[3] < 0) return -EINVAL;  // (-1, the fd's offset, is preadv2's and pwritev2's only)
   int at = nr == 67 || nr == 68 || nr == 69 || nr == 70 || ((nr == 286 || nr == 287) && (int64_t)a[3] != -1);
   if (vec && a[2] > 1024) return -EINVAL;
-  if (vec && a[2] && user_rw(m, a[1], a[2] * 16, 0)) return -EFAULT;
   uint64_t *iov = vec && a[2] ? malloc(a[2] * 16) : NULL;  // the array as it was when the call came (a read may land on it)
   if (vec && a[2] && !iov) return -ENOMEM;
-  if (iov) memcpy(iov, (void *)gx(a[1]), a[2] * 16);
+  if (iov && user_read(m, a[1], iov, a[2] * 16)) { free(iov); return -EFAULT; }
   // preadv2's and pwritev2's flags, as Linux 6.8 takes them for this file (a .read and .write one, its vectors
   // gone through one by one): HIPRI alone; any other EOPNOTSUPP, before anything is read or written, after the
   // vectors (EINVAL, EFAULT) and an empty transfer (0, the file not reached), as Linux checks them
@@ -175,12 +53,11 @@ static int64_t dump_io(mm_t *m, int h, int nr, const uint64_t *a) {
     if (rd) {
       char tmp[16];  // (9 bytes at most to read; only what is read checked as the guest's to write)
       proc_dump_read(h, (uint64_t)off, tmp, (size_t)(len < 16 ? len : 16), &one);
-      if (one > 0 && user_rw(m, base, (uint64_t)one, 1)) one = -EFAULT;
-      else if (one > 0) memcpy((void *)gx(base), tmp, (size_t)one);
+      if (one > 0 && user_write(m, base, tmp, (size_t)one)) one = -EFAULT;
     } else {
-      uint64_t n = len < 66 ? len : 66;  // (no more than 66 bytes read, as Linux)
-      if (n && user_rw(m, base, n, 0)) one = -EFAULT;
-      else proc_dump_write(h, n ? (const char *)gx(base) : "", (size_t)len, &one);
+      char tmp[66];  // proc_dump_write parses at most these bytes, even for a longer write
+      if (user_read(m, base, tmp, len < sizeof tmp ? len : sizeof tmp)) one = -EFAULT;
+      else proc_dump_write(h, tmp, (size_t)len, &one);
     }
     if (one < 0) { if (!done) { free(iov); return one; } break; }
     done += one;
@@ -192,17 +69,11 @@ static int64_t dump_io(mm_t *m, int h, int nr, const uint64_t *a) {
 }
 
 // a name relative to a directory of /proc's (dirfd): its file written fresh first, through the /proc path it
-// is, as Linux's are made at each lookup; the name read from guest memory as far as it is there
-// (and that path, as the lookup resolved it, is what the open opens: self/status from /proc is <pid>/status)
-static void proc_fresh_at(mm_t *m, int dirfd, uint64_t gname, int follow) {
-  char name[256], dir[PATH_MAX], guest[4096], out[4096];
-  size_t n = 0;
-  int whole = 0;  // (read to its end: a name cut short is not resolved here)
-  while (n < sizeof name - 1 && !user_rw(m, gname + n, 1, 0) && (name[n] = *(char *)gx(gname + n))) n++;
-  if (n < sizeof name - 1 && !user_rw(m, gname + n, 1, 0)) whole = 1;
-  name[n] = 0;
+// is, as Linux's are made at each lookup. Use the very name the permission check and open see.
+static void proc_fresh_at(int dirfd, const char *name, int follow) {
+  char dir[PATH_MAX], out[4096];
   struct stat ds;
-  if (!n || name[0] == '/' || fstat(dirfd, &ds) || !S_ISDIR(ds.st_mode) || fcntl(dirfd, F_GETPATH, dir) < 0) return;  // (not a directory: ENOTDIR, the open's)
+  if (!name[0] || name[0] == '/' || fstat(dirfd, &ds) || !S_ISDIR(ds.st_mode) || fcntl(dirfd, F_GETPATH, dir) < 0) return;  // (not a directory: ENOTDIR, the open's)
   const char *rel = proc_root_rel(dir);
   if (!rel) return;
   // walked as a lookup walks it, from the directory's /proc path: . and doubled slashes gone; a .. only from
@@ -219,10 +90,8 @@ static void proc_fresh_at(mm_t *m, int dirfd, uint64_t gname, int follow) {
       struct stat st;
       int got = proc_path(cur, out, 1);
       if (got || stat(out, &st) || !S_ISDIR(st.st_mode)) {  // not a directory of procfs's
-        if (whole) {
-          if (got) snprintf(dkl_open_host, sizeof dkl_open_host, "%s/.dockless-none/x", dir);  // ENOENT (out: not set by a failed lookup)
-          else snprintf(dkl_open_host, sizeof dkl_open_host, "%s/x", out);  // ENOTDIR
-        }
+        if (got) snprintf(dkl_open_host, sizeof dkl_open_host, "%s/.dockless-none/x", dir);
+        else snprintf(dkl_open_host, sizeof dkl_open_host, "%s/x", out);
         return;
       }
       while (o && cur[o - 1] != '/') o--;
@@ -243,7 +112,7 @@ static void proc_fresh_at(mm_t *m, int dirfd, uint64_t gname, int follow) {
   int dir_asked = name[nl - 1] == '/' || (nl >= 2 && !strcmp(name + nl - 2, "/.")) || !strcmp(name, ".") ||
                   (nl >= 3 && !strcmp(name + nl - 3, "/..")) || !strcmp(name, "..");
   struct stat fs;
-  if (proc_path(cur, out, follow) || !whole) return;
+  if (proc_path(cur, out, follow)) return;
   if (dir_asked && (stat(out, &fs) || !S_ISDIR(fs.st_mode))) snprintf(dkl_open_host, sizeof dkl_open_host, "%s/x", out);
   else strlcpy(dkl_open_host, out, sizeof dkl_open_host);
 }
@@ -257,13 +126,11 @@ static int strict_args(mm_t *m, int nr, const uint64_t *a) {
     case 208: return a[4] && (uint32_t)a[4] <= 0x7fffffff && user_rw(m, a[3], (uint32_t)a[4] < 264 ? (uint32_t)a[4] : 264, 0) ? -EFAULT : 0;
     case 209: {
       if (user_rw(m, a[4], 4, 1)) return -EFAULT;
-      int32_t l = *(int32_t *)gx(a[4]);
+      int32_t l;
+      if (user_read(m, a[4], &l, 4)) return -EFAULT;
       return l > 0 && user_rw(m, a[3], (uint64_t)(l < 264 ? l : 264), 1) ? -EFAULT : 0;
     }
-    case 441: return a[3] && user_rw(m, a[3], 16, 0) ? -EFAULT : 0;  // epoll_pwait2's timeout
-    case 76: case 285:  // splice, copy_file_range
-      return (a[1] && user_rw(m, a[1], 8, 1)) || (a[3] && user_rw(m, a[3], 8, 1)) ? -EFAULT : 0;
-    case 29: {  // ioctl on a socket: the interface requests sys/ answers itself (sys/file.c)
+    case 29: {  // ioctl on a socket: the interface requests sys/ answers itself (sys/file.c), a struct ifreq of 40 bytes
                 // (on what is not a socket they are ENOTTY, the pointer unread)
       struct stat st;
       if (fstat((int)a[0], &st) || !S_ISSOCK(st.st_mode)) return 0;
@@ -276,155 +143,36 @@ static int strict_args(mm_t *m, int nr, const uint64_t *a) {
   }
   return 0;
 }
-static int prefault_iov(mm_t *m, uint64_t iov, uint64_t n, int write) {
-  if (n > 1024) return 0;  // sys/ refuses it
-  if (prefault(m, iov, n * 16, 0)) return -EFAULT;
-  for (uint64_t k = 0; k < n; k++) {
-    uint64_t *v = (uint64_t *)gx(iov + 16 * k);
-    if (prefault(m, v[0], v[1], write)) return -EFAULT;
-  }
-  return 0;
-}
-static int prefault_msg(mm_t *m, uint64_t msg, int write) {
-  if (prefault(m, msg, 56, write)) return -EFAULT;
-  uint64_t *h = (uint64_t *)gx(msg);  // name, namelen, iov, iovlen, control, controllen, flags
-  if (prefault(m, h[0], (uint32_t)h[1], write) || prefault_iov(m, h[2], h[3], write) || prefault(m, h[4], h[5], write)) return -EFAULT;
-  return 0;
-}
-static int prefault_args(mm_t *m, int nr, const uint64_t *a) {
-  switch (nr) {
-    case 279: {  // memfd_create: its name readable and ended within Linux's 249 bytes (EINVAL past them), copied once
-      int r = user_str(m, a[0], dkl_call_name, 250);
-      dkl_call_name_set = !r;
-      return r == -36 ? -EINVAL : r;
-    }
-    // (read, write, the vectored ones, pread and pwrite, preadv2 and pwritev2: io_plan; sendto's and recvfrom's
-    // buffer too, their addresses here)
-    case 206: return prefault(m, a[4], a[5], 0) ? -EFAULT : 0;    // sendto
-    case 207: return a[4] && (prefault(m, a[5], 4, 1) || prefault(m, a[4], 128, 1)) ? -EFAULT : 0;  // recvfrom
-    case 211: return prefault_msg(m, a[1], 0);
-    case 212: return prefault_msg(m, a[1], 1);
-    case 269: {  // sendmmsg: the headers (msg_len written back), then each message
-      uint64_t n = a[2] > 1024 ? 1024 : a[2];
-      if (!n) return 0;
-      if (user_rw(m, a[1], n * 64, 1)) return -EFAULT;
-      for (uint64_t k = 0; k < n; k++) if (prefault_msg(m, a[1] + 64 * k, 0)) return -EFAULT;
-      return 0; }
-    case 61: return prefault(m, a[1], a[2], 1);                     // getdents64
-    case 78: return prefault(m, a[2], a[3], 1);                     // readlinkat
-    case 71: return a[2] ? prefault(m, a[2], 8, 1) : 0;             // sendfile offset
-  }
-  return 0;
-}
-
-// Reads and writes (read, write, readv, writev, pread64, pwrite64, preadv, pwritev, preadv2, pwritev2, sendto,
-// recvfrom), their buffers in one place: as host iovecs sys/ hands the host in one call (sys_io_iov), whatever
-// their size. A call is cut to Linux's most (0x7ffff000). Of a read's buffers, as much is made ready as it can
-// fill: all of them up to 64 MB; past that, what is left of a regular file (a page more, for one growing
-// meanwhile), all for a device that is no terminal (/dev/zero), 16 MB for a pipe or socket (more than either
-// holds at once). A write's are made ready whole. Pages are made ready in order to the first that cannot be:
-// the call is short there, as Linux's stops at a hole, and EFAULT if none could. Each piece lies in one window
-// region, so a buffer across regions whose slots are apart is one call still (a has host fds by now).
-#define IO_MAX 0x7ffff000ull
-static __thread struct iovec io_iov[1024];
-// the chunks of object pages in io_iov, held through the mapping update (io_unpin): another thread's munmap
-// meanwhile frees none under the host's reads and writes (the array itself freed after each call)
-static __thread obj_pin_t *io_pins;
-static __thread int io_npins, io_cap_pins;
-static void io_unpin(void) {
-  while (io_npins) obj_unpin(io_pins[--io_npins]);
-  free(io_pins);
-  io_pins = NULL;
-  io_cap_pins = 0;
-}
-static int io_plan(mm_t *m, int nr, const uint64_t *a, uint8_t **src) {
+// Plan the transfer after fd translation, before dropping the vCPU. The pinned vectors and
+// their lengths are the same ones used by the file mapping updates on either side of the call.
+int io_plan(mm_t *m, int nr, const uint64_t *a, guest_io_t *io) {
   int rd, vec;
+  io->iov = NULL;
   switch (nr) {
+    case 59: case 199: {  // pipe2 and socketpair: guarantee room before adopting the descriptors
+      int r = guest_io_build(io, m, nr == 59 ? a[0] : a[3], 8, 0, 1, -1, -1);
+      return r || io->size == 8 ? r : -EFAULT;
+    }
+    case 61: {  // getdents64 fills a bounded buffer of whole directory entries
+      size_t n = a[2] < 65536 ? a[2] : 65536;
+      // as far as the buffer is mapped: do_getdents64_room faults only for an entry that falls past it
+      if (m && !mm_range_ok(m, a[1], n)) return -EFAULT;
+      int r = guest_io_build(io, m, a[1], n, 0, 1, (int)a[0], -1);
+      if (r == -EFAULT && !io->size) { guest_io_done(io, 0); return guest_io_build(io, m, 0, 0, 0, 1, (int)a[0], -1); }
+      return r ? r : guest_io_flatten(io);
+    }
     case 63: case 67: case 207: rd = 1; vec = 0; break;
     case 64: case 68: case 206: rd = 0; vec = 0; break;
     case 65: case 69: case 286: rd = 1; vec = 1; break;
     case 66: case 70: case 287: rd = 0; vec = 1; break;
     default: return 0;
   }
-  uint64_t gb[1024][2];
-  int ng = 1;
-  if (vec) {
-    if (a[2] > 1024) return 0;  // (sys/ answers EINVAL)
-    ng = (int)a[2];
-    if (ng && user_read(m, a[1], gb, (size_t)ng * 16)) return -EFAULT;
-  } else { gb[0][0] = a[1]; gb[0][1] = a[2]; }
-  uint64_t total = 0;
-  for (int i = 0; i < ng; i++) {
-    if ((int64_t)gb[i][1] < 0 || (total += gb[i][1]) > (uint64_t)INT64_MAX) return -EINVAL;  // (Linux's: past SSIZE_MAX)
-  }
-  if (!total) return 0;
-  uint64_t want = total < IO_MAX ? total : IO_MAX;
-  if (rd && want > (64ull << 20)) {
-    int h = (int)a[0];
-    int64_t at = nr == 67 || nr == 69 || (nr == 286 && (int64_t)a[3] != -1) ? (int64_t)a[3] : -1;
-    int64_t left = vfd_left(h, at);
-    int file = left >= 0;
-    struct stat st;
-    if (!file && !fstat(h, &st)) {
-      if (S_ISREG(st.st_mode)) {
-        int64_t pos = at >= 0 ? at : lseek(h, 0, SEEK_CUR);
-        left = pos >= 0 && st.st_size > pos ? st.st_size - pos : 0;
-        file = 1;
-      } else if (S_ISCHR(st.st_mode) && !isatty(h)) left = (int64_t)want;
-    }
-    if (left < 0) left = 16ll << 20;
-    if (file) left += (int64_t)PG;
-    if ((uint64_t)left < want) want = (uint64_t)left;
-  }
-  int n = 0, hole = 0;
-  uint64_t done = 0;
-  for (int i = 0; i < ng && done < want && !hole; i++) {
-    uint64_t va = gb[i][0], len = gb[i][1] < want - done ? gb[i][1] : want - done, end = va + len;
-    for (uint64_t p = va; p < end;) {
-      uint64_t pg = PG_TRUNC(p), stop = pg + PG < end ? pg + PG : end;
-      int ready = va_range_ok(pg, PG);
-      if (ready && rd) ready = !fault_in(m, pg, 1);
-      else if (ready) { uint64_t *e = pte_walk(m, m->root, pg, 0); ready = (e && (*e & PTE_VALID)) || !fault_in(m, pg, 0); }
-      if (!ready) { hole = 1; break; }
-      obj_pin_t pin;
-      char *hp = (char *)obj_pin(m, p, &pin);  // (an object page: its frame even if lined)
-      if (pin.pa) {
-        if (io_npins == io_cap_pins) {
-          int nc = io_cap_pins ? 2 * io_cap_pins : 64;
-          obj_pin_t *np = realloc(io_pins, (size_t)nc * sizeof *np);
-          if (!np) { obj_unpin(pin); hole = 1; break; }  // (short there, as at a hole)
-          io_pins = np;
-          io_cap_pins = nc;
-        }
-        io_pins[io_npins++] = pin;
-      } else hp = (char *)WA(m, p);
-      if (n && (char *)io_iov[n - 1].iov_base + io_iov[n - 1].iov_len == hp) io_iov[n - 1].iov_len += stop - p;
-      else if (n == 1024) { hole = 1; break; }  // (the host's most iovecs: short there)
-      else { io_iov[n].iov_base = hp; io_iov[n].iov_len = stop - p; n++; }
-      done += stop - p;
-      p = stop;
-    }
-  }
-  if (!done) return hole ? -EFAULT : 0;  // (the caller unpins on either path)
-  // a mapped file: one snapshot for the host and the object's chunks (before either can change the source)
-  if (!rd && nr != 206 && __atomic_load_n(&nfile_sobjs, __ATOMIC_RELAXED) && sobj_phase((int)a[0]) >= 0 && (*src = malloc(done))) {
-    uint64_t copied = 0;
-    for (int i = 0; i < ng && copied < done; i++) {
-      uint64_t va = gb[i][0], left = gb[i][1] < done - copied ? gb[i][1] : done - copied;
-      while (left) {
-        uint64_t c = PG - (va & (PG - 1));
-        if (c > left) c = left;
-        if (user_read(m, va, *src + copied, c)) { done = copied; break; }
-        va += c; copied += c; left -= c;
-      }
-    }
-    if (!copied) return -EFAULT;
-    io_iov[0].iov_base = *src;
-    io_iov[0].iov_len = copied;
-    n = 1;
-  }
-  sys_io_iov = io_iov;
-  sys_io_n = n;
+  int64_t at = nr == 67 || nr == 69 || nr == 286 ? (int64_t)a[3] : -1;
+  int r = guest_io_build(io, m, a[1], a[2], vec, rd, (int)a[0], at);
+  if (r) return r;
+  // Snapshot exactly the bytes being written, even when the source aliases the mapped file.
+  if (m && !rd && nr != 206 && __atomic_load_n(&nfile_sobjs, __ATOMIC_RELAXED) && sobj_phase((int)a[0]) >= 0)
+    return guest_io_flatten(io);
   return 0;
 }
 
@@ -458,13 +206,13 @@ static int never_restarted(int nr, const uint64_t *a) {
   }
   return 0;
 }
-static int may_wait(int nr, const uint64_t *a) {
+static int may_wait(int nr, const uint64_t *a, const sys_args_t *args) {
   switch (nr) {
     case 63: case 65: case 207: case 212: case 202: case 242: return fd_waits((int)a[0], POLLIN);   // reads, accept
     case 64: case 66: case 206: case 211: case 269: return fd_waits((int)a[0], POLLOUT);                    // writes
     case 73: return sys_poll_timed != 2 || sys_poll_ts[0] || sys_poll_ts[1];                               // ppoll with a timeout (read)
     case 22: return (int)a[3] != 0;                                                                        // epoll_pwait
-    case 441: return !a[3] || ((int64_t *)gx(a[3]))[0] || ((int64_t *)gx(a[3]))[1];                       // epoll_pwait2 (its timespec read: strict_args)
+    case 441: return !a[3] || args->times[0] || args->times[1];                                             // epoll_pwait2
     case 72: case 101: case 115: case 203: case 32: case 137: case 98: return 1;                           // pselect, sleeps, connect, flock
     case 25: return a[1] == 7 || a[1] == 38;                                                               // F_SETLKW, F_OFD_SETLKW
     case 76: return !(a[5] & 2);  // splice: either end may wait unless SPLICE_F_NONBLOCK
@@ -637,20 +385,6 @@ int vm_syscall(vtask_t *t) {
     if (sc >= 2) return sc - 1;
     if (sc == 1) { filtered = 1; goto call_done; }
   }
-  int64_t times[4];
-  if (is_x86 && nr == 88 && x86_nr != 280 && a[2]) {
-    int old = x86_nr == 132;
-    if (user_read(m, a[2], times, old ? 16 : 32)) { r = -EFAULT; goto call_done; }
-    if (old) {
-      times[2] = times[1];
-      times[1] = times[3] = 0;
-    } else {
-      if ((uint64_t)times[1] >= 1000000 || (uint64_t)times[3] >= 1000000) { r = -EINVAL; goto call_done; }
-      times[1] *= 1000;
-      times[3] *= 1000;
-    }
-    sys_utime = times;
-  }
   // the waits that take a signal mask (ppoll, pselect6, epoll_pwait, epoll_pwait2): it is the thread's while
   // they wait, and for the signal they end with; the caller's again after (after its handler, for EINTR: the
   // signal's frame restores it, as rt_sigsuspend's)
@@ -706,10 +440,7 @@ int vm_syscall(vtask_t *t) {
       }
       if (a[0] == 15) {  // PR_SET_NAME: the thread's, 15 bytes of it (the first thread's, its process's name)
         char n[16] = {0};
-        for (int k = 0; k < 15; k++) {
-          if (user_rw(m, a[1] + k, 1, 0)) { r = -EFAULT; goto prctl_done; }
-          if (!(n[k] = *(char *)gx(a[1] + k))) break;
-        }
+        if (user_str(m, a[1], n, 15) == -EFAULT) { r = -EFAULT; break; }
         pthread_mutex_lock(&proc_lock);
         if (t->tid == p->pid) { strlcpy(p->name, n, sizeof p->name); t->comm[0] = 0; }
         else memcpy(t->comm, n, sizeof t->comm);
@@ -727,8 +458,6 @@ int vm_syscall(vtask_t *t) {
       if (a[0] == 37) { int32_t v = p->subreaper; r = user_write(m, a[1], &v, sizeof v); break; }
       if (a[0] == 40) { uint64_t v = t->clear_tid; r = user_write(m, a[1], &v, compat ? 4 : 8); break; }  // PR_GET_TID_ADDRESS
       goto through;
-    prctl_done:
-      break;
     case 92:  // personality: the task's own, returned as it was (0xffffffff only reads it); ENOSYS before
       if (!is_x86 && (a[0] & 0xff) == 8) { r = -EINVAL; break; }  // PER_LINUX32: no AArch32 here
       r = t->persona;
@@ -737,7 +466,7 @@ int vm_syscall(vtask_t *t) {
     case 214: {  // brk (personality's READ_IMPLIES_EXEC: the new pages executable too)
       int prot = PROT_READ | PROT_WRITE | ((t->persona & 0x0400000) ? PROT_EXEC : 0);
       uint64_t lim = lock_with_limit(t, m, 0, 0);
-      uint64_t grow = a[0] > m->brk_cur && a[0] <= VA_SIZE ? PG_ROUND(a[0]) - PG_ROUND(m->brk_cur) : 0;
+      uint64_t grow = a[0] > m->brk_cur && a[0] <= mm_limit(m) ? PG_ROUND(a[0]) - PG_ROUND(m->brk_cur) : 0;
       r = grow && m->lock_future && !lock_room(m, lim, grow) ? (int64_t)m->brk_cur : vm_brk_prot(m, a[0], prot);  // (MCL_FUTURE)
       pthread_mutex_unlock(&m->lock);
       break;
@@ -758,7 +487,7 @@ int vm_syscall(vtask_t *t) {
       uint64_t lim = lockit ? lock_limit(t) : 0;
       if (lockit && !lim) { r = -EPERM; goto mmap_done; }
       lim = lock_with_limit(t, m, lockit, lim);
-      if (a[1] && a[1] < VA_SIZE && (lockit || m->lock_future) && !lock_room(m, lim, PG_ROUND(a[1]))) r = -11;  // (EAGAIN)
+      if (a[1] && a[1] < mm_limit(m) && (lockit || m->lock_future) && !lock_room(m, lim, PG_ROUND(a[1]))) r = -11;  // (EAGAIN)
       else {
         r = vm_mmap(m, a[0], a[1], (int)a[2], (int)a[3], fd, a[5]);
         if (lockit && r >= 0) vm_mlock(m, (uint64_t)r, (uint64_t)r + PG_ROUND(a[1]), 1);
@@ -769,20 +498,27 @@ int vm_syscall(vtask_t *t) {
       if (file) { pthread_mutex_lock(&proc_lock); href_put(fd); pthread_mutex_unlock(&proc_lock); }
       break;
     }
-    case 215:
-      if ((a[0] & (PG - 1)) || !va_range_ok(a[0], a[1]) || a[0] >= mm_limit(m) || a[1] > mm_limit(m) - a[0]) { r = -EINVAL; break; }
-      pthread_mutex_lock(&m->lock); writeback(m, a[0], PG_ROUND(a[0] + a[1])); vma_cut(m, a[0], PG_ROUND(a[0] + a[1])); unmap_range(m, a[0], PG_ROUND(a[0] + a[1])); pthread_mutex_unlock(&m->lock);
+    case 215: {  // munmap
+      if (!a[1] || (a[0] & (PG - 1)) || !mm_range_ok(m, a[0], a[1])) { r = -EINVAL; break; }
+      uint64_t end = PG_ROUND(a[0] + a[1]);
+      pthread_mutex_lock(&m->lock);
+      writeback(m, a[0], end);
+      unmap_range(m, a[0], end);
+      vma_cut(m, a[0], end);
+      pthread_mutex_unlock(&m->lock);
       r = 0; break;
-    case 226: if (!va_range_ok(a[0], a[1]) || a[0] >= mm_limit(m) || a[1] > mm_limit(m) - a[0]) { r = -ENOMEM; break; }
+    }
+    case 226:
       if ((t->persona & 0x0400000) && (a[2] & PROT_READ)) a[2] |= PROT_EXEC;  // (READ_IMPLIES_EXEC)
       pthread_mutex_lock(&m->lock); r = vm_mprotect(m, a[0], a[1], (int)a[2]); pthread_mutex_unlock(&m->lock); break;
-    case 233: if (!va_range_ok(a[0], a[1]) || a[0] >= mm_limit(m) || a[1] > mm_limit(m) - a[0]) { r = -EINVAL; break; } pthread_mutex_lock(&m->lock); r = vm_madvise(m, a[0], a[1], (int)a[2]); pthread_mutex_unlock(&m->lock); break;
+    case 232: r = vm_mincore(m, a[0], a[1], a[2]); break;
+    case 233: pthread_mutex_lock(&m->lock); r = vm_madvise(m, a[0], a[1], (int)a[2]); pthread_mutex_unlock(&m->lock); break;
     case 216: {  // mremap: a locked area grown within RLIMIT_MEMLOCK (Linux's vma_to_resize)
       uint64_t lim = lock_limit(t);
       pthread_mutex_lock(&m->lock);
       // (the arguments vm_mremap refuses with EINVAL refused so first)
-      int bad = (a[0] & (PG - 1)) || !a[1] || !a[2] || a[1] >= VA_SIZE || a[2] >= VA_SIZE || (a[3] & ~3ull) || (a[3] & 3) == 2;
-      if (!bad && (a[3] & 2)) bad = (a[4] & (PG - 1)) || PG_ROUND(a[2]) > VA_SIZE - a[4] || (a[4] < a[0] + PG_ROUND(a[1]) && a[0] < a[4] + PG_ROUND(a[2]));  // (MREMAP_FIXED's)
+      int bad = (a[0] & (PG - 1)) || !a[1] || !a[2] || !mm_range_ok(m, a[0], a[1]) || a[1] > mm_limit(m) - PG || a[2] > mm_limit(m) - PG || (a[3] & ~3ull) || (a[3] & 3) == 2;
+      if (!bad && (a[3] & 2)) bad = (a[4] & (PG - 1)) || !mm_range_ok(m, a[4], a[2]) || (a[4] < a[0] + PG_ROUND(a[1]) && a[0] < a[4] + PG_ROUND(a[2]));  // (MREMAP_FIXED's)
       vma_t *v = bad ? NULL : vma_find(m, a[0]);
       // (as vm_mremap: a shared one ENOMEM, a range not of one area's or of those a growth in place added EFAULT)
       if (v && (v->obj || (v->flags & 3) == MAP_SHARED)) v = NULL;
@@ -793,7 +529,7 @@ int vm_syscall(vtask_t *t) {
       pthread_mutex_unlock(&m->lock);
       break;
     }
-    case 227: if (!va_range_ok(a[0], a[1]) || a[0] >= mm_limit(m) || a[1] > mm_limit(m) - a[0]) { r = -ENOMEM; break; } pthread_mutex_lock(&m->lock); writeback(m, a[0], a[0] + a[1]); pthread_mutex_unlock(&m->lock); r = 0; break;  // msync
+    case 227: if (!mm_range_ok(m, a[0], a[1])) { r = -ENOMEM; break; } pthread_mutex_lock(&m->lock); writeback(m, a[0], a[0] + a[1]); pthread_mutex_unlock(&m->lock); r = 0; break;  // msync
     case 96: t->clear_tid = a[0]; r = t->tid; break;  // set_tid_address
     case 172: r = p->pid; break;
     case 90: case 91: {  // capget, capset: the header and the data copied in and out once here, as Linux's (EFAULT
@@ -923,27 +659,47 @@ int vm_syscall(vtask_t *t) {
     case 134: {  // rt_sigaction
       int sig = (int)a[0];
       if (sig < 1 || sig > 64 || ((sig == 9 || sig == 19) && a[1])) { r = -EINVAL; break; }
+      __typeof__(p->act[sig]) act;
+      if (a[1] && user_read(m, a[1], &act, sizeof act)) { r = -EFAULT; break; }
       pthread_mutex_lock(&proc_lock);
-      if (a[2]) memcpy((void *)gx(a[2]), &p->act[sig], 32);
-      if (a[1]) { memcpy(&p->act[sig], (void *)gx(a[1]), 32); if (dropped(p, sig)) { int q = sig >= 32 ? sig - 32 : 0; p->pending &= ~SIGBIT(sig); p->guest_sent &= ~SIGBIT(sig); if (sig >= 32) p->rtq[q].n = 0; for (vtask_t *o = p->tasks; o; o = o->next) { o->pending &= ~SIGBIT(sig); o->guest_sent &= ~SIGBIT(sig); if (sig >= 32) o->rtq[q].n = 0; } } }  // (a real-time one's queue too)
+      r = a[2] ? user_write(m, a[2], &p->act[sig], sizeof act) : 0;
+      if (!r && a[1]) {
+        p->act[sig] = act;
+        if (dropped(p, sig)) {  // discard an ignored signal, including its real-time queue
+          p->pending &= ~SIGBIT(sig); p->guest_sent &= ~SIGBIT(sig);
+          if (sig >= 32) p->rtq[sig - 32].n = 0;
+          for (vtask_t *o = p->tasks; o; o = o->next) {
+            o->pending &= ~SIGBIT(sig); o->guest_sent &= ~SIGBIT(sig);
+            if (sig >= 32) o->rtq[sig - 32].n = 0;
+          }
+        }
+      }
       pthread_mutex_unlock(&proc_lock);
-      r = 0; break;
+      break;
     }
     case 135: {  // rt_sigprocmask
+      uint64_t set;
+      if (a[1] && user_read(m, a[1], &set, 8)) { r = -EFAULT; break; }
+      if (a[1] && a[0] > 2) { r = -EINVAL; break; }
       pthread_mutex_lock(&proc_lock);
-      if (a[2]) *(uint64_t *)gx(a[2]) = t->blocked;
-      if (a[1]) {
-        uint64_t set = *(uint64_t *)gx(a[1]);
-        if (a[0] == 0) t->blocked |= set; else if (a[0] == 1) t->blocked &= ~set; else if (a[0] == 2) t->blocked = set;
-        else { pthread_mutex_unlock(&proc_lock); r = -EINVAL; break; }
+      r = a[2] ? user_write(m, a[2], &t->blocked, 8) : 0;
+      if (!r && a[1]) {
+        if (a[0] == 0) t->blocked |= set; else if (a[0] == 1) t->blocked &= ~set; else t->blocked = set;
         t->blocked &= ~UNBLOCKABLE;
       }
       pthread_mutex_unlock(&proc_lock);
-      r = 0; break;
+      break;
     }
-    case 136: pthread_mutex_lock(&proc_lock); *(uint64_t *)gx(a[0]) = (t->pending | p->pending) & t->blocked; pthread_mutex_unlock(&proc_lock); r = 0; break;
+    case 136: {
+      pthread_mutex_lock(&proc_lock);
+      uint64_t pending = (t->pending | p->pending) & t->blocked;
+      pthread_mutex_unlock(&proc_lock);
+      r = user_write(m, a[0], &pending, 8);
+      break;
+    }
     case 133: {  // rt_sigsuspend
-      uint64_t set = *(uint64_t *)gx(a[0]);
+      uint64_t set;
+      if (user_read(m, a[0], &set, 8)) { r = -EFAULT; break; }
       pthread_mutex_lock(&proc_lock);
       t->suspend_mask = t->blocked; t->in_suspend = 1;
       t->blocked = set & ~UNBLOCKABLE;
@@ -957,8 +713,9 @@ int vm_syscall(vtask_t *t) {
       return 0;  // no restart
     }
     case 137: {  // rt_sigtimedwait
-      uint64_t set = *(uint64_t *)gx(a[0]);
-      int64_t ts[2] = {0, 0}; if (a[2]) memcpy(ts, (void *)gx(a[2]), 16);
+      uint64_t set;
+      int64_t ts[2] = {0, 0};
+      if (user_read(m, a[0], &set, 8) || (a[2] && user_read(m, a[2], ts, 16))) { r = -EFAULT; break; }
       struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_sec += ts[0]; dl.tv_nsec += ts[1]; if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
       pthread_mutex_lock(&proc_lock);
       r = -11;
@@ -967,7 +724,7 @@ int vm_syscall(vtask_t *t) {
         if (hit) {
           int sig = __builtin_ctzll(hit) + 1;
           struct sinfo si = sig_take_locked(t, sig);
-          if (a[1]) { uint8_t o[128]; sig_siginfo(o, sig, &si); memcpy((void *)gx(a[1]), o, sizeof o); }
+          if (a[1]) { uint8_t o[128]; sig_siginfo(o, sig, &si); if (user_write(m, a[1], o, sizeof o)) { r = -EFAULT; break; } }
           r = sig; break;
         }
         if (deliverable(t) || t->dead) { r = -4; break; }
@@ -977,8 +734,12 @@ int vm_syscall(vtask_t *t) {
       break;
     }
     case 132: {  // sigaltstack
-      if (a[1]) { uint64_t *o = (uint64_t *)gx(a[1]); o[0] = t->alt_sp; o[1] = t->alt_size ? 0 : 2; o[2] = t->alt_size; }
-      if (a[0]) { uint64_t *n = (uint64_t *)gx(a[0]); if ((int)n[1] & 2) { t->alt_sp = t->alt_size = 0; } else { t->alt_sp = n[0]; t->alt_size = n[2]; } }
+      uint64_t n[3], old[3] = {t->alt_sp, t->alt_size ? 0 : 2, t->alt_size};
+      if ((a[0] && user_read(m, a[0], n, sizeof n)) || (a[1] && user_write(m, a[1], old, sizeof old))) { r = -EFAULT; break; }
+      if (a[0]) {
+        if ((int)n[1] & 2) t->alt_sp = t->alt_size = 0;
+        else { t->alt_sp = n[0]; t->alt_size = n[2]; }
+      }
       r = 0; break;
     }
     case 139: do_sigreturn(t); return 0;  // the registers are the interrupted ones
@@ -988,9 +749,10 @@ int vm_syscall(vtask_t *t) {
     case 228: case 229: case 230: case 231: case 284: r = do_mlock(t, nr, a); break;  // mlock, munlock, mlockall, munlockall, mlock2
     case 168: {  // getcpu: one node; the CPU from the thread, so per-CPU caches spread out
       int ncpu = 1; size_t l = sizeof ncpu; sysctlbyname("hw.ncpu", &ncpu, &l, NULL, 0);
-      if (a[0]) *(uint32_t *)gx(a[0]) = (uint32_t)(t->tid % (ncpu > 0 ? ncpu : 1));
-      if (a[1]) *(uint32_t *)gx(a[1]) = 0;
-      r = 0; break;
+      uint32_t cpu = (uint32_t)(t->tid % (ncpu > 0 ? ncpu : 1));
+      r = a[0] ? user_write(m, a[0], &cpu, 4) : 0;
+      if (!r && a[1]) r = user_write(m, a[1], &(uint32_t){0}, 4);
+      break;
     }
     case 29: {  // ioctl: a terminal's (vm/tty.c); FIONREAD on an inotify fd is the size of its queued records
       if (snd_ioctl(t, (int)a[0], a[1], a[2], &r)) break;
@@ -1011,9 +773,9 @@ int vm_syscall(vtask_t *t) {
         struct { int32_t len, pad; uint64_t buf; } c;
         if (compat) {
           uint32_t in[2];
-          memcpy(in, (void *)gx(a[2]), sizeof in);
+          if (user_read(m, a[2], in, sizeof in)) { r = -EFAULT; break; }
           c.len = (int32_t)in[0]; c.buf = in[1];
-        } else memcpy(&c, (void *)gx(a[2]), sizeof c);
+        } else if (user_read(m, a[2], &c, sizeof c)) { r = -EFAULT; break; }
         uint32_t ip = net_my_ip();
         int nif = ip ? 2 : 1, k = 0;
         if (!c.buf) c.len = nif * stride;
@@ -1025,12 +787,12 @@ int vm_syscall(vtask_t *t) {
             strcpy(ifr, k ? "eth0" : "lo");
             *(uint16_t *)(ifr + 16) = 2;  // AF_INET
             *(uint32_t *)(ifr + 20) = htonl(k ? ip : 0x7f000001);
-            memcpy((void *)gx(c.buf + stride * (uint64_t)k), ifr, stride);
+            if (user_write(m, c.buf + stride * (uint64_t)k, ifr, stride)) break;
           }
+          if (k != fits) { r = -EFAULT; break; }
           c.len = k * stride;
         }
-        *(int32_t *)gx(a[2]) = c.len;
-        r = 0; break;
+        r = user_write(m, a[2], &c.len, 4); break;
       }
       if (a[1] == 0x5421) {  // FIONBIO on an inotify or signalfd fd: its O_NONBLOCK, as F_SETFL's (the host pipe stays nonblocking);
         // the descriptor found and its flag set in one hold of proc_lock (no close and reuse of the number between)
@@ -1070,18 +832,24 @@ int vm_syscall(vtask_t *t) {
       int total = 0;
       for (ino_ev_t *e = v->head; e; e = e->next) total += 16 + (e->name[0] ? (int)((strlen(e->name) + 1 + 15) & ~15ul) : 0);
       pthread_mutex_unlock(&v->lock);
-      *(int32_t *)gx(a[2]) = total;
-      r = 0; break;
+      r = user_write(m, a[2], &total, 4); break;
     }
     case 26: r = ino_init(p, (int)a[0]); break;                                  // inotify_init1
-    case 27: r = ino_add(p, (int)a[0], (char *)gx(a[1]), (uint32_t)a[2]); break;   // inotify_add_watch
+    case 27: {  // inotify_add_watch
+      char path[4096];
+      r = user_str(m, a[1], path, sizeof path);
+      if (!r) r = ino_add(p, (int)a[0], path, (uint32_t)a[2]);
+      break;
+    }
     case 28: r = ino_rm(p, (int)a[0], (int)a[1]); break;                         // inotify_rm_watch
     case 194: r = do_shmget((int)a[0], a[1], (int)a[2]); break;
     case 196: r = do_shmat(t, (int)a[0], a[1], (int)a[2]); break;
     case 197: r = do_shmdt(t, a[0]); break;
     case 195: r = do_shmctl((int)a[0], (int)a[1] & 0xff, a[2]); break;
     case 74: {  // signalfd4(fd, mask, size, flags)
-      uint64_t mask = *(uint64_t *)gx(a[1]) & ~UNBLOCKABLE;
+      uint64_t mask;
+      if (user_read(m, a[1], &mask, 8)) { r = -EFAULT; break; }
+      mask &= ~UNBLOCKABLE;
       pthread_mutex_lock(&proc_lock);
       if ((int)a[0] >= 0) {
         int i = vsfd_of(fd_host(p, (int)a[0]));
@@ -1121,8 +889,14 @@ int vm_syscall(vtask_t *t) {
       if (!r && a[1]) r = user_write(m, a[1], &tz, sizeof tz);
       break;
     }
-    case 102: r = do_setitimer(p, (int)a[0], NULL, a[1] ? (int64_t *)gx(a[1]) : NULL); break;
-    case 103: r = do_setitimer(p, (int)a[0], a[1] ? (int64_t *)gx(a[1]) : NULL, a[2] ? (int64_t *)gx(a[2]) : NULL); break;
+    case 102: case 103: {  // getitimer, setitimer
+      int64_t nv[4], ov[4];
+      uint64_t in = nr == 103 ? a[1] : 0, out = nr == 103 ? a[2] : a[1];
+      if (in && user_read(m, in, nv, sizeof nv)) { r = -EFAULT; break; }
+      r = do_setitimer(p, (int)a[0], in ? nv : NULL, ov);
+      if (!r && (out || nr == 102)) r = user_write(m, out, ov, sizeof ov);
+      break;
+    }
     case 107: {  // timer_create(clock, sigevent, &id)
       int notify = 0, signo = 14, tid = t->tid; uint64_t value = 0;
       if (a[1]) {
@@ -1135,19 +909,20 @@ int vm_syscall(vtask_t *t) {
       pthread_mutex_lock(&proc_lock);
       int i = vtimer_new(p, notify, signo, tid, a[1] ? value : 0);
       if (i >= 0 && !a[1]) vtimers[i].value = i;
+      r = i < 0 ? i : user_write(m, a[2], &i, 4);
+      if (i >= 0 && r) vtimer_free(i);
       pthread_mutex_unlock(&proc_lock);
-      if (i < 0) { r = i; break; }
-      *(int32_t *)gx(a[2]) = i;
-      r = 0; break;
+      break;
     }
     case 110: case 108: {  // timer_settime(id, flags, new, old), timer_gettime(id, cur)
       int i = (int)a[0];
       pthread_mutex_lock(&proc_lock);
       if (i < 0 || i >= MAXVTIMERS || !vtimers[i].used || vtimers[i].p != p) { pthread_mutex_unlock(&proc_lock); r = -EINVAL; break; }
       uint64_t oiv = 0, oleft = 0;
-      int64_t *ov = nr == 108 ? (int64_t *)gx(a[1]) : a[3] ? (int64_t *)gx(a[3]) : NULL;
+      uint64_t out = nr == 108 ? a[1] : a[3];
       if (nr == 110) {
-        int64_t *nv = (int64_t *)gx(a[2]);
+        int64_t nv[4];
+        if (user_read(m, a[2], nv, sizeof nv)) { pthread_mutex_unlock(&proc_lock); r = -EFAULT; break; }
         uint64_t value = nv[2] * 1000000000ull + nv[3], iv = nv[0] * 1000000000ull + nv[1];
         if (value && (a[1] & 1)) {  // TIMER_ABSTIME, against the realtime clock
           struct timespec rt; clock_gettime(CLOCK_REALTIME, &rt);
@@ -1157,8 +932,9 @@ int vm_syscall(vtask_t *t) {
         vtimer_set(i, value, iv, &oiv, &oleft);
       } else { uint64_t now = mono_ns(); oiv = vtimers[i].interval_ns; oleft = vtimers[i].expires_ns > now ? vtimers[i].expires_ns - now : 0; }
       pthread_mutex_unlock(&proc_lock);
-      if (ov) { ov[0] = oiv / 1000000000; ov[1] = oiv % 1000000000; ov[2] = oleft / 1000000000; ov[3] = oleft % 1000000000; }
-      r = 0; break;
+      uint64_t ov[4] = {oiv / 1000000000, oiv % 1000000000, oleft / 1000000000, oleft % 1000000000};
+      r = out || nr == 108 ? user_write(m, out, ov, sizeof ov) : 0;
+      break;
     }
     case 109: r = 0; break;  // timer_getoverrun
     case 111: {
@@ -1174,14 +950,15 @@ int vm_syscall(vtask_t *t) {
       else sys_host_to_guest(p->cwd, g, sizeof g);
       size_t n = strlen(g) + 1;
       if (n > a[1]) { r = -34; break; }
-      memcpy((void *)gx(a[0]), g, n);
-      r = n; break;
+      r = user_write(m, a[0], g, n) ? -EFAULT : (int64_t)n; break;
     }
     case 49: case 50: {  // chdir, fchdir
       char h[4096], g[4096];
       if (nr == 49) {
-        int e = perm_chdir((char *)gx(a[0]), -1);  // (searchable, and each directory on the way: sys/perm.c)
-        if (!e) e = sys_chdir_path((char *)gx(a[0]), h, g);
+        char path[4096];
+        int e = user_str(m, a[0], path, sizeof path);
+        if (!e) e = perm_chdir(path, -1);  // searchable, and each directory on the way
+        if (!e) e = sys_chdir_path(path, h, g);
         if (e) { r = e; break; }
       } else {
         pthread_mutex_lock(&proc_lock); int hf = fd_host(p, (int)a[0]); pthread_mutex_unlock(&proc_lock);
@@ -1236,13 +1013,15 @@ int vm_syscall(vtask_t *t) {
       for (;;) {
         uint64_t hit = (t->pending | p->pending) & vsfds[i].mask;
         size_t n = 0;
+        int fault = 0;
         while (hit && n + 128 <= a[2]) {
+          if (user_ok(m, a[1] + n, 128)) { fault = 1; break; }
           int sig = __builtin_ctzll(hit) + 1;
           hit &= ~SIGBIT(sig);
           struct sinfo si = sig_take_locked(t, sig);
           uint8_t rec[128];
           sig_ssi(rec, sig, &si);
-          memcpy((uint8_t *)gx(a[1]) + n, rec, 128);
+          if (user_write(m, a[1] + n, rec, 128)) { fault = 1; break; }
           n += 128;
         }
         if (n) {
@@ -1251,6 +1030,7 @@ int vm_syscall(vtask_t *t) {
           if ((t->pending | p->pending) & vsfds[i].mask) { char b = 1; if (write(vsfds[i].wfd, &b, 1)) {} }
           r = n; break;
         }
+        if (fault) { r = -EFAULT; break; }
         if (__atomic_load_n(&vsfds[i].fl, __ATOMIC_RELAXED) & 04000) { r = -11; break; }
         if (deliverable(t) || t->dead) { r = -4; break; }
         pthread_cond_wait(&proc_cond, &proc_lock);
@@ -1262,7 +1042,14 @@ int vm_syscall(vtask_t *t) {
       int timeval = is_x86 && x86_nr == 23;
       int nfds = (int)a[0];
       if (nfds < 0 || nfds > 1024) { r = -EINVAL; break; }
-      uint64_t *sets[3] = {a[1] ? (uint64_t *)gx(a[1]) : NULL, a[2] ? (uint64_t *)gx(a[2]) : NULL, a[3] ? (uint64_t *)gx(a[3]) : NULL};
+      uint64_t bits[3][16], *sets[3] = {NULL};
+      size_t bytes = ((nfds + 63) / 64) * 8;
+      r = 0;
+      for (int k = 0; k < 3; k++) if (a[k + 1]) {
+        sets[k] = bits[k];
+        if (user_read(m, a[k + 1], sets[k], bytes)) { r = -EFAULT; break; }
+      }
+      if (r) break;
       int64_t ts[2] = {0, 0};
       if (a[4]) {
         if (user_read(m, a[4], ts, sizeof ts)) { r = -EFAULT; break; }
@@ -1313,7 +1100,7 @@ int vm_syscall(vtask_t *t) {
       if (ms) unpark(t);
       if (a[4]) timeout_left(m, a[4], ts, t1 - t0, got == 0, timeval);
       if (got < 0) { r = -sys_lerr(e); break; }
-      for (int k = 0; k < 3; k++) if (sets[k]) memset(sets[k], 0, ((nfds + 63) / 64) * 8);
+      memset(bits, 0, sizeof bits);
       r = 0;
       for (int i = 0; i < n; i++) {
         int g = gfd[i];
@@ -1321,6 +1108,8 @@ int vm_syscall(vtask_t *t) {
         if (sets[1] && (pf[i].revents & (POLLOUT | POLLERR))) { sets[1][g / 64] |= 1ull << (g % 64); r++; }
         if (sets[2] && (pf[i].revents & POLLPRI)) { sets[2][g / 64] |= 1ull << (g % 64); r++; }
       }
+      for (int k = 0; k < 3; k++)
+        if (sets[k] && user_write(m, a[k + 1], sets[k], bytes)) { r = -EFAULT; break; }
       break;
     }
     case 25:  // fcntl: F_DUPFD and F_DUPFD_CLOEXEC make guest numbers
@@ -1372,7 +1161,8 @@ int vm_syscall(vtask_t *t) {
     case 209:  // getsockopt(SOL_SOCKET, SO_PEERCRED): the peer's credentials as dockless noted them (vm/peercred.c)
       if (a[1] == 1 && a[2] == 17) {
         if (user_rw(m, a[4], 4, 1)) { r = -EFAULT; break; }
-        int32_t len = *(int32_t *)gx(a[4]), cred[3];
+        int32_t len, cred[3];
+        if (user_read(m, a[4], &len, 4)) { r = -EFAULT; break; }
         if (len < 0) { r = -EINVAL; break; }
         if (len > 12) len = 12;
         if (len && user_rw(m, a[3], (uint64_t)len, 1)) { r = -EFAULT; break; }
@@ -1383,7 +1173,7 @@ int vm_syscall(vtask_t *t) {
         if (h < 0) { r = -EBADF; break; }
         r = peercred_get(h, cred);
         pthread_mutex_lock(&proc_lock); href_put(h); pthread_mutex_unlock(&proc_lock);
-        if (!r) { memcpy((void *)gx(a[3]), cred, (size_t)len); *(int32_t *)gx(a[4]) = len; }
+        if (!r && (user_write(m, a[3], cred, (size_t)len) || user_write(m, a[4], &len, 4))) r = -EFAULT;
         break;
       }
       goto through;
@@ -1433,13 +1223,18 @@ int vm_syscall(vtask_t *t) {
         }
         npfd = (int)a[1];
         if (npfd > 1024 && !(hpf = malloc(npfd * sizeof *hpf))) { r = -ENOMEM; if (npin) { pthread_mutex_lock(&proc_lock); while (npin) href_put(pinned[--npin]); pthread_mutex_unlock(&proc_lock); } break; }
-        const int32_t *gp = npfd ? (const int32_t *)gx(a[0]) : NULL;
+        if (user_read(m, a[0], hpf, npfd * sizeof *hpf)) {
+          sys_poll_timed = 0;
+          if (hpf != hpf_s) free(hpf);
+          r = -EFAULT;
+          break;
+        }
         pthread_mutex_lock(&proc_lock);
         for (int k = 0; k < npfd; k++) {
-          int g = gp[2 * k];
+          int g = hpf[k].fd;
           hpf[k].fd = g < 0 ? -1 : fd_host(p, g);
           if (g >= 0 && hpf[k].fd < 0) hpf[k].fd = INT32_MAX;  // not open: the host reports POLLNVAL for it, as Linux does
-          hpf[k].events = (short)gp[2 * k + 1]; hpf[k].revents = 0;
+          hpf[k].revents = 0;
           href_get(hpf[k].fd);
         }
         pthread_mutex_unlock(&proc_lock);
@@ -1447,34 +1242,27 @@ int vm_syscall(vtask_t *t) {
       }
       dkl_cwd = p->cwd;
       sys_x86 = is_x86 ? m->x86 : 0;
-      sys_old_getdents = is_x86 && x86_nr == 78;
+      sys_x86_nr = is_x86 ? (int)x86_nr : -1;
       dkl_gcwd = p->gcwd;
-      // a buffer the host kernel will write: registered under proc_lock before it is made writable, so a
-      // fork either sees it (and copies the chunk for the child) or runs first (and the prefault then
-      // breaks the copy-on-write it set up)
-      if (nr == 63 || nr == 67 || nr == 207 || nr == 61) {
-        pthread_mutex_lock(&proc_lock); t->busy_start = a[1]; t->busy_end = a[1] + a[2]; pthread_mutex_unlock(&proc_lock);
-      }
-      int pe = prefault_args(m, nr, a);
-      uint8_t *write_buf = NULL;
-      if (!pe) pe = io_plan(m, nr, a, &write_buf);
-      if (pe || strict_args(m, nr, a)) {
-        t->busy_start = t->busy_end = 0;
-        r = pe == -EINVAL ? -EINVAL : -EFAULT;  // (EINVAL: memfd_create's name too long, a read's length past SSIZE_MAX)
-        sys_io_iov = NULL;
-        free(write_buf);
-        io_unpin();
+      guest_io_t io;
+      sys_args_t args;
+      int pe = io_plan(m, nr, a, &io);
+      if (!pe) pe = sys_prepare_args(&args, nr, a);
+      if (!pe) pe = strict_args(m, nr, a);
+      if (pe) {
+        r = pe;
+        guest_io_done(&io, 0);
         if (npin) { pthread_mutex_lock(&proc_lock); while (npin) href_put(pinned[--npin]); pthread_mutex_unlock(&proc_lock); }
         if (nr == 73) { sys_pollfds = NULL; pthread_mutex_lock(&proc_lock); for (int k = 0; k < npfd; k++) href_put(hpf[k].fd); pthread_mutex_unlock(&proc_lock); if (hpf != hpf_s) free(hpf); }
         break;
       }
-      int parked = may_wait(nr, a);
+      int parked = may_wait(nr, a, &args);
       if (nr == 56) proc_dump_looked(1);  // (cleared: what this open's lookups go through, noted afresh)
       // SO_PEERCRED: the connecting end's process, before an accept can look (its address read only if it is there)
-      if (nr == 203 && a[2] >= 3 && a[2] <= 128 && !user_rw(m, a[1], a[2], 0)) peercred_connecting((int)a[0], p, (const void *)gx(a[1]), a[2]);
+      if (nr == 203 && a[2] >= 3 && a[2] <= sizeof args.addr) peercred_connecting((int)a[0], p, args.addr, a[2]);
       if (nr == 201) peercred_listening((int)a[0], p);  // the listener's, before a connect on another vCPU can reach it
       int in_proc = nr == 56 && (int)a[0] >= 0 && proc_under_root((int)a[0]);  // openat relative to an open /proc/<pid>
-      if (in_proc) proc_fresh_at(m, (int)a[0], a[1], !(a[2] & 0100000));  // (its file written fresh, as a lookup by /proc's path writes it)
+      if (in_proc) proc_fresh_at((int)a[0], args.path[1], !(a[2] & 0100000));  // (its file written fresh, as a lookup by /proc's path writes it)
       if (parked) park(t);
       int hfd0 = (int)a[0];  // the host fd, before the result takes x[0]
       int coherent = __atomic_load_n(&nfile_sobjs, __ATOMIC_RELAXED) != 0;
@@ -1486,24 +1274,15 @@ int vm_syscall(vtask_t *t) {
       int64_t src_off = 0, dst_off = 0;
       if (moving) {
         uint64_t sp = inout ? a[1] : a[2];
-        src_off = sp ? *(int64_t *)gx(sp) : lseek(src, 0, SEEK_CUR);
-        dst_off = inout && a[3] ? *(int64_t *)gx(a[3]) : lseek(dst, 0, SEEK_CUR);
+        src_off = sp ? args.in : lseek(src, 0, SEEK_CUR);
+        dst_off = inout && a[3] ? args.out : lseek(dst, 0, SEEK_CUR);
         if (src_off >= 0) sobj_sync(src, (uint64_t)src_off, mlen, 0);
-      }
-      // a vectored read's length (the read may land on the array itself)
-      static __thread uint64_t iovs[2 * 1024];
-      int niov = 0;
-      uint64_t vlen = 0;
-      if (coherent && (nr == 65 || nr == 69 || nr == 286) && saved[2] <= 1024) {
-        niov = (int)saved[2];
-        if (niov && user_read(m, saved[1], iovs, (size_t)niov * 16)) niov = 0;
-        for (int k = 0; k < niov; k++) vlen += iovs[2 * k + 1];
       }
       // a read sees what the mappings hold: those bytes go to the file first (as one page cache would
       // have them already), so the read itself is right wherever it lands, even in the mapping
       if (coherent && (nr == 63 || nr == 67 || nr == 65 || nr == 69 || nr == 286)) {
         int64_t at = (nr == 67 || nr == 69 || (nr == 286 && (int64_t)saved[3] != -1)) ? (int64_t)saved[3] : lseek(hfd0, 0, SEEK_CUR);
-        if (at >= 0) sobj_sync(hfd0, (uint64_t)at, nr == 63 || nr == 67 ? saved[2] : vlen, 0);
+        if (at >= 0) sobj_sync(hfd0, (uint64_t)at, io.size, 0);
       }
       if (moving && nr == 71 && (fcntl(dst, F_GETFL) & O_APPEND)) { struct stat ds; if (!fstat(dst, &ds)) dst_off = ds.st_size; }  // appending: at the end
       // a signal already pending and a call that would wait now: not entered, EINTR as the wait would
@@ -1525,6 +1304,7 @@ int vm_syscall(vtask_t *t) {
       uint64_t w0 = has_pts ? mono_ns() : 0, w1 = 0;
       // (ppoll and epoll_pwait: a look first, as Linux's goes over the fds before it sees the signal; what is
       // ready, or POLLNVAL, is the result, EINTR only if nothing is)
+      c->io = &io; c->args = &args;
       if (interrupted && (nr == 73 || nr == 22 || nr == 441)) {
         sys_poll_now = 1;
         sys_dispatch_fds(c, fdargs[nr]);
@@ -1532,12 +1312,11 @@ int vm_syscall(vtask_t *t) {
         if ((int64_t)c->x[0] == 0) c->x[0] = (uint64_t)-4;
       } else if (interrupted) c->x[0] = (uint64_t)-4;  // EINTR, as the host call would have returned
       else sys_dispatch_fds(c, nr >= 0 && nr < 460 ? fdargs[nr] : 0);
-      sys_io_iov = NULL;
+      c->io = NULL; c->args = NULL;
       if (has_pts) w1 = mono_ns();  // (before unpark, which may wait for a vCPU: not the call's time)
       if (nr == 73) sys_poll_timed = 0;
       if (parked) unpark(t);
       if (has_pts && !interrupted && (int64_t)c->x[0] != -EINVAL && (int64_t)c->x[0] != -EFAULT) timeout_left(m, saved[2], pts, w1 - w0, (int64_t)c->x[0] == 0, 0);
-      t->busy_start = t->busy_end = 0;
       r = (int64_t)c->x[0];
       dkl_open_host[0] = 0;  // (one an open did not take: not the next's)
       // SO_PEERCRED's notes: a unix socket end made, connected or listening is this process's (r and hfd0: host fds)
@@ -1552,7 +1331,7 @@ int vm_syscall(vtask_t *t) {
           case 64: case 68: case 66: case 70: case 287: {  // write, pwrite64, writev, pwritev (2)
             int here = nr == 64 || nr == 66 || (nr == 287 && (int64_t)saved[3] == -1);
             uint64_t off = here ? (uint64_t)(lseek(hfd0, 0, SEEK_CUR) - r) : saved[3];
-            if (write_buf) sobj_io(hfd0, off, 0, (uint64_t)r, write_buf);
+            if (io.flat.iov_base) sobj_written(hfd0, off, (uint64_t)r, io.flat.iov_base);
             else sobj_sync(hfd0, off, (uint64_t)r, 1);  // (no snapshot: reload from the file)
             break;
           }
@@ -1560,14 +1339,13 @@ int vm_syscall(vtask_t *t) {
           case 45: {  // truncate by path: the file it named
             char h[4096];
             struct stat st;
-            if (!sys_resolve((char *)gx(saved[0]), h, 1) && !stat(h, &st)) sobj_truncate_st(&st, saved[1]);
+            if (!sys_resolve(args.path[0], h, 1) && !stat(h, &st)) sobj_truncate_st(&st, saved[1]);
             break;
           }
           case 56: if (saved[2] & 01000) sobj_truncate((int)r, 0); break;  // openat with O_TRUNC (r: the new host fd)
         }
       }
-      free(write_buf);
-      io_unpin();
+      guest_io_done(&io, r);
       // a name store's file written (inotify's IN_MODIFY; IN_CLOSE_WRITE when its last descriptor goes, href_put)
       if (nr == 56 && r >= 0 && r < HREF_MAX && (saved[2] & 3) && sys_ns_on()) {
         hwino[r] = ov_ns_object((int)r);
@@ -1577,8 +1355,9 @@ int vm_syscall(vtask_t *t) {
         ov_ev_put(IN_MODIFY, 0, NULL, 0, hwino[dst], 0, 0, 0);
       if (nr == 73) {
         sys_pollfds = NULL;
-        int16_t *gp = npfd ? (int16_t *)gx(saved[0]) : NULL;
-        if (r >= 0) for (int k = 0; k < npfd; k++) gp[4 * k + 3] = hpf[k].revents;  // revents only, and only from a poll that ran
+        // Only revents is output. The application may have changed its descriptors while blocked.
+        if (r >= 0) for (int k = 0; k < npfd; k++)
+          if (user_write(m, saved[0] + 8 * k + 6, &hpf[k].revents, 2)) { r = -EFAULT; break; }
         pthread_mutex_lock(&proc_lock); for (int k = 0; k < npfd; k++) href_put(hpf[k].fd); pthread_mutex_unlock(&proc_lock);
         if (hpf != hpf_s) free(hpf);
       }
@@ -1608,8 +1387,7 @@ int vm_syscall(vtask_t *t) {
     }
   }
 call_done:
-  sys_utime = NULL;
-  sys_old_getdents = 0;
+  sys_x86_nr = -1;
   if (masked) {
     pthread_mutex_lock(&proc_lock);
     drop_ignored_locked(t);  // (those the call's mask let through, ignored: gone, as on Linux)

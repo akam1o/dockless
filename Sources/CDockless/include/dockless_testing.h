@@ -4,8 +4,7 @@
 // sys/sys.h and vm/vm.h, with the engine's own types left opaque); the dkl_test_* ones are thin
 // wrappers (testing.c) for what needs an internal type, a thread-local or a static.
 //
-// Without a VM, gx() is the identity (no address space on the thread: vm/memory.c's vm_gx), so a test
-// passes its own buffers wherever a guest address goes.
+// Standalone sys/ tests use native buffers. VM syscall tests use guest addresses in real page tables.
 #pragma once
 #include <stdint.h>
 #include <sys/socket.h>
@@ -166,7 +165,7 @@ uint32_t dkl_test_lspeed(speed_t s);
 speed_t dkl_test_dspeed(uint32_t c);
 
 // ---- vm/memory.c, vm/mm.c, vm/elf.c: address spaces without a VM. Guest memory is made as vm_init
-// makes it, minus the hypervisor's mapping of it: page tables and the host window work alike.
+// makes it, minus the hypervisor's mapping of it.
 int dkl_test_exec_protocol(void);
 int dkl_test_exec_versions(void);
 int dkl_test_exec_watch(void);
@@ -183,12 +182,9 @@ int64_t vm_brk(struct mm *m, uint64_t want);
 int64_t vm_madvise(struct mm *m, uint64_t addr, uint64_t len, int advice);
 int fault_in(struct mm *m, uint64_t va, int write);
 uint64_t vma_gap(struct mm *m, uint64_t len);
-int va_range_ok(uint64_t va, uint64_t len);
 void writeback(struct mm *m, uint64_t start, uint64_t end);
 void vma_cut(struct mm *m, uint64_t start, uint64_t end);
 void unmap_range(struct mm *m, uint64_t start, uint64_t end);
-uint64_t win_va(struct mm *m, uint64_t va, int alloc);
-uint64_t win_guest(struct mm *m, uint64_t h);
 int setup_process(struct mm *m, const char *path, char **argv, char **envp, uint64_t *entry, uint64_t *sp_out);
 int user_write(struct mm *m, uint64_t va, const void *in, size_t n);
 int user_read(struct mm *m, uint64_t va, void *out, size_t n);
@@ -196,11 +192,12 @@ int user_ok(struct mm *m, uint64_t va, uint64_t len);
 int dkl_test_x86_compile(struct mm *m, uint64_t pc, uint64_t *entry, uint64_t *frame);
 // The translated branch's destination, zero for the local miss stub, UINT64_MAX for no such exit.
 uint64_t dkl_test_x86_branch(struct mm *m, uint64_t from, uint64_t to);
+int user_str(struct mm *m, uint64_t va, char *buf, size_t n);
 // the area holding va: 1 and its range, protection (PROT_*), flags (MAP_*) and file offset; 0 if none
 int dkl_test_vma(struct mm *m, uint64_t va, uint64_t *start, uint64_t *end, int *prot, int *flags, uint64_t *off);
 int dkl_test_vma_count(struct mm *m);
 void dkl_test_mm_brk(struct mm *m, uint64_t *base, uint64_t *cur);
-uint64_t dkl_test_gx(struct mm *m, uint64_t a);  // gx() with m as the thread's address space
+int dkl_test_pinned(struct mm *m, uint64_t va);  // a host call holds this frame's chunk
 // the page entry of va: 0 without one; else 1, with its frame's reference count and whether the entry
 // is valid, writable at EL0, and copy-on-write
 int dkl_test_pte(struct mm *m, uint64_t va, uint32_t *refs, int *valid, int *writable, int *executable, int *cow);
@@ -243,7 +240,7 @@ int64_t do_shmget(int key, uint64_t size, int flags);
 int64_t do_shmat(struct vtask *t, int id, uint64_t addr, int flags);
 int64_t do_shmdt(struct vtask *t, uint64_t addr);
 int64_t do_shmctl(int id, int cmd, uint64_t buf);
-int64_t dkl_test_futex(struct vtask *t, uint64_t *a);  // do_futex with the task's address space as the thread's (gx)
+int64_t dkl_test_futex(struct vtask *t, uint64_t *a);  // do_futex with the task's address space as the thread's
 void dkl_test_proc_set_cwd(struct proc *p, const char *host);
 void dkl_test_set_next_pid(int pid);
 int dkl_test_proc_nice(struct proc *p);
@@ -259,8 +256,8 @@ void unsupported_note(int kind, int64_t a, int64_t b);
 void dkl_test_unsupported_reset(void);  // no file, nothing seen, DOCKLESS_UNIMPL to be looked at again
 
 // ---- vm/syscall.c: a call as the task makes it (its addresses are guest ones, in the task's mm), and
-// its result; done, if given, is vm_syscall's own answer (1: the thread ends, 2: the process). The task
-// must not wait: a parked task needs a real vCPU back.
+// its result. done, if given, is vm_syscall's own answer (1: thread ends, 2: process).
+// A task with no vCPU backend may block in host calls. Use one test process at a time.
 int64_t dkl_test_vm_syscall(struct vtask *t, int nr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, int *done);
 
 #ifdef __cplusplus

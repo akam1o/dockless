@@ -194,7 +194,7 @@ determines which calls the guest driver uses.
     maps it back (`vcpu_vm_map`). The interface is in vm/vcpu.h and the HVF implementation in
     vm/vcpu_hvf.c.
   - The resulting sequence of chunks forms a MAP_SHARED object (sobj). The existing code handles
-    faults, each mm's host window, fork and munmap unchanged.
+    faults, page-table lookups, fork and munmap. In-flight I/O pins hold the object until completion.
   - When the last reference goes away, the new `release` field in sobj_t restores the chunks to
     ordinary memory (`blob_release`). The renderer's mapping goes away when the resource is
     freed.

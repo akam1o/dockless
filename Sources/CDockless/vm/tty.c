@@ -256,17 +256,14 @@ int vm_tty_ioctl(vtask_t *t, int h, unsigned long req, uint64_t arg, int64_t *r)
     case 0x5401: case 0x802c542a: {
       struct termios d;
       if (tcgetattr(h, &d)) { *r = -sys_lerr(errno); return 1; }
-      if (user_ok(p->mm, arg, lsz)) { *r = -EFAULT; return 1; }
-      struct ltermios l;
+      struct ltermios l = {0};
       to_linux(&d, &l);
-      memcpy((void *)gx(arg), &l, lsz);
-      *r = 0; return 1;
+      *r = user_write(t->mm, arg, &l, lsz); return 1;
     }
     case 0x5402: case 0x5403: case 0x5404: case 0x402c542b: case 0x402c542c: case 0x402c542d: {
       struct termios d;
       struct ltermios l = {0};
-      if (user_ok(p->mm, arg, lsz)) { *r = -EFAULT; return 1; }
-      memcpy(&l, (void *)gx(arg), lsz);
+      if (user_read(t->mm, arg, &l, lsz)) { *r = -EFAULT; return 1; }
       if (tcgetattr(h, &d)) { *r = -sys_lerr(errno); return 1; }
       to_darwin(&l, &d);
       if (two && l.ospeed) cfsetspeed(&d, l.ospeed);
@@ -281,28 +278,29 @@ int vm_tty_ioctl(vtask_t *t, int h, unsigned long req, uint64_t arg, int64_t *r)
     case 0x5411: {
       int v;
       if (ioctl(h, TIOCOUTQ, &v) < 0) { *r = -sys_lerr(errno); return 1; }
-      if (user_ok(p->mm, arg, 4)) { *r = -EFAULT; return 1; }
-      *(int32_t *)gx(arg) = v; *r = 0; return 1;
+      *r = user_write(t->mm, arg, &v, 4); return 1;
     }
     case 0x5412: *r = -1; return 1;  // TIOCSTI: EPERM, as for an unprivileged Linux process
     case 0x5413: case 0x5414: {
-      if (user_ok(p->mm, arg, sizeof(struct winsize))) { *r = -EFAULT; return 1; }
-      *r = ioctl(h, req == 0x5413 ? TIOCGWINSZ : TIOCSWINSZ, (void *)gx(arg)) < 0 ? -sys_lerr(errno) : 0;
+      struct winsize ws = {0};
+      if (req == 0x5414 && user_read(t->mm, arg, &ws, sizeof ws)) { *r = -EFAULT; return 1; }
+      *r = ioctl(h, req == 0x5413 ? TIOCGWINSZ : TIOCSWINSZ, &ws) < 0 ? -sys_lerr(errno) : 0;
+      if (!*r && req == 0x5413) *r = user_write(t->mm, arg, &ws, sizeof ws);
       return 1;
     }
     case 0x540C: case 0x540D: case 0x5426: case 0x5427: case 0x5428: *r = 0; return 1;
   }
   // the guest's job control: which group is in the foreground, of which session
-  if (req != 0x540E && req != 0x5422 && user_ok(p->mm, arg, 4)) { *r = -EFAULT; return 1; }
   pthread_mutex_lock(&proc_lock);
   struct term *tm = term_fd(h);
   if (!tm) { pthread_mutex_unlock(&proc_lock); *r = -25; return 1; }  // (a terminal none of the container's is)
   int fg = fg_locked(tm);
   switch (req) {
-    case 0x540F: *(int32_t *)gx(arg) = fg; *r = 0; break;
-    case 0x5429: *(int32_t *)gx(arg) = tm->sid; *r = 0; break;
+    case 0x540F: *r = user_write(t->mm, arg, &fg, 4); break;
+    case 0x5429: *r = user_write(t->mm, arg, &tm->sid, 4); break;
     case 0x5410: {
-      int g = *(int32_t *)gx(arg);
+      int g;
+      if (user_read(t->mm, arg, &g, 4)) { *r = -EFAULT; break; }
       int found = 0;
       for (int i = 0; i < MAXPROC && !found; i++) if (procs[i] && !procs[i]->zombie && procs[i]->pgid == g && procs[i]->sid == p->sid) found = 1;
       if (g <= 0) *r = -EINVAL;

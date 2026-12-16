@@ -156,10 +156,16 @@ static void sockets(void) {
   CHECK(!getsockopt(fds[0], SOL_SOCKET, 20, timeout, &len));
   CHECK(len == 8 && timeout[0] == 1 && !timeout[1] && timeout[2] == 0x42424242);
   int ep = epoll_create1(0);
-  struct epoll_event event = {.events = EPOLLIN, .data.u64 = 0xabcd1234567890efULL}, ready;
-  CHECK(ep >= 0 && !epoll_ctl(ep, EPOLL_CTL_ADD, fds[0], &event));
+  // Only the 12 bytes of an x86 event are accessible at the end of this page.
+  char *pages = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  CHECK(pages != MAP_FAILED && !mprotect(pages + 4096, 4096, PROT_NONE));
+  struct epoll_event *event = (void *)(pages + 4096 - sizeof *event);
+  *event = (struct epoll_event){.events = EPOLLIN, .data.u64 = 0xabcd1234567890efULL};
+  CHECK(ep >= 0 && !epoll_ctl(ep, EPOLL_CTL_ADD, fds[0], event));
   CHECK(send(fds[1], "x", 1, 0) == 1);
-  CHECK(epoll_wait(ep, &ready, 1, 1000) == 1 && ready.data.u64 == event.data.u64);
+  event->data.u64 = 0;
+  CHECK(epoll_wait(ep, event, 1, 1000) == 1 && event->data.u64 == 0xabcd1234567890efULL);
+  CHECK(!munmap(pages, 8192));
   char c;
   CHECK(recv(fds[0], &c, 1, 0) == 1 && c == 'x');
   // Pass an fd with a 12-byte cmsghdr. Mix the old socketcall and the

@@ -1,6 +1,5 @@
-// Guest physical memory (16 KB chunks of one host region, reference counted), stage-1 page tables,
-// shared objects (MAP_SHARED files, shared anonymous memory, SysV segments) and the host window each
-// address space is mirrored at.
+// Guest physical memory (16 KB chunks of one host region), stage-1 page tables and
+// shared objects (MAP_SHARED files, shared anonymous memory, SysV segments and GPU blobs).
 #include "vm.h"
 #include <dockless_testing.h>
 
@@ -13,7 +12,7 @@ uint8_t *ram = 0;
 static uint64_t ram_next = CH;  // chunk 0 stays unused
 static uint64_t *free_chunks;
 static size_t nfree, cap_free;
-uint32_t *chunk_refs = 0;  // address spaces mapping each chunk
+uint64_t *chunk_refs = 0;  // backing owners and I/O pins (vm.h)
 static pthread_mutex_t ram_lock = PTHREAD_MUTEX_INITIALIZER;
 
 uint64_t dkl_test_chunks_in_use(void) {
@@ -41,9 +40,9 @@ uint64_t chunk_try_alloc(void) {
   *refs(pa) = 1;
   return pa;
 }
-void chunk_put(uint64_t pa) {
+static void chunk_drop(uint64_t pa, uint64_t amount) {
   if (is_lay(pa)) return;  // (a layer's: counted by no one, never freed)
-  if (__atomic_sub_fetch(refs(pa), 1, __ATOMIC_SEQ_CST)) return;
+  if (__atomic_sub_fetch(refs(pa), amount, __ATOMIC_SEQ_CST)) return;
   madvise(pa_host(pa), CH, MADV_FREE_REUSABLE);
   pthread_mutex_lock(&ram_lock);
   if (nfree == cap_free) { cap_free = cap_free ? cap_free * 2 : 4096; free_chunks = realloc(free_chunks, cap_free * 8); }
@@ -51,12 +50,15 @@ void chunk_put(uint64_t pa) {
   pthread_mutex_unlock(&ram_lock);
 }
 
+void chunk_put(uint64_t pa) { chunk_drop(pa, 1); }
+void chunk_unpin(uint64_t pa) { chunk_drop(pa, CHUNK_PIN); }
+
 // Layers in guest memory (vm.h): each data file mapped once, whole, read-only, at the next free place
 // of the region, and given to the VM there. A private mapping, not a shared one: Hypervisor.framework
 // refuses a read-only shared mapping of a file, and with no write allowed the pages stay the page
 // cache's all the same.
 uint8_t *lay = 0;
-uint32_t lay_refs = 1u << 30;
+uint64_t lay_refs = 1u << 30;
 uint64_t st_lay = 0, st_fread = 0;
 static struct { uint64_t dev, ino, ipa, len; } lays[256];
 static int nlays;
@@ -94,7 +96,6 @@ out:
   return r;
 }
 
-// split in four, handed out from a per-table-allocator pool
 static sobj_t *sobjs;
 static pthread_mutex_t sobj_lock = PTHREAD_MUTEX_INITIALIZER;
 int nfile_sobjs = 0;  // objects of files: while there are none, reads and writes skip the coherence step
@@ -180,23 +181,11 @@ uint64_t sobj_chunk(sobj_t *o, size_t i) {
 // A file mapped MAP_SHARED lives in its object's chunks, which reach the file on msync and munmap.
 // For read and write to agree with the mappings meanwhile, as one page cache makes them on Linux, the
 // object's present chunks are what a read of those bytes returns, and a write lands in them as well
-// as in the file. fileoff..+len from src for a write, into guest memory at va for a read.
-// n bytes between guest memory at va and buf, a page at a time (a skew area's page: its frame's, vm_gh)
-static void guest_copy(uint64_t va, uint8_t *buf, uint64_t n) {
-  mm_t *m = dkl_mm;
-  for (uint64_t k = 0; k < n;) {
-    uint64_t p = va + k, c = PG - (p & (PG - 1));
-    if (c > n - k) c = n - k;
-    uint8_t *h = (uint8_t *)(m ? vm_gh(m, p) : p);
-    memcpy(h, buf + k, c);
-    k += c;
-  }
-}
-void sobj_io(int hfd, uint64_t fileoff, uint64_t va, uint64_t len, const uint8_t *src) {
+// as in the file. Use the snapshot passed to the host write.
+void sobj_written(int hfd, uint64_t fileoff, uint64_t len, const uint8_t *src) {
   struct stat st;
   if (!len || sys_fd_fstat(hfd, &st)) return;
   pthread_mutex_lock(&sobj_lock);
-  // the file's object (one a file): a write lands in its chunks, a read takes them where they are
   for (sobj_t *o = sobjs; o; o = o->next) {
     if (!o->ino || o->dev != (uint64_t)st.st_dev || o->ino != st.st_ino) continue;
     for (uint64_t done = 0; done < len;) {
@@ -204,11 +193,10 @@ void sobj_io(int hfd, uint64_t fileoff, uint64_t va, uint64_t len, const uint8_t
       uint64_t i = rel / CH, in = rel % CH, n = CH - in < len - done ? CH - in : len - done;
       if (i < o->nchunks && o->chunks[i]) {
         uint8_t *c = (uint8_t *)pa_host(o->chunks[i]) + in;
-        if (src) memcpy(c, src + done, n); else guest_copy(va + done, c, n);
+        memcpy(c, src + done, n);
       }
       done += n;
     }
-    if (!src) break;
   }
   pthread_mutex_unlock(&sobj_lock);
 }
@@ -259,100 +247,7 @@ void sobj_truncate(int hfd, uint64_t size) { struct stat st; if (!sys_fd_fstat(h
 void vma_hold(vma_t *v) { if (v->fd >= 0) v->fd = sys_fd_dup(v->fd); sobj_get(v->obj); }
 void vma_release(vma_t *v) { if (v->fd >= 0) sys_fd_close(v->fd); sobj_put(v->obj); }
 
-// The window holds the regions in use, not the whole 48-bit space: a region gets a slot when the host
-// first needs it, next to its neighbours' slots where it can so buffers across a 1 GB edge stay
-// contiguous on the host side too.
-uint64_t win_va(mm_t *m, uint64_t va, int alloc) {
-  uint32_t r = (uint32_t)(va >> REGION_BITS);
-  if (r >= NREGIONS) return 0;
-  uint16_t *t = __atomic_load_n(&m->slot_tab[r >> 10], __ATOMIC_ACQUIRE);
-  uint16_t slot = t ? __atomic_load_n(&t[r & 1023], __ATOMIC_RELAXED) : 0;
-  if (slot) return m->window + ((uint64_t)(slot - 1) << REGION_BITS) + (va & ((1ull << REGION_BITS) - 1));
-  if (!alloc) return 0;
-  os_unfair_lock_lock(&m->slot_lock);
-  if (!m->slot_tab[r >> 10]) m->slot_tab[r >> 10] = calloc(1024, sizeof(uint16_t));
-  t = m->slot_tab[r >> 10];
-  if (!t[r & 1023]) {
-    int pick = -1;
-    uint64_t lo = win_va(m, (uint64_t)(r - 1) << REGION_BITS, 0), hi = r + 1 < NREGIONS ? win_va(m, (uint64_t)(r + 1) << REGION_BITS, 0) : 0;
-    if (r && lo) { int s0 = (int)((lo - m->window) >> REGION_BITS) + 1; if (s0 < WIN_SLOTS && !m->slot_region[s0]) pick = s0; }
-    if (pick < 0 && hi) { int s0 = (int)((hi - m->window) >> REGION_BITS) - 1; if (s0 >= 0 && !m->slot_region[s0]) pick = s0; }
-    for (int k = 0; pick < 0 && k < WIN_SLOTS; k++) {  // a free slot with free neighbours, else any
-      int s0 = (m->slot_hint + k) % WIN_SLOTS;
-      if (!m->slot_region[s0] && (s0 == 0 || !m->slot_region[s0 - 1]) && (s0 + 1 == WIN_SLOTS || !m->slot_region[s0 + 1])) pick = s0;
-    }
-    for (int k = 0; pick < 0 && k < WIN_SLOTS; k++) if (!m->slot_region[k]) pick = k;
-    if (pick < 0) { os_unfair_lock_unlock(&m->slot_lock); DIE("address space uses more than %d GB", WIN_SLOTS); }
-    m->slot_region[pick] = r + 1;
-    t[r & 1023] = (uint16_t)(pick + 1);
-    m->slot_hint = (pick + 3) % WIN_SLOTS;
-  }
-  os_unfair_lock_unlock(&m->slot_lock);
-  return win_va(m, va, 0);
-}
-// the guest address behind a host address in the window, or ~0
-uint64_t win_guest(mm_t *m, uint64_t h) {
-  if (h < m->window || h >= m->window + WIN_SIZE) return ~0ull;
-  uint32_t slot = (uint32_t)((h - m->window) >> REGION_BITS);
-  if (!m->slot_region[slot]) return ~0ull;
-  return ((uint64_t)(m->slot_region[slot] - 1) << REGION_BITS) | ((h - m->window) & ((1ull << REGION_BITS) - 1));
-}
-
-// sys/'s view of a guest pointer. A region that has no slot yet gets one only if something is mapped
-// at the address: a pointer to nowhere gets the empty region past the window instead (the host kernel
-// answers EFAULT), so bad pointers cannot use up the slots.
-// a skew area page's host address (its frame's), or 0: looked up only once the mm has had a skew area
-static uint64_t skew_host(mm_t *m, uint64_t va) {
-  if (!__atomic_load_n(&m->skews, __ATOMIC_ACQUIRE) || va >= VA_SIZE) return 0;
-  uint64_t *e = pte_walk(m, m->root, va, 0);
-  return e && (*e & PTE_SKEW) && has_frame(*e) ? (uint64_t)pa_host(*e & PTE_ADDR) + (va & (PG - 1)) : 0;
-}
-// an object page's frame held through the host call (obj_unpin after), or 0.
-// Even a lined area can lose its window meanwhile (chunk_unline).
-uint64_t obj_pin(mm_t *m, uint64_t va, obj_pin_t *pin) {
-  *pin = (obj_pin_t){0};
-  if (va >= VA_SIZE || (!__atomic_load_n(&m->objs, __ATOMIC_ACQUIRE) && !__atomic_load_n(&m->skews, __ATOMIC_ACQUIRE))) return 0;
-  pthread_mutex_lock(&m->lock);
-  uint64_t *e = pte_walk(m, m->root, va, 0), h = 0;
-  if (e && has_frame(*e)) {
-    uint64_t frame = *e & PTE_ADDR;
-    vma_t *v = vma_find(m, va);
-    if (!is_lay(frame) && ((*e & PTE_SKEW) || (v && v->obj))) {
-      pin->pa = CH_TRUNC(frame);
-      __atomic_add_fetch(refs(pin->pa), 1, __ATOMIC_SEQ_CST);
-      // A blob's release replaces the backing even of a held chunk.
-      if (v && v->obj && v->obj->release) { pin->blob = v->obj; sobj_get(pin->blob); }
-      h = (uint64_t)pa_host(frame) + (va & (PG - 1));
-    }
-  }
-  pthread_mutex_unlock(&m->lock);
-  return h;
-}
-void obj_unpin(obj_pin_t pin) {
-  chunk_put(pin.pa);
-  sobj_put(pin.blob);
-}
-uint64_t vm_gh(mm_t *m, uint64_t va) {
-  uint64_t s = skew_host(m, va);
-  return s ? s : WA(m, va);
-}
-// (a skew area's page through the window, which has none: the host kernel answers EFAULT. Not its frame: a buffer
-// past that page's end would run on into memory not the program's)
-uint64_t vm_gx(uint64_t a) {
-  mm_t *m = dkl_mm;
-  if (!m) return a;
-  if (a >= I386_ARGS && m->x86 == X86_32) {
-    void *p = i386_buffer(a, 1);
-    if (p) return (uint64_t)p;
-  }
-  uint64_t h = win_va(m, a, 0);
-  if (h) return h;
-  pthread_mutex_lock(&m->lock);
-  int mapped = a < VA_SIZE && vma_find(m, a) != NULL;
-  pthread_mutex_unlock(&m->lock);
-  return mapped ? WA(m, a) : m->window + WIN_SIZE + (a & ((1ull << REGION_BITS) - 1));
-}
-
+// Four 4 KB tables to a RAM chunk. Leaf tables stay live until mm_put.
 uint64_t table_alloc(mm_t *m) {
   if (!m->table_next || (m->table_next & (CH - 1)) == 0) {
     uint64_t pa = chunk_alloc();
@@ -397,60 +292,6 @@ uint64_t pte_bits(int prot, int cow) {
   if (cow) b |= PTE_COW;
   if (!(prot & PROT_EXEC)) b |= PTE_UXN;
   return b;
-}
-
-// Which window chunks are read-only, a bit each (per slot, made as one is first marked): a chunk is mapped
-// writable (win_map) unless marked, so making one writable costs a call only when it is not already.
-// A write's prefault asks it of every page of a buffer (vm/syscall.c), and a mach_vm_protect for each
-// 4 KB of an X11 client's 6 MB image, received again every frame, was most of what drawing cost.
-// (m->lock held, or m not yet anyone else's: a fork's child)
-static uint64_t *ro_word(mm_t *m, uint64_t va16, int alloc, uint64_t *bit) {
-  uint64_t h = win_va(m, va16, 0);
-  if (!h) return NULL;
-  uint64_t off = h - m->window, c = (off & ((1ull << REGION_BITS) - 1)) / CH;
-  unsigned slot = (unsigned)(off >> REGION_BITS);
-  if (!m->win_ro[slot]) {
-    if (!alloc) return NULL;
-    m->win_ro[slot] = calloc((1ull << REGION_BITS) / CH / 64, 8);
-  }
-  *bit = 1ull << (c & 63);
-  return &m->win_ro[slot][c >> 6];
-}
-void win_ro_mark(mm_t *m, uint64_t start, uint64_t end, int ro) {
-  for (uint64_t va16 = start; va16 < end; va16 += CH) {
-    uint64_t bit, *w = ro_word(m, va16, ro, &bit);
-    if (w) *w = ro ? *w | bit : *w & ~bit;
-  }
-}
-int win_writable(mm_t *m, uint64_t va16) {
-  uint64_t bit = 0, *w = ro_word(m, va16, 0, &bit);
-  return !(w && (__atomic_load_n(w, __ATOMIC_RELAXED) & bit));
-}
-int win_protect(mm_t *m, uint64_t va16, int ro) {
-  uint64_t bit = 0, *w = ro_word(m, va16, ro, &bit);
-  if (!ro && !(w && (*w & bit))) return 0;  // writable already
-  int kr = mach_vm_protect(mach_task_self(), WA(m, va16), CH, FALSE, ro ? VM_PROT_READ : VM_PROT_READ | VM_PROT_WRITE);
-  if (kr) return kr;
-  if (w) *w = ro ? *w | bit : *w & ~bit;
-  return 0;
-}
-int host_remap(void *dst, const void *src, uint64_t len) {
-  mach_vm_address_t t = (mach_vm_address_t)dst;
-  vm_prot_t cp, mp;
-  return mach_vm_remap(mach_task_self(), &t, len, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(),
-                       (mach_vm_address_t)src, FALSE, &cp, &mp, VM_INHERIT_NONE);
-}
-void win_map(mm_t *m, uint64_t va16, uint64_t pa16, int ro) {
-  int kr = host_remap((void *)WA(m, va16), pa_host(pa16), CH);
-  if (kr) DIE("window remap: %d", kr);
-  win_ro_mark(m, va16, va16 + CH, 0);
-  if (ro) win_protect(m, va16, 1);
-}
-void win_unmap(mm_t *m, uint64_t va16) {
-  if (m->dying) return;
-  uint64_t h = win_va(m, va16, 0);
-  if (h) mmap((void *)h, CH, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
-  win_ro_mark(m, va16, va16 + CH, 0);
 }
 
 int next_asid = 1;

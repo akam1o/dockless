@@ -3,7 +3,6 @@
 
 static FILE *proc_file(const char *dir, int pid, const char *name, char *out);
 static void maps_lines(FILE *f, proc_t *p, int smaps);
-static uint64_t proc_rss_pages(proc_t *p);
 static proc_t *dump_target(int h);
 
 static const char *proc_entries[] = {"cmdline", "comm", "environ", "maps", "smaps", "stat", "statm", "status", "cgroup", "mountinfo", "mounts", "oom_score_adj", "limits", "coredump_filter", NULL};
@@ -193,11 +192,10 @@ static void maps_lines(FILE *f, proc_t *p, int smaps) {
     for (uint64_t va = v->start; va < v->end; va += PG) {
       uint64_t nx = pte_skip(m, va);  // no table here: as far as one is missing (a reservation of terabytes)
       if (nx != va) { va = nx - PG; continue; }
-      if (!(va & (CH - 1)) && !chunk_of(m, va, NULL)) { va += CH - PG; continue; }
       uint64_t *e = pte_walk(m, m->root, va, 0);
       if (!has_frame(*e)) continue;
       rss++;
-      if (*refs(CH_TRUNC((*e & PTE_ADDR) - RAM_IPA) + RAM_IPA) > 1) shared++;
+      if (chunk_owners(*e & PTE_ADDR) > 1) shared++;
     }
     fprintf(f, "Size: %llu kB\nKernelPageSize: 4 kB\nMMUPageSize: 4 kB\nRss: %llu kB\nPss: %llu kB\nShared_Clean: 0 kB\nShared_Dirty: %llu kB\n"
                "Private_Clean: 0 kB\nPrivate_Dirty: %llu kB\nReferenced: %llu kB\nAnonymous: %llu kB\nSwap: 0 kB\nSwapPss: 0 kB\nLocked: 0 kB\n",
@@ -206,15 +204,27 @@ static void maps_lines(FILE *f, proc_t *p, int smaps) {
   pthread_mutex_unlock(&m->lock);
 }
 
-static uint64_t proc_rss_pages(proc_t *p) {
+// Read each mapping and its page tables under the same lock. Two adjacent areas can
+// cover different pages of a single chunk. Count those pages once, including skew views.
+static uint64_t proc_rss_pages(mm_t *m, uint64_t *size, uint64_t *locked) {
   uint64_t n = 0;
-  if (!p->mm) return 0;
-  for (vma_t *v = p->mm->vmas; v; v = v->next)
+  if (size) *size = 0;
+  if (locked) *locked = 0;
+  if (!m) return 0;
+  pthread_mutex_lock(&m->lock);
+  if (locked) *locked = mm_locked(m);
+  for (vma_t *v = m->vmas; v; v = v->next) {
+    if (size) *size += v->end - v->start;
     for (uint64_t va16 = CH_TRUNC(v->start); va16 < v->end; va16 += CH) {
-      uint64_t *e = pte_walk(p->mm, p->mm->root, va16, 0);
-      if (!e) { va16 = pte_skip(p->mm, va16) - CH; continue; }
-      for (int k = 0; k < 4; k++) if (has_frame(e[k])) n++;
+      uint64_t *e = pte_walk(m, m->root, va16, 0);
+      if (!e) { va16 = pte_skip(m, va16) - CH; continue; }
+      for (int k = 0; k < 4; k++) {
+        uint64_t va = va16 + k * PG;
+        if (v->start <= va && va < v->end && has_frame(e[k])) n++;
+      }
     }
+  }
+  pthread_mutex_unlock(&m->lock);
   return n;
 }
 
@@ -392,7 +402,8 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
       struct dkl_ids id = u ? u->ids : p->ids;  // (the thread's own)
       pthread_mutex_unlock(&dkl_ids_mu);
       uint32_t uu[4] = {id.r_uid, id.e_uid, id.s_uid, id.fs_uid}, gg[4] = {id.r_gid, id.e_gid, id.s_gid, id.fs_gid};
-      status_lines(tf, pid, task_tid, tcomm, ts, ppid, uu, gg, &id, u ? mm_locked(p->mm) / 1024 : 0, u ? proc_rss_pages(p) * 4 : 0, nth);
+      uint64_t locked, rss = proc_rss_pages(u ? p->mm : NULL, NULL, &locked);
+      status_lines(tf, pid, task_tid, tcomm, ts, ppid, uu, gg, &id, locked / 1024, rss * 4, nth);
       struct thread_state s;
       if (u) thread_state_of(p, u, &s);
       else {  // (the ended first thread's, as it was)
@@ -481,19 +492,18 @@ int vm_proc(const char *guest, char *out, int follow, const char *dir) {
     else if (!strcmp(name, "comm")) fprintf(f, "%.15s\n", comm);
     else if (!strcmp(name, "maps") || !strcmp(name, "smaps")) maps_lines(f, p, name[0] == 's');
     else if (!strcmp(name, "stat")) {
-      uint64_t rss = proc_rss_pages(p), vsize = 0;
-      for (vma_t *v = p->mm ? p->mm->vmas : NULL; v; v = v->next) vsize += v->end - v->start;
+      uint64_t vsize, rss = proc_rss_pages(p->mm, &vsize, NULL);
       stat_line(f, pid, comm, thread ? (p->stopped ? 'T' : 'S') : pstate, ppid, p->pgid, p->sid, nth, p->start_ns, vsize, rss);
     } else if (!strcmp(name, "statm")) {
-      uint64_t rss = proc_rss_pages(p), vsize = 0;
-      for (vma_t *v = p->mm ? p->mm->vmas : NULL; v; v = v->next) vsize += v->end - v->start;
+      uint64_t vsize, rss = proc_rss_pages(p->mm, &vsize, NULL);
       fprintf(f, "%llu %llu 0 0 0 0 0\n", vsize / PG, rss);
     } else if (!strcmp(name, "status")) {
       pthread_mutex_lock(&dkl_ids_mu);  // (one state of its ids: a thread of it may be changing them; thread-self's its own)
       struct dkl_ids id = thread ? thread->ids : p->ids;
       pthread_mutex_unlock(&dkl_ids_mu);
       uint32_t u[4] = {id.r_uid, id.e_uid, id.s_uid, id.fs_uid}, g[4] = {id.r_gid, id.e_gid, id.s_gid, id.fs_gid};
-      status_lines(f, pid, thread ? thread->tid : pid, comm, thread ? (p->stopped ? 'T' : 'S') : pstate, ppid, u, g, &id, mm_locked(p->mm) / 1024, proc_rss_pages(p) * 4, nth);
+      uint64_t locked, rss = proc_rss_pages(p->mm, NULL, &locked);
+      status_lines(f, pid, thread ? thread->tid : pid, comm, thread ? (p->stopped ? 'T' : 'S') : pstate, ppid, u, g, &id, locked / 1024, rss * 4, nth);
       // its signals and capabilities: the first thread's (thread-self's: the calling thread's own; an ended
       // first thread's as they were)
       vtask_t *lead = thread ? thread : p->tasks;

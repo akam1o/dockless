@@ -5,8 +5,7 @@ import Foundation
 import Testing
 
 private func poke32(_ m: OpaquePointer, _ va: UInt64, _ v: UInt32) {
-    #expect(fault_in(m, va, 1) == 0)
-    UnsafeMutableRawPointer(bitPattern: UInt(win_va(m, va, 0)))!.storeBytes(of: v, as: UInt32.self)
+    guestStore(m, va, v)
 }
 
 private func bit(_ sig: Int32) -> UInt64 { 1 << UInt64(sig - 1) }
@@ -255,12 +254,13 @@ extension Engine {
             #expect(do_shmget(key, 20000, 0) == -22)  // bigger than it is
             #expect(do_shmget(0x5eee, 100, 0) == -2)
             #expect(do_shmget(0, 0, 0o1000) == -22)
+            #expect(do_shmat(t1, Int32(id), 1 << 48, 0) == -22)
             let a1 = UInt64(bitPattern: do_shmat(t1, Int32(id), 0, 0))
             let a2 = UInt64(bitPattern: do_shmat(t2, Int32(id), 0, 0o10000))  // SHM_RDONLY
             #expect(a1 % 16384 == 0 && a2 % 16384 == 0)
             poke32(m1, a1 + 8, 0xC0FFEE)
             #expect(fault_in(m2, a2 + 8, 0) == 0)
-            #expect(UnsafeRawPointer(bitPattern: UInt(win_va(m2, a2 + 8, 0)))!.load(as: UInt32.self) == 0xC0FFEE)
+            #expect(guestLoad(m2, a2 + 8, as: UInt32.self) == 0xC0FFEE)
             #expect(fault_in(m2, a2 + 8, 1) == -14)  // read-only there
             let ds = UnsafeMutableRawPointer.allocate(byteCount: 112, alignment: 8)
             defer { ds.deallocate() }
@@ -287,6 +287,56 @@ extension Engine {
             do_shmctl(Int32(priv), 0, 0)
         }
 
+        @Test func sharedFutexUsesTheSameWordAcrossAddressSpaces() {
+            let b = Box()
+            let h = open(b.file("/shared", String(repeating: "x", count: 16384)), O_RDWR)
+            defer { close(h) }
+            let one = GuestProcess(b, pid: 9031)
+            let two = GuestProcess(b, pid: 9032)
+            let a: UInt64 = 1 << 32
+            let bva: UInt64 = 1 << 34
+            // The second view starts one 4 KB page into the file, at another 16 KB phase.
+            #expect(vm_mmap(one.m, a, 16384, 3, 0x11, h, 0) == Int64(a))
+            #expect(vm_mmap(two.m, bva, 4096, 3, 0x11, h, 4096) == Int64(bva))
+            one.store(a + 4096, UInt32(37))
+            let limit = one.u64(5, 0)
+            let done = DispatchSemaphore(value: 0)
+            let woke = Held<Int64>()
+            Thread {
+                woke.value = futex(one.t, [a + 4096, 0, 37, limit])
+                done.signal()
+            }.start()
+            var n: Int64 = 0
+            for _ in 0..<500 where n == 0 {
+                #expect(futex(two.t, [bva, 129, 1]) == 0)  // private
+                #expect(futex(two.t, [bva + 4, 1, 1]) == 0)
+                n = futex(two.t, [bva, 1, 1])
+                if n == 0 { usleep(1000) }
+            }
+            #expect(n == 1)
+            done.wait()
+            #expect(woke.value == 0)
+            #expect(futex(two.t, [bva, 5, 1, 1, bva, 0x1000_1000]) == 0)  // add 1
+            #expect(one.load(a + 4096, as: UInt32.self) == 38)
+        }
+
+        @Test func futexWakeOpCopiesOnlyPrivateMemory() {
+            let b = Box()
+            let g = GuestProcess(b)
+            let word = g.u64(10)
+            let shared: UInt64 = (1 << 33) + 4096
+            #expect(vm_mmap(g.m, shared, 4096, 3, 0x31, -1, 0) == Int64(shared))
+            let child = mm_fork(g.m)!
+            defer { mm_put(child) }
+            #expect(futex(g.t, [word, 133, 1, 1, word, 0x1000_1000]) == 0)
+            #expect(g.load(word, as: UInt32.self) == 11)
+            #expect(guestLoad(child, word, as: UInt32.self) == 10)
+            // The first touch of the fixed shared mapping is after fork.
+            #expect(futex(g.t, [word, 5, 1, 1, shared, 0x1000_3000]) == 0)
+            #expect(guestLoad(child, shared, as: UInt32.self) == 3)
+            #expect(futex(g.t, [word + 1, 132, 0, 1, word, 11]) == -22)
+        }
+
         @Test func futexesWaitAndWake() {
             let m = mm_new()!
             defer { mm_put(m) }
@@ -301,21 +351,19 @@ extension Engine {
             #expect(futex(t, [a + 1, 0 | priv, 5]) == -22)
             #expect(futex(t, [0x1000, 0 | priv, 5]) == -14)
             let ts = a + 64  // a timespec in guest memory, as the call reads it there
-            let tsHost = UnsafeMutableRawPointer(bitPattern: UInt(win_va(m, ts, 0)))!
-            tsHost.storeBytes(of: Int64(0), as: Int64.self)
-            tsHost.storeBytes(of: Int64(5_000_000), toByteOffset: 8, as: Int64.self)
+            guestStore(m, ts, Int64(0))
+            guestStore(m, ts + 8, Int64(5_000_000))
             #expect(futex(t, [a, 0 | priv, 5, ts]) == -110)  // ETIMEDOUT
-            tsHost.storeBytes(of: Int64(1), as: Int64.self)  // WAIT_BITSET: absolute, on the monotonic clock, long past
-            tsHost.storeBytes(of: Int64(0), toByteOffset: 8, as: Int64.self)
+            guestStore(m, ts, Int64(1))  // WAIT_BITSET: absolute, on the monotonic clock, long past
+            guestStore(m, ts + 8, Int64(0))
             #expect(futex(t, [a, 9 | priv, 5, ts, 0, ~0]) == -110)
             #expect(futex(t, [a, 9 | priv | 256, 5, ts, 0, ~0]) == -110)  // FUTEX_CLOCK_REALTIME
             #expect(futex(t, [a, 1 | priv, 1]) == 0)  // nobody to wake
             // a waiter on another thread, woken; private and shared both (each wait bounded: a wake that
             // misses fails the test rather than hanging it)
             let limit = a + 96
-            let limitHost = UnsafeMutableRawPointer(bitPattern: UInt(win_va(m, limit, 0)))!
-            limitHost.storeBytes(of: Int64(5), as: Int64.self)
-            limitHost.storeBytes(of: Int64(0), toByteOffset: 8, as: Int64.self)
+            guestStore(m, limit, Int64(5))
+            guestStore(m, limit + 8, Int64(0))
             for flags in [priv, 0] {
                 let woke = Held<Int64>()
                 let done = DispatchSemaphore(value: 0)
@@ -337,9 +385,8 @@ extension Engine {
                 var now = timespec()
                 clock_gettime(CLOCK_MONOTONIC, &now)
                 let deadline = a + 128  // WAIT_BITSET's is absolute, on the monotonic clock
-                let deadlineHost = UnsafeMutableRawPointer(bitPattern: UInt(win_va(m, deadline, 0)))!
-                deadlineHost.storeBytes(of: Int64(now.tv_sec) + 5, as: Int64.self)
-                deadlineHost.storeBytes(of: Int64(now.tv_nsec), toByteOffset: 8, as: Int64.self)
+                guestStore(m, deadline, Int64(now.tv_sec) + 5)
+                guestStore(m, deadline + 8, Int64(now.tv_nsec))
                 let done = DispatchSemaphore(value: 0)
                 Thread {
                     _ = futex(OpaquePointer(bitPattern: task)!, [a, 9 | priv, 5, deadline, 0, 0b10])
@@ -361,7 +408,6 @@ extension Engine {
             #expect(futex(t, [0x1000, 3 | priv, 1, 1, a + 8]) == -14)
             // WAKE_OP: op (4 bits, 8 shifting oparg) << 28 | cmp << 24 | oparg (12 bits, signed) << 12 | cmparg
             poke32(m, a + 4, 0)
-            let word = UnsafeRawPointer(bitPattern: UInt(win_va(m, a + 4, 0)))!
             let steps: [(UInt64, UInt32)] = [
                 ((0 << 28) | (0 << 24) | (7 << 12), 7),  // SET 7, if it was 0
                 ((1 << 28) | (1 << 24) | (0xfff << 12), 6),  // ADD -1
@@ -372,7 +418,7 @@ extension Engine {
             ]
             for (op, want) in steps {
                 #expect(futex(t, [a, 5 | priv, 1, 1, a + 4, op]) == 0)
-                #expect(word.load(as: UInt32.self) == want)
+                #expect(guestLoad(m, a + 4, as: UInt32.self) == want)
             }
             #expect(futex(t, [a, 5 | priv, 1, 1, 0x1000, 0]) == -14)
             #expect(futex(t, [a, 7 | priv]) == -38)  // FUTEX_LOCK_PI: not here

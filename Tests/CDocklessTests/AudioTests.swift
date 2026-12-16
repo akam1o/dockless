@@ -22,15 +22,15 @@ private extension GuestProcess {
     func params(access: UInt32 = 3, format: UInt32 = 2, channels: UInt32 = 1) -> UInt64 {
         let a = alloc(608)
         for (i, bit) in [access, format, 0].enumerated() {
-            host(a).storeBytes(of: UInt32(1) << bit, toByteOffset: 4 + 32 * i, as: UInt32.self)
+            store(a + UInt64(4 + 32 * i), UInt32(1) << bit)
         }
         for i in 0..<12 {
-            let offset = 260 + 12 * i
+            let offset = UInt64(260 + 12 * i)
             let fixed: UInt32? = [2: channels, 3: 8000, 5: 16, 9: 64][i]
-            host(a).storeBytes(of: fixed ?? 0, toByteOffset: offset, as: UInt32.self)
-            host(a).storeBytes(of: fixed ?? .max, toByteOffset: offset + 4, as: UInt32.self)
+            store(a + offset, fixed ?? 0)
+            store(a + offset + 4, fixed ?? .max)
         }
-        host(a).storeBytes(of: UInt32.max, toByteOffset: 512, as: UInt32.self)
+        store(a + 512, UInt32.max)
         return a
     }
 
@@ -40,7 +40,7 @@ private extension GuestProcess {
         try #require(pcm(0xc260_0011, a) == 0)
         let sw = alloc(136)
         for (i, value) in [(16, 16), (32, 1), (40, 64)] {
-            host(sw).storeBytes(of: UInt64(value), toByteOffset: i, as: UInt64.self)
+            store(sw + UInt64(i), UInt64(value))
         }
         try #require(pcm(0xc088_0013, sw) == 0)
         try #require(pcm(0x40) == 0)
@@ -94,12 +94,12 @@ extension Engine {
                 try #require(g.sound("pcmC0D0p") == 0)
                 try #require(g.sound("controlC0") == 1)
                 let volume = g.alloc(1224)
-                g.host(volume).storeBytes(of: UInt32(1), as: UInt32.self)
-                g.host(volume + 72).storeBytes(of: Int64(50), as: Int64.self)
+                g.store(volume, UInt32(1))
+                g.store(volume + 72, Int64(50))
                 #expect(g.call(29, 1, 0xc4c8_5513, volume) == 0)
                 try g.configurePCM()
                 let data = g.alloc(128)
-                g.host(data).storeBytes(of: Int16(-2048), as: Int16.self)
+                g.store(data, Int16(-2048))
                 let x = g.u64(0, data, 64)
                 try #require(g.pcm(0x4018_0050, x) == 0)
                 #expect(g.load(x, as: UInt64.self) == 64)
@@ -151,7 +151,7 @@ extension Engine {
                 #expect(user_read(g.m, status + 8, &hw, 8) == 0)
                 #expect(hw == 8)
                 let sync = g.alloc(136)
-                g.host(sync).storeBytes(of: UInt32(7), as: UInt32.self)
+                g.store(sync, UInt32(7))
                 #expect(g.pcm(0xc088_0023, sync) == 0)
                 #expect(g.load(sync + 16, as: UInt64.self) == 8)
                 #expect(g.load(sync + 72, as: UInt64.self) == 48)
@@ -173,8 +173,8 @@ extension Engine {
                 let left = g.alloc(64 * 4)
                 let right = g.alloc(64 * 4)
                 for i in 0..<64 {
-                    g.host(left).storeBytes(of: Int32(i << 8), toByteOffset: i * 4, as: Int32.self)
-                    g.host(right).storeBytes(of: Int32(-4194304), toByteOffset: i * 4, as: Int32.self)
+                    g.store(left + UInt64(i * 4), Int32(i << 8))
+                    g.store(right + UInt64(i * 4), Int32(-4194304))
                 }
                 let x = g.u64(0, g.u64(left, right), 48)
                 try #require(g.pcm(0x4018_0052, x) == 0)
@@ -210,8 +210,8 @@ extension Engine {
                 try g.configurePCM()
                 dkl_test_snd_input(-4096)
                 let volume = g.alloc(1224)
-                g.host(volume).storeBytes(of: UInt32(3), as: UInt32.self)
-                g.host(volume + 72).storeBytes(of: Int64(25), as: Int64.self)
+                g.store(volume, UInt32(3))
+                g.store(volume + 72, Int64(25))
                 #expect(g.call(29, 1, 0xc4c8_5513, volume) == 0)
                 let samples = g.alloc(128)
                 let x = g.u64(0, samples, 64)
@@ -221,8 +221,8 @@ extension Engine {
                 #expect(g.pcm(0x8018_0051, x) == 0)
                 #expect(g.load(x, as: UInt64.self) == 16)
                 #expect(g.load(samples, as: Int16.self) == -1024)
-                g.host(volume).storeBytes(of: UInt32(4), as: UInt32.self)
-                g.host(volume + 72).storeBytes(of: Int64(0), as: Int64.self)
+                g.store(volume, UInt32(4))
+                g.store(volume + 72, Int64(0))
                 #expect(g.call(29, 1, 0xc4c8_5513, volume) == 0)
                 dkl_test_snd_advance(2_000_000)
                 #expect(g.pcm(0x8018_0051, x) == 0)

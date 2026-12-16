@@ -271,16 +271,16 @@ extension Engine {
 
         @Test func memoryProbesAndRandomness() {
             let b = Box()
-            let page = mmap(nil, 3 * 16384, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)!
-            munmap(page + 16384, 16384)  // a hole in the middle
-            defer {
-                munmap(page, 16384)
-                munmap(page + 2 * 16384, 16384)
-            }
-            let vec = b.buf(4)
-            #expect(sys(232, addr(page), 16384, addr(vec)) == 0)  // mincore
-            #expect(vec.load(as: UInt8.self) == 1)
-            #expect(sys(232, addr(page + 16384), 4096, addr(vec)) == -12)  // nothing mapped: ENOMEM
+            let g = GuestProcess(b)
+            let page: UInt64 = 0x2000_0000
+            #expect(g.call(222, page, 3 * 16384, 3, 0x32, reg(-1)) == Int64(page))
+            #expect(g.call(215, page + 16384, 16384) == 0)  // a hole in the middle
+            let vec = g.alloc(4)
+            g.store(page, UInt8(1))
+            #expect(g.call(232, page, 16384, vec) == 0)  // mincore
+            #expect(g.load(vec, as: UInt8.self) == 1)
+            #expect(g.call(232, page + 16384, 4096, vec) == -12)  // nothing mapped: ENOMEM
+            #expect(g.call(232, page, 3 * 16384, vec) == -12)  // the same hole on a longer walk
             let r = b.buf(32)
             #expect(sys(278, addr(r), 32, 0) == 32)  // getrandom
             #expect(UnsafeRawBufferPointer(start: r, count: 32).contains { $0 != 0 })

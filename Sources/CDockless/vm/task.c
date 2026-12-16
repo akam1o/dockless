@@ -1,11 +1,10 @@
 // Tasks: one guest thread on one host thread and one vCPU; the run loop
-// that takes the guest's exits; host faults on the window; starting a container (vm_start).
+// that takes the guest's exits and starts a container (vm_start).
 #include "vm.h"
 const char *dkl_workdir = 0;
 
 static uint64_t now_ns(void);
 static void stats_print(void);
-static void host_fault(int sig, siginfo_t *si, void *ucv);
 static void vm_init(void);
 static void vcpu_take(vtask_t *t, const regs_t *r);
 static void vcpu_give(vtask_t *t);
@@ -65,40 +64,11 @@ static void stats_print(void) {
     fprintf(stderr, "[dockless] stats:   sys %3d: %8llu calls %7.2fs (%.1f us each)\n", order[k], st_sys_n[order[k]], st_sys_ns[order[k]] / 1e9, st_sys_ns[order[k]] / 1e3 / (st_sys_n[order[k]] ? st_sys_n[order[k]] : 1));
 }
 
-// a host access to a window page the guest has not touched: fault it in and retry
-static struct sigaction prev_segv, prev_bus;
-static void host_fault(int sig, siginfo_t *si, void *ucv) {
-  ucontext_t *uc = ucv;
-  if (self && self->mm) {
-    mm_t *m = self->mm;
-    uint64_t a = (uint64_t)si->si_addr;
-    uint64_t va = win_guest(m, a);
-    if (va != ~0ull) {
-      int write = (uc->uc_mcontext->__es.__esr >> 6) & 1;
-      // (a skew area's page has no window to retry in: host code goes through the page tables for those, and
-      // anything else that does not is a bug to be told, not a fault taken for ever)
-      if (!fault_in(m, va, write)) {
-        uint64_t *e = pte_walk(m, m->root, va, 0);
-        if (!e || !(*e & PTE_SKEW)) return;
-        fprintf(stderr, "dockless: a host access to %#llx, a page of a shared mapping at another 4 KB phase (no window)\n", va);
-      }
-    }
-  }
-  struct sigaction *p = sig == SIGBUS ? &prev_bus : &prev_segv;
-  if (p->sa_flags & SA_SIGINFO) p->sa_sigaction(sig, si, ucv);
-  else { signal(sig, SIG_DFL); raise(sig); }
-}
-
 static void vm_init(void) {
   ram = mmap(NULL, RAM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON | MAP_NORESERVE, -1, 0);
   if (ram == MAP_FAILED) DIE("guest memory: %s", strerror(errno));
-  chunk_refs = mmap(NULL, RAM_SIZE / CH * 4, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+  chunk_refs = mmap(NULL, RAM_SIZE / CH * sizeof *chunk_refs, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
   vcpu_vm_init();
-  struct sigaction sa = {0};
-  sa.sa_sigaction = host_fault;
-  sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
-  sigaction(SIGSEGV, &sa, &prev_segv);
-  sigaction(SIGBUS, &sa, &prev_bus);
   signal(SIGPIPE, SIG_IGN);
   struct sigaction k = {0};
   k.sa_handler = kick_noop;  // no SA_RESTART: a blocked host call returns EINTR
@@ -147,7 +117,7 @@ static void vcpu_give(vtask_t *t) {
 // thread handoff (a condition variable round trip). The reserve keeps vCPUs cycling, since only
 // tasks that run give theirs back below it, so a new task always gets one in the end.
 void park(vtask_t *t) {
-  if (!t || !t->has_vcpu) return;
+  if (!t || !t->has_vcpu || !t->vcpu.state) return;
   uint64_t t0 = vm_stats ? now_ns() : 0;
   vcpu_get_regs(&t->vcpu, &t->parked);
   vcpu_give(t);
@@ -156,7 +126,7 @@ void park(vtask_t *t) {
 // for waits dockless's own loops run (futexes, wait4): the vCPU stays while plenty are free and no task is
 // short of one; those loops give it up when vcpu_demand says so (vcpu_yield)
 void park_keep(vtask_t *t) {
-  if (!t || !t->has_vcpu) return;
+  if (!t || !t->has_vcpu || !t->vcpu.state) return;
   pthread_mutex_lock(&vcpu_lock);
   int keep = vcpu_free > VCPU_RESERVE && !__atomic_load_n(&vcpu_demand, __ATOMIC_ACQUIRE);
   pthread_mutex_unlock(&vcpu_lock);
@@ -172,11 +142,14 @@ void unpark(vtask_t *t) {
 
 int64_t vm_mmap(mm_t *m, uint64_t addr, uint64_t len, int prot, int lflags, int fd, uint64_t off) {
   if (!len || (off & (PG - 1))) return -EINVAL;
-  if (len >= mm_limit(m)) return -ENOMEM;
+  if (len > mm_limit(m) - PG) return -ENOMEM;
   len = PG_ROUND(len);
-  if (len >= VA_SIZE) return -ENOMEM;
-  int fixed = lflags & 0x10, anon = lflags & 0x20;
-  if (fixed && ((addr & (PG - 1)) || addr >= mm_limit(m) || len > mm_limit(m) - addr)) return -EINVAL;
+  int noreplace = lflags & 0x100000;  // MAP_FIXED_NOREPLACE
+  int fixed = (lflags & 0x10) || noreplace, anon = lflags & 0x20;
+  if (fixed && ((addr & (PG - 1)) || !mm_range_ok(m, addr, len))) return -EINVAL;
+  if (noreplace) {
+    for (vma_t *v = m->vmas; v && v->start < addr + len; v = v->next) if (v->end > addr) return -EEXIST;
+  }
   // a shared file's: the phase of its object, if it has one (any offset's mapping at an address its chunks line up
   // with: its pages in 16 KB chunks the other mappings of the object share), else the offset's own
   uint64_t lead = 0, requested = len;
@@ -187,7 +160,7 @@ int64_t vm_mmap(mm_t *m, uint64_t addr, uint64_t len, int prot, int lflags, int 
   if ((lflags & 3) == MAP_SHARED && !fixed && !lead) len = (len + CH - 1) & ~(CH - 1);  // whole chunks: copy-on-write never splits them, objects line up
   if (!fixed) {
     addr = PG_TRUNC(addr);
-    int clash = !addr || addr >= mm_limit(m) || len > mm_limit(m) - addr;
+    int clash = !addr || !mm_range_ok(m, addr, len);
     for (vma_t *v = m->vmas; v && !clash; v = v->next) if (v->start < addr + len && v->end > addr) clash = 1;
     if (clash && !(addr = vma_gap(m, len))) return -ENOMEM;
     if (lead) {  // (whole chunks for the object, including both ends, plus room to align the base)
@@ -216,16 +189,14 @@ int64_t vm_mmap(mm_t *m, uint64_t addr, uint64_t len, int prot, int lflags, int 
     if (e) return e;
     if (o) len = requested;  // a device mapping: only placement needs whole chunks
   }
-  if (anon && (lflags & 3) == MAP_SHARED && !(addr & (CH - 1)) && !(len & (CH - 1))) {
-    // shared anonymous memory: an object, so pages first touched after a fork are still the same pages
-    vma_add(m, addr, addr + len, prot & 7, MAP_SHARED, -1, 0, 0);
-    vma_t *v = vma_find(m, addr);
-    v->obj = sobj_anon(); v->obj_off = 0;
+  if (anon && (lflags & 3) == MAP_SHARED) {
+    // First touch after a fork must still share the page, even at a fixed 4 KB offset.
+    vma_add_obj(m, addr, addr + len, prot & 7, sobj_anon(), 0, (addr | len) & (CH - 1) ? 1 : 0);
     return addr;
   }
   if (!anon && (lflags & 3) == MAP_SHARED) {
     // the file's object (one a file, its phase the first mapping's): an area whose 16 KB chunks line up with its
-    // chunks (its phase, from a chunk's start or placed so here) shares them whole, window and all; any other is
+    // chunks (its phase, from a chunk's start or placed so here) shares them whole. Any other is
     // a skew area, each page the object's own 4 KB page (vma_t), the same memory still
     uint64_t phase = (off - addr) & (CH - 1);
     if (!o) o = sobj_file(fd, phase);
@@ -450,14 +421,15 @@ static void task_run(vtask_t *t) {
       if (done) return;
     } else if (ec == 0x24 || ec == 0x20) {  // data or instruction abort
       int write = ec == 0x24 && (esr & (1 << 6)) && !(esr & (1 << 8));
-      int faulted = (t->fex && ec == 0x20) || far >= VA_SIZE || fault_in(t->mm, far, write);
+      // Decide si_code while the mapping that denied the access is still current.
+      pthread_mutex_lock(&t->mm->lock);
+      int faulted = (t->fex && ec == 0x20) || far >= VA_SIZE || fault_in_locked(t->mm, far, write);
+      if (faulted) t->fault_code = far < VA_SIZE && vma_find(t->mm, far) ? 2 : 1;  // SEGV_ACCERR, SEGV_MAPERR
+      pthread_mutex_unlock(&t->mm->lock);
       ST_ADD(st_nfault, 1); ST_ADD(st_fault, now_ns() - g1);
       if (faulted) {
-        pthread_mutex_lock(&t->mm->lock);
-        vma_t *fv = far < VA_SIZE ? vma_find(t->mm, far) : NULL;
-        pthread_mutex_unlock(&t->mm->lock);
         kill_sig = 11;
-        t->fault_sig = 11; t->fault_code = fv ? 2 : 1; t->fault_addr = far;  // SEGV_ACCERR, SEGV_MAPERR
+        t->fault_sig = 11; t->fault_addr = far;
         if (vm_log || (t->proc->act[11].handler <= 1))
           fprintf(stderr, "dockless: pid %d: segmentation fault at %#llx (pc %#llx, esr %#llx)\n", t->proc->pid, far, pc, esr);
       }
@@ -549,8 +521,9 @@ static void *task_thread(void *arg) {
 static int peek16(mm_t *m, uint64_t va, uint64_t out[2]) {
   if (va >= VA_SIZE) return 0;
   uint64_t *e = pte_walk(m, m->root, va, 0);
-  if (!e || !has_frame(*e)) return 0;
-  memcpy(out, (char *)pa_host(*e & PTE_ADDR) + (va & (PG - 1)), 16);
+  uint64_t entry = e ? __atomic_load_n(e, __ATOMIC_RELAXED) : 0;
+  if (!has_frame(entry)) return 0;
+  memcpy(out, (char *)pa_host(entry & PTE_ADDR) + (va & (PG - 1)), 16);
   return 1;
 }
 

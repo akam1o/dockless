@@ -668,6 +668,11 @@ import Testing
         #expect(mixed.status == 0 && mixed.stdout.split(separator: "\n") == ["i686 /tmp/dockless-tests/i386", "child /tmp/dockless-tests/x86", "aarch64"])
     }
 
+    @Test func x86FaultAfterDecommit() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/x86", "decommit"])
+        #expect(r.status == 0, "\(r.stderr.suffix(300))")
+    }
+
     @Test func x86ProgramsRunWithFEX() throws {
         let r = try F.dockless(["/tmp/dockless-tests/x86"])
         let lines = r.stdout.split(separator: "\n")

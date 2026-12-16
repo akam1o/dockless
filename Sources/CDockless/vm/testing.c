@@ -74,7 +74,7 @@ static void test_memory(void);
 // vm_init's guest memory, without a backend (no hypervisor entitlement)
 static void test_memory(void) {
   ram = mmap(NULL, RAM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON | MAP_NORESERVE, -1, 0);
-  chunk_refs = mmap(NULL, RAM_SIZE / CH * 4, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+  chunk_refs = mmap(NULL, RAM_SIZE / CH * sizeof *chunk_refs, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
   if (ram == MAP_FAILED || (void *)chunk_refs == MAP_FAILED) DIE("guest memory: %s", strerror(errno));
   futex_init();
   fd_tables_init();
@@ -92,17 +92,17 @@ int dkl_test_vma(mm_t *m, uint64_t va, uint64_t *start, uint64_t *end, int *prot
 }
 int dkl_test_vma_count(mm_t *m) { int n = 0; for (vma_t *v = m->vmas; v; v = v->next) n++; return n; }
 void dkl_test_mm_brk(mm_t *m, uint64_t *base, uint64_t *cur) { *base = m->brk_base; *cur = m->brk_cur; }
-uint64_t dkl_test_gx(mm_t *m, uint64_t a) {
-  mm_t *was = dkl_mm;
-  dkl_mm = m;
-  uint64_t h = gx(a);
-  dkl_mm = was;
-  return h;
+int dkl_test_pinned(mm_t *m, uint64_t va) {
+  pthread_mutex_lock(&m->lock);
+  uint64_t *e = va < VA_SIZE ? pte_walk(m, m->root, va, 0) : NULL;
+  int pinned = e && has_frame(*e) && chunk_pinned(*e & PTE_ADDR);
+  pthread_mutex_unlock(&m->lock);
+  return pinned;
 }
+
 // a system call t makes, as task_run passes it to vm_syscall. vm_syscall reads the registers from the
 // vCPU first: with none (no VM, no entitlement) it leaves ctx as set here, and the
-// result is left in ctx.x[0]. The task holds a "vCPU" (has_vcpu) so that nothing unparks it; a call
-// that would wait parks it, though, and a park needs a real one: tests make no such call.
+// result is left in ctx.x[0]. With no backend state park and unpark leave this task alone.
 int64_t dkl_test_vm_syscall(vtask_t *t, int nr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, int *done) {
   // what task_run and vm_start set up for a task's calls (the hooks, process-wide in dockless, only for this one)
   vtask_t *was_self = self;
@@ -111,6 +111,7 @@ int64_t dkl_test_vm_syscall(vtask_t *t, int nr, uint64_t a0, uint64_t a1, uint64
   const char *was_cwd = dkl_cwd, *was_gcwd = dkl_gcwd;
   int (*was_proc)(const char *, char *, int, const char *) = dkl_proc_hook, (*was_fd)(int) = dkl_fd_hook, (*was_adopt)(const int *, int, int *) = dkl_adopt_hook;
   struct dkl_caps *was_caps = dkl_caps_cur;
+  struct dkl_pflags *was_flags = dkl_pflags_cur;
   self = t; dkl_mm = t->mm; dkl_ids_cur = &t->ids; dkl_pflags_cur = &t->proc->pflags; dkl_caps_cur = &t->caps; dkl_cwd = t->proc->cwd; dkl_gcwd = t->proc->gcwd;
   void (*was_rights)(int, const char *, const int *, int, int) = dkl_rights_hook;
   dkl_proc_hook = vm_proc; dkl_fd_hook = vm_fd; dkl_adopt_hook = vm_adopt; dkl_rights_hook = peercred_rights;
@@ -118,7 +119,7 @@ int64_t dkl_test_vm_syscall(vtask_t *t, int nr, uint64_t a0, uint64_t a1, uint64
   t->ctx.x[0] = a0; t->ctx.x[1] = a1; t->ctx.x[2] = a2; t->ctx.x[3] = a3; t->ctx.x[4] = a4; t->ctx.x[5] = a5; t->ctx.x[8] = (uint64_t)nr;
   int d = vm_syscall(t);
   if (done) *done = d;
-  self = was_self; dkl_mm = was_mm; dkl_ids_cur = was_ids; dkl_caps_cur = was_caps; dkl_cwd = was_cwd; dkl_gcwd = was_gcwd;
+  self = was_self; dkl_mm = was_mm; dkl_ids_cur = was_ids; dkl_caps_cur = was_caps; dkl_pflags_cur = was_flags; dkl_cwd = was_cwd; dkl_gcwd = was_gcwd;
   dkl_proc_hook = was_proc; dkl_fd_hook = was_fd; dkl_adopt_hook = was_adopt; dkl_rights_hook = was_rights;
   return (int64_t)t->ctx.x[0];
 }
@@ -167,7 +168,7 @@ int64_t dkl_test_futex(vtask_t *t, uint64_t *a) {
 int dkl_test_pte(mm_t *m, uint64_t va, uint32_t *rc, int *valid, int *writable, int *executable, int *cow) {
   uint64_t *e = pte_walk(m, m->root, va, 0);
   if (!e || !has_frame(*e)) return 0;
-  *rc = *refs(CH_TRUNC((*e & PTE_ADDR) - RAM_IPA) + RAM_IPA);
+  *rc = chunk_owners(*e & PTE_ADDR);
   *valid = (*e & PTE_VALID) != 0;
   *writable = *valid && !(*e & PTE_AP_RO);
   *executable = *valid && !(*e & PTE_UXN);

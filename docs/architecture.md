@@ -26,8 +26,9 @@ use files directly on the Mac and release its memory when it exits.
   and 32-bit x86 programs. Each guest thread has a host thread. When vCPUs
   run short, threads blocked in system calls give theirs back, so the number
   of threads can exceed the VM's limit of 64 vCPUs.
-- **Memory.** The engine allocates guest RAM in 16 KiB chunks and maps
-  each process's active regions into a 512 GiB host window for system calls.
+- **Memory.** [Page tables](memory.md) cover a sparse 48-bit address space with
+  4 KiB guest pages. The engine allocates 16 KiB chunks from a 16 GiB region
+  for resident memory and page tables. It pins memory during bulk I/O.
   Private chunks use copy-on-write across `fork`. Shared anonymous mappings,
   files and SysV segments share backing objects.
 - **Processes.** The [engine](../Sources/CDockless/vm) manages guest threads,

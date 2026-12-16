@@ -297,7 +297,10 @@ int64_t ino_read(vtask_t *t, int n, uint64_t buf, uint64_t size) {
       uint8_t rec[16 + 272] = {0};
       *(int32_t *)rec = e->wd; *(uint32_t *)(rec + 4) = e->mask; *(uint32_t *)(rec + 8) = e->cookie; *(uint32_t *)(rec + 12) = (uint32_t)nl;
       if (nl) memcpy(rec + 16, e->name, strlen(e->name));
-      memcpy((void *)gx(buf + off), rec, 16 + nl);
+      if (user_write(t->mm, buf + off, rec, 16 + nl)) {
+        pthread_mutex_unlock(&v->lock);
+        return off ? (int64_t)off : -EFAULT;
+      }
       off += 16 + nl;
       v->head = e->next; if (!v->head) v->tail = NULL;
       free(e);

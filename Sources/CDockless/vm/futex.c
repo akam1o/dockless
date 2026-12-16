@@ -2,10 +2,6 @@
 #include "vm.h"
 
 static unsigned fhash(uint64_t a, uint64_t b);
-static void futex_key(mm_t *m, uint64_t va, int shared, uint64_t *k1, uint64_t *k2);
-static int64_t futex_wait(mm_t *m, uint64_t va, uint32_t val, const int64_t *ts, int abs_rt, int shared, uint32_t bits);
-static int64_t futex_requeue(mm_t *m, uint64_t va, int nwake, int nmove, uint64_t va2, int shared, int cmp, uint32_t val);
-
 struct fq_entry fq[FBUCKETS] = {0};
 void futex_init(void) { for (int k = 0; k < FBUCKETS; k++) pthread_mutex_init(&fq[k].lock, NULL); }
 static unsigned fhash(uint64_t a, uint64_t b) { return (unsigned)((a ^ (b >> 2) ^ (b >> 14)) % FBUCKETS); }
@@ -15,29 +11,43 @@ static unsigned fhash(uint64_t a, uint64_t b) { return (unsigned)((a ^ (b >> 2) 
 // copies it (a layer's page, a chunk shared after fork), and a waiter keyed by the old one would
 // never be woken. Tagged (the low bit of the address space's, as Linux's FUT_OFF_MMSHARED), it stays
 // apart from a private futex at the same address: a wake of one kind never takes a waiter of the other.
-static void futex_key(mm_t *m, uint64_t va, int shared, uint64_t *k1, uint64_t *k2) {
-  if (shared) {
-    pthread_mutex_lock(&m->lock);
-    vma_t *v = vma_find(m, va);
-    uint64_t *e = NULL;
-    if (v && (v->flags & MAP_SHARED) && !fault_in_locked(m, PG_TRUNC(va), 0)) e = pte_walk(m, m->root, va, 0);
-    uint64_t pa = e && has_frame(*e) ? (*e & PTE_ADDR) : 0;
-    pthread_mutex_unlock(&m->lock);
-    if (pa) { *k1 = 0; *k2 = pa + (va & (PG - 1)); return; }
+// The mm lock precedes a bucket lock. Translate, test and enqueue before dropping either
+// lock. A waiter holds the shared object (including any GPU backing) until it leaves the
+// queue, so unmapping it cannot recycle the frame as a different futex.
+typedef struct { uint64_t space, addr; sobj_t *obj; } fkey_t;
+static int key_locked(mm_t *m, uint64_t va, int shared, fkey_t *key, uint32_t **word, int write) {
+  if (va & 3) return -EINVAL;
+  if (va >= mm_limit(m)) return -EFAULT;
+  vma_t *v = shared ? vma_find(m, va) : NULL;
+  int by_frame = v && (v->flags & MAP_SHARED);
+  uint64_t pa = 0;
+  if (word || by_frame) {
+    if (!(pa = guest_pa_locked(m, va, write))) return -EFAULT;
+    if (word) *word = pa_host(pa);
   }
-  *k1 = (uint64_t)m | (shared != 0); *k2 = va;
+  if (by_frame) *key = (fkey_t){0, pa, v->obj};
+  else *key = (fkey_t){(uint64_t)m | (shared != 0), va, NULL};
+  return 0;
 }
 
 static int64_t futex_wait(mm_t *m, uint64_t va, uint32_t val, const int64_t *ts, int abs_rt, int shared, uint32_t bits) {
-  if (va & 3) return -EINVAL;
-  if (fault_in(m, va, 0)) return -EFAULT;
-  uint64_t k1, k2;
-  futex_key(m, va, shared, &k1, &k2);
-  unsigned b = fhash(k1, k2);
+  if (!bits) return -EINVAL;
+  fkey_t key;
+  uint32_t *word;
+  pthread_mutex_lock(&m->lock);
+  int err = key_locked(m, va, shared, &key, &word, 0);
+  if (err) { pthread_mutex_unlock(&m->lock); return err; }
+  unsigned b = fhash(key.space, key.addr);
   pthread_mutex_lock(&fq[b].lock);
-  if (__atomic_load_n((uint32_t *)vm_gh(m, va), __ATOMIC_SEQ_CST) != val) { pthread_mutex_unlock(&fq[b].lock); return -11; }
-  fwaiter_t w = {k1, k2, bits, 0, PTHREAD_COND_INITIALIZER, fq[b].head};
+  if (__atomic_load_n(word, __ATOMIC_SEQ_CST) != val) {
+    pthread_mutex_unlock(&fq[b].lock);
+    pthread_mutex_unlock(&m->lock);
+    return -11;
+  }
+  sobj_get(key.obj);
+  fwaiter_t w = {key.space, key.addr, bits, 0, PTHREAD_COND_INITIALIZER, fq[b].head};
   fq[b].head = &w;
+  pthread_mutex_unlock(&m->lock);
   int64_t r = 0;
   pthread_mutex_unlock(&fq[b].lock);
   park_keep(self);
@@ -63,41 +73,59 @@ static int64_t futex_wait(mm_t *m, uint64_t va, uint32_t val, const int64_t *ts,
   }
   for (fwaiter_t **pp = &fq[b].head; *pp; pp = &(*pp)->next) if (*pp == &w) { *pp = w.next; break; }
   pthread_mutex_unlock(&fq[b].lock);
+  pthread_cond_destroy(&w.cond);
+  sobj_put(key.obj);
   if (w.woken) r = 0;
   else if (self && !self->dead && deliverable(self) && r == 0) r = -4;
   unpark(self);
   return r;
 }
 
-int64_t futex_wake(mm_t *m, uint64_t va, int n, int shared, uint32_t bits) {
-  uint64_t k1, k2;
-  futex_key(m, va, shared, &k1, &k2);
-  unsigned b = fhash(k1, k2);
+static int64_t wake_key(fkey_t key, int n, uint32_t bits) {
+  unsigned b = fhash(key.space, key.addr);
   int woke = 0;
   if (n < 1) n = 1;  // Linux counts after waking: 0 or less wakes one
   pthread_mutex_lock(&fq[b].lock);
   for (fwaiter_t *w = fq[b].head; w && woke < n; w = w->next)
-    if (!w->woken && w->key1 == k1 && w->key2 == k2 && (w->bits & bits)) { w->woken = 1; pthread_cond_signal(&w->cond); woke++; }
+    if (!w->woken && w->key1 == key.space && w->key2 == key.addr && (w->bits & bits)) { w->woken = 1; pthread_cond_signal(&w->cond); woke++; }
   pthread_mutex_unlock(&fq[b].lock);
   return woke;
 }
 
+int64_t futex_wake(mm_t *m, uint64_t va, int n, int shared, uint32_t bits) {
+  if (!bits || (va & 3)) return -EINVAL;
+  if (va >= mm_limit(m)) return -EFAULT;
+  if (!shared) return wake_key((fkey_t){(uint64_t)m, va, NULL}, n, bits);
+  fkey_t key;
+  pthread_mutex_lock(&m->lock);
+  int err = key_locked(m, va, 1, &key, NULL, 0);
+  int64_t r = err ? err : wake_key(key, n, bits);
+  pthread_mutex_unlock(&m->lock);
+  return r;
+}
+
 static int64_t futex_requeue(mm_t *m, uint64_t va, int nwake, int nmove, uint64_t va2, int shared, int cmp, uint32_t val) {
-  uint64_t k1, k2, j1, j2;
-  if (fault_in(m, va, 0)) return -EFAULT;
-  futex_key(m, va, shared, &k1, &k2);
-  futex_key(m, va2, shared, &j1, &j2);
-  unsigned b = fhash(k1, k2), b2 = fhash(j1, j2);
+  fkey_t key, dest;
+  uint32_t *word;
+  pthread_mutex_lock(&m->lock);
+  int err = key_locked(m, va, shared, &key, &word, 0);
+  if (!err) err = key_locked(m, va2, shared, &dest, NULL, 0);
+  if (err) { pthread_mutex_unlock(&m->lock); return err; }
+  unsigned b = fhash(key.space, key.addr);
   pthread_mutex_lock(&fq[b].lock);
-  if (cmp && __atomic_load_n((uint32_t *)vm_gh(m, va), __ATOMIC_SEQ_CST) != val) { pthread_mutex_unlock(&fq[b].lock); return -11; }
+  if (cmp && __atomic_load_n(word, __ATOMIC_SEQ_CST) != val) {
+    pthread_mutex_unlock(&fq[b].lock);
+    pthread_mutex_unlock(&m->lock);
+    return -11;
+  }
   int woke = 0, moved = 0;
   for (fwaiter_t *w = fq[b].head; w; w = w->next) {
-    if (w->woken || w->key1 != k1 || w->key2 != k2) continue;
+    if (w->woken || w->key1 != key.space || w->key2 != key.addr) continue;
     if (woke < nwake) { w->woken = 1; pthread_cond_signal(&w->cond); woke++; }
     else if (moved < nmove) { w->woken = 1; pthread_cond_signal(&w->cond); moved++; }  // woken instead of moved: they retry
   }
   pthread_mutex_unlock(&fq[b].lock);
-  (void)b2;
+  pthread_mutex_unlock(&m->lock);
   return woke + moved;
 }
 
@@ -112,9 +140,12 @@ int64_t do_futex(vtask_t *t, uint64_t *a) {
     case 3: case 4: return futex_requeue(t->mm, a[0], (int)a[2], (int)a[3], a[4], shared, op == 4, (uint32_t)a[5]);
     case 5: {  // WAKE_OP
       uint32_t enc = (uint32_t)a[5];
-      if (a[4] & 3) return -EINVAL;  // (an unaligned word, as Linux's get_futex_key: none across two pages either)
-      if (fault_in(t->mm, a[4], 1)) return -EFAULT;
-      uint32_t *p2 = (uint32_t *)vm_gh(t->mm, a[4]);  // (a skew area's word: its frame)
+      fkey_t key, second;
+      uint32_t *p2;
+      pthread_mutex_lock(&t->mm->lock);
+      int err = key_locked(t->mm, a[0], shared, &key, NULL, 0);
+      if (!err) err = key_locked(t->mm, a[4], shared, &second, &p2, 1);
+      if (err) { pthread_mutex_unlock(&t->mm->lock); return err; }
       int opn = (enc >> 28) & 15, cmp = (enc >> 24) & 15;  // (8 in op: FUTEX_OP_OPARG_SHIFT)
       int32_t oparg = (int32_t)(enc << 8) >> 20, cmparg = (int32_t)(enc << 20) >> 20;  // 12 bits each, signed as Linux takes them
       if (opn & 8) oparg = (int32_t)(1u << (oparg & 31));
@@ -122,9 +153,10 @@ int64_t do_futex(vtask_t *t, uint64_t *a) {
       do {
         switch (opn & 7) { case 0: nv = oparg; break; case 1: nv = old + oparg; break; case 2: nv = old | oparg; break; case 3: nv = old & ~oparg; break; default: nv = old ^ oparg; }
       } while (!__atomic_compare_exchange_n(p2, &old, nv, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
-      int64_t n = futex_wake(t->mm, a[0], (int)a[2], shared, ~0u);
+      int64_t n = wake_key(key, (int)a[2], ~0u);
       int hit = cmp == 0 ? (int)old == cmparg : cmp == 1 ? (int)old != cmparg : cmp == 2 ? (int)old < (int)cmparg : cmp == 3 ? (int)old <= (int)cmparg : cmp == 4 ? (int)old > (int)cmparg : (int)old >= (int)cmparg;
-      if (hit) n += futex_wake(t->mm, a[4], (int)a[3], shared, ~0u);
+      if (hit) n += wake_key(second, (int)a[3], ~0u);
+      pthread_mutex_unlock(&t->mm->lock);
       return n;
     }
   }
