@@ -1121,15 +1121,11 @@ import Testing
     // on arm64 Linux, but where dockless differs on purpose: root's capabilities whole (SO_DEBUG,
     // SO_PREFER_BUSY_POLL, PR_CAPBSET_READ, PR_SET_MM, PR_GET_IO_FLUSHER), what it refuses as a kernel without
     // it (SO_PASSCRED, SO_TIMESTAMPING, SO_PEEK_OFF, SO_ZEROCOPY, UDP_CORK, seccomp, pointer authentication,
-    // tagged addresses, core scheduling, MDWE, KSM), and the Mac's answer to a multicast group on no interface)
+    // tagged addresses, core scheduling, MDWE, KSM))
     @Test func socketAndPrctlOptions() throws {
         let r = try F.dockless(["/tmp/dockless-tests/opts"], timeout: 30)
         let want = try String(contentsOfFile: "\(F.repo)/Tests/IntegrationTests/Guest/opts.expected", encoding: .utf8)
-        // (the group joined where the Mac's network has an interface for it: the Mac's answer too)
-        let got = r.stdout.replacingOccurrences(
-            of: "IPV6_JOIN_GROUP          set=0\nIPV6_LEAVE_GROUP         set=0\n",
-            with: "IPV6_JOIN_GROUP          set=e99\nIPV6_LEAVE_GROUP         set=e99\n")
-        #expect(got == want)
+        #expect(r.stdout == want)
     }
 
     // what the options do: control messages turned (timestamps, packet info, TTL and TOS, hop limit, traffic

@@ -125,6 +125,7 @@ int main(void) {
   opt("IPV6_MULTICAST_LOOP", u6, IPPROTO_IPV6, 19, 0);
   {
     struct ipv6_mreq m = {0};
+    m.ipv6mr_interface = 1;  // guest loopback for both join and leave, independent of host routes
     m.ipv6mr_multiaddr.s6_addr[0] = 0xff; m.ipv6mr_multiaddr.s6_addr[1] = 0x02; m.ipv6mr_multiaddr.s6_addr[15] = 0xfb;
     int r = setsockopt(u6, IPPROTO_IPV6, 20, &m, sizeof m);
     printf("%-24s set=%s\n", "IPV6_JOIN_GROUP", en(r ? errno : 0));
