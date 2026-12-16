@@ -289,7 +289,15 @@ int64_t do_clone(vtask_t *t, uint64_t flags, uint64_t newsp, uint64_t ptid, uint
     if (p->environ) { np->environ = malloc(p->envlen + 1); memcpy(np->environ, p->environ, p->envlen); np->envlen = p->envlen; }
     np->start_ns = mono_ns();
     np->exit_signal = (int)(flags & 0xff);
-    if (proc_add(np)) { pthread_mutex_unlock(&proc_lock); free(np); free(r); DBG("clone: process table full\n"); return -11; }
+    if (proc_add(np)) {  // EAGAIN: the new one undone, its address space and files with it (an ASID each, else)
+      files_put(np->files);
+      free(np->cmdline); free(np->environ); free(np);
+      pthread_mutex_unlock(&proc_lock);
+      mm_put(m);
+      free(r);
+      DBG("clone: process table full\n");
+      return -11;
+    }
   }
   int tid = alloc_pid();
   if (np != p && tid >= 0) np->pid = tid;

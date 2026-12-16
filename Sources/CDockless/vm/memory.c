@@ -54,6 +54,8 @@ static uint64_t tlb_issued, tlb_done;
 static struct { uint64_t pa, gen; } *quar;
 static size_t nquar, cap_quar;
 uint64_t tlb_flush_issue(void) { return __atomic_add_fetch(&tlb_issued, 1, __ATOMIC_SEQ_CST); }
+uint64_t tlb_flush_current(void) { return __atomic_load_n(&tlb_issued, __ATOMIC_SEQ_CST); }
+uint64_t tlb_flush_completed(void) { return __atomic_load_n(&tlb_done, __ATOMIC_ACQUIRE); }
 void tlb_flush_done(uint64_t gen) {
   uint64_t d = __atomic_load_n(&tlb_done, __ATOMIC_ACQUIRE);
   while (d < gen && !__atomic_compare_exchange_n(&tlb_done, &d, gen, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
@@ -342,5 +344,3 @@ uint64_t pte_bits(int prot, int cow) {
   if (!(prot & PROT_EXEC)) b |= PTE_UXN;
   return b;
 }
-
-int next_asid = 1;

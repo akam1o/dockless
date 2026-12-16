@@ -5,8 +5,9 @@
 typedef struct mm mm_t;
 struct ctx;
 typedef struct regs { uint64_t x[31], sp, pc, pstate, tpidr, tpidrro, fpcr, fpsr; uint8_t q[32][16]; } regs_t;
-// backend private, lives with the task; flush_gen: a flush requested (vcpu_flush) and not yet completed
-typedef struct { uint64_t id; void *state; uint64_t flush_gen; } vcpu_t;
+// backend private, lives with the task; flush_gen: a flush requested (vcpu_flush) and not yet completed;
+// asid_flush: the mm switched to has an ASID whose old entries may still be cached, flushed before it runs
+typedef struct { uint64_t id; void *state; uint64_t flush_gen; int asid_flush; } vcpu_t;
 typedef struct {
   enum { VCPU_EXCEPTION, VCPU_KICK, VCPU_RETRY } kind;
   uint64_t esr, far, pc;  // exception only: faulting instruction, or after svc

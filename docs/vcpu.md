@@ -67,7 +67,10 @@ allocator. This is Linux's order: flush, then free.
 
 ## Hypervisor.framework
 
-HVF maps RAM read/write/execute. TTBR0 selects the mm's root and ASID. TTBR1 maps a single
+HVF maps RAM read/write/execute. TTBR0 selects the mm's root and ASID. ASIDs are 16 bits; a
+dead mm's ASID is queued with the flush generation of its release and handed out again once the
+65535 fresh ones are used. If no flush has completed since, the new mm's first task flushes the
+TLBs before it runs, so the old entries cannot serve it. TTBR1 maps a single
 EL1 vector page at KERNEL_VA, also used for VBAR. Creation configures 4 KB page walks,
 memory attributes, EL0 FP/SIMD and counter access, a zero virtual timer offset and, for
 TSO, ACTLR_EL1.EnTSO.

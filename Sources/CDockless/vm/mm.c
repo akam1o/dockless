@@ -15,7 +15,30 @@ static void chunk_validate(mm_t *m, uint64_t va16);
 static void fault_around(mm_t *m, vma_t *v, uint64_t va16);
 static void vma_merge(mm_t *m, uint64_t start, uint64_t end);
 
+// 16-bit ASIDs (0 unused). A dead mm's ASID goes back in a queue with the flush generation it was released
+// at; handed out again before a later flush has completed, its old entries may still be in a vCPU's TLB, so
+// the new mm flushes before it first runs.
 static pthread_mutex_t asid_lock = PTHREAD_MUTEX_INITIALIZER;
+static int next_asid = 1;
+static struct { int asid; uint64_t gen; } asid_q[65536];  // a ring of the released ones, oldest first
+static size_t asid_head, asid_n;
+
+static void asid_take(mm_t *m) {
+  if (next_asid < 65536) { m->asid = next_asid++; return; }
+  if (!asid_n) DIE("out of ASIDs: 65535 address spaces in use");
+  m->asid = asid_q[asid_head].asid;
+  m->asid_stale = asid_q[asid_head].gen >= tlb_flush_completed();
+  asid_head = (asid_head + 1) % 65536;
+  asid_n--;
+}
+
+static void asid_give(mm_t *m) {
+  pthread_mutex_lock(&asid_lock);
+  size_t k = (asid_head + asid_n++) % 65536;  // (never full: each live ASID is out of it)
+  asid_q[k].asid = m->asid;
+  asid_q[k].gen = tlb_flush_current();
+  pthread_mutex_unlock(&asid_lock);
+}
 
 mm_t *mm_new(void) {
   mm_t *m = calloc(1, sizeof *m);
@@ -24,7 +47,7 @@ mm_t *mm_new(void) {
   pthread_mutex_lock(&asid_lock);
   static uint64_t serial;
   m->serial = ++serial;
-  m->asid = next_asid++;  // 16-bit ASIDs; reuse comes with process exit
+  asid_take(m);
   pthread_mutex_unlock(&asid_lock);
   m->mmap_top = 0xFFFF80000000ull;
   m->users = 1;
@@ -589,6 +612,7 @@ void mm_put(mm_t *m) {
   for (size_t k = 0; k < m->ntables; k++) chunk_put(m->tables[k]);
   free(m->tables);
   pthread_mutex_destroy(&m->lock);
+  asid_give(m);
   free(m);
 }
 
