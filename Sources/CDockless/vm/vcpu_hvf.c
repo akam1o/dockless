@@ -108,6 +108,13 @@ vcpu_exit_t vcpu_run(vcpu_t *cpu) {
       return (vcpu_exit_t){.kind = VCPU_RETRY};
     return (vcpu_exit_t){.kind = VCPU_KICK};
   }
+  // a system register access the hypervisor traps (SSBS, say) from EL0: the guest's undefined instruction
+  if (ex->reason == HV_EXIT_REASON_EXCEPTION && (ex->exception.syndrome >> 26) == 0x18) {
+    uint64_t cpsr, pc;
+    hv_vcpu_get_reg(c, HV_REG_CPSR, &cpsr);
+    hv_vcpu_get_reg(c, HV_REG_PC, &pc);
+    if (!(cpsr & 0xF)) return (vcpu_exit_t){.kind = VCPU_EXCEPTION, .esr = 1ull << 25, .far = 0, .pc = pc};
+  }
   if (ex->reason != HV_EXIT_REASON_EXCEPTION || (ex->exception.syndrome >> 26) != 0x16) {
     uint64_t pc; hv_vcpu_get_reg(c, HV_REG_PC, &pc);
     DIE("vm: exit %d syndrome %#llx at %#llx", ex->reason, ex->exception.syndrome, pc);
