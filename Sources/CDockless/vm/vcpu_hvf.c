@@ -74,6 +74,7 @@ void vcpu_create(vcpu_t *cpu, mm_t *m, int tso) {
 void vcpu_destroy(vcpu_t *cpu) {
   hv_vcpu_destroy(cpu->id);
   cpu->state = NULL;
+  cpu->flush_gen = 0;  // (an unfinished flush: the task asks again, park)
 }
 
 // A kick racing park needs only the handle, never the owner's exit record.
@@ -82,9 +83,21 @@ void vcpu_kick(vcpu_t *cpu) {
   hv_vcpus_exit(&c, 1);
 }
 
+// FLUSH_STUB done once the vCPU is past its dsb: the tlbi has completed on every vCPU
+static void flush_check(vcpu_t *cpu) {
+  if (!cpu->flush_gen) return;
+  uint64_t cpsr, pc;
+  hv_vcpu_get_reg(cpu->id, HV_REG_CPSR, &cpsr);
+  hv_vcpu_get_reg(cpu->id, HV_REG_PC, &pc);
+  if ((cpsr & 0xF) && (pc == KERNEL_VA + FLUSH_STUB || pc == KERNEL_VA + FLUSH_STUB + 4)) return;
+  tlb_flush_done(cpu->flush_gen);
+  cpu->flush_gen = 0;
+}
+
 vcpu_exit_t vcpu_run(vcpu_t *cpu) {
   hv_vcpu_t c = cpu->id;
   HV(hv_vcpu_run(c));
+  flush_check(cpu);
   hv_vcpu_exit_t *ex = cpu->state;
   if (ex->reason == HV_EXIT_REASON_CANCELED) {
     // An exception already taken must reach the host before a signal can change its registers.
@@ -124,6 +137,7 @@ static void to_el1(hv_vcpu_t c) {
 void vcpu_flush(vcpu_t *cpu) {
   to_el1(cpu->id);
   hv_vcpu_set_reg(cpu->id, HV_REG_PC, KERNEL_VA + FLUSH_STUB);
+  cpu->flush_gen = tlb_flush_issue();
 }
 
 uint64_t vcpu_read_id(vcpu_t *cpu, int crm, int op2) {

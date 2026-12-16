@@ -57,6 +57,13 @@ The task loop consumes its own `tlb_flush` and the address space's `tlb_dirty` a
 delivery. `vcpu_flush` must invalidate stale translations across vCPUs before the caller
 executes another EL0 instruction. A task keeps its own request through parking so another
 thread cannot consume it early. An exiting task passes outstanding work to the shared flag.
+Parking before a requested flush has run loses it with the vCPU, so the task requests it again.
+
+Another vCPU can hold a stale translation until the flush runs. A chunk whose last reference
+goes therefore waits in a quarantine, tagged with the latest flush generation from
+`tlb_flush_issue`. `vcpu_flush` takes a new generation, and the backend calls `tlb_flush_done`
+once that flush has completed on every vCPU. Chunks released before it then return to the
+allocator. This is Linux's order: flush, then free.
 
 ## Hypervisor.framework
 
@@ -74,7 +81,8 @@ timer exit, are fatal. Guest signal timers use host scheduling.
 ELR_EL1 and SPSR_EL1 hold the return PC and PSTATE after an exception. A fresh vCPU or
 one canceled at EL0 has live PC and PSTATE instead. When needed, the backend copies them
 into the return registers and selects ERET_STUB. A pending flush selects FLUSH_STUB,
-which runs `tlbi vmalle1is`, `dsb ish`, `isb` and `eret`.
+which runs `tlbi vmalle1is`, `dsb ish`, `isb` and `eret`. The flush has completed once the
+vCPU has passed the `dsb`.
 
 ## A translating backend
 

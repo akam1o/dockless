@@ -69,6 +69,7 @@ static void vm_init(void) {
   if (ram == MAP_FAILED) DIE("guest memory: %s", strerror(errno));
   chunk_refs = mmap(NULL, RAM_SIZE / CH * sizeof *chunk_refs, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
   vcpu_vm_init();
+  tlb_quarantine = 1;
   signal(SIGPIPE, SIG_IGN);
   struct sigaction k = {0};
   k.sa_handler = kick_noop;  // no SA_RESTART: a blocked host call returns EINTR
@@ -120,6 +121,7 @@ void park(vtask_t *t) {
   if (!t || !t->has_vcpu || !t->vcpu.state) return;
   uint64_t t0 = vm_stats ? now_ns() : 0;
   vcpu_get_regs(&t->vcpu, &t->parked);
+  if (t->vcpu.flush_gen) t->tlb_flush = 1;  // a flush not yet run is lost with the vCPU: asked again before reentry
   vcpu_give(t);
   ST_ADD(st_npark, 1); ST_ADD(st_park, now_ns() - t0);
 }

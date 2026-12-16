@@ -40,13 +40,43 @@ uint64_t chunk_try_alloc(void) {
   *refs(pa) = 1;
   return pa;
 }
+static void chunk_free_locked(uint64_t pa) {
+  if (nfree == cap_free) { cap_free = cap_free ? cap_free * 2 : 4096; free_chunks = realloc(free_chunks, cap_free * 8); }
+  free_chunks[nfree++] = pa;
+}
+
+// A vCPU can still hold a translation of a chunk whose last reference just went: the thread that changed the
+// entries flushes only when it next enters the guest. So with vCPUs about, a freed chunk waits here until a
+// flush issued after its release has completed (Linux's order: flush, then free), not handed to another
+// process while a stale entry could still write it.
+int tlb_quarantine;
+static uint64_t tlb_issued, tlb_done;
+static struct { uint64_t pa, gen; } *quar;
+static size_t nquar, cap_quar;
+uint64_t tlb_flush_issue(void) { return __atomic_add_fetch(&tlb_issued, 1, __ATOMIC_SEQ_CST); }
+void tlb_flush_done(uint64_t gen) {
+  uint64_t d = __atomic_load_n(&tlb_done, __ATOMIC_ACQUIRE);
+  while (d < gen && !__atomic_compare_exchange_n(&tlb_done, &d, gen, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+  if (d >= gen) return;  // (an older flush: the newer one already let its chunks go)
+  pthread_mutex_lock(&ram_lock);
+  size_t keep = 0;
+  for (size_t k = 0; k < nquar; k++)
+    if (quar[k].gen < gen) chunk_free_locked(quar[k].pa);  // released before flush gen was issued
+    else quar[keep++] = quar[k];
+  nquar = keep;
+  pthread_mutex_unlock(&ram_lock);
+}
 static void chunk_drop(uint64_t pa, uint64_t amount) {
   if (is_lay(pa)) return;  // (a layer's: counted by no one, never freed)
   if (__atomic_sub_fetch(refs(pa), amount, __ATOMIC_SEQ_CST)) return;
+  // its pages back to the host now, quarantined or not (a stale write only dirties one again; reuse zeroes it)
   madvise(pa_host(pa), CH, MADV_FREE_REUSABLE);
   pthread_mutex_lock(&ram_lock);
-  if (nfree == cap_free) { cap_free = cap_free ? cap_free * 2 : 4096; free_chunks = realloc(free_chunks, cap_free * 8); }
-  free_chunks[nfree++] = pa;
+  if (tlb_quarantine) {
+    if (nquar == cap_quar) { cap_quar = cap_quar ? cap_quar * 2 : 1024; quar = realloc(quar, cap_quar * sizeof *quar); }
+    quar[nquar].pa = pa;
+    quar[nquar++].gen = __atomic_load_n(&tlb_issued, __ATOMIC_SEQ_CST);
+  } else chunk_free_locked(pa);
   pthread_mutex_unlock(&ram_lock);
 }
 
