@@ -1,5 +1,6 @@
 // Hypervisor.framework: the guest's EL1 hands each EL0 exception to the host.
 #include "vm.h"
+#include "vcpu_backends.h"
 #include <Hypervisor/Hypervisor.h>
 
 #define KERNEL_VA 0xFFFFFFFFFFE00000ull  // the vector page, through TTBR1
@@ -10,8 +11,11 @@
 static uint64_t kernel_root;
 static mm_t kernel_mm;
 
-void vcpu_vm_init(void) {
-  HV(hv_vm_create(NULL));
+void hvf_vm_init(void) {
+  hv_return_t r = hv_vm_create(NULL);
+  if (r == HV_UNSUPPORTED || r == HV_DENIED || r == HV_NO_DEVICE)  // (no Hypervisor.framework here: a VM, or no entitlement)
+    DIE("Hypervisor.framework is unavailable (%#x); run with DOCKLESS_TRANSLATE=1 for the translator", r);
+  HV(r);
   HV(hv_vm_map(ram, RAM_IPA, RAM_SIZE, HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
   // vector table: each of the 16 entries is hvc #index, then eret
   uint64_t vectors_pa = chunk_alloc();
@@ -30,32 +34,32 @@ void vcpu_vm_init(void) {
   *e = vectors_pa | PTE_PAGE | PTE_AF | PTE_SH | PTE_UXN | PTE_AP_RO;  // EL1 read and execute only
 }
 
-int vcpu_vm_map_layer(void *base, uint64_t ipa, uint64_t len) {
+int hvf_vm_map_layer(void *base, uint64_t ipa, uint64_t len) {
   return hv_vm_map(base, ipa, len, HV_MEMORY_READ | HV_MEMORY_EXEC) != HV_SUCCESS;
 }
 
-int vcpu_vm_unmap(uint64_t ipa, uint64_t len) { return hv_vm_unmap(ipa, len) != HV_SUCCESS; }
-int vcpu_vm_map(void *host, uint64_t ipa, uint64_t len, int exec) {
+int hvf_vm_unmap(uint64_t ipa, uint64_t len) { return hv_vm_unmap(ipa, len) != HV_SUCCESS; }
+int hvf_vm_map(void *host, uint64_t ipa, uint64_t len, int exec) {
   return hv_vm_map(host, ipa, len, HV_MEMORY_READ | HV_MEMORY_WRITE | (exec ? HV_MEMORY_EXEC : 0)) != HV_SUCCESS;
 }
 
 // (only the mm's first task can run before its flush: its other threads come from its own clone calls)
-void vcpu_switch_mm(vcpu_t *cpu, mm_t *m) {
+void hvf_switch_mm(vcpu_t *cpu, mm_t *m) {
   HV(hv_vcpu_set_sys_reg(cpu->id, HV_SYS_REG_TTBR0_EL1, m->root | ((uint64_t)m->asid << 48)));
   if (__atomic_load_n(&m->asid_stale, __ATOMIC_ACQUIRE) && __atomic_exchange_n(&m->asid_stale, 0, __ATOMIC_ACQ_REL))
     cpu->asid_flush = 1;
 }
 
-int vcpu_set_tso(vcpu_t *cpu, int tso) {
+int hvf_set_tso(vcpu_t *cpu, int tso) {
   return hv_vcpu_set_sys_reg(cpu->id, HV_SYS_REG_ACTLR_EL1, tso ? 2 : 0) != HV_SUCCESS;
 }
 
-// every live vCPU, for vcpu_kick_all
+// every live vCPU, for hvf_kick_all
 static pthread_mutex_t live_lock = PTHREAD_MUTEX_INITIALIZER;
 static hv_vcpu_t live[VCPU_SLOTS + 8];
 static uint32_t nlive;
 
-void vcpu_create(vcpu_t *cpu, mm_t *m, int tso) {
+void hvf_create(vcpu_t *cpu, mm_t *m, int tso) {
   hv_vcpu_t c;
   hv_vcpu_exit_t *exit;
   HV(hv_vcpu_create(&c, &exit, NULL));
@@ -69,7 +73,7 @@ void vcpu_create(vcpu_t *cpu, mm_t *m, int tso) {
   uint64_t tcr = 16 | (1ull << 8) | (1ull << 10) | (3ull << 12) | (16ull << 16) | (1ull << 24) | (1ull << 26) | (3ull << 28) |
                  (2ull << 30) | (2ull << 32) | (1ull << 36);
   HV(hv_vcpu_set_sys_reg(c, HV_SYS_REG_TCR_EL1, tcr));
-  vcpu_switch_mm(cpu, m);
+  hvf_switch_mm(cpu, m);
   HV(hv_vcpu_set_sys_reg(c, HV_SYS_REG_TTBR1_EL1, kernel_root));
   HV(hv_vcpu_set_sys_reg(c, HV_SYS_REG_VBAR_EL1, KERNEL_VA));
   HV(hv_vcpu_set_sys_reg(c, HV_SYS_REG_CPACR_EL1, 3ull << 20));  // FP and SIMD at EL0 and EL1
@@ -79,10 +83,10 @@ void vcpu_create(vcpu_t *cpu, mm_t *m, int tso) {
   uint64_t sctlr = 1 | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 12) | (1 << 14) | (1 << 15) | (1 << 16) | (1 << 18) | (1 << 26) |
                    (1 << 11) | (1 << 20) | (1 << 22) | (1 << 23) | (1 << 28) | (1 << 29);
   HV(hv_vcpu_set_sys_reg(c, HV_SYS_REG_SCTLR_EL1, sctlr));
-  if (tso && vcpu_set_tso(cpu, 1)) DIE("hardware TSO unavailable");
+  if (tso && hvf_set_tso(cpu, 1)) DIE("hardware TSO unavailable");
 }
 
-void vcpu_destroy(vcpu_t *cpu) {
+void hvf_destroy(vcpu_t *cpu) {
   pthread_mutex_lock(&live_lock);
   for (uint32_t k = 0; k < nlive; k++) if (live[k] == cpu->id) { live[k] = live[--nlive]; break; }
   pthread_mutex_unlock(&live_lock);
@@ -92,14 +96,14 @@ void vcpu_destroy(vcpu_t *cpu) {
   cpu->flush_gen = 0;
 }
 
-void vcpu_kick_all(void) {
+void hvf_kick_all(void) {
   pthread_mutex_lock(&live_lock);
   if (nlive) hv_vcpus_exit(live, nlive);
   pthread_mutex_unlock(&live_lock);
 }
 
 // A kick racing park needs only the handle, never the owner's exit record.
-void vcpu_kick(vcpu_t *cpu) {
+void hvf_kick(vcpu_t *cpu) {
   hv_vcpu_t c = __atomic_load_n(&cpu->id, __ATOMIC_ACQUIRE);
   hv_vcpus_exit(&c, 1);
 }
@@ -115,9 +119,9 @@ static void flush_check(vcpu_t *cpu) {
   cpu->flush_gen = 0;
 }
 
-vcpu_exit_t vcpu_run(vcpu_t *cpu) {
+vcpu_exit_t hvf_run(vcpu_t *cpu) {
   hv_vcpu_t c = cpu->id;
-  if (cpu->asid_flush) { cpu->asid_flush = 0; vcpu_flush(cpu); }
+  if (cpu->asid_flush) { cpu->asid_flush = 0; hvf_flush(cpu, 0, ~0ull); }
   HV(hv_vcpu_run(c));
   flush_check(cpu);
   hv_vcpu_exit_t *ex = cpu->state;
@@ -163,43 +167,44 @@ static void to_el1(hv_vcpu_t c) {
   hv_vcpu_set_reg(c, HV_REG_PC, KERNEL_VA + ERET_STUB);
 }
 
-void vcpu_flush(vcpu_t *cpu) {
+void hvf_flush(vcpu_t *cpu, uint64_t lo, uint64_t hi) {
+  (void)lo, (void)hi;  // (tlbi vmalle1is: all of them)
   to_el1(cpu->id);  // (already in FLUSH_STUB, a pending flush: it begins again, its eret to the same place)
   hv_vcpu_set_reg(cpu->id, HV_REG_PC, KERNEL_VA + FLUSH_STUB);
   cpu->flush_gen = tlb_flush_issue();
 }
 
-uint64_t vcpu_read_id(vcpu_t *cpu, int crm, int op2) {
+uint64_t hvf_read_id(vcpu_t *cpu, int crm, int op2) {
   uint64_t v;
   if (hv_vcpu_get_sys_reg(cpu->id, (hv_sys_reg_t)((3 << 14) | (crm << 3) | op2), &v)) return 0;
   return v;
 }
 
-void vcpu_set_x(vcpu_t *cpu, int k, uint64_t x) {
+void hvf_set_x(vcpu_t *cpu, int k, uint64_t x) {
   if (cpu->state) hv_vcpu_set_reg(cpu->id, HV_REG_X0 + k, x);
 }
-uint64_t vcpu_sp(vcpu_t *cpu) {
+uint64_t hvf_sp(vcpu_t *cpu) {
   uint64_t sp;
   hv_vcpu_get_sys_reg(cpu->id, HV_SYS_REG_SP_EL0, &sp);
   return sp;
 }
-void vcpu_set_sp(vcpu_t *cpu, uint64_t sp) { hv_vcpu_set_sys_reg(cpu->id, HV_SYS_REG_SP_EL0, sp); }
-uint64_t vcpu_pc(vcpu_t *cpu) {
+void hvf_set_sp(vcpu_t *cpu, uint64_t sp) { hv_vcpu_set_sys_reg(cpu->id, HV_SYS_REG_SP_EL0, sp); }
+uint64_t hvf_pc(vcpu_t *cpu) {
   uint64_t pc;
   to_el1(cpu->id);
   hv_vcpu_get_sys_reg(cpu->id, HV_SYS_REG_ELR_EL1, &pc);
   return pc;
 }
-void vcpu_set_pc(vcpu_t *cpu, uint64_t pc) {
+void hvf_set_pc(vcpu_t *cpu, uint64_t pc) {
   to_el1(cpu->id);
   hv_vcpu_set_sys_reg(cpu->id, HV_SYS_REG_ELR_EL1, pc);
 }
-void vcpu_set_pstate(vcpu_t *cpu, uint64_t pstate) {
+void hvf_set_pstate(vcpu_t *cpu, uint64_t pstate) {
   to_el1(cpu->id);
   hv_vcpu_set_sys_reg(cpu->id, HV_SYS_REG_SPSR_EL1, pstate & ~0xFull);
 }
 
-void vcpu_set_fp(vcpu_t *cpu, uint64_t fpcr, uint64_t fpsr, const uint8_t q[32][16]) {
+void hvf_set_fp(vcpu_t *cpu, uint64_t fpcr, uint64_t fpsr, const uint8_t q[32][16]) {
   hv_vcpu_set_reg(cpu->id, HV_REG_FPCR, fpcr);
   hv_vcpu_set_reg(cpu->id, HV_REG_FPSR, fpsr);
   for (int k = 0; k < 32; k++) {
@@ -209,7 +214,7 @@ void vcpu_set_fp(vcpu_t *cpu, uint64_t fpcr, uint64_t fpsr, const uint8_t q[32][
   }
 }
 
-void vcpu_get_call(vcpu_t *cpu, ctx_t *c) {
+void hvf_get_call(vcpu_t *cpu, ctx_t *c) {
   if (!cpu->state) return;  // tests supply the context directly
   for (int k = 0; k < 9; k++) hv_vcpu_get_reg(cpu->id, HV_REG_X0 + k, &c->x[k]);
   hv_vcpu_get_reg(cpu->id, HV_REG_X29, &c->x[29]);  // (the frame record: SIGINFO's dump of a thread waiting here)
@@ -218,7 +223,7 @@ void vcpu_get_call(vcpu_t *cpu, ctx_t *c) {
   hv_vcpu_get_sys_reg(cpu->id, HV_SYS_REG_ELR_EL1, &c->pc);
 }
 
-void vcpu_get_regs(vcpu_t *cpu, regs_t *r) {
+void hvf_get_regs(vcpu_t *cpu, regs_t *r) {
   hv_vcpu_t c = cpu->id;
   to_el1(c);
   for (int k = 0; k < 31; k++) hv_vcpu_get_reg(c, HV_REG_X0 + k, &r->x[k]);
@@ -233,7 +238,7 @@ void vcpu_get_regs(vcpu_t *cpu, regs_t *r) {
 }
 
 // start (or restart) at EL0 with this state
-void vcpu_set_regs(vcpu_t *cpu, const regs_t *r) {
+void hvf_set_regs(vcpu_t *cpu, const regs_t *r) {
   hv_vcpu_t c = cpu->id;
   for (int k = 0; k < 31; k++) hv_vcpu_set_reg(c, HV_REG_X0 + k, r->x[k]);
   hv_vcpu_set_sys_reg(c, HV_SYS_REG_SP_EL0, r->sp);
@@ -241,5 +246,5 @@ void vcpu_set_regs(vcpu_t *cpu, const regs_t *r) {
   hv_vcpu_set_reg(c, HV_REG_CPSR, r->pstate & ~0xFull);  // EL0t
   hv_vcpu_set_sys_reg(c, HV_SYS_REG_TPIDR_EL0, r->tpidr);
   hv_vcpu_set_sys_reg(c, HV_SYS_REG_TPIDRRO_EL0, r->tpidrro);
-  vcpu_set_fp(cpu, r->fpcr, r->fpsr, r->q);
+  hvf_set_fp(cpu, r->fpcr, r->fpsr, r->q);
 }

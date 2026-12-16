@@ -39,7 +39,7 @@ int fex_watch(mm_t *m, uint64_t pc, uint64_t *seen) {
     // Require this task to have crossed the flush stub for this generation.
     if (*seen == m->watch_seq) return 1;
     *seen = m->watch_seq;
-    tlb_changed(m);
+    tlb_changed_at(m, base, CH);
     return -1;
   }
   vma_t *v = vma_find(m, base);
@@ -51,7 +51,7 @@ int fex_watch(mm_t *m, uint64_t pc, uint64_t *seen) {
   if (chunk_pinned(e[0] & PTE_ADDR)) return 0;
   *seen = ++m->watch_seq;
   for (int i = 0; i < 4; ++i) e[i] |= PTE_FEX | PTE_COW | PTE_AP_RO;
-  tlb_changed(m);
+  tlb_changed_at(m, base, CH);
   return -1;
 }
 
@@ -73,7 +73,7 @@ void x86_start(vtask_t *t, regs_t *r, vtask_t *parent, uint64_t flags, uint64_t 
   pthread_mutex_lock(&m->lock);
   if (!m->fex) m->fex = fex_create(m, m->x86 == X86_32);
   t->fex = fex_start(m->fex, r, parent ? parent->fex : NULL, flags, sp, tls);
-  t->tso = 1;
+  t->tso = !vcpu_translate;  // (the translator: FEX's own ordering, set in host.cpp)
   pthread_mutex_unlock(&m->lock);
 }
 

@@ -82,6 +82,24 @@ The [x86 translator](x86.md) can run a 32-bit binary inside an amd64 image if
 the image has its interpreter and libraries. Repeated program launches and JIT
 compilation can be slower on x86. Set-ID x86 programs run as their caller.
 
+### Without Hypervisor.framework
+
+Where there is no Hypervisor.framework (a macOS VM, a CI runner, a Mac without the
+entitlement), dockless can run the containers' code through its own arm64-to-arm64
+translator instead:
+
+```sh
+DOCKLESS_TRANSLATE=1 dockless serve             # every container this server starts
+DOCKLESS_TRANSLATE=1 dockless service install   # launchd's server too
+```
+
+Programs see the same Linux, and x86 images run as before, with FEX ordering their
+memory accesses itself. Code that is mostly memory accesses (an interpreter, a shell,
+a JIT's compiler) runs about five to eight times slower than in a VM. System calls are faster, with no
+VM to leave. SVE, SME, MTE and pointer authentication are not offered. The translator
+is tested against the hardware with random instruction sequences ([vcpu.md](vcpu.md)).
+Prefer the default wherever the hypervisor is available: see [Security](architecture.md#security).
+
 ### Files and volumes
 
 `-v "$PWD:/app"` mounts the Mac directory directly. You can also mount a single

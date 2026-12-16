@@ -13,6 +13,7 @@ typedef struct {
   uint64_t esr, far, pc;  // exception only: faulting instruction, or after svc
 } vcpu_exit_t;
 
+extern int vcpu_translate;  // the translator instead of Hypervisor.framework (vcpu_bt.c): set before vcpu_vm_init
 void vcpu_vm_init(void);  // RAM allocated
 int vcpu_vm_map_layer(void *base, uint64_t ipa, uint64_t len);  // read and execute, 0 on success
 // guest RAM given other host pages (a device's memory, vm/gpu.c): the range unmapped, its host pages replaced, mapped again
@@ -24,8 +25,8 @@ void vcpu_switch_mm(vcpu_t *cpu, mm_t *m);
 int vcpu_set_tso(vcpu_t *cpu, int tso);  // 0 on success
 vcpu_exit_t vcpu_run(vcpu_t *cpu);  // retry: run again before delivering signals
 void vcpu_kick(vcpu_t *cpu);
-void vcpu_flush(vcpu_t *cpu);  // invalidate translations before resuming EL0; tlb_flush_done once every vCPU has
 void vcpu_kick_all(void);  // every vCPU out of guest code once (memory pressure: their flushes, memory.c)
+void vcpu_flush(vcpu_t *cpu, uint64_t lo, uint64_t hi);  // invalidate translations (those of [lo, hi) at least) before resuming EL0; tlb_flush_done once every vCPU has
 
 void vcpu_get_regs(vcpu_t *cpu, regs_t *r);
 void vcpu_set_regs(vcpu_t *cpu, const regs_t *r);

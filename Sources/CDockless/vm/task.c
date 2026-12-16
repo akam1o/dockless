@@ -52,6 +52,7 @@ static void stats_print(void) {
   fprintf(stderr, "[dockless] stats: guest %.2fs | syscalls %llu, %.2fs | faults %llu, %.2fs | canceled exits %llu\n", st_guest / 1e9, st_nsys, st_sys / 1e9, st_nfault, st_fault / 1e9, st_ncancel);
   fprintf(stderr, "[dockless] stats: park %llu, %.2fs + unpark %.2fs | fork %llu, %.2fs | exec %llu, %.2fs\n", st_npark, st_park / 1e9, st_unpark / 1e9, st_nfork, st_fork / 1e9, st_nexec, st_exec / 1e9);
   fprintf(stderr, "[dockless] stats: file chunks: %llu the layer's own, %llu read into memory\n", st_lay, st_fread);
+  bt_stats();
   static const char *const ops[] = {"other", "dispatch", "syscall", "cpuid", "exception", "fallback", "xcr", "random", "smc"};
   for (int i = 0; i <= 8; ++i) {
     if (svc_n[i] || (i && svc_n[1]))
@@ -121,7 +122,7 @@ void park(vtask_t *t) {
   if (!t || !t->has_vcpu || !t->vcpu.state) return;
   uint64_t t0 = vm_stats ? now_ns() : 0;
   vcpu_get_regs(&t->vcpu, &t->parked);
-  if (t->vcpu.flush_gen) t->tlb_flush = 1;  // a flush not yet run is lost with the vCPU: asked again before reentry
+  if (t->vcpu.flush_gen) { t->tlb_flush = 1; t->tlb_lo = 0; t->tlb_hi = ~0ull; }  // a flush not yet run is lost with the vCPU: asked again before reentry
   vcpu_give(t);
   ST_ADD(st_npark, 1); ST_ADD(st_park, now_ns() - t0);
 }
@@ -377,7 +378,7 @@ static void task_run(vtask_t *t) {
       if (done < need && tlb_flush_current() < need) want = need;
       if (done < must && must > want) want = must;
       // (a flush still pending from before then may be past its tlbi already: it begins again)
-      if (t->vcpu.flush_gen < want) vcpu_flush(&t->vcpu);
+      if (t->vcpu.flush_gen < want) vcpu_flush(&t->vcpu, 0, ~0ull);
     }
     vcpu_exit_t ex = vcpu_run(&t->vcpu);
     retry = ex.kind == VCPU_RETRY;
@@ -530,12 +531,15 @@ static void task_run(vtask_t *t) {
     int dv = deliver(t, t->restartable == 1);  // (2: one a handler ends, SA_RESTART or not)
     if (dv == 1) return;
     if (dv == 2) goto resume;  // stopped: wait, then the interrupted call runs again
-  flush:
-    // (its own changes, after the last of them; the mm's from a thread not a task's)
-    if (t->tlb_flush | __atomic_exchange_n(&t->mm->tlb_dirty, 0, __ATOMIC_ACQ_REL)) {
+  flush: {
+    // (its own changes, after the last of them; the mm's from a thread not a task's, their range unknown)
+    int dirty = __atomic_exchange_n(&t->mm->tlb_dirty, 0, __ATOMIC_ACQ_REL);
+    if (t->tlb_flush | dirty) {
+      int known = t->tlb_flush && !dirty;
       t->tlb_flush = 0;
-      vcpu_flush(&t->vcpu);
+      vcpu_flush(&t->vcpu, known ? t->tlb_lo : 0, known ? t->tlb_hi : ~0ull);
     }
+  }
   }
 }
 

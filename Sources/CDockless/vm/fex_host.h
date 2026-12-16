@@ -3,7 +3,13 @@
 #pragma once
 #include <stddef.h>
 #include <pthread.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
 #include "vcpu.h"
+#ifdef __cplusplus
+}
+#endif
 #define X86_LIMIT (1ull << 47)
 #define I386_LIMIT 0xfffff000ull  // leave the Linux error-pointer range unmapped
 #define FEX_BASE 0xb00000000000ull
@@ -25,6 +31,7 @@ int fex_watch(mm_t *m, uint64_t pc, uint64_t *seen);
 const uint8_t *fex_fetch(mm_t *m, uint64_t va, int *writable);
 int user_read(mm_t *m, uint64_t va, void *data, size_t n);
 int user_write(mm_t *m, uint64_t va, const void *data, size_t n);
+void bt_mm_invalidate(mm_t *m, uint64_t start, uint64_t end);  // code FEX wrote: the translator's copies go (vcpu_bt.c)
 FEX_API fex_context *fex_create(mm_t *m, int compat);
 FEX_API void fex_destroy(fex_context *c);
 FEX_API fex_thread *fex_start(fex_context *c, regs_t *r, fex_thread *parent, uint64_t flags, uint64_t sp, uint64_t tls);

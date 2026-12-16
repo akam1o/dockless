@@ -1,9 +1,13 @@
 # EL0 execution
 
 Dockless is the kernel. A backend executes one arm64 user thread until the host has work to do.
-[vcpu.h](../Sources/CDockless/vm/vcpu.h) declares direct C functions. The build links one
-implementation, [vcpu_hvf.c](../Sources/CDockless/vm/vcpu_hvf.c). The fields of the task's
-embedded `vcpu_t` belong to the backend.
+[vcpu.h](../Sources/CDockless/vm/vcpu.h) declares direct C functions. There are two
+implementations: [vcpu_hvf.c](../Sources/CDockless/vm/vcpu_hvf.c) on Hypervisor.framework, and
+the translator in [vcpu_bt.c](../Sources/CDockless/vm/vcpu_bt.c) and
+[bt_translate.c](../Sources/CDockless/vm/bt_translate.c) for Macs without it.
+[vcpu.c](../Sources/CDockless/vm/vcpu.c) picks one by `vcpu_translate`, set by the engine's
+`--translate` option (or `DOCKLESS_TRANSLATE`) before `vcpu_vm_init`. The fields of the
+task's embedded `vcpu_t` belong to the backend.
 
 ## Lifetime and state
 
@@ -96,14 +100,86 @@ into the return registers and selects ERET_STUB. A pending flush selects FLUSH_S
 which runs `tlbi vmalle1is`, `dsb ish`, `isb` and `eret`. The flush has completed once the
 vCPU has passed the `dsb`.
 
-## A translating backend
+## The translator
 
-An arm64-to-arm64 translator can keep the register image in host memory and select the
-mm's page tables on creation and exec. It must handle 4 KB guest permissions within
-16 KB host pages, copy-on-write faults and noncontiguous frames as described in
-[guest memory](memory.md). It must reconstruct precise guest PCs and registers at exits,
-synthesize the same syndromes and fault addresses, and expose consistent counters and ID
-registers. A kick must reach even a tight guest loop. Flushes must cover cached address
-translations and any translated code that depends on invalidated mappings. TSO requires
-equivalent ordering or rejection of the request. None of these operations requires a
-guest EL1.
+The translator runs guest code on the task's own host thread, a block at a time. A block is
+up to 64 instructions of one guest page, ending at a branch, `isb`, `svc` or `brk`. A direct
+branch's exit is a site the run loop chains straight to the target's block once it has been
+translated (one `b` replacing another, safe while other threads run it); an indirect branch
+looks the PC up in a 16384-entry jump cache in the vCPU's context right at its own site, so
+each has its own host branch to predict, and takes the dispatcher, which leaves for the run
+loop, on a miss. Each block checks `POLL` on entry, since chained blocks pass no dispatcher.
+An exit to a block at a higher address skips that check and the reload of x15-x17 (its fast
+entry): every loop still passes a check, on the way back. Blocks live in a 1 GiB `MAP_JIT`
+arena; an address space indexes its own, by PC and by page. Nothing in the arena is freed
+alone. Once its last eighth is in use, the next pass of any run loop closes a gate, sets `POLL`
+everywhere and waits until every vCPU is out of translated code. Then every block of every
+address space goes, the arena starts again, and the jump caches empty themselves by generation.
+
+Guest x0-x30 except x18 stay in the same host registers. The host SP points at the vCPU's
+context ([bt.h](../Sources/CDockless/vm/bt.h)), so the guest SP, x18, x15-x17 while the
+dispatcher runs, PC, flags, TPIDR and the exit fields are SP-relative slots; the host stack
+lies below the context, where a host signal frame lands. `bt_enter` saves the host's
+callee-saved state in the context and loads the guest's; `bt_exit` reverses it and returns
+the exit reason.
+
+Instructions the decoder knows are copied as they are, with x18 and SP renamed through
+temporaries; anything else is an undefined-instruction exit. A copied instruction the host
+does not implement raises SIGILL, which maps back through the block's notes to the guest
+PC as an undefined instruction. Branches compute the next PC into x16. ID registers come
+from the host's `hw.optional.arm.*` features with SVE, SME, MTE, pointer authentication and
+the random-number instructions hidden; pointer-authentication hints are NOPs. `CTR_EL0`
+says DIC=0, so a JIT issues `ic ivau`, which drops the translations of that page, and of
+any other page, in any address space, whose code came from the same physical page. A W^X JIT
+writes and flushes through one mapping and runs another, and processes share a JIT's buffer,
+as a physically indexed, inner-shareable instruction cache allows.
+`wfe` and `wfi` become `yield`. TSO is refused: x86 tasks get FEX's own ordering instead
+(`CONFIG_TSOENABLED`), and the code FEX publishes or patches drops the translations of its
+pages, as the guest's own `ic ivau` would. FEX takes the features it may emit from the same ID
+registers the translator shows a program, not from Hypervisor.framework's configuration, which a
+Mac without it does not have. A CI runner is such a Mac: the integration tests run there under
+the translator, and only the comparison with the hardware is skipped.
+
+Memory accesses go through a 4096-entry software TLB, each tag beside its host addend so one
+`ldp` loads both (indexed by page number with its higher bits folded in, so a stack page and a
+library's 16 MB apart do not evict each other),
+filled by walking the mm's own page tables (`bt_walk`) with the same fault status the MMU
+would give, so the paging code sees the syndromes and fault addresses it gets from HVF. Past a
+TLB miss the host predicted as a hit, the access goes to host address 0, under the host's
+`__PAGEZERO`, not to one computed from another page's addend: a mask made from the tag
+comparison (the flags are the guest's, so not CSEL and CSDB) keeps a speculative access from
+reading the engine's memory.
+Accesses that must stay within 16 bytes (atomics, exclusives, ordered accesses) are checked
+and fault with an alignment status, as does an access based on an SP that is not 16-byte
+aligned (SCTLR_EL1.SA0, as Linux sets it); an ordinary access crossing a page goes through a
+bounce buffer in the context, dropping the two pages' entries so the access misses again and
+finds it. The bounced bytes count only within the run that read them: a signal, or new register
+state, in between, and the access bounces again. A store runs into the buffer, and the host copies
+it out after both pages check writable; should another thread have taken one away meanwhile, the
+store faults as itself, its base register put back from before its writeback. Exclusives become compare-and-swap on the host address the load-exclusive saw. The
+registers an access borrows are spilled to the context once for a run of accesses and of the
+instructions between them that name none of them; a branch, an exit or an instruction naming
+one restores them. A run's exits restore them too, and a copied instruction's SIGILL takes them
+from the spill slots.
+
+A kick sets `POLL`, which the next dispatch sees, so a tight loop leaves within a block.
+`vcpu_flush` carries the range of the entries the task changed (`tlb_changed_at`; all of them
+when another thread changed some, or the range is not known). The translator takes a flush
+generation, records the range in a ring by generation and sets `POLL` on every vCPU in
+translated code. Each vCPU takes in the flushes since the generation it last saw, dropping the
+entries of each range, or its whole TLB for a wide range or one the ring no longer holds; a flush
+has completed once every vCPU in translated code has seen it, and `tlb_flush_done` is called
+with that minimum. The flushing vCPU waits for that before it runs again, as `dsb ish` after a
+broadcast `tlbi` would, since a fast entry lets another vCPU run on past its `POLL`. A memory
+exit that reads or writes guest memory from the host counts as being in translated code, so a
+chunk freed meanwhile waits for it too. Code invalidation (unmapping, copy-on-write, `madvise`, `ic ivau`) drops blocks
+from the address space's index, unchains the exits chained to them and bumps its generation,
+recording the pages each generation took. A vCPU that sees a new one drops its jump cache
+entries for those pages, or all of them when it is more than 16 generations behind. A dropped
+block's code stays in the arena, since a vCPU may still be running it.
+
+The decoder follows the hardware where the architecture leaves a choice: fields that should be
+ones are ignored for exclusive and ordered accesses and required for compare-and-swap, and the
+unpredictable writeback and pair forms the hardware rejects are undefined. A test runs random
+instruction sequences (Guest/insnfuzz.c) under both backends and compares the signal, registers,
+flags, vector registers and memory after each.

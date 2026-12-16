@@ -130,7 +130,7 @@ void unmap_range(mm_t *m, uint64_t start, uint64_t end) {
     for (int k = 0; k < 4; k++) {  // independent pages hold one reference apiece
       uint64_t va = va16 + k * PG;
       if (va < start || va >= end || !(e[k] & PTE_SINGLE) || !has_frame(e[k])) continue;
-      if (e[k] & PTE_VALID) tlb_changed(m);
+      if (e[k] & PTE_VALID) tlb_changed_at(m, va, PG);
       uint64_t c = CH_TRUNC(e[k] & PTE_ADDR);
       e[k] = 0;
       chunk_put(c);
@@ -138,7 +138,7 @@ void unmap_range(mm_t *m, uint64_t start, uint64_t end) {
     if (!pa) continue;
     for (int k = 0; k < 4; k++) {
       uint64_t va = va16 + k * PG;
-      if (va >= start && va < end && has_frame(e[k])) { if (e[k] & PTE_VALID) tlb_changed(m); e[k] = 0; }
+      if (va >= start && va < end && has_frame(e[k])) { if (e[k] & PTE_VALID) tlb_changed_at(m, va, PG); e[k] = 0; }
     }
     if (!chunk_of(m, va16, NULL)) chunk_put(pa);
   }
@@ -181,6 +181,7 @@ void writeback(mm_t *m, uint64_t start, uint64_t end) {
 // cut [start, end) out of the area list
 void vma_cut(mm_t *m, uint64_t start, uint64_t end) {
   fex_invalidate(m->fex, start, end);
+  bt_mm_invalidate(m, start, end);
   m->last_vma = NULL;
   vma_t **pp = &m->vmas;
   while (*pp) {
@@ -401,6 +402,7 @@ static void cow_break(mm_t *m, uint64_t va16) {
   uint64_t old = chunk_of(m, va16, &e), pa = old;
   if ((e[0] | e[1] | e[2] | e[3]) & PTE_FEX)
     fex_invalidate(m->fex, va16, va16 + CH);
+  bt_mm_invalidate(m, va16, va16 + CH);  // (its blocks name the old frame)
   if (chunk_owners(old) > 1) {
     pa = chunk_alloc();
     memcpy(pa_host(pa), pa_host(old), CH);
@@ -412,7 +414,7 @@ static void cow_break(mm_t *m, uint64_t va16) {
       e[k] = (pa + k * PG) | program_pte(m, v ? v->prot : PROT_READ, 0);
     } else e[k] = (pa + k * PG) | PTE_SWF;
   }
-  tlb_changed(m);
+  tlb_changed_at(m, va16, CH);
   if (pa != old) chunk_put(old);
 }
 
@@ -606,6 +608,7 @@ void mm_put(mm_t *m) {
   if (__atomic_sub_fetch(&m->users, 1, __ATOMIC_SEQ_CST)) return;
   writeback(m, 0, VA_SIZE);
   fex_destroy(m->fex);
+  bt_mm_destroy(m);
   for (size_t k = 0; k < m->njit; k++) chunk_put(m->jit_chunks[k]);
   free(m->jit_chunks);
   for (vma_t *v = m->vmas; v;) { vma_t *n = v->next; unmap_range(m, v->start, v->end); vma_release(v); free(v); v = n; }
@@ -669,7 +672,7 @@ int64_t vm_mprotect(mm_t *m, uint64_t addr, uint64_t len, int prot) {
     uint64_t *e = pte_walk(m, m->root, va, 0);
     if (!e) { va = pte_skip(m, va) - PG; continue; }  // no table here: as far as one is missing
     if (!(*e & PTE_VALID)) continue;
-    tlb_changed(m);
+    tlb_changed_at(m, va, PG);
     if (!prot) { *e = (*e & (PTE_ADDR | PTE_COW | PTE_SINGLE)) | PTE_SWF; continue; }
     *e = (*e & (PTE_ADDR | PTE_SINGLE)) | program_pte(m, prot, (*e & PTE_COW) != 0);
   }
@@ -755,6 +758,7 @@ int64_t vm_madvise(mm_t *m, uint64_t addr, uint64_t len, int advice) {
   if (!mm_range_ok(m, addr, len)) return -EINVAL;
   if (advice != 4 || (addr & (PG - 1))) return 0;
   fex_invalidate(m->fex, addr, PG_ROUND(addr + len));
+  bt_mm_invalidate(m, addr, PG_ROUND(addr + len));
   uint64_t end = PG_ROUND(addr + len);
   vma_t *v = NULL;
   for (uint64_t va = addr; va < end; va += PG) {

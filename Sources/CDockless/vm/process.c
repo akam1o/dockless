@@ -441,7 +441,7 @@ int64_t do_execve_path(vtask_t *t, const char *gp, uint64_t gargv, uint64_t genv
   p->x86 = m->x86;
   t->alt_sp = t->alt_size = 0;
   pthread_mutex_unlock(&proc_lock);
-  t->tso = !!m->x86;
+  t->tso = m->x86 && !vcpu_translate;
   if (vcpu_set_tso(&t->vcpu, t->tso) && t->tso) DIE("hardware TSO unavailable");
   t->clear_tid = 0;
   dkl_mm = m;

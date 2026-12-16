@@ -75,11 +75,16 @@ mounted read-only still accepts connections.
   checking file descriptors, address ranges and buffers. It resolves paths
   inside the container root and rejects unexpected symlinks during host operations.
   See the [boundary tests](../Tests/IntegrationTests/Guest/boundary.c).
+  With the [translator](usage.md#without-hypervisorframework), guest code runs in
+  the engine's own process instead, kept to its memory by the translated code's
+  checks alone: a translator bug is a way into the engine's rights, which the
+  Seatbelt profile below still bounds.
 - Before running guest code, the engine enters a Seatbelt profile. It allows
   the container root, bind mounts with their requested permissions, the network
   directory, private scratch space and read-only system libraries, and POSIX
   shared memory only by the names of its own root's and volumes' caches (no
-  SysV IPC on the Mac). It allows execution of dockless itself. If the profile cannot be installed in full,
+  SysV IPC on the Mac). It allows execution of dockless itself, and code made at
+  run time only in the translator mode, for its own translations. If the profile cannot be installed in full,
   startup fails. The [GPU](gpu.md) and [audio](audio.md) helpers run outside
   this profile.
 - The engine allows Unix sockets in the root and bind mounts. A container can

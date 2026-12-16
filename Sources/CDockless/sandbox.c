@@ -4,6 +4,8 @@
 #include "run.h"
 #include <sys/un.h>
 #include "sys/sys.h"
+
+extern int vcpu_translate;  // (vm/vcpu.h)
 extern char root[1024];  // (sys/path.c: the root as the engine has it, which names its shared memory)
 
 static void sandbox_fail(const char *why);
@@ -56,7 +58,7 @@ void enter_sandbox(const char *rootdir, const char *self) {
            "(version 1)(deny default)"
            "(allow process-fork)(allow process-exec (literal %s) (literal %s))(allow signal (target same-sandbox) (target children))"
            "(allow file-map-executable (literal %s) (literal %s) (subpath \"/usr/lib\") (subpath \"/System\"))"
-           "(allow sysctl-read)(allow dynamic-code-generation)"
+           "(allow sysctl-read)%s"
            "(allow mach-lookup (global-name \"com.apple.FSEvents\"))"
            "(allow file-read* (subpath \"/usr/lib\") (subpath \"/System/Library\") (subpath \"/System/Cryptexes\")"
            "  (subpath \"/private/var/db/dyld\") (literal \"/\") (literal %s) (literal %s))"
@@ -70,7 +72,11 @@ void enter_sandbox(const char *rootdir, const char *self) {
            "(allow network* (local unix-socket (subpath %s)) (remote unix-socket (subpath %s)))"
            // abstract unix sockets: files a.<hash> in the private directory (sys/socket.c)
            "(allow network* (local unix-socket (prefix %s)) (remote unix-socket (prefix %s)))",
-           qself, qself2, qself, qself2, qself, qself2, qroot, qroot2, qpriv, qnet, qroot, qroot, qabs, qabs);
+           qself, qself2, qself, qself2,
+           // code made at run time only for the translator's arena: under Hypervisor.framework all of it,
+           // FEX's included, is guest code in guest memory
+           vcpu_translate ? "(allow dynamic-code-generation)" : "",
+           qself, qself2, qroot, qroot2, qpriv, qnet, qroot, qroot, qabs, qabs);
   if (pn < 0 || pn >= (int)sizeof prof) sandbox_fail("profile too long");
   // the files dockless's own stdin, stdout and stderr were opened on (a shell's redirections, often outside
   // the container): already open, but fstat on them still asks the sandbox

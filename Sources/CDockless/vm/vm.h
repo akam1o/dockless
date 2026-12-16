@@ -113,6 +113,7 @@ static inline int64_t sobj_base(const sobj_t *o) { return o->phase ? (int64_t)o-
 struct mm {
   int x86;
   fex_context *fex;
+  struct bt_mm *bt;  // the translator's blocks for this address space (vcpu_bt.c), NULL without it
   uint64_t watch_seq;  // protection changes pending a vCPU TLB flush
   uint64_t *jit_chunks;
   size_t njit, cap_jit;
@@ -183,6 +184,7 @@ typedef struct vtask {
   uint64_t alt_sp, alt_size;     // sigaltstack
   uint64_t orig_x0;              // for restarting an interrupted call
   int tlb_flush;                 // entries this thread changed: flushed before it goes back in (tlb_changed)
+  uint64_t tlb_lo, tlb_hi;       // their range, [0, ~0) when not known
   int in_guest;                  // in vcpu_run now (membarrier: a barrier asked of it there)
   uint64_t guest_runs;           // times vcpu_run returned (membarrier: it has been out since)
   int restartable;               // the last call returned EINTR: 1, SA_RESTART runs it again; 2, not (vm/syscall.c)
@@ -343,8 +345,15 @@ extern __thread vtask_t *self;
 // flush had run, let this one back in with the old ones (FEX's watch on its code relies on a write to a page made
 // read-only faulting). The flush is every vCPU's.
 static inline void tlb_changed(mm_t *m) {
-  if (self) self->tlb_flush = 1;
+  if (self) { self->tlb_flush = 1; self->tlb_lo = 0; self->tlb_hi = ~0ull; }
   else __atomic_store_n(&m->tlb_dirty, 1, __ATOMIC_RELEASE);
+}
+// the same for the entries of [va, va + len) alone (a translator can drop just those)
+static inline void tlb_changed_at(mm_t *m, uint64_t va, uint64_t len) {
+  if (!self) { __atomic_store_n(&m->tlb_dirty, 1, __ATOMIC_RELEASE); return; }
+  if (!self->tlb_flush) { self->tlb_lo = va; self->tlb_hi = va + len; }
+  else { if (va < self->tlb_lo) self->tlb_lo = va; if (va + len > self->tlb_hi) self->tlb_hi = va + len; }
+  self->tlb_flush = 1;
 }
 extern int vm_log;
 extern int vcpu_demand;
@@ -375,6 +384,10 @@ uint64_t tlb_flush_needed(void);  // freed chunks wait: a vCPU about to run flus
 void tlb_flush_lost(void);  // a vCPU went with its flush unfinished
 uint64_t tlb_flush_required(void);  // chunks freed early: every vCPU about to run flushes while completed is below this
 extern int vcpus_in_guest;  // (__atomic) tasks inside vcpu_run now (task.c)
+// the translator's blocks for code in [start, end) dropped (vcpu_bt.c); no-ops without it
+void bt_mm_invalidate(mm_t *m, uint64_t start, uint64_t end);
+void bt_mm_destroy(mm_t *m);
+void bt_stats(void);  // DOCKLESS_STATS: its exits
 int align_emulate(vtask_t *t, uint64_t pc, uint64_t *addr, int *code);
 int insn_at(mm_t *m, uint64_t pc, uint32_t *insn);  // an executable instruction through the page tables: 0 or -EFAULT  // an alignment fault in FEX's code performed (align.c): 0, -ENOSYS, -EFAULT
 sobj_t *sobj_file(int fd, uint64_t phase);  // the file's object (made with this phase if it has none yet)

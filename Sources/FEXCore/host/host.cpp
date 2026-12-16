@@ -218,6 +218,7 @@ struct fex_context {
     auto dest = static_cast<uint32_t *>(fex_map(space, site - off, PROT_READ | PROT_EXEC)) + off / 4;
     __atomic_store_n(dest, branch(site, target), __ATOMIC_RELEASE);
     sys_icache_invalidate(dest, sizeof *dest);
+    bt_mm_invalidate(space, site, site + 4);
     // Also synchronize the guest alias on the next dispatcher entry. Bound
     // the list even for a single munmap affecting many thousands of exits.
     U line = site & ~63ULL;
@@ -237,7 +238,10 @@ struct fex_context {
       size_t off = va % chunk, part = std::min(n, size_t(chunk - off));
       auto dest = static_cast<uint8_t *>(fex_map(space, va - off, prot)) + off;
       memcpy(dest, p, part);
-      if (prot & PROT_EXEC) sys_icache_invalidate(dest, part);
+      if (prot & PROT_EXEC) {
+        sys_icache_invalidate(dest, part);
+        bt_mm_invalidate(space, va, va + part);  // (a range used again after a reset)
+      }
       n -= part;
       p += part;
       va += part;
@@ -245,13 +249,37 @@ struct fex_context {
   }
 };
 
-// Read the configuration used by hv_vcpu_create(..., nullptr). FEX owns
-// the register fields and the mapping to JIT and x86 CPUID capabilities.
+// Read the configuration used by hv_vcpu_create(..., nullptr), or under the
+// translator what it lets a program see (its code runs there too, and a Mac
+// without Hypervisor.framework has no configuration to read). FEX owns the
+// register fields and the mapping to JIT and x86 CPUID capabilities.
 struct GuestCPU final : FEX::CPUFeatures {
   FEXCore::HostFeatures host{};
   FEXCore::CPUID::ARMFeatureRegisters registers{};
 
   GuestCPU() {
+    if (vcpu_translate) {
+      auto id = [](int crm, int op2, FeatureReg &dest) { dest.SetReg(vcpu_read_id(nullptr, crm, op2)); };
+      id(6, 0, ISAR0);
+      id(6, 1, ISAR1);
+      id(6, 2, ISAR2);
+      id(7, 0, MMFR0);
+      id(7, 1, MMFR1);
+      id(7, 2, MMFR2);
+      id(7, 3, MMFR3);
+      id(4, 0, PFR0);
+      id(4, 1, PFR1);
+      id(4, 2, PFR2);
+      uint64_t dczid;
+      __asm__("mrs %0, dczid_el0" : "=r"(dczid));  // (the translator runs dc zva as it is)
+      DCZID.SetReg(dczid);
+    } else {
+      Hypervisor();
+    }
+    Finish();
+  }
+
+  void Hypervisor() {
     auto config = hv_vcpu_config_create();
     auto read = [config](hv_feature_reg_t reg, FeatureReg &dest) {
       uint64_t value;
@@ -273,6 +301,9 @@ struct GuestCPU final : FEX::CPUFeatures {
     }
 #endif
     os_release(config);
+  }
+
+  void Finish() {
     // No SVE register state in the engine. Leave ZFR0 and SVEVL zero.
     FillFeatureFlags();
     uint64_t line{};
@@ -298,7 +329,8 @@ static void configure() {
   Initialize();
   ReloadMetaLayer();
   Set(CONFIG_IS64BIT_MODE, "1");
-  Set(CONFIG_TSOENABLED, "0");
+  // Hypervisor.framework gives x86 tasks the hardware's TSO; the translator has none, so FEX orders accesses itself
+  Set(CONFIG_TSOENABLED, vcpu_translate ? "1" : "0");
   Set(CONFIG_VECTORTSOENABLED, "0");
   Set(CONFIG_MEMCPYSETTSOENABLED, "0");
   Set(CONFIG_SMCCHECKS, "0");
@@ -325,7 +357,7 @@ fex_context *fex_create(mm *m, int compat) {
     c->core()->Config.VirtualMemSize = 1ULL << 32;
   }
   c->ctx->SetCPUIDHostFeatures(cpu.registers);
-  c->ctx->SetHardwareTSOSupport(true);
+  c->ctx->SetHardwareTSOSupport(!vcpu_translate);
   c->ctx->SetSignalDelegator(&c->signals);
   c->ctx->SetSyscallHandler(&c->calls);
   if (!c->ctx->InitCore()) std::abort();

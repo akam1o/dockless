@@ -37,6 +37,7 @@ public enum Service {
             let exe = invokedPath
             var env: [String: String] = [:]
             if let h = ProcessInfo.processInfo.environment["DOCKLESS_HOME"] { env["DOCKLESS_HOME"] = h }
+            if let t = ProcessInfo.processInfo.environment["DOCKLESS_TRANSLATE"] { env["DOCKLESS_TRANSLATE"] = t }  // the translator, for every container
             let p: [String: Any] = [
                 "Label": label,
                 "ProgramArguments": [exe, "serve", "--launchd"],
