@@ -459,7 +459,7 @@ static void task_run(vtask_t *t) {
       if (rt != 31) vcpu_set_x(&t->vcpu, rt, v);
       vcpu_set_pc(&t->vcpu, pc + 4);
     } else if (ec == 0x3C) { kill_sig = 5; t->fault_sig = 5; t->fault_code = 1; t->fault_addr = pc; }  // brk: SIGTRAP
-    else if (ec == 0x22 || ec == 0x26) { kill_sig = 7; t->fault_sig = 7; t->fault_code = 1; t->fault_addr = ec == 0x22 ? pc : far; }  // misaligned pc or sp: SIGBUS
+    else if (ec == 0x22 || ec == 0x26) { kill_sig = 7; t->fault_sig = 7; t->fault_code = 1; t->fault_addr = ec == 0x22 ? pc : vcpu_sp(&t->vcpu); }  // misaligned pc or sp: SIGBUS at it, as Linux
     else {
       uint32_t insn = 0;
       if (user_read(t->mm, pc, &insn, 4)) insn = 0;
