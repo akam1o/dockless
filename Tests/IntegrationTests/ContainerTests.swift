@@ -686,6 +686,33 @@ import Testing
 @Suite(.serialized, .root("rootfs-2")) struct ContainerTests2 {
     typealias F = Fixture
 
+    // priority inheritance futexes and robust lists (Guest/pifutex.c): PTHREAD_PRIO_INHERIT mutexes contended,
+    // a robust one's owner thread or process dying (EOWNERDEAD), condition variables, requeue-PI, the errors, a
+    // signal during a lock, a non-robust owner ending. The lines are what Linux 6.8 prints for the program, with
+    // musl and with glibc; the same for an x86-64 build (FEX) and under the translator.
+    static let piFutexLines = [
+        "contend protocol=0 count=16000",
+        "ownerdead first=130 consistent=0 again=0 waiting=130 consistent=0 unlock=0",
+        "processdead after=130 waiting=130",
+        "cond woke=4 timedwait=110 unlock=0",
+        "requeue moved=3 waiters=1 done=3 owned=3 signal=1 got=1 badval=11 nwake=22 same=22",
+        "requeueothers plainrequeue=22 wake=22 waiter=110 piwake=22",
+        "errors self=35 tryself=35 cycle=35 cyclewaiter=0 esrch=3 tryesrch=3 ended=3 busy=11 eperm=1",
+        "timeouts lock=110,1 lock2=110,1 lock2rt=110 clockrt=38 inval=22",
+        "signal handled=1 errno=0 owned=1",
+        "ownerends errno=0 owned=1 died=1 word=0",
+    ]
+    @Test func priorityInheritanceFutexes() throws {
+        for prog in ["pifutex", "pifutex-x86"] {
+            let r = try F.dockless(["/tmp/dockless-tests/\(prog)"], timeout: 120)
+            #expect(r.status == 0 && r.stdout.split(separator: "\n").map(String.init) == Self.piFutexLines, "\(prog): \(r.stdout) \(r.stderr)")
+        }
+        if Fixture.hypervisor {  // (else the translator is what ran above)
+            let bt = try F.dockless(["/tmp/dockless-tests/pifutex"], timeout: 120, env: ["DOCKLESS_TRANSLATE": "1"])
+            #expect(bt.status == 0 && bt.stdout.split(separator: "\n").map(String.init) == Self.piFutexLines, "translator: \(bt.stdout) \(bt.stderr)")
+        }
+    }
+
     @Test func x86ProgramsRunWithFEX() throws {
         let r = try F.dockless(["/tmp/dockless-tests/x86"])
         let lines = r.stdout.split(separator: "\n")

@@ -34,6 +34,7 @@ void wake_waiters(void) {
   gpu_wake();
   pthread_cond_broadcast(&proc_cond);
   for (int b = 0; b < FBUCKETS; b++) { pthread_mutex_lock(&fq[b].lock); for (fwaiter_t *w = fq[b].head; w; w = w->next) pthread_cond_signal(&w->cond); pthread_mutex_unlock(&fq[b].lock); }
+  futex_pi_kick();
   reclock_wake();
 }
 
@@ -319,7 +320,7 @@ again:
   pthread_mutex_unlock(&proc_lock);
   regs_t r;
   vcpu_get_regs(&t->vcpu, &r);
-  if (restart && (flags & 0x10000000)) { r.pc -= 4; r.x[0] = t->orig_x0; }  // SA_RESTART: the call runs again
+  if (restart == 2 || (restart && (flags & 0x10000000))) { r.pc -= 4; r.x[0] = t->orig_x0; }  // SA_RESTART (2: always): the call runs again
   uint64_t base = r.sp;
   if ((flags & 0x08000000) && t->alt_size && !(r.sp > t->alt_sp && r.sp <= t->alt_sp + t->alt_size)) base = t->alt_sp + t->alt_size;
   uint64_t sp = (base - sizeof(struct sigframe)) & ~15ull;
@@ -340,7 +341,7 @@ again:
     t->fault_sig = 0;
   }
   if (t->fex) {
-    if (restart && (flags & 0x10000000)) fex_restart(t->fex);
+    if (restart == 2 || (restart && (flags & 0x10000000))) fex_restart(t->fex);
     uint64_t tramp = mm_stack_top(t->mm);
     if (t->mm->x86 == X86_32 && !(flags & 4)) tramp += 8;  // the legacy sigreturn stub pops the signal number
     if (!fex_signal(t->fex, sig, handler, flags, (flags & 0x04000000) ? restorer : tramp,

@@ -206,6 +206,12 @@ static int never_restarted(int nr, const uint64_t *a) {
   }
   return 0;
 }
+// one run again after a handler whatever SA_RESTART says (Linux's ERESTARTNOINTR): a PI futex's lock, and
+// WAIT_REQUEUE_PI before it is moved
+static int always_restarted(int nr, const uint64_t *a) {
+  int op = (int)a[1] & 0x7f;
+  return nr == 98 && (op == 6 || op == 11 || op == 13);
+}
 static int may_wait(int nr, const uint64_t *a, const sys_args_t *args) {
   switch (nr) {
     case 63: case 65: case 207: case 212: case 202: case 242: return fd_waits((int)a[0], POLLIN);   // reads, accept
@@ -530,6 +536,8 @@ int vm_syscall(vtask_t *t) {
     }
     case 227: if (!mm_range_ok(m, a[0], a[1])) { r = -ENOMEM; break; } pthread_mutex_lock(&m->lock); writeback(m, a[0], a[0] + a[1]); pthread_mutex_unlock(&m->lock); r = 0; break;  // msync
     case 96: t->clear_tid = a[0]; r = t->tid; break;  // set_tid_address
+    case 99: r = robust_set(t, a[0], a[1]); break;
+    case 100: r = robust_get(t, (int)a[0], a[1], a[2]); break;
     case 172: r = p->pid; break;
     case 90: case 91: {  // capget, capset: the header and the data copied in and out once here, as Linux's (EFAULT
       // for either nowhere, not a fault of the engine's; another thread changing them meanwhile changes nothing)
@@ -1420,7 +1428,7 @@ call_done:
   if (compat) r = i386_post(m, guest_nr, x86_orig, r);
   if (is_x86) fex_result(t->fex, r); else vcpu_set_x(&t->vcpu, 0, (uint64_t)r);
   c->x[0] = (uint64_t)r;  // (read by nothing else: where tests, which have no vCPU, find the result)
-  t->restartable = r != -4 || filtered ? 0 : never_restarted(nr, a) ? 2 : 1;  // (a filter's EINTR: never)
+  t->restartable = r != -4 || filtered ? 0 : always_restarted(nr, a) ? 3 : never_restarted(nr, a) ? 2 : 1;  // (a filter's EINTR: never)
   // the first thread's ids changed (setuid and its kin, setgroups, prctl's): its process's as the others see them
   if (t->tid == p->pid && ((nr >= 143 && nr <= 152) || nr == 159 || nr == 167)) {
     pthread_mutex_lock(&dkl_ids_mu); p->ids = t->ids; pthread_mutex_unlock(&dkl_ids_mu);

@@ -150,6 +150,44 @@ key. The mm lock precedes the bucket lock. WAIT checks the aligned word and enqu
 both locks, then drops the mm lock before sleeping. WAKE_OP resolves its second word for
 writing before the atomic update. No translated pointer is needed across sleep.
 
+### Priority inheritance futexes and robust lists
+
+LOCK_PI, LOCK_PI2, TRYLOCK_PI, UNLOCK_PI, WAIT_REQUEUE_PI and CMP_REQUEUE_PI follow Linux's lock
+semantics. The word holds the owner's tid, FUTEX_WAITERS and FUTEX_OWNER_DIED. No priority is
+lent, since the engine schedules no priorities. The keys are the ones described above. PI waiters
+queue in arrival order on one list under `pi_lock`, apart from the buckets. A CMP_REQUEUE_PI then
+moves a waiter from its condition futex to the PI futex by changing its key, without changing
+the lock it sleeps under. `pi_lock` comes last: after an mm lock, a bucket lock or `proc_lock`.
+Nothing else is taken while it is held.
+
+- A free word is taken with a compare-and-swap. A held one gets FUTEX_WAITERS and the caller
+  queues. UNLOCK_PI hands the futex to the first waiter by writing `FUTEX_WAITERS | tid`
+  (Linux's `wake_futex_pi`), and the waiter returns owning it.
+- When no waiter is queued yet, the owner's tid is looked up under `proc_lock`, after the waiter
+  has queued and with no lock held. If no such tid exists and the word still names it, the waiter
+  fails with ESRCH. So does anyone queued behind it on that owner. Own tid, or a chain of owners
+  waiting on PI futexes back to the caller, is EDEADLK. LOCK_PI's timeout is an absolute
+  CLOCK_REALTIME time. LOCK_PI2 and WAIT_REQUEUE_PI use CLOCK_MONOTONIC unless
+  FUTEX_CLOCK_REALTIME is given, which LOCK_PI refuses with ENOSYS.
+- A lock is never ended by a signal. The call returns EINTR to the engine, and `restartable` 3
+  runs it again after the handler whatever SA_RESTART says (Linux's ERESTARTNOINTR). A
+  WAIT_REQUEUE_PI that has already been moved returns EAGAIN instead, as Linux's does.
+- CMP_REQUEUE_PI gives the PI futex to the first waiter if it is free, then moves up to
+  `nr_requeue` more (and the first, if it could not have it). FUTEX_WAKE and the plain requeues
+  return EINVAL for a futex with PI or requeue-PI waiters.
+- `set_robust_list` records the head (24 bytes, or 12 for an i386 program, whose list uses 32-bit
+  pointers). `futex_exit` runs when a thread ends and when it execs, before clear_child_tid. It
+  walks the list as Linux's `exit_robust_list` does. Each word the thread still owns becomes
+  `FUTEX_WAITERS | FUTEX_OWNER_DIED` with the tid cleared, and a non-PI waiter is woken. Then each
+  PI futex the thread owns that has waiters goes to its first waiter as heir. The heir takes the
+  word under its own mm lock as `tid | FUTEX_WAITERS | FUTEX_OWNER_DIED`, robust or not, as Linux's
+  `fixup_pi_state_owner` writes it. If somebody else took the word first, the heir waits on.
+
+x86-64 programs reach the same code, because FEXCore's syscalls go through the engine's table
+(futex 202 to 98, set_robust_list 273 to 99). i386 programs reach it through the compat table,
+with the PI timeouts converted from 32-bit timespecs. `get_robust_list` lets any task in the
+container read another's head; Linux would ask for ptrace access.
+
 ## Staged removal of the host window
 
 The dependency order below also gives the checks for changes to each part. All four stages

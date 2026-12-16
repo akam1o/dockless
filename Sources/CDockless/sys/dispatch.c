@@ -1041,7 +1041,7 @@ void sys_dispatch(ctx_t *c) {
     case 7: case 10: case 13: case 16:  // by fd
       r = fcntl((int)A0, F_GETFD) < 0 ? -9 : nr == 7 ? -95 : nr == 13 ? 0 : -61;
       break;
-    case 99: case 293: r = -38; break;
+    case 293: r = -38; break;
     case 101: case 115: {  // nanosleep, clock_nanosleep
       struct timespec ts, rem = {0};
       if (copy_from_guest(nr == 101 ? A0 : A2, &ts, sizeof ts)) { r = -14; break; }

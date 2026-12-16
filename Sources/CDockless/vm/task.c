@@ -293,6 +293,7 @@ void proc_exit_locked(proc_t *p, int status) {
   for (vtask_t *t = p->tasks; t; t = t->next) if (t != self && !t->dead) { t->dead = 1; kick(t); }
   // futex waiters among them wake up on their own (they check dead)
   for (int b = 0; b < FBUCKETS; b++) { pthread_mutex_lock(&fq[b].lock); for (fwaiter_t *w = fq[b].head; w; w = w->next) pthread_cond_signal(&w->cond); pthread_mutex_unlock(&fq[b].lock); }
+  futex_pi_kick();
   reclock_wake();  // (and record lock waiters)
   files_put(p->files);
   p->files = NULL;
@@ -317,6 +318,7 @@ void proc_exit_locked(proc_t *p, int status) {
 
 static void task_done(vtask_t *t) {
   if (t->mm) {
+    futex_exit(t);  // (its robust list before the tid is cleared, as Linux's mm_release)
     uint32_t zero = 0;
     int cleared = t->clear_tid && !user_write(t->mm, t->clear_tid, &zero, 4);
     // Clearing the tid can break COW. Publish the flush before waking a waiter: this task won't reenter.
@@ -528,7 +530,7 @@ static void task_run(vtask_t *t) {
       if (deliverable(t)) fex_poll(t->fex);
       goto flush;
     }
-    int dv = deliver(t, t->restartable == 1);  // (2: one a handler ends, SA_RESTART or not)
+    int dv = deliver(t, t->restartable == 1 ? 1 : t->restartable == 3 ? 2 : 0);  // (restartable 2: one a handler ends, SA_RESTART or not)
     if (dv == 1) return;
     if (dv == 2) goto resume;  // stopped: wait, then the interrupted call runs again
   flush: {

@@ -399,7 +399,7 @@ int i386_call(vtask_t *t, uint64_t n, uint64_t *a) {
     case 193: case 194: a[1] = pair(a[1], a[2]); break;
     case 195: case 196: case 197: ARG(1, STAT64, 0, OUT); break;
     case 225: a[1] = pair(a[1], a[2]); a[2] = a[3]; break;
-    case 240: if ((a[1] & 127) == 0 || (a[1] & 127) == 9) TS(3, IN); break;
+    case 240: { int op = (int)a[1] & 127; if (op == 0 || op == 9 || op == 6 || op == 11 || op == 13) TS(3, IN); break; }
     case 250: a[1] = pair(a[1], a[2]); a[2] = a[3]; a[3] = a[4]; break;
     case 260: case 325: ARG(2, TIME32, 4, IN); ARG(3, TIME32, 4, OUT); break;
     case 261: case 326: ARG(1, TIME32, 4, OUT); break;

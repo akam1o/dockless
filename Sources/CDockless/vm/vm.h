@@ -160,6 +160,9 @@ typedef struct vtask {
   fex_thread *fex;
   ctx_t ctx;           // what sys/ sees of a system call
   uint64_t clear_tid;  // CLONE_CHILD_CLEARTID / set_tid_address
+  uint64_t robust;     // set_robust_list's head (0: none; not inherited, gone with an exec)
+  int robust_compat;   // an i386 program's list: 32-bit pointers
+  int pi_gone;         // its PI futexes handed on as it ends or execs (vm/futex.c; atomic)
   int dead;            // its process exited: stop at the next exit
   int vfork_held;      // in vfork, until the child execs or exits (or this task is killed)
   regs_t *start;       // the EL0 state a new task begins with
@@ -511,6 +514,10 @@ void files_put(files_t *f);
 void futex_init(void);
 int64_t futex_wake(mm_t *m, uint64_t va, int n, int shared, uint32_t bits);
 int64_t do_futex(vtask_t *t, uint64_t *a);
+void futex_exit(vtask_t *t);  // a thread ending or execing: its robust list, the PI futexes it owns
+void futex_pi_kick(void);     // PI futex waiters look again (a signal, a process ending)
+int64_t robust_set(vtask_t *t, uint64_t head, uint64_t len);
+int64_t robust_get(vtask_t *t, int tid, uint64_t head_out, uint64_t len_out);
 uint64_t deliverable(vtask_t *t);
 void wake_waiters(void);
 // record locks and flock (vm/reclock.c)

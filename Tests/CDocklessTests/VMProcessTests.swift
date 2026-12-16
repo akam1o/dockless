@@ -421,7 +421,17 @@ extension Engine {
                 #expect(guestLoad(m, a + 4, as: UInt32.self) == want)
             }
             #expect(futex(t, [a, 5 | priv, 1, 1, 0x1000, 0]) == -14)
-            #expect(futex(t, [a, 7 | priv]) == -38)  // FUTEX_LOCK_PI: not here
+            // the PI ops on a word naming tid 5, which no task has: UNLOCK_PI's EPERM, TRYLOCK_PI's ESRCH; on a
+            // free word, TRYLOCK_PI takes it (the caller's tid), LOCK_PI of one's own is EDEADLK, UNLOCK_PI frees it
+            #expect(futex(t, [a, 7 | priv]) == -1)
+            #expect(futex(t, [a, 8 | priv]) == -3)
+            poke32(m, a, 0)
+            #expect(futex(t, [a, 8 | priv]) == 0)
+            #expect(guestLoad(m, a, as: UInt32.self) == 9030)
+            #expect(futex(t, [a, 6 | priv]) == -35)
+            #expect(futex(t, [a, 6 | priv | 256]) == -38)  // FUTEX_CLOCK_REALTIME: LOCK_PI's ENOSYS
+            #expect(futex(t, [a, 7 | priv]) == 0)
+            #expect(guestLoad(m, a, as: UInt32.self) == 0)
         }
     }
 }

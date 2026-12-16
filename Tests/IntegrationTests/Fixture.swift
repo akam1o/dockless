@@ -54,13 +54,13 @@ enum Fixture {
                 "eintr", "nocontrol", "pdeath", "opts", "sockmsg", "rightsdrop", "waitmask", "bigio2", "bigread", "siginfo", "longsun", "fdreopen", "owners", "leader", "xkill",
                 "xefd", "threaduid", "abstract", "seccomp", "secprof", "procowner", "rlimits", "v6only", "devpoll", "polldup", "stdflags",
                 "reaped", "orphan", "watches", "inoclose", "storefd", "memfd", "gpudiscovery", "splice", "unaligned", "jitcode", "pagecross", "insnfuzz", "traps", "storerace",
-                "reclock", "sharedpriv", "stackperm", "cloneflags",
+                "pifutex", "reclock", "sharedpriv", "stackperm", "cloneflags",
             ] {
                 jobs.append((p, pie, p))
             }
             jobs.append(("nopie", ["cc", "-O1", "-target", "aarch64-linux-musl", "-static", "-no-pie"], "nopie"))
             jobs += [
-                x("x86_64-linux-musl", "x86", "x86"), x("x86-linux-musl", "i386", "i386"),
+                x("x86_64-linux-musl", "x86", "x86"), x("x86-linux-musl", "i386", "i386"), x("x86_64-linux-musl", "pifutex-x86", "pifutex"),
                 // record locks the same on each ISA, i386's two struct flocks too (FEX)
                 x("x86_64-linux-musl", "reclock-amd64", "reclock"), x("x86-linux-musl", "reclock-i386", "reclock"),
             ]

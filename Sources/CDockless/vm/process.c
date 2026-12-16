@@ -405,6 +405,7 @@ int64_t do_execve_path(vtask_t *t, const char *gp, uint64_t gargv, uint64_t genv
   int r = setup_exec(m, path, av, ev, &entry, &sp, &ids, ran, sizeof ran);
   if (!r) exe_canon(cwd, gcwd, ran, sizeof ran);
   dkl_cwd = was_cwd; dkl_gcwd = was_gcwd;
+  if (!r) futex_exit(t);  // (the old program's robust list and PI futexes, Linux's exec_mm_release)
   if (!r) pthread_mutex_lock(&proc_lock);
   if (!r) proc_set_args_cwd(t->proc, cwd, gcwd, ran, path, av, ev);
   for (int k = 0; av[k]; k++) free(av[k]);
@@ -420,6 +421,7 @@ int64_t do_execve_path(vtask_t *t, const char *gp, uint64_t gargv, uint64_t genv
   // an exec from a thread but the first: it takes the process's pid as its tid (de_thread), the first
   // thread's place, ended or ending now
   if (t->tid != p->pid) t->tid = p->pid;
+  __atomic_store_n(&t->pi_gone, 0, __ATOMIC_RELEASE);  // (an owner again from now on)
   p->leader_gone = 0;
   // (dumpable again, but after a set-ID exec; the thread's name the program's)
   pthread_mutex_lock(&dkl_ids_mu);
