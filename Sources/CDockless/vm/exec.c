@@ -182,10 +182,8 @@ static void *serve(void *arg) {
   char gc[4096];
   if (req.cwd[0] == '=') strlcpy(gc, req.cwd + 1, sizeof gc);  // (a guest path: client.c)
   else sys_host_to_guest(req.cwd, gc, sizeof gc);
-  proc_t *p = calloc(1, sizeof *p);
-  p->dump_filter = 0x33;
-  rlim_init(p);  // (the container's, as runc gives an exec)
-  p->ids = *sys_ids();
+  proc_t *p = proc_new_external();
+  if (!p) { exec_send_record(c, 'e', 126); close(err); goto out; }
   ids_set(&p->ids, req.ids);
   ids_set_groups(&p->ids, req.groups);
   // its user's, from here to its start (its working directory's and its program's checks, as runc's are made
@@ -203,51 +201,36 @@ static void *serve(void *arg) {
       status = 127;
     } else path = found;
   }
-  if (status) {
-    dkl_ids_cur = NULL;
-    dkl_caps_cur = NULL;
-    exec_send_record(c, 'e', status);
-    close(err);
-    free(p);
-    goto out;
-  }
-  p->files = calloc(1, sizeof *p->files);
-  p->files->users = 1;
-  struct xconn *x = calloc(1, sizeof *x);
-  x->fd = c;
-  x->term = -1;
-  pthread_mutex_lock(&proc_lock);
-  for (int k = 0; k < 3; k++) { fd_adopt(p, fds[k], 0); fds[k] = -1; }  // (its 0, 1 and 2)
-  p->pid = p->pgid = p->sid = alloc_pid();
-  if (p->pid < 0 || proc_add(p)) {
-    files_put(p->files);
+  struct xconn *x = status ? NULL : calloc(1, sizeof *x);
+  if (!status && !x) status = 126;
+  if (!status) {
+    x->fd = c;
+    x->term = -1;
+    pthread_mutex_lock(&proc_lock);
+    if (proc_register_locked(p, fds)) {
+      status = 126;
+    } else {
+      x->pid = p->pid;
+      if (req.tty) x->term = vm_tty_attach(fd_host(p, 0), p->sid);
+    }
     pthread_mutex_unlock(&proc_lock);
-    dprintf(err, "dockless: exec: the container has as many processes as it can\n");
-    exec_send_record(c, 'e', 126);
-    close(err);
-    free(p); free(x);
-    goto out;
+    if (status) dprintf(err, "dockless: exec: the container has as many processes as it can\n");
   }
-  x->pid = p->pid;
-  if (req.tty) x->term = vm_tty_attach(fd_host(p, 0), p->sid);  // its controlling terminal, its group in the foreground
-  pthread_mutex_unlock(&proc_lock);
-  int r = proc_launch(p, path, argv, envp);
+  int r = status ? 0 : proc_launch(p, path, argv, envp);
   dkl_ids_cur = NULL;
   dkl_caps_cur = NULL;
-  if (r) {
-    int status = vm_launch_error(err, argv[0], r, 1);
+  dkl_cwd = dkl_gcwd = NULL;
+  if (r) status = vm_launch_error(err, argv[0], r, 1);
+  close(err);
+  if (status) {
     pthread_mutex_lock(&proc_lock);
-    if (p->files) files_put(p->files);  // (none once its start failed: ended then, as a process ends)
-    p->files = NULL;
-    vm_tty_detach(x->term);
-    proc_reap_locked(p);
+    if (x && x->term >= 0) vm_tty_detach(x->term);
+    proc_discard_locked(p);
     pthread_mutex_unlock(&proc_lock);
     exec_send_record(c, 'e', status);
-    close(err);
     free(x);
     goto out;
   }
-  close(err);
   exec_send_record(c, 'p', x->pid);
   x->refs = 2;
   dispatch_resume(xwatch(x));

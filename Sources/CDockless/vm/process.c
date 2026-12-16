@@ -104,6 +104,36 @@ proc_t *proc_by_pid(int pid) {
   return NULL;
 }
 
+// A process started by the engine, with no parent in the container. Fork
+// inherits a different set of attributes and keeps its own setup path.
+proc_t *proc_new_external(void) {
+  proc_t *p = calloc(1, sizeof *p);
+  if (!p) return NULL;
+  p->files = calloc(1, sizeof *p->files);
+  if (!p->files) { free(p); return NULL; }
+  p->files->users = 1;
+  p->dump_filter = 0x33;  // Linux default: anonymous and ELF headers, private and shared
+  rlim_init(p);
+  p->ids = *sys_ids();
+  return p;
+}
+
+int proc_register_locked(proc_t *p, int fds[3]) {
+  for (int k = 0; k < 3; k++) {
+    fd_adopt(p, fds[k], 0);
+    fds[k] = -1;
+  }
+  p->pid = p->pgid = p->sid = alloc_pid();
+  return p->pid < 0 ? -11 : proc_add(p);
+}
+
+void proc_discard_locked(proc_t *p) {
+  // A failed thread start may already have released the descriptor table.
+  if (p->files) files_put(p->files);
+  p->files = NULL;
+  proc_reap_locked(p);
+}
+
 int proc_add(proc_t *p) {
   for (int i = 0; i < MAXPROC; i++) if (!procs[i]) { procs[i] = p; return 0; }
   return -11;

@@ -127,6 +127,29 @@ uint64_t dkl_test_task_altstack(vtask_t *t) { return t->alt_sp; }
 uint64_t dkl_test_task_clear_tid(vtask_t *t) { return t->clear_tid; }
 int dkl_test_proc_nice(proc_t *p) { return p->tasks ? p->tasks->nice : 0; }  // (its first task's: each thread's own)
 extern int next_tid_;
+// A failed launch after registration must leave neither a PID nor any open writer.
+int dkl_test_external_process(void) {
+  int ends[2];
+  if (pipe(ends)) return -1;
+  if (fcntl(ends[0], F_SETFL, O_NONBLOCK) < 0) { close(ends[0]); close(ends[1]); return -1; }
+  proc_t *p = proc_new_external();
+  if (!p) { close(ends[0]); close(ends[1]); return -1; }
+  int fds[] = {ends[1], dup(ends[1]), dup(ends[1])};
+  pthread_mutex_lock(&proc_lock);
+  int previous = next_tid_;
+  int r = proc_register_locked(p, fds);
+  int pid = p->pid;
+  int ok = !r && pid > 0 && proc_by_pid(pid) == p && !p->parent && p->pgid == pid && p->sid == pid;
+  for (int k = 0; k < 3; k++) if (fds[k] != -1 || fd_host(p, k) < 0) ok = 0;
+  proc_discard_locked(p);
+  if (proc_by_pid(pid)) ok = 0;
+  next_tid_ = previous;
+  pthread_mutex_unlock(&proc_lock);
+  char byte;
+  if (read(ends[0], &byte, 1) != 0) ok = 0;
+  close(ends[0]);
+  return ok ? 0 : -1;
+}
 void dkl_test_set_next_pid(int pid) { pthread_mutex_lock(&proc_lock); next_tid_ = pid; pthread_mutex_unlock(&proc_lock); }
 void dkl_test_proc_exit(proc_t *p, int status, int exit_signal) {  // as exit_group would, with clone's exit signal
   p->exit_signal = exit_signal;

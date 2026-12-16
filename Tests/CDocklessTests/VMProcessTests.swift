@@ -24,6 +24,7 @@ extension Engine {
         @Test func execWireFormat() { #expect(dkl_test_exec_protocol() == 0) }
         @Test func execVersionMismatch() { #expect(dkl_test_exec_versions() == 0) }
         @Test func execWatchReleasedOnEOF() { #expect(dkl_test_exec_watch() == 0) }
+        @Test func failedLaunchReleasesProcessAndFiles() { #expect(dkl_test_external_process() == 0) }
 
         @Test func fdTablesShareHostFds() {
             let p = dkl_test_proc_new(9001, 9001, 9001, nil, nil)!

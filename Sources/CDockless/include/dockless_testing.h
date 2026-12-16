@@ -170,6 +170,7 @@ speed_t dkl_test_dspeed(uint32_t c);
 int dkl_test_exec_protocol(void);
 int dkl_test_exec_versions(void);
 int dkl_test_exec_watch(void);
+int dkl_test_external_process(void);
 int vm_exec_cwd(int err, const char *cwd, char *host, char *guest);
 void dkl_test_vm_memory(void);  // once; every call below needs it
 struct mm *mm_new(void);

@@ -641,24 +641,29 @@ int vm_start(const char *path, char **argv, char **envp, const char *host, const
   vm_init();
   futex_init();
   fd_tables_init();
-  proc_t *p = calloc(1, sizeof *p);
-  p->dump_filter = 0x33;  // Linux's default: anonymous and ELF headers, private and shared
-  rlim_init(p);
-  p->files = calloc(1, sizeof *p->files);
-  p->files->users = 1;
-  for (int k = 0; k < 3; k++) fd_adopt(p, dup(k), 0);
-  pthread_mutex_lock(&proc_lock);
-  p->pid = p->pgid = p->sid = alloc_pid();
-  proc_add(p);
-  pthread_mutex_unlock(&proc_lock);
+  proc_t *p = proc_new_external();
+  if (!p) return vm_launch_error(STDERR_FILENO, path, -12, 0);
   strlcpy(p->cwd, host, sizeof p->cwd);
   strlcpy(p->gcwd, guest, sizeof p->gcwd);
-  p->ids = *sys_ids();
-  init_proc = p;
+  int fds[3];
+  for (int k = 0; k < 3; k++) fds[k] = dup(k);
+  pthread_mutex_lock(&proc_lock);
+  int r = proc_register_locked(p, fds);
+  if (r) proc_discard_locked(p);
+  else init_proc = p;
+  pthread_mutex_unlock(&proc_lock);
+  if (r) return vm_launch_error(STDERR_FILENO, path, r, 0);
   host_signals(dkl_tty_path() != NULL);
   host_control();
-  int r = proc_launch(p, path, argv, envp);
-  if (r) return vm_launch_error(STDERR_FILENO, path, r, 0);
+  r = proc_launch(p, path, argv, envp);
+  if (r) {
+    dkl_cwd = dkl_gcwd = NULL;
+    pthread_mutex_lock(&proc_lock);
+    init_proc = NULL;
+    proc_discard_locked(p);
+    pthread_mutex_unlock(&proc_lock);
+    return vm_launch_error(STDERR_FILENO, path, r, 0);
+  }
   vm_exec_serve();  // (docker exec's: vm/exec.c)
   pthread_mutex_lock(&proc_lock);
   while (container_status < 0) pthread_cond_wait(&proc_cond, &proc_lock);

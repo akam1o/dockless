@@ -456,6 +456,9 @@ void proc_set_args_cwd(proc_t *p, const char *cwd, const char *gcwd, const char 
 int alloc_pid(void);
 proc_t *proc_by_pid(int pid);
 int proc_add(proc_t *p);
+proc_t *proc_new_external(void);  // container init or an exec, before registration
+int proc_register_locked(proc_t *p, int fds[3]);  // consumes all three descriptors, including on failure
+void proc_discard_locked(proc_t *p);  // failed setup or launch, no running tasks
 void proc_reap_locked(proc_t *c);  // a zombie with no thread left, waited for: gone
 int proc_launch(proc_t *p, const char *path, char **argv, char **envp);  // vm/task.c: a new process from outside, in procs with its pid, fds, cwd and ids: path loaded, its first thread started (0, or setup_exec's error)
 // docker exec (vm/exec.c, internal.h's too): processes the container's engine makes for its clients (`dockless run --exec`)
