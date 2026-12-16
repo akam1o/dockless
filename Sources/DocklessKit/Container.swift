@@ -42,7 +42,8 @@ public struct Configuration: Sendable {
         var a: [String] = tty ? ["-t"] : []
         a += Engine.identityArguments(ids: (uid, gid), groups: groups.isEmpty ? nil : groups)
         if let hostname { a += ["--hostname", hostname] }
-        for m in mounts { a += ["-v", "\(m.host):\(m.guest)" + (m.readOnly ? ":ro" : "")] }
+        // (the Mac user's own files: owned by whichever container user asks, as the server's bind mounts)
+        for m in mounts { a += ["-v", "\(m.host):\(m.guest)" + (m.readOnly ? ":ro,caller" : ":caller")] }
         if let image { a += ["--lower", image] }
         a += extraArguments
         return a + [root] + command

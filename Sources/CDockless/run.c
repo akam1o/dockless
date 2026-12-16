@@ -82,8 +82,14 @@ int dkl_exec(const dkl_options *o, const char *path, char *const argv[]) {
     char *g = strchr(spec, ':');
     if (!g || spec[0] != '/') { fprintf(stderr, "dockless: -v %s: HOST:GUEST with an absolute HOST\n", o->mounts[k]); return -22; }
     *g++ = 0;
-    char *opt = strchr(g, ':'); int ro = 0;
-    if (opt) { *opt++ = 0; ro = !strcmp(opt, "ro"); }
+    // options: ro, caller (the Mac user's own files, owned by whoever asks: sys/identity.c), both as "ro,caller";
+    // or tmpfs=SIZE
+    char *opt = strchr(g, ':'); int ro = 0, caller = 0;
+    if (opt) {
+      *opt++ = 0;
+      ro = !strcmp(opt, "ro") || !strcmp(opt, "ro,caller");
+      caller = !strcmp(opt, "caller") || !strcmp(opt, "ro,caller");
+    }
     if (g[0] != '/' || strstr(g, "/..")) { fprintf(stderr, "dockless: -v %s: GUEST must be an absolute path\n", o->mounts[k]); return -22; }
     // its place as Docker finds it: the links on the way the image's, followed inside the container (debian's
     // /sbin/docker-init, --init's, is /usr/sbin/docker-init), the mounts made before it in effect
@@ -104,7 +110,7 @@ int dkl_exec(const dkl_options *o, const char *path, char *const argv[]) {
         if (ov_ns_mount(host, g, ro)) { fprintf(stderr, "dockless: -v %s: a volume of names in a container whose root has none (made before dockless 0.4.0)\n", o->mounts[k]); return -22; }
         continue;
       }
-      sys_mount(host, g, ro);
+      sys_mount(host, g, ro | caller << 1);
       continue;
     }
     // the mount point inside root, made component by component without following links
@@ -119,7 +125,7 @@ int dkl_exec(const dkl_options *o, const char *path, char *const argv[]) {
       if (nextc || S_ISDIR(hs.st_mode)) mkdir(at, 0755);
       else { int fd = open(at, O_CREAT | O_WRONLY, 0644); if (fd >= 0) close(fd); }
     }
-    sys_mount(host, g, ro);
+    sys_mount(host, g, ro | caller << 1);
   }
   if (o->uid || o->gid) { char ids[96]; snprintf(ids, sizeof ids, "%d:%d:%d:%d:%d:%d", o->uid, o->uid, o->uid, o->gid, o->gid, o->gid); sys_set_ids(ids); }
   if (o->net_dir && o->ip) sys_net_config(o->net_dir, o->ip, (char **)o->publish, o->npublish);

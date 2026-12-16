@@ -1293,6 +1293,40 @@ import Testing
             "\(r.stderr.prefix(300))")
     }
 
+    // the Mac user's own files in a bind mount (:caller, the server's binds): owned by whoever asks, as Docker
+    // Desktop's are to a devcontainer's vscode (uid 1000): a 0600 file read (config/master.key), a 0644 one
+    // written (Gemfile.lock); root sees them as its own; a chown recorded, root's too, and then judged by
+    @Test func callerOwnsMacFiles() throws {
+        let dir = NSTemporaryDirectory() + "dockless-caller-\(getpid())"
+        try? FileManager.default.removeItem(atPath: dir)
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        chmod(dir, 0o755)  // (whatever the umask)
+        try "key\n".write(toFile: "\(dir)/secret", atomically: false, encoding: .utf8)
+        chmod("\(dir)/secret", 0o600)
+        try "lock\n".write(toFile: "\(dir)/lock", atomically: false, encoding: .utf8)
+        chmod("\(dir)/lock", 0o644)
+        try "ro\n".write(toFile: "\(dir)/ro", atomically: false, encoding: .utf8)
+        chmod("\(dir)/ro", 0o400)  // (its owner may not write it: the owner attribute still recorded)
+        let ids = ["--ids", "1000:1000:1000:1000:1000:1000"]
+        let user = try F.dockless(
+            ["/bin/sh", "-c", "stat -c '%u:%g %a' /w /w/secret /w/lock; cat /w/secret; echo new > /w/lock; mkdir /w/d && stat -c '%u:%g' /w/d"],
+            options: ids + ["-v", "\(dir):/w:caller"])
+        #expect(F.words(user.stdout) == "1000:1000 755 1000:1000 600 1000:1000 644 key 1000:1000", "\(user.stderr.prefix(300))")
+        #expect(try String(contentsOfFile: "\(dir)/lock", encoding: .utf8) == "new\n")
+        let root = try F.dockless(
+            ["/bin/sh", "-c", "stat -c '%u:%g' /w/secret /w/d; chown 0:0 /w/secret /w/ro; stat -c '%u:%g' /w/secret; stat -c '%u:%g %a' /w/ro"],
+            options: ["-v", "\(dir):/w:caller"])
+        #expect(F.words(root.stdout) == "0:0 1000:1000 0:0 0:0 400", "\(root.stderr.prefix(300))")
+        let after = try F.dockless(
+            ["/bin/sh", "-c", "stat -c '%u:%g' /w/secret; cat /w/secret 2>/dev/null || echo refused; cat /w/ro 2>/dev/null || echo refused"],
+            options: ids + ["-v", "\(dir):/w:caller"])
+        #expect(F.words(after.stdout) == "0:0 refused refused", "\(after.stderr.prefix(300))")
+        // without :caller (a build's mounts, dockless's own files): the Mac user's files root's, as before
+        let plain = try F.dockless(["/bin/sh", "-c", "stat -c '%u:%g' /w/lock"], options: ids + ["-v", "\(dir):/w"])
+        #expect(F.words(plain.stdout) == "0:0")
+    }
+
     // a process whose first thread ended (pthread_exit) while another runs on, as Linux keeps it (Docker's, the
     // same): a zombie in its status, counted among its threads and in its task directory, capget of it still
     // answered; an exec from the other thread takes the pid as its tid

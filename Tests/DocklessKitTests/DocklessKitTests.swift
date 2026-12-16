@@ -29,7 +29,7 @@ private func readAll(_ h: FileHandle) -> String { String(decoding: h.readDataToE
         #expect(
             c.engineArguments == [
                 "-t", "--ids", "1000:1000:1000:100:100:100", "--groups", "100,27", "--hostname", "box",
-                "-v", "/Users/a/p:/project", "-v", "/x:/y:ro", "--lower", "/s/chains/abc", "/r", "/bin/sh", "-c", "true",
+                "-v", "/Users/a/p:/project:caller", "-v", "/x:/y:ro,caller", "--lower", "/s/chains/abc", "/r", "/bin/sh", "-c", "true",
             ])
         c.tty = false
         #expect(c.engineArguments.prefix(1) == ["--ids"])
@@ -120,7 +120,7 @@ private func readAll(_ h: FileHandle) -> String { String(decoding: h.readDataToE
         let ctr = try Container.start(c)
         ctr.signal(0)
         let out = String(decoding: ctr.output.readDataToEndOfFile(), as: UTF8.self)
-        #expect(out.contains("-v \(d)/proj:/p \(d)/rootfs /bin/true\n"))
+        #expect(out.contains("-v \(d)/proj:/p:caller \(d)/rootfs /bin/true\n"))
         #expect(ctr.waitUntilExit() == 0)
     }
 

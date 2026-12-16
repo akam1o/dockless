@@ -17,18 +17,20 @@ const char *sys_root_path(void) { return root; }
 size_t rootlen = 0;
 char self_exe[1024] = {0};
 uint64_t dkl_brk_start = 0;
-static struct { char guest[1024], host[1024], inroot[2048]; int ro; } mnts[MAXMNT];
+static struct { char guest[1024], host[1024], inroot[2048]; int ro, caller; } mnts[MAXMNT];
 static int nmnt;
 static int mount_alias_any;  // (below)
 static void place_mark(int h, const char *host, const char *g);
 
-int sys_mount(const char *host, const char *guest, int ro) {
+// flags: 1 read-only, 2 the Mac user's own files (sys/identity.c's guest_owner: owned by whoever asks)
+int sys_mount(const char *host, const char *guest, int flags) {
   if (nmnt == MAXMNT || guest[0] != '/' || host[0] != '/') return -1;
   strlcpy(mnts[nmnt].host, host, sizeof mnts[nmnt].host);
   strlcpy(mnts[nmnt].guest, guest, sizeof mnts[nmnt].guest);
   while (strlen(mnts[nmnt].guest) > 1 && mnts[nmnt].guest[strlen(mnts[nmnt].guest) - 1] == '/') mnts[nmnt].guest[strlen(mnts[nmnt].guest) - 1] = 0;
   snprintf(mnts[nmnt].inroot, sizeof mnts[nmnt].inroot, "%s%s", root, mnts[nmnt].guest);
-  mnts[nmnt].ro = ro;
+  mnts[nmnt].ro = flags & 1;
+  mnts[nmnt].caller = (flags >> 1) & 1;
   for (int k = 0; k < nmnt; k++) if (under(mnts[k].host, host) || under(host, mnts[k].host)) mount_alias_any = 1;
   nmnt++;
   return 0;
@@ -732,6 +734,25 @@ int truncate_nfa(const char *p, off_t len) {
 }
 
 // a change through a descriptor whose file sits in a read-only mount
+// a host path (or, path NULL, what fd has open) inside a mount of the Mac user's own files (flag 2)
+int in_caller_mount(const char *path, int fd) {
+  int any = 0;
+  for (int i = 0; i < nmnt && !any; i++) any = mnts[i].caller;
+  if (!any) return 0;
+  char h[4096];
+  if (!path) {
+    if (fcntl(fd, F_GETPATH, h) < 0) return 0;
+    path = h;
+  }
+  // (the container's own root below a caller mount's source is not the mount's: its files stay root's. Which mount
+  // a path came through is not known here: of two mounts of one host directory, either makes it the caller's.)
+  if (root[0] && under(path, root)) {
+    for (int i = 0; i < nmnt; i++) if (mnts[i].caller && under(path, mnts[i].host) && strlen(mnts[i].host) > strlen(root)) return 1;
+    return 0;
+  }
+  for (int i = 0; i < nmnt; i++) if (mnts[i].caller && under(path, mnts[i].host)) return 1;
+  return 0;
+}
 int fd_read_only(int fd) {
   if (!nmnt) return 0;
   char h[4096];

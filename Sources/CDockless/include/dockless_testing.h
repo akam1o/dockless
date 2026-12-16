@@ -80,11 +80,12 @@ int sys_resolve(const char *guest, char *out, int follow);
 int resolve_at(const char *base_host, const char *guest, char *out, int follow, int depth);
 int at_path(int dirfd, const char *guest, char *out, int follow);
 int at_path_w(int dirfd, const char *guest, char *out, int follow);
-int sys_mount(const char *host, const char *guest, int ro);
+int sys_mount(const char *host, const char *guest, int flags);
 int sys_mount_count(void);
 const char *sys_mount_host(int i, int *ro);
 int read_only(const char *host);
 int fd_read_only(int fd);
+int in_caller_mount(const char *path, int fd);
 int vm_launch_error(int fd, const char *name, int r, int is_exec);  // negative Linux errno to diagnostic and exit status
 void vm_initial_cwd(const char *workdir, char *host, char *guest);
 int vm_find_program(const char *name, char **envp, const char *cwd, char *found, size_t n);

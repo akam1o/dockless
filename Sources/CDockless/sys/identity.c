@@ -344,6 +344,15 @@ static void guest_owner_m(const struct stat *st, const char *path, int fd, uint3
   if (n > 0) { v[n] = 0; if (sscanf(v, "%u:%u", u, g) == 2) return; }
   static pthread_once_t once = PTHREAD_ONCE_INIT;  // ours: asked once (a system call each time otherwise)
   pthread_once(&once, host_ids_init);
+  // the Mac user's own file in a bind mount, no owner recorded: whoever asks owns it (the caller's fs ids, as
+  // Docker Desktop's osxfs answered), so a container's user (devcontainers' vscode, 1000) reads and writes the
+  // project it mounts as the Mac user does; a chown is recorded (record_owner). Elsewhere: root's.
+  if (st->st_uid == me_u && in_caller_mount(path, fd)) {
+    // (read without dkl_ids_mu, which a caller may hold: a setfsuid racing this answers either side)
+    *u = __atomic_load_n(&fsuid, __ATOMIC_RELAXED);
+    *g = __atomic_load_n(&fsgid, __ATOMIC_RELAXED);  // (its group too, whichever Mac group: staff, wheel in /tmp)
+    return;
+  }
   *u = st->st_uid == me_u ? 0 : st->st_uid;
   *g = st->st_gid == me_g ? 0 : st->st_gid;
 }
@@ -367,15 +376,23 @@ static int record_owner(const char *path, int fd, int64_t u, int64_t g, struct s
   if (g != -1 && (uint32_t)g != 0xffffffff) cg = (uint32_t)g;
   char v[64];
   snprintf(v, sizeof v, "%u:%u", cu, cg);
+  int caller = in_caller_mount(path, fd);  // (there no attribute means the caller, not root: root's recorded too)
   if (path && S_ISLNK(st->st_mode)) {  // a symlink's: on the link (link_fd)
     int f = link_fd(path);
     if (f < 0) return -1;
-    int r = cu == 0 && cg == 0 ? (fremovexattr(f, OWNER_XATTR, 0), 0) : fsetxattr(f, OWNER_XATTR, v, strlen(v), 0, 0);
+    int r = cu == 0 && cg == 0 && !caller ? (fremovexattr(f, OWNER_XATTR, 0), 0) : fsetxattr(f, OWNER_XATTR, v, strlen(v), 0, 0);
     close(f);
     return r;
   }
-  if (cu == 0 && cg == 0) return path ? (removexattr(path, OWNER_XATTR, XATTR_NOFOLLOW_ANY), 0) : (fremovexattr(fd, OWNER_XATTR, 0), 0);
-  return path ? setxattr(path, OWNER_XATTR, v, strlen(v), 0, XATTR_NOFOLLOW_ANY) : fsetxattr(fd, OWNER_XATTR, v, strlen(v), 0, 0);
+  if (cu == 0 && cg == 0 && !caller) return path ? (removexattr(path, OWNER_XATTR, XATTR_NOFOLLOW_ANY), 0) : (fremovexattr(fd, OWNER_XATTR, 0), 0);
+  int r = path ? setxattr(path, OWNER_XATTR, v, strlen(v), 0, XATTR_NOFOLLOW_ANY) : fsetxattr(fd, OWNER_XATTR, v, strlen(v), 0, 0);
+  // the Mac user's file its owner may not write (0400, 0444): the attribute needs it writable, so its mode goes
+  // into the mode attribute as a new file's does (set_mode), the host's made usable, and the owner's tried again
+  if (r && errno == EACCES && st->st_uid == getuid() && needs_record(st->st_mode & 07777, S_ISDIR(st->st_mode))) {
+    if (set_mode(path, fd, (mode_t)(guest_mode(st, path, fd) & 07777))) { errno = EACCES; return -1; }
+    r = path ? setxattr(path, OWNER_XATTR, v, strlen(v), 0, XATTR_NOFOLLOW_ANY) : fsetxattr(fd, OWNER_XATTR, v, strlen(v), 0, 0);
+  }
+  return r;
 }
 // the set-ID bits Linux takes away from a file (on chown, and on a write without CAP_FSETID): setuid,
 // and setgid with group execute (without it, setgid is mandatory locking and stays)
@@ -506,7 +523,7 @@ void owned_by_creator_asked(const char *path, int fd, int asked) {
   g = new_group(path, fd, g, &in_sgid);
   int member = g == own_g;  // (in_group_p: the fs gid, or a supplementary group)
   for (uint32_t k = 0; k < ng && !member; k++) member = groups[k] == g;
-  if (u || g) record_owner(path, fd, u, g, &st);
+  if (u || g || in_caller_mount(path, fd)) record_owner(path, fd, u, g, &st);
   if (!in_sgid || (path ? lstat(path, &st) : fstat(fd, &st)) || S_ISLNK(st.st_mode)) return;
   uint32_t m = guest_mode(&st, path, fd);
   // a directory: set-group-ID too; a group-executable set-group-ID file of a group the caller is not in:

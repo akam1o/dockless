@@ -141,7 +141,10 @@ epoll, are omitted. Builds print warnings after the affected `RUN` step.
 Container root maps to your macOS account. Guest permissions include Linux user and
 group IDs, supplementary groups, mode bits, sticky and set-group-ID directories,
 and capabilities selected with `--cap-add` and `--cap-drop`. Files you own in a bind
-mount appear as root's. dockless records guest ownership and modes separately when
+mount appear to be owned by whichever container user looks at them, as Docker Desktop
+shows them: a dev container's `vscode` user can read and write your project, and root
+sees the same files as root's. A `chown` inside the container is recorded and applies from
+then on. dockless records guest ownership and modes separately when
 needed so the Mac user can still access the files. Mac programs run outside these
 guest permission checks. A directory mode change made on the Mac may take effect
 inside the container only after a chmod, chown, rename or removal there.

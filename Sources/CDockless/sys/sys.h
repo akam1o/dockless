@@ -159,6 +159,7 @@ ssize_t tmpfs_write(int fd, const void *buf, size_t len, const struct iovec *iov
 void tmpfs_statfs(const char *path, int fd, uint64_t *out);
 int truncate_nfa(const char *p, off_t len);
 int fd_read_only(int fd);
+int in_caller_mount(const char *path, int fd);
 int at_path_w(int dirfd, const char *guest, char *out, int follow);
 void host_to_guest(const char *host, char *out, size_t n);
 int oflags_l2d(int f);

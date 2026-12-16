@@ -188,6 +188,13 @@ resolved source and counts only named and anonymous volumes as volume users. Tmp
 no external source. In comma-separated options only a whole `ro` marks a mount read-only.
 
 Bind mounts (`-v /host/path:...`) expose the user's own Mac files with APFS names.
+The server passes its bind mounts to the engine with the `caller` option. Under that option, a file the Mac
+user owns with no recorded owner (`dev.tnayuki.dockless.owner`) is owned by the calling process's fs uid and
+gid, as Docker Desktop's osxfs reported it. A dev container's user (`vscode`, 1000) can therefore read and
+write the project, as the devcontainer CLI expects on a Mac, where it does not change the user's uid.
+A `chown` records the owner, root's included, and permission checks use that recorded owner from then on.
+A file made there is recorded as its creator's. Mounts without `caller` (a build's, `--init`'s, tmpfs) show
+the Mac user's files as root's.
 A volume or cache mount has its own database and host objects and no lower layer. Each engine
 opens it as it opens the root. The root's connection routes requests by mount point.
 

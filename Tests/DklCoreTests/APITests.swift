@@ -335,15 +335,16 @@ enum Wire {
             let args = try API.mounts(c)
             let info = API.mountsInfo(c)
             #expect(info.count == 7 && args.count == 7)
-            #expect(args.contains(NSHomeDirectory() + "/src:/src"))
-            #expect(args.contains(NSHomeDirectory() + "/files:/files:ro"))
-            #expect(args.contains("//./dir:/dir:ro"))
+            #expect(args.contains(NSHomeDirectory() + "/src:/src:caller"))
+            #expect(args.contains(NSHomeDirectory() + "/files:/files:ro,caller"))
+            #expect(args.contains("//./dir:/dir:ro,caller"))
             for dst in ["/ram", "/scratch"] { #expect(args.contains(API.tmpfsDir(c, dst) + ":" + dst + ":ro")) }
             #expect(args.contains(Store.volume("unit-cache") + ":/cache:ro"))
             for m in info {
                 let dst = try #require(m["Destination"] as? String)
                 let path = m["Type"] as? String == "tmpfs" ? API.tmpfsDir(c, dst) : m["Source"] as? String ?? ""
-                let suffix = m["RW"] as? Bool == true ? "" : ":ro"
+                let options = (m["RW"] as? Bool == true ? [] : ["ro"]) + (m["Type"] as? String == "bind" ? ["caller"] : [])
+                let suffix = options.isEmpty ? "" : ":" + options.joined(separator: ",")
                 #expect(args.contains("\(path):\(dst)\(suffix)"))
             }
             #expect(API.volumeUsers("~/src").isEmpty && API.volumeUsers("unused").isEmpty)

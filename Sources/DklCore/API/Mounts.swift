@@ -92,10 +92,14 @@ extension API {
         let anonymous = c.hostConfig["DklAnonymousVolumes"] as? [String] ?? []
         return try c.mounts.map { mount in
             let host: String
+            var options = mount.readOnly ? ["ro"] : []
             switch mount.source {
             case .bind(let raw, let path, _):
                 guard let path else { throw APIError(400, "invalid bind source \(raw)") }
                 host = path
+                // the Mac user's own files: owned by whichever container user asks, as Docker Desktop's are
+                // to a devcontainer's vscode (docs/storage.md)
+                options.append("caller")
             case .volume(let name, let explicit):
                 if explicit { try ensureVolume(name, labels: [:], anonymous: anonymous.contains(name)) }
                 host = try Run.volumeSource(name, guest: mount.target, rootfs: c.rootfs, startwd: "/", lower: c.lower)
@@ -103,7 +107,7 @@ extension API {
             case .unsupported(let type): throw APIError(400, "mount type \(type) is not supported")
             case .malformed(let spec): throw APIError(400, "invalid bind \(spec)")
             }
-            return "\(host):\(mount.target)\(mount.readOnly ? ":ro" : "")"
+            return "\(host):\(mount.target)" + (options.isEmpty ? "" : ":" + options.joined(separator: ","))
         }
     }
 
