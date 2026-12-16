@@ -8,6 +8,15 @@ import Testing
 
 @Suite(.serialized) struct ApiTests {
     static let home = "\(Fixture.data)/api-home"
+
+    // The engine hashes the bytes returned by realpath for shared memory.
+    // Foundation can abbreviate a resolved path and change that hash.
+    private static func resolvedHome() throws -> String {
+        let path = try #require(realpath(home, nil))
+        defer { free(path) }
+        return String(cString: path)
+    }
+
     // the test store as this dockless keeps one: one made by a dockless of another store format (a
     // checkout of another version run here) is made anew, its images pulled again; an older one this
     // dockless would only hide, a newer one it may not run at all
@@ -847,7 +856,7 @@ import Testing
         let body: [String: Any] = ["Image": "alpine:3.22", "Cmd": ["sh", "-c", script]]
         let made = try Self.json("POST", "/containers/create?name=livecp", body)
         let id = try #require(made["Id"] as? String).prefix(12)
-        let home = URL(fileURLWithPath: Self.home).resolvingSymlinksInPath().path
+        let home = try Self.resolvedHome()
         let root = "\(home)/c/\(id)/rootfs"
         try FileManager.default.removeItem(atPath: "\(home)/store.noindex/c/\(id)")
         try FileManager.default.createDirectory(atPath: root + "/dev/pts", withIntermediateDirectories: true)
@@ -1520,7 +1529,7 @@ import Testing
         let run = docker(["run", "--rm", "alpine:3.22", "sh", "-c", "echo from-cli; exit 3"])
         #expect(run.stdout.contains("from-cli") && run.status == 3)
         // The root's path and overlay generations and its event ring go with the container.
-        let home = URL(fileURLWithPath: Self.home).resolvingSymlinksInPath().path
+        let home = try Self.resolvedHome()
         func store(_ cidfile: String) throws -> String {
             let id = try String(contentsOfFile: cidfile, encoding: .utf8)
             return "\(home)/store.noindex/c/\(id.prefix(12))"
