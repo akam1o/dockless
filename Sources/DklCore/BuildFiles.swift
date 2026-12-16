@@ -20,7 +20,7 @@ extension Build.Builder {
             if lazy && !skip { try check(store.mkdir((dst as NSString).deletingLastPathComponent, mode: 0o755)) }
             switch sb.st_mode & S_IFMT {
             case S_IFDIR:
-                if !skip { try check(store.mkdir(dst, mode: guestMode(src, sb))) }
+                if !skip { try check(store.mkdir(dst, mode: GuestMetadata.mode(src, sb))) }
                 let names = try FileManager.default.contentsOfDirectory(atPath: src).sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }
                 for name in names {
                     try visit("\(src)/\(name)", rel.isEmpty ? name : "\(rel)/\(name)", lazy: lazy || skip)
@@ -32,22 +32,11 @@ extension Build.Builder {
                 let fd = open(src, O_RDONLY | O_CLOEXEC)
                 guard fd >= 0 else { throw Failure("\(src): \(String(cString: strerror(errno)))") }
                 defer { close(fd) }
-                try check(store.file(dst, from: fd, mode: guestMode(src, sb), uid: 0, gid: 0))
+                try check(store.file(dst, from: fd, mode: GuestMetadata.mode(src, sb), uid: 0, gid: 0))
             default: break
             }
         }
         try visit(root, "", lazy: false)
-    }
-
-    // the mode a stage's file has for the guest: the recorded one (set-ID bits, modes the Mac user
-    // cannot work with), else the Mac's
-    static func guestMode(_ p: String, _ sb: stat) -> mode_t {
-        recordedMode(p).flatMap { mode_t($0, radix: 8) }.map { $0 & 0o7777 } ?? sb.st_mode & 0o7777
-    }
-    static func recordedMode(_ p: String) -> String? {
-        var b = [CChar](repeating: 0, count: 16)
-        let n = getxattr(p, "dev.tnayuki.dockless.mode", &b, b.count - 1, 0, XATTR_NOFOLLOW)
-        return n > 0 ? String(decoding: b.prefix(n).map { UInt8(bitPattern: $0) }, as: UTF8.self) : nil
     }
 
     static func httpFileName(_ url: URL, override: String?) throws -> String {

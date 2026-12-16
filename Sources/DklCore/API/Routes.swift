@@ -251,10 +251,7 @@ extension API {
     static func pathStat(_ host: String, _ path: String) -> String? {
         var st = stat()
         guard lstat(host, &st) == 0 else { return nil }
-        var mode = Int(st.st_mode & 0o777)
-        var b = [CChar](repeating: 0, count: 16)  // the guest's mode, where dockless recorded one (the Mac's file kept usable)
-        let n = getxattr(host, "dev.tnayuki.dockless.mode", &b, b.count - 1, 0, XATTR_NOFOLLOW)
-        if n > 0, let m = Int(String(decoding: b.prefix(n).map { UInt8(bitPattern: $0) }, as: UTF8.self), radix: 8) { mode = m & 0o777 }
+        var mode = Int(GuestMetadata.mode(host, st) & 0o777)
         if (st.st_mode & S_IFMT) == S_IFDIR { mode |= 1 << 31 }
         if (st.st_mode & S_IFMT) == S_IFLNK { mode |= 1 << 27 }
         let link = (st.st_mode & S_IFMT) == S_IFLNK ? ((try? FileManager.default.destinationOfSymbolicLink(atPath: host)) ?? "") : ""

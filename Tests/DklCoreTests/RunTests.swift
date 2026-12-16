@@ -103,6 +103,23 @@ import Testing
         #expect(throws: (any Error).self) { try Run.volumeSource("a/b", guest: "/x", rootfs: root, startwd: "/") }
     }
 
+    @Test func guestFileMode() throws {
+        let file = TestEnv.dir("attributes") + "/file"
+        try Data().write(to: URL(fileURLWithPath: file))
+        try #require(chmod(file, 0o600) == 0)
+        var info = stat()
+        try #require(lstat(file, &info) == 0)
+        #expect(GuestMetadata.mode(file, info) == 0o600)
+        try #require(GuestMetadata.setMode(file, 0o4751))
+        #expect(GuestMetadata.mode(file, info) == 0o4751)
+        try #require(lstat(file, &info) == 0)
+        #expect(info.st_mode & 0o7777 == 0o600)
+        let encoded = try #require(API.pathStat(file, "/tool"))
+        let data = try #require(Data(base64Encoded: encoded))
+        let fields = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(fields["mode"] as? Int == 0o751)
+    }
+
     @Test func launchDirectories() throws {
         let base = TestEnv.dir("dirs")
         let lower = try Store.effectiveLower(nil)

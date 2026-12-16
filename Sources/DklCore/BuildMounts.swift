@@ -170,11 +170,9 @@ extension Build.Builder {
                 close(fd)
                 value.resetBytes(in: 0..<value.count)
                 guard n == value.count else { throw Failure("secret \(m.id): write failed") }
-                let mode = String(m.mode ?? 0o400, radix: 8)
-                setxattr(f, "dev.tnayuki.dockless.mode", mode, mode.utf8.count, 0, XATTR_NOFOLLOW)
+                _ = GuestMetadata.setMode(f, m.mode ?? 0o400)
                 if (m.uid ?? 0) != 0 || (m.gid ?? 0) != 0 {
-                    let v = "\(m.uid ?? 0):\(m.gid ?? 0)"
-                    setxattr(f, "dev.tnayuki.dockless.owner", v, v.utf8.count, 0, XATTR_NOFOLLOW)
+                    _ = GuestMetadata.setOwner(f, uid: m.uid ?? 0, gid: m.gid ?? 0)
                 }
                 vols.append("\(f):\(m.target):ro")
             default: throw Failure("--mount type=\(m.type) is not supported")

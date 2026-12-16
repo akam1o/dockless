@@ -27,11 +27,9 @@ final class SSHMount: @unchecked Sendable {
         guard mkdir(socket.directory, 0o700) == 0 else { throw Failure("cannot create SSH mount directory") }
         do {
             try socket.listen(id, session)
-            let mode = String(mount.mode ?? 0o600, radix: 8)
-            let owner = "\(mount.uid ?? 0):\(mount.gid ?? 0)"
             guard chmod(socket.path, 0o600) == 0,
-                setxattr(socket.path, "dev.tnayuki.dockless.mode", mode, mode.utf8.count, 0, XATTR_NOFOLLOW) == 0,
-                setxattr(socket.path, "dev.tnayuki.dockless.owner", owner, owner.utf8.count, 0, XATTR_NOFOLLOW) == 0
+                GuestMetadata.setMode(socket.path, mount.mode ?? 0o600),
+                GuestMetadata.setOwner(socket.path, uid: mount.uid ?? 0, gid: mount.gid ?? 0)
             else { throw Failure("cannot set SSH socket attributes") }
             return socket
         } catch {

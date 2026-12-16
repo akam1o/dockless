@@ -94,8 +94,7 @@ final class FileSync: ChannelInboundHandler {
             let path = root + "/" + stat.path
             let mode = mode_t(stat.mode & 0o777)
             func preserveMode() throws {
-                let value = String(mode, radix: 8)
-                guard setxattr(path, "dev.tnayuki.dockless.mode", value, value.utf8.count, 0, XATTR_NOFOLLOW) == 0 else {
+                guard GuestMetadata.setMode(path, mode) else {
                     throw Failure("filesync: recording mode")
                 }
             }
