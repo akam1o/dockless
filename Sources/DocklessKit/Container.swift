@@ -40,8 +40,7 @@ public struct Configuration: Sendable {
         // (its pids its own, its first process pid 1. No --accept-execs yet: an exec into it is to come as the
         // server's are, a process the engine makes (docs/exec.md).)
         var a: [String] = tty ? ["-t"] : []
-        a += ["--ids", "\(uid):\(uid):\(uid):\(gid):\(gid):\(gid)"]
-        if !groups.isEmpty { a += ["--groups", groups.map(String.init).joined(separator: ",")] }
+        a += Engine.identityArguments(ids: (uid, gid), groups: groups.isEmpty ? nil : groups)
         if let hostname { a += ["--hostname", hostname] }
         for m in mounts { a += ["-v", "\(m.host):\(m.guest)" + (m.readOnly ? ":ro" : "")] }
         if let image { a += ["--lower", image] }
@@ -81,12 +80,9 @@ public final class Container: @unchecked Sendable {
         init(_ pid: pid_t) { self.pid = pid }
 
         func reap() {
-            var st: Int32 = 0
-            var r: pid_t
-            repeat { r = waitpid(pid, &st, 0) } while r < 0 && errno == EINTR
+            // An embedding app may already have reaped the engine.
+            let s = (try? Engine.waitForExit(pid).code) ?? -1
             done.lock()
-            // -1: reaped by another (SIGCHLD ignored, or a reaper of the app's), its status not ours to have
-            let s = r != pid ? -1 : (st & 0x7f) == 0 ? (st >> 8) & 0xff : 128 + (st & 0x7f)
             status = s
             let ws = waiters
             waiters = []
@@ -152,9 +148,9 @@ public final class Container: @unchecked Sendable {
         for a in c.extraArguments where reserved.contains(a) {
             throw DocklessError("\(a): spawn's own, not an extra argument")
         }
-        let cwd = try Engine.workingDirectory(c.workingDirectory, root: c.root, image: c.image)
+        let cwd = try Engine.launchDirectory(c.workingDirectory, root: c.root, image: c.image)
         let p = try Engine.spawn(
-            c.engineArguments, environment: c.environment, directory: cwd, tty: c.tty, stdin: c.input, size: c.terminalSize,
+            cwd.arguments + c.engineArguments, environment: c.environment, directory: cwd.host, tty: c.tty, stdin: c.input, size: c.terminalSize,
             control: true, executable: c.engine!, hostEnvironment: engineEnvironment())
         let ctr = Container(p, tty: c.tty)
         let end = ctr.end

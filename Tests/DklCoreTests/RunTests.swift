@@ -10,6 +10,12 @@ import Testing
 @Suite(.serialized) struct RunHelperTests {
     init() { _ = TestEnv.home }
 
+    @Test func engineIdentityOptions() {
+        #expect(Engine.identityArguments(ids: (42, 3), groups: [3, 5]) == ["--ids", "42:42:42:3:3:3", "--groups", "3,5"])
+        #expect(Engine.identityArguments(ids: (0, 0), groups: nil) == ["--ids", "0:0:0:0:0:0"])
+        #expect(Engine.identityArguments(ids: nil, groups: []) == ["--groups", ""])
+    }
+
     @Test func childStatus() throws {
         var calls = 0
         let exited = try Run.waitChild(42) { pid, status, _ in
@@ -95,6 +101,26 @@ import Testing
         #expect(try Run.volumeSource("./rel", guest: "/x", rootfs: root, startwd: "/here") == "/here/./rel")
         #expect(try Run.volumeSource("~/x", guest: "/x", rootfs: root, startwd: "/") == NSHomeDirectory() + "/x")
         #expect(throws: (any Error).self) { try Run.volumeSource("a/b", guest: "/x", rootfs: root, startwd: "/") }
+    }
+
+    @Test func launchDirectories() throws {
+        let base = TestEnv.dir("dirs")
+        let lower = try Store.effectiveLower(nil)
+        let plain = base + "/plain"
+        let root = base + "/store"
+        Store.mkdirs(plain)
+        Store.mkdirs(root)
+        try #require(Layers.createStore(root, dev: false))
+        let path = "work//./here/"
+        let host = try Run.workdir(plain, path, lower: lower)
+        #expect(host.host == plain + "/work/here" && host.guest == nil)
+        #expect(host.arguments.isEmpty && Store.isDir(host.host))
+        let store = try Run.workdir(root, path, lower: lower)
+        #expect(store.host == root && store.guest == "/work/here")
+        #expect(store.arguments == ["--workdir", "/work/here"])
+        #expect(!Store.exists(root + "/work"))
+        #expect(Layers.stat(lower: lower, upper: root, "/work/here") != nil)
+        #expect(throws: Failure.self) { try Run.workdir(root, "/bad/../path", lower: lower) }
     }
 
     @Test func volumeLayouts() throws {

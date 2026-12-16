@@ -14,6 +14,15 @@ public struct DocklessError: Error, CustomStringConvertible, Sendable {
 }
 
 public enum Engine {
+    // The engine accepts real, effective and saved IDs for each of uid and gid.
+    // nil leaves a setting at the entry point's default, [] clears the groups.
+    package static func identityArguments(ids: (uid: Int, gid: Int)?, groups: [Int]?) -> [String] {
+        var args: [String] = []
+        if let (uid, gid) = ids { args += ["--ids", "\(uid):\(uid):\(uid):\(gid):\(gid):\(gid)"] }
+        if let groups { args += ["--groups", groups.map(String.init).joined(separator: ",")] }
+        return args
+    }
+
     // this executable, links resolved: the engine an app that calls runIfInvoked() spawns
     public static var executablePath: String {
         var buf = [CChar](repeating: 0, count: 4096)
@@ -36,6 +45,21 @@ public enum Engine {
         guard arguments.count >= 2, arguments[1] == "run" else { return }
         var cargs = arguments.map { strdup($0) } + [nil]
         exit(dkl_main(Int32(arguments.count), &cargs))
+    }
+
+    // A name-store path is meaningful only inside the guest. Pass it as an
+    // option and chdir to the store itself before launching the engine.
+    package struct LaunchDirectory: Sendable {
+        package let host: String
+        package let guest: String?
+        package var arguments: [String] { guest.map { ["--workdir", $0] } ?? [] }
+    }
+
+    package static func launchDirectory(_ wd: String, root: String, image: String? = nil) throws -> LaunchDirectory {
+        let path = try workingDirectory(wd, root: root, image: image)
+        guard image != nil, ns_is_store(root) == 1 else { return LaunchDirectory(host: path, guest: nil) }
+        let components = wd.split(separator: "/").filter { $0 != "." }
+        return LaunchDirectory(host: root, guest: "/" + components.joined(separator: "/"))
     }
 
     // the working directory wd, inside the container: made component by component, refusing ".." and any
@@ -62,6 +86,20 @@ public enum Engine {
             }
         }
         return hostwd
+    }
+
+    // A shell's exit code, and whether the child died by signal (a failed health probe).
+    package static func waitForExit(_ pid: pid_t, wait: (pid_t, UnsafeMutablePointer<Int32>?, Int32) -> pid_t = waitpid) throws -> (code: Int32, signaled: Bool) {
+        var status: Int32 = 0
+        while true {
+            let r = wait(pid, &status, 0)
+            if r == pid { break }
+            let e = errno
+            if r < 0 && e == EINTR { continue }
+            throw DocklessError("waitpid(\(pid)): \(String(cString: strerror(e)))")
+        }
+        let sig = status & 0x7f
+        return sig == 0 ? ((status >> 8) & 0xff, false) : (128 + sig, true)
     }
 
     public struct Process: Sendable {

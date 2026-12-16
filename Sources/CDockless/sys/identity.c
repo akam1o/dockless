@@ -32,8 +32,7 @@ int ids_cap(int cap) {
 struct dkl_caps *sys_caps(void) { return &caps_global; }
 
 void sys_set_ids(const char *spec) {
-  sscanf(spec, "%u:%u:%u:%u:%u:%u", &ruid, &euid, &suid, &rgid, &egid, &sgid);
-  fsuid = euid; fsgid = egid;
+  ids_set(IDS, spec);
   __atomic_store_n(&ids_pflags()->undumpable, 0, __ATOMIC_RELAXED);  // (dumpable again, as after an exec)
   ids_exec_caps(IDS, CAPS);  // (the first process's, as an exec gives them)
 }

@@ -513,18 +513,6 @@ public enum Store {
     static func containerDir(_ id: String) -> String { "\(home)/c/\(id)" }
     // a container's root: store.noindex or the layout before 0.4.0 (docs/storage.md)
     static func storeRoot(_ id: String) -> String { "\(home)/store.noindex/c/\(id)" }
-    // a path in a name store's root (as Layers.up gives one): the root, and the guest path
-    static func inNameStore(_ path: String) -> (String, String)? {
-        guard path.hasPrefix("\(home)/store.noindex/") else { return nil }
-        var i = path.startIndex
-        while let s = path[path.index(after: i)...].firstIndex(of: "/") ?? (i < path.endIndex ? path.endIndex : nil) {
-            let root = String(path[..<s])
-            if Layers.isStore(root) { return (root, s == path.endIndex ? "/" : String(path[s...])) }
-            if s == path.endIndex { break }
-            i = s
-        }
-        return nil
-    }
     static func cachePaths(_ id: String) -> (old: String, store: String) {
         let key = sha256(Data(id.utf8))
         return ("\(home)/b/mounts/\(key)", "\(home)/store.noindex/m/\(key)")

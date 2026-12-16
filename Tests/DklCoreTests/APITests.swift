@@ -135,12 +135,12 @@ enum Wire {
         let exec = Exec(id: "e1", ctr: c.id, body: ["Cmd": ["sh", "-c", "id"], "User": "3:4"])
         let probe = Exec(id: "", ctr: c.id, body: ["Cmd": ["true"]])
         try running(try args(nil))
-        #expect(try args(exec) == ["--exec", "--ids", "3:3:3:4:4:4", "--groups", "4", c.rootfs, "sh", "-c", "id"])
+        #expect(try args(exec) == ["--workdir", "/", "--exec", "--ids", "3:3:3:4:4:4", "--groups", "4", c.rootfs, "sh", "-c", "id"])
         try running(["--path-cache", "1"])  // an engine of a dockless before execs in it
         #expect(throws: APIError.self) { try args(exec) }
         try running(["--path-cache", "1", c.rootfs, "sh", "--accept-execs"])  // (the guest's argument, not the engine's option)
         #expect(throws: APIError.self) { try args(exec) }
-        #expect(try args(probe).starts(with: ["--exec"]))  // (made with the run it is for: a new engine's)
+        #expect(try args(probe).starts(with: ["--workdir", "/", "--exec"]))  // (made with the run it is for: a new engine's)
     }
 
     @Test func soundSelection() throws {

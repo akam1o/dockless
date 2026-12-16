@@ -57,16 +57,18 @@ extension API {
         if !l.env.contains(where: { $0.hasPrefix("HOME=") }) { l.env.append("HOME=\(home)") }
         if (e?.tty ?? c.tty) && !l.env.contains(where: { $0.hasPrefix("TERM=") }) { l.env.append("TERM=xterm") }
         if !l.env.contains(where: { $0.hasPrefix("HOSTNAME=") }) { l.env.append("HOSTNAME=\(c.config["Hostname"] as? String ?? c.short)") }
-        l.cwd = try Run.workdir(c.rootfs, e?.workdir ?? (c.config["WorkingDir"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "/", lower: c.lower)
+        let directory = try Run.workdir(c.rootfs, e?.workdir ?? (c.config["WorkingDir"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "/", lower: c.lower)
 
         // (as Docker resolves them for a container's processes, root's too: HostConfig.GroupAdd added)
         let groups = try accounts.userGroups(user ?? "root", gid: gid, extra: c.hostConfig["GroupAdd"] as? [String] ?? [])
-            .map(String.init).joined(separator: ",")
+        let identity = Engine.identityArguments(ids: (uid, gid), groups: groups)
         // its bounding set, as Docker's: HostConfig.CapAdd, CapDrop and Privileged (an exec's too)
         let caps = try Run.capabilities(
             add: c.hostConfig["CapAdd"] as? [String] ?? [], drop: c.hostConfig["CapDrop"] as? [String] ?? [],
             privileged: c.hostConfig["Privileged"] as? Bool ?? false)
-        var a: [String] = (e?.tty ?? c.tty) ? ["-t"] : []
+        l.cwd = directory.host
+        var a = directory.arguments
+        if e?.tty ?? c.tty { a.append("-t") }
         // an exec: a process the container's engine makes (vm/exec.c), as the container's like the rest; its client
         // needs only what is its own (the container's mounts, network, limits and the rest are the engine's). A
         // health check's probe (an Exec of no id, made with the run it is for) too. Not an engine that makes none:
@@ -77,7 +79,7 @@ extension API {
             guard e.id.isEmpty || options?.contains("--accept-execs") == true else {
                 throw APIError(409, "Container \(c.id) was started by an older dockless, which does not run execs in its container: restart it to exec in it")
             }
-            l.args = a + ["--exec", "--ids", "\(uid):\(uid):\(uid):\(gid):\(gid):\(gid)", "--groups", groups, c.rootfs] + e.cmd
+            l.args = a + ["--exec"] + identity + [c.rootfs] + e.cmd
             return l
         }
         l.gpuDirectory = try gpuDirectory(c.hostConfig)
@@ -85,8 +87,9 @@ extension API {
         if try soundRequested(c.hostConfig) {
             a += ["--device", "/dev/snd"]
         }
+        a += ["--path-cache", "1"] + identity
         a += [
-            "--path-cache", "1", "--ids", "\(uid):\(uid):\(uid):\(gid):\(gid):\(gid)", "--groups", groups, "--caps", String(caps, radix: 16),
+            "--caps", String(caps, radix: 16),
             "--net", netDir, "--ip", c.ip, "--hosts", "hosts.\(c.short)", "--hostname", c.config["Hostname"] as? String ?? c.short,
         ]
         a += ["--unsupported", Unsupported.file(c.cdir)]  // what it lacks, the container's and its execs' together
@@ -162,28 +165,13 @@ extension API {
 
     static func dim(_ n: Int) -> UInt16 { UInt16(clamping: max(1, n)) }
 
-    struct Child {
-        var pid: pid_t = 0
-        var control: Int32 = -1  // the engine's --control-fd: Linux signal numbers for the guest's first process
-        var stdin: Int32 = -1  // to write the process's input (the pty when a terminal)
-        var out: [(fd: Int32, stream: UInt8)] = []
-    }
-
     // the engine with l, in a session of its own; its stdio a terminal (tty) or pipes, stdin a pipe
     // only when it is to be given input (DocklessKit's Engine.spawn)
-    static func spawn(_ l: Launch, tty: Bool, stdin: Bool, size: (Int, Int)? = nil, control: Bool = false) throws -> Child {
-        // (in a name store, the working directory has no host directory: the engine runs in the root, told it)
-        var args = l.args
-        var dir = l.cwd
-        if let (root, guest) = Store.inNameStore(l.cwd) {
-            dir = root
-            args = ["--workdir", guest] + args
-        }
+    static func spawn(_ l: Launch, tty: Bool, stdin: Bool, size: (Int, Int)? = nil, control: Bool = false) throws -> Engine.Process {
         do {
-            let p = try Engine.spawn(
-                args, environment: l.env, directory: dir, tty: tty, stdin: stdin, size: size.map { (rows: $0.0, columns: $0.1) },
+            return try Engine.spawn(
+                l.args, environment: l.env, directory: l.cwd, tty: tty, stdin: stdin, size: size.map { (rows: $0.0, columns: $0.1) },
                 control: control, executable: Run.selfPath, gpuDirectory: l.gpuDirectory)
-            return Child(pid: p.pid, control: p.control, stdin: p.stdin, out: p.output.map { ($0.fd, $0.stream) })
         } catch let e as DocklessError {
             throw APIError(500, e.message)
         }

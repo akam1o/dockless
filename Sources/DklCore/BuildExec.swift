@@ -15,15 +15,10 @@ extension Build.Builder {
             a += ["--net", network, "--ip", "10.89.0.2"]
         }
         let accounts = Run.Accounts(st.root, lower: st.lower)
-        var gid = 0
-        if !st.user.isEmpty {  // its ids as a container's (Run.lookupUser: a uid's passwd group, a group's name)
-            let u = try accounts.lookupUser(st.user)
-            gid = u.gid
-            a += ["--ids", "\(u.uid):\(u.uid):\(u.uid):\(gid):\(gid):\(gid)"]
-        }
-        // its supplementary groups and its capabilities, as a container's (Run.userGroups, Docker's default)
+        let user = try st.user.isEmpty ? nil : accounts.lookupUser(st.user)
+        let groups = try accounts.userGroups(st.user.isEmpty ? "root" : st.user, gid: user?.gid ?? 0)
+        a += Engine.identityArguments(ids: user.map { ($0.uid, $0.gid) }, groups: groups)
         a += ["--caps", String(Run.capDefault, radix: 16)]
-        a += ["--groups", try accounts.userGroups(st.user.isEmpty ? "root" : st.user, gid: gid).map(String.init).joined(separator: ",")]
         a += try API.ulimits(["Ulimits": limits])
         for v in volumes { a += ["-v", v] }
         var env: [String] = []
@@ -33,17 +28,18 @@ extension Build.Builder {
         a.append(st.root)
         a += argv
         let wd = Self.cleanPath(st.workdir)
-        guard try Self.layerDir(st, wd) != nil else { throw Failure("WORKDIR \(st.workdir) is not a plain directory") }
+        _ = try Self.stageStore(st)
+        let directory = try Run.workdir(st.root, wd, lower: st.lower)
         // what the step asked for that dockless lacks: said after it, the layer it made perhaps not Docker's
         let lacks = NSTemporaryDirectory() + "dockless-run-\(UUID().uuidString).unsupported"
         defer { unlink(lacks) }
         a.insert(contentsOf: ["--unsupported", lacks], at: 1)
-        a.insert(contentsOf: ["--workdir", wd], at: 1)
+        a.insert(contentsOf: directory.arguments, at: 1)
         let r: Int32
         if let step {
-            r = try Run.spawnSelf(a, env: env, in: st.root, stdin: false, output: step.write)
+            r = try Run.spawnSelf(a, env: env, in: directory.host, stdin: false, output: step.write)
         } else {
-            r = try spawn(a, env, st.root)
+            r = try spawn(a, env, directory.host)
         }
         let es = Unsupported.read(lacks)
         if !es.isEmpty { warn("dockless build:   unsupported here: \(Unsupported.summary(es))") }

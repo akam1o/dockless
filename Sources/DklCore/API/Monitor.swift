@@ -5,6 +5,7 @@
 // server reads the files and comes and goes; the monitor stays while the container runs, and ends
 // with it. An exec has a monitor too, for one run.
 import Darwin
+import DocklessKit
 import Foundation
 
 struct MonitorSpec: Codable {
@@ -73,7 +74,7 @@ final class Monitor: @unchecked Sendable {
     let spec: MonitorSpec
     var st = MonitorState()
     let cond = NSCondition()
-    var child: API.Child?
+    var child: Engine.Process?
     var stopping = false
     var attached: [(conn: Conn, out: Bool, err: Bool)] = []
     var replaying: [Conn] = []  // attaching clients sent the log (cond)
@@ -145,7 +146,7 @@ final class Monitor: @unchecked Sendable {
                 Store.mkdirs(d)
                 chmod(d, 0o1777)
             }
-            let ch: API.Child
+            let ch: Engine.Process
             do {
                 ch = try API.spawn(
                     API.Launch(args: spec.args, env: spec.env, cwd: spec.cwd, gpuDirectory: spec.gpuDirectory),
@@ -168,7 +169,7 @@ final class Monitor: @unchecked Sendable {
             child = ch
             stdinClosed = false
             let g = DispatchGroup()
-            for o in ch.out {
+            for o in ch.output {
                 g.enter()
                 Thread.detachNewThread {
                     self.pump(o.fd, o.stream, close: !self.spec.tty)
@@ -617,7 +618,7 @@ final class Monitor: @unchecked Sendable {
             let olock = NSLock()  // (its readers may outlast the probe: out read under it)
             if let ch {
                 let g = DispatchGroup()
-                for o in ch.out {
+                for o in ch.output {
                     g.enter()
                     Thread.detachNewThread {
                         var b = [UInt8](repeating: 0, count: 4096)

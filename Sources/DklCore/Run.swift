@@ -73,29 +73,10 @@ public enum Run {
 
     // this program, which is also the engine; unit tests stand a script in for it
     nonisolated(unsafe) static var selfOverride: String?
-    static var selfPath: String {
-        if let o = selfOverride { return o }
-        var buf = [CChar](repeating: 0, count: 4096)
-        var size = UInt32(buf.count)
-        if _NSGetExecutablePath(&buf, &size) == 0, let r = realpath(buf, nil) {
-            defer { free(r) }
-            return String(cString: r)
-        }
-        return CommandLine.arguments[0]
-    }
+    static var selfPath: String { selfOverride ?? Engine.executablePath }
 
-    // A shell's exit code, and whether the child died by signal (a failed health probe).
     static func waitChild(_ pid: pid_t, wait: (pid_t, UnsafeMutablePointer<Int32>?, Int32) -> pid_t = waitpid) throws -> (code: Int32, signaled: Bool) {
-        var status: Int32 = 0
-        while true {
-            let r = wait(pid, &status, 0)
-            if r == pid { break }
-            let e = errno
-            if r < 0 && e == EINTR { continue }
-            throw Failure("waitpid(\(pid)): \(String(cString: strerror(e)))")
-        }
-        let sig = status & 0x7f
-        return sig == 0 ? ((status >> 8) & 0xff, false) : (128 + sig, true)
+        do { return try Engine.waitForExit(pid, wait: wait) } catch let e as DocklessError { throw Failure(e.message) }
     }
 
     // this program with args, in dir; env goes as `--env-fd 3` (the option is put first), never on the
@@ -174,10 +155,8 @@ public enum Run {
         return try waitChild(pid).code
     }
 
-    // the working directory, inside the container: made component by component, refusing ".." and any
-    // symlink on the way, so an image cannot have it created outside the root; its host path
-    static func workdir(_ rootfs: String, _ wd: String, lower: String? = nil) throws -> String {
-        do { return try Engine.workingDirectory(wd, root: rootfs, image: lower) } catch let e as DocklessError { throw Failure(e.message) }
+    static func workdir(_ rootfs: String, _ wd: String, lower: String? = nil) throws -> Engine.LaunchDirectory {
+        do { return try Engine.launchDirectory(wd, root: rootfs, image: lower) } catch let e as DocklessError { throw Failure(e.message) }
     }
 
     static func bindPath(_ src: String, startwd: String) -> String? {
