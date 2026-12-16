@@ -5,6 +5,7 @@
 // With a terminal (-t, its stdin a pty, taken as its controlling terminal if it has none yet),
 // what the pty's line discipline sends it (^C, ^\, ^Z, a resize, the hangup) is for the exec's terminal.
 #include "run.h"
+#include "exec_protocol.h"
 #include <dispatch/dispatch.h>
 #include <sys/ioctl.h>
 #include <sys/un.h>
@@ -12,48 +13,18 @@
 
 static int xfd = -1;
 
-static void send_rec(char op, int v) {
-  struct dkl_xrec r = {.op = op, .v = v};
-  for (size_t off = 0; off < sizeof r;) {
-    ssize_t k = write(xfd, (char *)&r + off, sizeof r - off);
-    if (k > 0) off += (size_t)k;
-    else if (k < 0 && errno == EINTR) continue;
-    else return;
-  }
-}
-
 static int tty_mode;
 static void relay(int sig) {
   switch (sig) {  // (Linux's numbers)
-    case SIGTERM: send_rec('s', 15); break;
-    case SIGUSR1: send_rec('s', 9); break;  // (the monitor's: the process killed, which a SIGKILL of this one could not pass on)
-    case SIGINT: send_rec(tty_mode ? 'f' : 's', 2); break;
-    case SIGQUIT: send_rec(tty_mode ? 'f' : 's', 3); break;
-    case SIGTSTP: send_rec(tty_mode ? 'f' : 's', 20); break;
-    case SIGWINCH: if (tty_mode) send_rec('f', 28); break;
-    case SIGHUP: if (tty_mode) send_rec('h', 0); else send_rec('s', 1); break;
+    case SIGTERM: exec_send_record(xfd, 's', 15); break;
+    case SIGUSR1: exec_send_record(xfd, 's', 9); break;  // (the monitor's: the process killed, which a SIGKILL of this one could not pass on)
+    case SIGINT: exec_send_record(xfd, tty_mode ? 'f' : 's', 2); break;
+    case SIGQUIT: exec_send_record(xfd, tty_mode ? 'f' : 's', 3); break;
+    case SIGTSTP: exec_send_record(xfd, tty_mode ? 'f' : 's', 20); break;
+    case SIGWINCH: if (tty_mode) exec_send_record(xfd, 'f', 28); break;
+    case SIGHUP: if (tty_mode) exec_send_record(xfd, 'h', 0); else exec_send_record(xfd, 's', 1); break;
     default: break;  // SIGTTIN, SIGTTOU: this process neither reads nor stops
   }
-}
-
-// the fields: flags, ids, groups, working directory, argc, argv..., the environment (each NUL-terminated)
-static char *message(int tty, const char *ids, const char *groups, const char *cwd, char **envp, char *const argv[], size_t *len) {
-  size_t n = 0;
-  int argc = 0;
-  char num[16];
-  while (argv[argc]) argc++;
-  snprintf(num, sizeof num, "%d", argc);
-  const char *head[5] = {tty ? "t" : "", ids, groups, cwd, num};
-  for (int k = 0; k < 5; k++) n += strlen(head[k]) + 1;
-  for (int k = 0; k < argc; k++) n += strlen(argv[k]) + 1;
-  for (char **e = envp; e && *e; e++) n += strlen(*e) + 1;
-  char *m = malloc(n), *p = m;
-  if (!m) return NULL;
-  for (int k = 0; k < 5; k++) p = stpcpy(p, head[k]) + 1;
-  for (int k = 0; k < argc; k++) p = stpcpy(p, argv[k]) + 1;
-  for (char **e = envp; e && *e; e++) p = stpcpy(p, *e) + 1;
-  *len = n;
-  return m;
 }
 
 int dkl_exec_client(pid_t engine, const char *root, const char *ids, const char *groups, int tty, char **envp, char *const argv[]) {
@@ -121,45 +92,16 @@ int dkl_exec_client(pid_t engine, const char *root, const char *ids, const char 
   }
   tty_mode = tty;
 
-  size_t len;
-  char *m = message(tty, ids, groups, cwd, envp, argv, &len);
-  if (!m) return 126;
-  struct dkl_xhdr h = {.magic = DKL_EXEC_MAGIC, .proto = DKL_EXEC_PROTO, .len = (uint32_t)len};
-  struct iovec iov[2] = {{&h, sizeof h}, {m, len}};
-  union { struct cmsghdr c; char b[CMSG_SPACE(3 * sizeof(int))]; } cm;
-  memset(&cm, 0, sizeof cm);
-  struct msghdr msg = {.msg_iov = iov, .msg_iovlen = 2, .msg_control = cm.b, .msg_controllen = sizeof cm.b};
-  struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
-  c->cmsg_level = SOL_SOCKET;
-  c->cmsg_type = SCM_RIGHTS;
-  c->cmsg_len = CMSG_LEN(3 * sizeof(int));
-  int fds[3] = {0, 1, 2};
-  memcpy(CMSG_DATA(c), fds, sizeof fds);
-  // (the fds go with the first bytes; what sendmsg left is the rest of the fields)
-  size_t total = sizeof h + len, sent = 0;
-  while (sent < total) {
-    ssize_t k;
-    if (!sent) k = sendmsg(xfd, &msg, 0);
-    else if (sent < sizeof h) k = write(xfd, (char *)&h + sent, sizeof h - sent);
-    else k = write(xfd, m + (sent - sizeof h), total - sent);
-    if (k < 0 && errno == EINTR) continue;
-    if (k <= 0) { fprintf(stderr, "dockless: exec: the container's engine went away\n"); return 126; }
-    sent += (size_t)k;
+  const int fds[3] = {0, 1, 2};
+  if (exec_send_request(xfd, fds, tty, ids, groups, cwd, argv, envp)) {
+    fprintf(stderr, "dockless: exec: could not send request to the container's engine\n");
+    return 126;
   }
-  free(m);
   dispatch_resume(rq);  // (the signals relayed only now)
   // what the engine says: its pid, then its wait status; or why there is none
-  char buf[sizeof(struct dkl_xrec)];
-  size_t have = 0;
   for (;;) {
-    ssize_t k = read(xfd, buf + have, sizeof buf - have);
-    if (k < 0 && errno == EINTR) continue;
-    if (k <= 0) return 137;  // the engine gone with the process (the container stopped): killed, as Docker has it
-    have += (size_t)k;
-    if (have < sizeof buf) continue;
-    have = 0;
     struct dkl_xrec r;
-    memcpy(&r, buf, sizeof r);
+    if (exec_read_record(xfd, &r)) return 137;  // the engine gone with the container
     switch (r.op) {
       case 'x': return (r.v & 0x7f) ? 128 + (r.v & 0x7f) : (r.v >> 8) & 0xff;
       case 'e': return r.v;

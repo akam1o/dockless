@@ -21,6 +21,8 @@ extension Engine {
     @Suite struct VMProcessTests {
         init() { dkl_test_vm_memory() }
 
+        @Test func execWireFormat() { #expect(dkl_test_exec_protocol() == 0) }
+        @Test func execVersionMismatch() { #expect(dkl_test_exec_versions() == 0) }
         @Test func execWatchReleasedOnEOF() { #expect(dkl_test_exec_watch() == 0) }
 
         @Test func fdTablesShareHostFds() {

@@ -66,12 +66,6 @@ extern const char *dkl_workdir;  // vm/task.c: the first process's working direc
 extern int dkl_control_fd;  // vm/signal.c: a server's control fd (--control-fd), or -1
 extern int dkl_accept_execs;  // vm/exec.c: --accept-execs, docker exec's processes made in this engine
 int dkl_exec_socket_path(const char *root, char *out, size_t n);  // vm/exec.c: the socket of root's engine (0, or -1)
-// what a client and the engine say (vm/exec.c): the header (then len bytes of NUL-separated fields, stdin, stdout and
-// stderr with it), then records both ways. DKL_EXEC_PROTO changes with any of it: an engine that speaks another answers 'v'
-#define DKL_EXEC_MAGIC 0x786c6b64u  // "dklx"
-#define DKL_EXEC_PROTO 1
-struct dkl_xhdr { uint32_t magic, proto, len, pad; };
-struct dkl_xrec { char op, pad[3]; int32_t v; };
 int vm_exec_listen(void);  // vm/exec.c: before the sandbox, with --accept-execs: the socket bound (-1: said, no execs)
 const char *vm_exec_socket(void);  // its path, NULL for none (the sandbox lets it be listened on)
 int vm_launch_error(int fd, const char *name, int r, int is_exec);  // negative Linux errno to diagnostic and exit status

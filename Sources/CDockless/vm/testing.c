@@ -2,6 +2,72 @@
 // never run, for the parts of vm/ that need no vCPU. Nothing in dockless calls these.
 #include "vm.h"
 #include <dockless_testing.h>
+#include "../exec_protocol.h"
+#include <sys/socket.h>
+
+// Keep a fixed version-1 sample as well as a round trip through the current codec.
+int dkl_test_exec_protocol(void) {
+  int pair[2], result = -1;
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return -1;
+  struct exec_request req = {.fds = {-1, -1, -1}};
+  struct timeval timeout = {.tv_sec = 2};
+  for (int i = 0; i < 2; i++) if (setsockopt(pair[i], SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout)) goto done;
+  int fds[] = {pair[0], pair[1], pair[0]};
+  char *args[] = {"echo", "", "three", NULL}, *env[] = {"A=1", "B=", NULL};
+  const char fields[] = "t\0" "1:1:1:2:2:2\0" "2,3\0" "=/a\0" "3\0" "echo\0\0three\0A=1\0B=";
+  const uint32_t header[] = {0x786c6b64u, 1, sizeof fields, 0};
+  char sample[sizeof header + sizeof fields];
+  if (exec_send_request(pair[0], fds, 1, "1:1:1:2:2:2", "2,3", "=/a", args, env)) goto done;
+  if (recv(pair[1], sample, sizeof sample, MSG_WAITALL) != sizeof sample ||
+      memcmp(sample, header, sizeof header) || memcmp(sample + sizeof header, fields, sizeof fields)) goto done;
+
+  // Send just the first byte with the three descriptors. The rest of the header
+  // and body arrive separately, as after a short sendmsg.
+  struct iovec iov = {sample, 1};
+  union { struct cmsghdr c; char b[CMSG_SPACE(sizeof fds)]; } cm = {0};
+  struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = cm.b, .msg_controllen = sizeof cm.b};
+  struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+  c->cmsg_level = SOL_SOCKET;
+  c->cmsg_type = SCM_RIGHTS;
+  c->cmsg_len = CMSG_LEN(sizeof fds);
+  memcpy(CMSG_DATA(c), fds, sizeof fds);
+  if (sendmsg(pair[0], &msg, 0) != 1 ||
+      write(pair[0], sample + 1, sizeof sample - 1) != sizeof sample - 1 ||
+      exec_read_request(pair[1], &req)) goto done;
+  if (!req.tty || strcmp(req.ids, "1:1:1:2:2:2") || strcmp(req.groups, "2,3") || strcmp(req.cwd, "=/a") ||
+      !req.argv[0] || !req.argv[1] || !req.argv[2] || strcmp(req.argv[0], "echo") || *req.argv[1] || strcmp(req.argv[2], "three") || req.argv[3] ||
+      !req.envp[0] || !req.envp[1] || strcmp(req.envp[0], "A=1") || strcmp(req.envp[1], "B=") || req.envp[2]) goto done;
+  struct dkl_xrec reply;
+  if (exec_send_record(req.fds[1], 'x', 42 << 8) || exec_read_record(req.fds[0], &reply) ||
+      reply.op != 'x' || reply.v != (42 << 8)) goto done;
+  if (exec_send_record(req.fds[2], 's', 15) || exec_read_record(pair[1], &reply) ||
+      reply.op != 's' || reply.v != 15) goto done;
+  result = 0;
+done:
+  exec_dispose_request(&req);
+  close(pair[0]);
+  close(pair[1]);
+  return result;
+}
+
+int dkl_test_exec_versions(void) {
+  int pair[2], result = -1;
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return -1;
+  struct dkl_xhdr h = {.magic = DKL_EXEC_MAGIC, .proto = DKL_EXEC_PROTO + 1};
+  struct dkl_xrec reply;
+  struct exec_request req;
+  if (write(pair[0], &h, sizeof h) != sizeof h || shutdown(pair[0], SHUT_WR)) goto done;
+  int r = exec_read_request(pair[1], &req);
+  exec_dispose_request(&req);
+  if (!r || write(pair[1], "x", 1) != 1 || shutdown(pair[1], SHUT_WR) || exec_read_record(pair[0], &reply) ||
+      reply.op != 'v' || reply.v != DKL_EXEC_PROTO) goto done;
+  if (exec_read_record(pair[0], &reply) == 0) goto done;
+  result = 0;
+done:
+  close(pair[0]);
+  close(pair[1]);
+  return result;
+}
 
 static void test_memory(void);
 

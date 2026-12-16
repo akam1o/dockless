@@ -16,6 +16,7 @@
 // version of it the client speaks, and an engine that speaks another answers with its own instead (the
 // client tells the container to be restarted).
 #include "vm.h"
+#include "../exec_protocol.h"
 #include <sys/socket.h>
 #include <sys/un.h>
 
@@ -99,15 +100,6 @@ static void xput(struct xconn *x) {
   close(x->fd);
   free(x);
 }
-static void xsend(int fd, char op, int32_t v) {
-  struct dkl_xrec r = {.op = op, .v = v};
-  for (size_t off = 0; off < sizeof r;) {
-    ssize_t k = write(fd, (char *)&r + off, sizeof r - off);
-    if (k > 0) off += (size_t)k;
-    else if (k < 0 && errno == EINTR) continue;
-    else return;  // (the client gone: nothing to tell)
-  }
-}
 // proc_lock held
 static void xrecord(struct xconn *x, const struct dkl_xrec *r) {
   if (x->done || r->v < 0 || r->v > 64) return;
@@ -166,27 +158,6 @@ int dkl_test_exec_watch(void) {
   return ok ? 0 : -1;
 }
 
-// the first message whole (its header, then its fields), and the fds that came with it
-static int xread(int c, void *buf, size_t n, int fds[3], int *nfd) {
-  size_t off = 0;
-  while (off < n) {
-    struct iovec iov = {(char *)buf + off, n - off};
-    union { struct cmsghdr h; char b[CMSG_SPACE(3 * sizeof(int))]; } cm;
-    struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = fds ? cm.b : NULL, .msg_controllen = fds ? sizeof cm.b : 0};
-    ssize_t k = recvmsg(c, &m, 0);
-    if (k < 0 && errno == EINTR) continue;
-    if (k <= 0) return -1;
-    for (struct cmsghdr *h = fds ? CMSG_FIRSTHDR(&m) : NULL; h; h = CMSG_NXTHDR(&m, h))
-      if (h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_RIGHTS)
-        for (size_t i = 0; i < (h->cmsg_len - CMSG_LEN(0)) / sizeof(int); i++) {
-          int fd = ((int *)CMSG_DATA(h))[i];
-          if (*nfd < 3) fds[(*nfd)++] = fd; else close(fd);
-        }
-    off += (size_t)k;
-  }
-  return 0;
-}
-
 // Resolve the working directory before searching PATH. A failed chdir ends the exec.
 int vm_exec_cwd(int err, const char *cwd, char *host, char *guest) {
   int r = sys_chdir_path(cwd, host, guest);
@@ -198,42 +169,25 @@ int vm_exec_cwd(int err, const char *cwd, char *host, char *guest) {
 
 static void *serve(void *arg) {
   int c = (int)(intptr_t)arg;
-  int fds[3] = {-1, -1, -1}, nfd = 0;
-  char *msg = NULL, **argv = NULL, **envp = NULL;
   uid_t u;
   gid_t g;
-  struct dkl_xhdr h;
   int one = 1;
   setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
-  if (getpeereid(c, &u, &g) || u != getuid()) goto out;  // the same user's dockless only
-  if (xread(c, &h, sizeof h, fds, &nfd) || h.magic != DKL_EXEC_MAGIC) goto out;
-  if (h.proto != DKL_EXEC_PROTO) { xsend(c, 'v', DKL_EXEC_PROTO); goto out; }
-  if (nfd != 3 || h.len > (64u << 20) || !(msg = malloc(h.len + 1)) || xread(c, msg, h.len, NULL, NULL)) goto out;
-  msg[h.len] = 0;
-  // the fields: flags ("t": a terminal), ids, groups, working directory (host path), argc, argv..., then the environment
-  char *f[5];
-  size_t at = 0;
-  for (int k = 0; k < 5; k++) { if (at >= h.len) goto out; f[k] = msg + at; at += strlen(msg + at) + 1; }
-  int argc = atoi(f[4]);
-  if (argc < 1 || argc > 65536) goto out;
-  argv = calloc((size_t)argc + 1, sizeof *argv);
-  for (int k = 0; k < argc; k++) { if (at >= h.len) goto out; argv[k] = msg + at; at += strlen(msg + at) + 1; }
-  size_t ne = 0;
-  for (size_t p = at; p < h.len; p += strlen(msg + p) + 1) ne++;
-  envp = calloc(ne + 1, sizeof *envp);
-  for (size_t k = 0; k < ne; k++) { envp[k] = msg + at; at += strlen(msg + at) + 1; }
-  int tty = strchr(f[0], 't') != NULL;
-
+  if (getpeereid(c, &u, &g) || u != getuid()) { close(c); return NULL; }
+  struct exec_request req;
+  if (exec_read_request(c, &req)) goto out;
+  int *fds = req.fds;
+  char **argv = req.argv, **envp = req.envp;
   int err = dup(fds[2]);  // what goes wrong, said where the exec's stderr goes
   char gc[4096];
-  if (f[3][0] == '=') strlcpy(gc, f[3] + 1, sizeof gc);  // (a guest path: client.c)
-  else sys_host_to_guest(f[3], gc, sizeof gc);
+  if (req.cwd[0] == '=') strlcpy(gc, req.cwd + 1, sizeof gc);  // (a guest path: client.c)
+  else sys_host_to_guest(req.cwd, gc, sizeof gc);
   proc_t *p = calloc(1, sizeof *p);
   p->dump_filter = 0x33;
   rlim_init(p);  // (the container's, as runc gives an exec)
   p->ids = *sys_ids();
-  ids_set(&p->ids, f[1]);
-  ids_set_groups(&p->ids, f[2]);
+  ids_set(&p->ids, req.ids);
+  ids_set_groups(&p->ids, req.groups);
   // its user's, from here to its start (its working directory's and its program's checks, as runc's are made
   // after it takes the exec's user): this thread's identities, the caps an exec gives them
   struct dkl_caps xcaps = *sys_caps();
@@ -252,7 +206,7 @@ static void *serve(void *arg) {
   if (status) {
     dkl_ids_cur = NULL;
     dkl_caps_cur = NULL;
-    xsend(c, 'e', status);
+    exec_send_record(c, 'e', status);
     close(err);
     free(p);
     goto out;
@@ -269,13 +223,13 @@ static void *serve(void *arg) {
     files_put(p->files);
     pthread_mutex_unlock(&proc_lock);
     dprintf(err, "dockless: exec: the container has as many processes as it can\n");
-    xsend(c, 'e', 126);
+    exec_send_record(c, 'e', 126);
     close(err);
     free(p); free(x);
     goto out;
   }
   x->pid = p->pid;
-  if (tty) x->term = vm_tty_attach(fd_host(p, 0), p->sid);  // its controlling terminal, its group in the foreground
+  if (req.tty) x->term = vm_tty_attach(fd_host(p, 0), p->sid);  // its controlling terminal, its group in the foreground
   pthread_mutex_unlock(&proc_lock);
   int r = proc_launch(p, path, argv, envp);
   dkl_ids_cur = NULL;
@@ -288,13 +242,13 @@ static void *serve(void *arg) {
     vm_tty_detach(x->term);
     proc_reap_locked(p);
     pthread_mutex_unlock(&proc_lock);
-    xsend(c, 'e', status);
+    exec_send_record(c, 'e', status);
     close(err);
     free(x);
     goto out;
   }
   close(err);
-  xsend(c, 'p', x->pid);
+  exec_send_record(c, 'p', x->pid);
   x->refs = 2;
   dispatch_resume(xwatch(x));
   pthread_mutex_lock(&proc_lock);
@@ -303,14 +257,13 @@ static void *serve(void *arg) {
   x->done = 1;
   proc_reap_locked(p);
   pthread_mutex_unlock(&proc_lock);
-  xsend(c, 'x', st);
+  exec_send_record(c, 'x', st);
   xput(x);
-  free(msg); free(argv); free(envp);
+  exec_dispose_request(&req);
   return NULL;
 out:
-  for (int k = 0; k < 3; k++) if (fds[k] >= 0) close(fds[k]);
   close(c);
-  free(msg); free(argv); free(envp);
+  exec_dispose_request(&req);
   return NULL;
 }
 
