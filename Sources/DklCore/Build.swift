@@ -67,7 +67,6 @@ enum Build {
         var checkedImages: [String: String] = [:]
         var links: [String: BuildEvaluation] = [:]
         var externalCache: ExternalCache?
-        var exportCache = false
         var ctx = ""
         var sourceRoot: ((LLBMessage) throws -> String)?
         let pin = "build-" + UUID().uuidString

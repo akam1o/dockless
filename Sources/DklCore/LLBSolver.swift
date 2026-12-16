@@ -134,7 +134,11 @@ extension Build.Builder {
                     var hash = SHA256()
                     try copyTree(root, "/", rel: "", xrel: "", CopyOpts(fromContext: true, store: Self.stageStore(st)), &hash)
                     try Self.commit(&st)
-                    Self.keyNext(&st.key, st.diffs.joined(separator: ","))
+                    // The staging tar includes the time of each copy. Use the
+                    // COPY checksum of the filtered tree so later builds can
+                    // reuse the result without changing the image's diff IDs.
+                    let digest = try Layers.copySource(st.lower, "/", firstLayer: false, dry: true).digest
+                    Self.keyNext(&st.key, "context-v1|" + Store.hex(digest))
                     st.snap = st.key
                 } else {
                     throw Failure("LLB: unsupported source \(source)")
@@ -227,13 +231,14 @@ extension Build.Builder {
                 } else {
                     cached = true
                 }
-                if exportCache { externalCache?.collect(st) }
+                externalCache?.collect(st)
             }
             refs[vertex.digest] = stages.count
             stages.append(st)
         }
         guard let result = stages.last else { throw Failure("LLB: no result") }
-        let config = try Self.config(result, created: Self.created(result, noCache: noCache))
+        let inline = try externalCache?.inlineCache(for: result.diffs, arch: result.arch)
+        let config = try Self.config(result, created: Self.created(result, noCache: noCache), inlineCache: inline)
         return (result.arch, try Store.registerLayers(chain: result.chain, config: config, tag: nil))
     }
 

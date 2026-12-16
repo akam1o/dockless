@@ -20,7 +20,7 @@ final class BuildCoordinator: @unchecked Sendable {
     }
     private final class Job: @unchecked Sendable {
         let sources = BuildSources()
-        let cache = ExternalCache()
+        let cache: ExternalCache
         var roots: [String: String] = [:]
         var pending: [String: Output] = [:]
         let request: Bk_Solve
@@ -34,6 +34,7 @@ final class BuildCoordinator: @unchecked Sendable {
         var history: Bk_HistoryRecord
         init(_ request: Bk_Solve) {
             self.request = request
+            cache = ExternalCache(exports: request.cache.exports)
             history = Bk_HistoryRecord.with {
                 $0.ref = request.ref
                 $0.created = BuildHistory.now()
@@ -275,7 +276,7 @@ final class BuildCoordinator: @unchecked Sendable {
                 if archive || push {
                     let image = try OCIOutput()
                     try image.prepare(
-                        output.images, attrs: exporter.attrs, provenance: provenance, captures: captures, sources: job.sources, sboms: sboms,
+                        output.images, attrs: exporter.attrs, provenance: provenance, captures: captures, sources: job.sources, sboms: sboms, cache: job.cache,
                         docker: exporter.kind == "docker")
                     oci = image
                     digest = image.root.digest
@@ -308,7 +309,8 @@ final class BuildCoordinator: @unchecked Sendable {
             }
             response["containerimage.digest"] = digest
             response["containerimage.config.digest"] = configDigest
-            for entry in request.cache.exports {
+            // Inline records are part of each image config, not a separate cache manifest.
+            for entry in request.cache.exports where entry.kind != "inline" {
                 let step = start(job, "exporting cache to " + entry.kind)
                 defer { step() }
                 let mux = try wait(channel) { sessions[request.session] }
@@ -605,7 +607,6 @@ final class BuildCoordinator: @unchecked Sendable {
                 fe.capture = maximum
                 fe.deferResult = lazy && inputs["context"] == nil && !(opts["platform"] ?? "").contains(",") && opts["requestid"] == nil
                 fe.cache = job.cache
-                fe.exportCache = !req.cache.exports.isEmpty
                 fe.policy = policy
                 fe.sources = job.sources
                 fe.inputs = inputs
@@ -667,7 +668,6 @@ final class BuildCoordinator: @unchecked Sendable {
                 builder.buildSession = mux
                 builder.sources = job.sources
                 builder.externalCache = job.cache
-                builder.exportCache = !req.cache.exports.isEmpty
                 builder.progress = { [self] in start(job, $0) }
                 builder.secretProvider = { try SessionCall.secret(mux, $0) }
                 builder.sourceRoot = { try job.sources.resolve($0, session: mux) }

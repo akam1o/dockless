@@ -10,7 +10,7 @@ final class DockerfileFrontend: @unchecked Sendable {
             "source.ocilayout", "source.http", "source.http.checksum", "source.http.perm", "soruce.http.uidgid",
             "source.image", "source.local", "source.local.unique", "source.local.sessionid", "source.local.followpaths", "source.local.includepatterns",
             "source.local.excludepatterns", "source.local.sharedkeyhint", "exec.meta.base", "exec.meta.ulimit", "exec.mount.bind", "file.base", "constraints", "platform",
-            "exec.meta.proxyenv", "meta.description",
+            "exec.mount.selector", "exec.meta.proxyenv", "meta.description",
             "meta.ignorecache", "exec.mount.cache", "exec.mount.cache.sharing", "exec.mount.tmpfs", "exec.mount.tmpfs.size", "exec.mount.ssh", "exec.mount.secret",
             "exec.secretenv", "file.copy.includeexcludepatterns", "file.copy.requiredpaths", "file.copy.modestring",
         ]
@@ -22,7 +22,6 @@ final class DockerfileFrontend: @unchecked Sendable {
     let session: BuildStream
     var inputs: [String: Data] = [:]
     var cache = ExternalCache()
-    var exportCache = false
     var links: [String: BuildEvaluation] = [:]
     var capture = false
     var deferResult = false
@@ -95,11 +94,12 @@ final class DockerfileFrontend: @unchecked Sendable {
 
     static func register(_ ref: String, _ metadata: [String: Data]) throws -> String {
         let dir = Store.home + "/i/" + ref
-        let diffs = ref.isEmpty ? [] : Store.diffIDs(ofImage: dir)
+        let snapshot = ref.isEmpty ? [:] : API.imageConfigJSON(ref)
         guard let data = metadata["containerimage.config"], var config = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw Failure("Dockerfile frontend: missing image config")
         }
-        config["rootfs"] = ["type": "layers", "diff_ids": diffs] as [String: Any]
+        config["rootfs"] = snapshot["rootfs"] ?? (["type": "layers", "diff_ids": []] as [String: Any])
+        config[ExternalCache.inlineKey] = snapshot[ExternalCache.inlineKey]
         let out = try JSONSerialization.data(withJSONObject: config, options: [.sortedKeys, .withoutEscapingSlashes])
         return try Store.registerLayers(chain: ref.isEmpty ? nil : Store.lower(ofImage: dir), config: out, tag: nil)
     }
@@ -176,7 +176,6 @@ final class DockerfileFrontend: @unchecked Sendable {
                 child.inputs = request.inputs.isEmpty ? inputs : request.inputs
                 child.capture = capture
                 child.cache = cache
-                child.exportCache = exportCache
                 child.policy = policy
                 child.links = links
                 child.sources = sources
@@ -228,7 +227,6 @@ final class DockerfileFrontend: @unchecked Sendable {
                     builder.buildSession = session
                     builder.sources = sources
                     builder.externalCache = cache
-                    builder.exportCache = exportCache
                     builder.progress = progress
                     builder.ctx = context
                     builder.sourceRoot = { [sources, session] in try sources.resolve($0, session: session) }

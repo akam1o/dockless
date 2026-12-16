@@ -1028,6 +1028,61 @@ import Testing
         try Self.build(tag, recipe)
     }
 
+    @Test func buildKitInlineCache() throws {
+        let server = try Self.startServer()
+        let tag = "inline-test:1"
+        defer {
+            _ = try? Self.call("DELETE", "/images/" + tag)
+            Self.stopServer(server)
+        }
+        let recipe = """
+            FROM scratch AS stage
+            COPY payload /input
+            FROM scratch
+            COPY --from=stage /input /file
+            COPY payload /second
+            """
+        typealias JSON = [String: Any]
+        func build(_ options: [String]) throws -> JSON {
+            try Self.build(tag, recipe, options: options, files: ["payload": "contents"])
+            let inspect = try Self.json("GET", "/images/" + tag + "/json")
+            guard let id = inspect["Id"] as? String, id.hasPrefix("sha256:") else { throw Fixture.Failure("missing built image ID") }
+            let config = try Data(contentsOf: URL(fileURLWithPath: Self.home + "/i/" + id.dropFirst(7) + "/config.json"))
+            #expect("sha256:" + SHA256.hash(data: config).map { String(format: "%02x", $0) }.joined() == id)
+            guard let doc = try JSONSerialization.jsonObject(with: config) as? JSON else { throw Fixture.Failure("invalid image config") }
+            return doc
+        }
+        let plain = try build(["--build-arg", "BUILDKIT_INLINE_CACHE=0"])
+        #expect(plain["moby.buildkit.cache.v0"] == nil)
+        let image = try build(["--build-arg", "BUILDKIT_INLINE_CACHE=1"])
+        let encoded = try #require(image["moby.buildkit.cache.v0"] as? String)
+        let data = try #require(Data(base64Encoded: encoded))
+        let records = try #require(JSONSerialization.jsonObject(with: data) as? [JSON])
+        let indexes = records.compactMap { ($0["layers"] as? [[String: Int]])?.first?["layer"] }
+        #expect(indexes.sorted() == [0, 1])
+        #expect((plain["rootfs"] as? JSON)?["diff_ids"] as? [String] == (image["rootfs"] as? JSON)?["diff_ids"] as? [String])
+        let both = try build(["--cache-to=type=inline", "--build-arg", "BUILDKIT_INLINE_CACHE=1"])
+        #expect(both["moby.buildkit.cache.v0"] as? String == encoded)
+    }
+
+    @Test func buildKitFeatureMount() throws {
+        let server = try Self.startServer()
+        defer { Self.stopServer(server) }
+        try Self.alpine()
+        let features = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let source = features.appendingPathComponent("example_0")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: features) }
+        try Data("echo installed > /proof\n".utf8).write(to: source.appendingPathComponent("install.sh"))
+        try Self.build(
+            "",
+            """
+            FROM alpine:3.22
+            RUN --mount=type=bind,from=features,source=example_0,target=/mnt/feature sh /mnt/feature/install.sh
+            RUN test "$(cat /proof)" = installed && test ! -e /mnt/feature/install.sh
+            """, options: ["--build-arg", "BUILDKIT_INLINE_CACHE=1", "--build-context", "features=" + features.path])
+    }
+
     @Test func buildKitUlimit() throws {
         let server = try Self.startServer()
         defer { Self.stopServer(server) }

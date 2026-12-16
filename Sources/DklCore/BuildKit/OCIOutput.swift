@@ -120,7 +120,7 @@ final class OCIOutput {
 
     func prepare(
         _ images: [String: String], attrs: [String: String] = [:], provenance: Bk_HistoryRecord? = nil, captures: [String: BuildProvenance] = [:], sources: BuildSources? = nil,
-        sboms: [String: [JSON]] = [:], docker: Bool = false
+        sboms: [String: [JSON]] = [:], cache: ExternalCache? = nil, docker: Bool = false
     ) throws {
         if docker && images.count != 1 { throw Failure("docker exporter does not support manifest lists") }
         try FileManager.default.createDirectory(at: directory.appendingPathComponent("blobs/sha256"), withIntermediateDirectories: true)
@@ -147,6 +147,8 @@ final class OCIOutput {
             // missing layer. Preserve all later diffs, including new RUN steps.
             let lastMissing = archives.lastIndex { !Store.exists($0) }
             if let lastMissing {
+                // The merged base replaces layers 0...lastMissing with layer 0.
+                config[ExternalCache.inlineKey] = try cache?.inlineCache(for: diffs, arch: arch, mergingThrough: lastMissing)
                 let lower = chains[lastMissing]
                 guard Layers.chainOK(lower) else { throw Failure("missing legacy image chain; pull the base image again") }
                 let layerFile = directory.appendingPathComponent("layer")

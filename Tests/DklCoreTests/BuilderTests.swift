@@ -61,6 +61,43 @@ import Testing
         #expect(text.contains("visible") && !text.contains("private.invalid"))
     }
 
+    @Test func inlineCacheRecords() throws {
+        let inline = Bk_Exporter.with { $0.kind = "inline" }
+        try ExternalCache.validate(inline, export: true)
+        #expect(throws: Failure.self) { try ExternalCache.validate(inline, export: false) }
+        let cache = ExternalCache(exports: [inline])
+        let first = "sha256:" + Store.sha256(Data("base".utf8))
+        let last = "sha256:" + Store.sha256(Data("last".utf8))
+        let key = Store.sha256(Data("op".utf8))
+        let other = Store.sha256(Data("unrelated".utf8))
+        cache.collect(Build.Stage(key: key, diffs: [first, last]))
+        cache.collect(Build.Stage(key: other, diffs: [last]))
+        #expect(try cache.inlineCache(for: [], arch: "arm64") == nil)
+        #expect(try cache.inlineCache(for: [first], arch: "arm64") == nil)
+        #expect(try cache.inlineCache(for: [first, last], arch: "amd64") == nil)
+        let value = try #require(try cache.inlineCache(for: [first, last], arch: "arm64"))
+        let cfg = ExternalCache.Descriptor(mediaType: "application/vnd.oci.image.config.v1+json", digest: first, size: 100)
+        let manifest = ExternalCache.Manifest(config: cfg, layers: [last, first].map { .init(mediaType: ExternalCache.layerType, digest: $0, size: 10) })
+        func decode(_ diffs: [String], _ encoded: String?) throws -> ExternalCache.Index {
+            var doc: [String: Any] = ["rootfs": ["type": "layers", "diff_ids": diffs] as [String: Any]]
+            doc["moby.buildkit.cache.v0"] = encoded
+            return try ExternalCache.Index.decode(JSONSerialization.data(withJSONObject: doc), manifest: manifest)
+        }
+        let index = try decode([first, last], value)
+        #expect(index.records.map { $0.digest } == ["sha256:" + key])
+        #expect(index.records.first?.layers?.first?.layer == 1)
+        #expect(index.layers.map { $0.parent } == [-1, 0])
+        #expect(index.layers.map { $0.blob } == [last, first])
+        #expect(index.layers.map { $0.annotations.diffID } == [first, last])
+        let merged = try #require(try cache.inlineCache(for: [first, last], arch: "arm64", mergingThrough: 1))
+        let bytes = try #require(Data(base64Encoded: merged))
+        let records = try JSONDecoder().decode([ExternalCache.Record].self, from: bytes)
+        #expect(records.first?.layers?.first?.layer == 0)
+        #expect(try decode([first, last], nil).records.isEmpty)
+        #expect(throws: Failure.self) { try decode([first], value) }
+        #expect(throws: Failure.self) { try decode([first, last], "invalid!") }
+    }
+
     @Test func historyRoundTrip() throws {
         let record = Bk_HistoryRecord.with {
             $0.ref = "../" + UUID().uuidString

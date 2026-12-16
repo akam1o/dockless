@@ -2,11 +2,12 @@ import CDockless
 import DocklessKit
 import Foundation
 
-// BuildKit cacheconfig.v0 inside an OCI manifest. Cache records use the
+// BuildKit cacheconfig.v0 or inline records in an image config. Both use the
 // worker's own operation keys. An imported index is scoped to one solve.
 final class ExternalCache: @unchecked Sendable {
     static let type = "application/vnd.buildkit.cacheconfig.v0"
     static let layerType = "application/vnd.oci.image.layer.v1.tar+gzip"
+    static let inlineKey = "moby.buildkit.cache.v0"
     struct Descriptor: Codable {
         let mediaType: String
         let digest: String
@@ -28,21 +29,61 @@ final class ExternalCache: @unchecked Sendable {
     }
     struct Record: Codable {
         let digest: String
-        let layers: [Result]
+        let layers: [Result]?
         struct Result: Codable { let layer: Int }
     }
     struct Index: Codable {
         var layers: [Layer] = []
         var records: [Record] = []
+
+        static func decode(_ data: Data, manifest: Manifest) throws -> Index {
+            let decoder = JSONDecoder()
+            if manifest.config.mediaType == ExternalCache.type {
+                let index = try decoder.decode(Index.self, from: data)
+                let descriptors = Dictionary(manifest.layers.map { ($0.digest, $0) }, uniquingKeysWith: { first, _ in first })
+                for layer in index.layers {
+                    guard Store.validDigest(layer.blob), Store.validDigest(layer.annotations.diffID),
+                        let desc = descriptors[layer.blob], desc.mediaType == ExternalCache.layerType, desc.size == layer.annotations.size
+                    else { throw Failure("invalid cache layer") }
+                }
+                return index
+            }
+            // Inline caches contain only records. Reconstruct their layer table
+            // from the manifest and config in matching rootfs order.
+            guard ["application/vnd.oci.image.config.v1+json", "application/vnd.docker.container.image.v1+json"].contains(manifest.config.mediaType),
+                let image = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else { throw Failure("invalid cache config") }
+            guard let cache = image[ExternalCache.inlineKey] else { return Index() }
+            guard let encoded = cache as? String, let bytes = Data(base64Encoded: encoded),
+                let root = image["rootfs"] as? [String: Any], let diffs = root["diff_ids"] as? [String],
+                diffs.count == manifest.layers.count, diffs.count <= 4096
+            else { throw Failure("invalid inline cache") }
+            var index = Index()
+            for (i, layer) in manifest.layers.enumerated() {
+                guard Store.validDigest(layer.digest), Store.validDigest(diffs[i]), layer.size > 0, layer.size <= Registry.maxBlob,
+                    [ExternalCache.layerType, "application/vnd.docker.image.rootfs.diff.tar.gzip"].contains(layer.mediaType)
+                else { throw Failure("invalid inline cache layer") }
+                index.layers.append(.init(blob: layer.digest, parent: i - 1, annotations: .init(mediaType: layer.mediaType, diffID: diffs[i], size: layer.size)))
+            }
+            index.records = try decoder.decode([Record].self, from: bytes)
+            return index
+        }
     }
     private let lock = NSLock()
-    private var snapshots: [String: [String]] = [:]
+    private var snapshots: [String: (arch: String, diffs: [String])] = [:]
     private var sources: [Source] = []
     private var loaded = Set<String>()
     private let pin = "cache-" + UUID().uuidString
+    private let inline: Bool
+    private let separate: Bool
+    init(exports: [Bk_Exporter] = []) {
+        inline = exports.contains { $0.kind == "inline" }
+        separate = exports.contains { $0.kind != "inline" }
+    }
     deinit { Store.unpin(pin) }
 
     static func validate(_ entry: Bk_Exporter, export: Bool) throws {
+        if export, entry.kind == "inline", (entry.attrs["mode"] ?? "min") == "min" { return }
         let name = entry.kind == "local" ? (export ? "dest" : "src") : "ref"
         guard ["local", "registry"].contains(entry.kind), let value = entry.attrs[name], !value.isEmpty,
             ["min", "max"].contains(entry.attrs["mode"] ?? "min"), (entry.attrs["compression"] ?? "gzip") == "gzip",
@@ -79,11 +120,25 @@ final class ExternalCache: @unchecked Sendable {
     }
 
     func collect(_ stage: Build.Stage) {
-        guard !stage.diffs.isEmpty else { return }
+        guard inline || separate, !stage.diffs.isEmpty else { return }
         lock.withLock {
-            snapshots[stage.key] = stage.diffs
-            Store.withLayersLock(exclusive: false) { Store.pin(pin, [], layers: stage.diffs) }
+            snapshots[stage.key] = (stage.arch, stage.diffs)
+            if separate { Store.withLayersLock(exclusive: false) { Store.pin(pin, [], layers: stage.diffs) } }
         }
+    }
+
+    // Inline records refer to the last layer of a prefix of this platform's
+    // image. The image already carries the blobs and their uncompressed IDs.
+    func inlineCache(for diffs: [String], arch: String, mergingThrough last: Int = 0) throws -> String? {
+        guard inline, !diffs.isEmpty else { return nil }
+        let records = lock.withLock { snapshots }.compactMap { key, snapshot -> Record? in
+            guard snapshot.arch == arch, snapshot.diffs.count > last, diffs.starts(with: snapshot.diffs) else { return nil }
+            return Record(digest: "sha256:" + key, layers: [.init(layer: snapshot.diffs.count - 1 - last)])
+        }.sorted { $0.digest < $1.digest }
+        guard !records.isEmpty else { return nil }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return try encoder.encode(records).base64EncodedString()
     }
 
     func restore(_ stage: inout Build.Stage) throws -> Bool {
@@ -116,7 +171,7 @@ final class ExternalCache: @unchecked Sendable {
 
     func export(_ entry: Bk_Exporter, images: [String: String], session: BuildStream) throws -> String? {
         let finals = images.values.map { Store.diffIDs(ofImage: Store.home + "/i/" + $0) }
-        let records = lock.withLock { snapshots }.filter { _, diffs in
+        let records = lock.withLock { snapshots }.mapValues { $0.diffs }.filter { _, diffs in
             entry.attrs["mode"] == "max" || finals.contains { $0.starts(with: diffs) }
         }
         let output = try OCIOutput()
@@ -136,8 +191,7 @@ final class ExternalCache: @unchecked Sendable {
         let session: BuildStream
         let registry: Registry.Client?
         let temp: OCIOutput
-        var index = Index()
-        var keys: [String: Int] = [:]
+        var keys: [String: (layers: [Layer], top: Int)] = [:]
         init(_ entry: Bk_Exporter, _ session: BuildStream) throws {
             self.entry = entry
             self.session = session
@@ -169,9 +223,28 @@ final class ExternalCache: @unchecked Sendable {
             let data: Data
             if let registry {
                 let ref = registry.ref
-                let result = try registry.get(ref.base + "/v2/" + ref.repo + "/manifests/" + ref.tag, accept: OCIOutput.manifestType)
+                let base = ref.base + "/v2/" + ref.repo + "/manifests/"
+                let result = try registry.get(base + ref.tag, accept: Registry.acceptAny)
                 guard result.status == 200 else { throw Failure("cache manifest: HTTP " + String(result.status)) }
                 data = result.body
+                // An image pushed with provenance can have an index even for
+                // one platform. Skip the attestation and fetch each image once.
+                if let root = try JSONSerialization.jsonObject(with: data) as? [String: Any], let entries = root["manifests"] as? [[String: Any]] {
+                    for arch in Registry.arches {
+                        guard
+                            let desc = entries.first(where: {
+                                let platform = $0["platform"] as? [String: Any]
+                                return platform?["os"] as? String == "linux" && platform?["architecture"] as? String == arch
+                            })
+                        else { continue }
+                        guard let digest = desc["digest"] as? String, Store.validDigest(digest), let size = Registry.size(desc), size <= Registry.maxDoc
+                        else { throw Failure("invalid cache manifest descriptor") }
+                        let child = try registry.get(base + digest, accept: Registry.acceptAny, limit: size)
+                        guard child.status == 200, child.body.count == size, "sha256:" + Store.sha256(child.body) == digest else { throw Failure("cache manifest mismatch") }
+                        try loadManifest(child.body)
+                    }
+                    return
+                }
             } else {
                 guard let digest = entry.attrs["digest"], Store.validDigest(digest) else { throw Failure("missing local cache digest") }
                 let file = temp.directory.appendingPathComponent("manifest")
@@ -179,32 +252,35 @@ final class ExternalCache: @unchecked Sendable {
                 data = try Data(contentsOf: file)
                 guard "sha256:" + Store.sha256(data) == digest else { throw Failure("cache manifest digest mismatch") }
             }
+            try loadManifest(data)
+        }
+
+        private func loadManifest(_ data: Data) throws {
             let manifest = try JSONDecoder().decode(Manifest.self, from: data)
             let config = manifest.config
-            guard config.mediaType == ExternalCache.type, config.size <= Registry.maxDoc, Store.validDigest(config.digest) else { throw Failure("invalid cache config") }
-            try Store.withLock(String(config.digest.dropFirst(7))) {
+            guard config.size > 0, config.size <= Registry.maxDoc, Store.validDigest(config.digest) else { throw Failure("invalid cache config") }
+            let index = try Store.withLock(String(config.digest.dropFirst(7))) {
                 let file = try blob(config.digest, config.size)
                 defer { Store.rmrf(file.path) }
-                index = try JSONDecoder().decode(Index.self, from: Data(contentsOf: file))
-            }
-            let descriptors = Dictionary(manifest.layers.map { ($0.digest, $0) }, uniquingKeysWith: { first, _ in first })
-            for layer in index.layers {
-                guard Store.validDigest(layer.blob), Store.validDigest(layer.annotations.diffID),
-                    let desc = descriptors[layer.blob], desc.mediaType == ExternalCache.layerType, desc.size == layer.annotations.size
-                else { throw Failure("invalid cache layer") }
+                let data = try Data(contentsOf: file)
+                guard data.count == config.size else { throw Failure("cache config size mismatch") }
+                return try Index.decode(data, manifest: manifest)
             }
             for record in index.records where Store.validDigest(record.digest) {
-                keys[String(record.digest.dropFirst(7))] = record.layers.first?.layer
+                guard let top = record.layers?.first?.layer else { continue }
+                guard index.layers.indices.contains(top) else { throw Failure("invalid cache result layer") }
+                keys[String(record.digest.dropFirst(7))] = (index.layers, top)
             }
         }
 
         func chain(_ key: String) throws -> [Layer]? {
-            guard var idx = keys[key] else { return nil }
+            guard let (layers, top) = keys[key] else { return nil }
+            var idx = top
             var result: [Layer] = []
             var seen = Set<Int>()
             while idx != -1 {
-                guard index.layers.indices.contains(idx), seen.insert(idx).inserted, seen.count <= 4096 else { throw Failure("invalid cache layer chain") }
-                let layer = index.layers[idx]
+                guard layers.indices.contains(idx), seen.insert(idx).inserted, seen.count <= 4096 else { throw Failure("invalid cache layer chain") }
+                let layer = layers[idx]
                 result.append(layer)
                 idx = layer.parent
             }

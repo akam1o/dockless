@@ -79,7 +79,7 @@ extension Build.Builder {
         return st
     }
 
-    static func config(_ st: Stage, created: String) throws -> Data {
+    static func config(_ st: Stage, created: String, inlineCache: String? = nil) throws -> Data {
         var exposed: [String: Any] = [:]
         for p in st.exposed { exposed[p] = [String: Any]() }
         var labels: [String: Any] = [:]
@@ -99,10 +99,11 @@ extension Build.Builder {
         if let hc = st.healthcheck { cfg["Healthcheck"] = hc }
         if !st.onbuild.isEmpty { cfg["OnBuild"] = st.onbuild }
         if let sh = st.shell { cfg["Shell"] = sh }
-        let doc: [String: Any] = [
+        var doc: [String: Any] = [
             "architecture": st.arch, "os": "linux", "created": created, "config": cfg,
             "rootfs": ["type": "layers", "diff_ids": st.diffs],
         ]
+        doc[ExternalCache.inlineKey] = inlineCache
         return try JSONSerialization.data(withJSONObject: doc, options: [.sortedKeys, .withoutEscapingSlashes])
     }
     // the image's time, to the nanosecond as Docker's (images of different roots with the same

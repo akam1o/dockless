@@ -263,7 +263,16 @@ scanner you trust with the image contents. The exporter attaches SPDX statements
 to the image alongside any provenance. Scanning extra stages and contexts is
 unsupported.
 
-For an external build cache, use a local directory outside the context or an OCI registry tag.
+Use `--cache-to=type=inline` or `--build-arg BUILDKIT_INLINE_CACHE=1` to embed cache
+records in the image config. Inline cache covers only layers in the final image.
+To reuse it on another dockless worker, push the image and import its registry tag.
+
+```sh
+docker buildx build --cache-to=type=inline --push -t localhost:5000/app:latest .
+docker buildx build --cache-from=type=registry,ref=localhost:5000/app:latest .
+```
+
+For a separate cache, use a local directory outside the context or an OCI registry tag.
 
 ```sh
 docker buildx build --cache-to=type=local,dest=../app-cache .
@@ -274,8 +283,9 @@ docker buildx build --cache-from=type=registry,ref=localhost:5000/app:cache .
 
 The cache uses gzip layers and the BuildKit cache configuration format with dockless
 operation keys. Reuse is tested between dockless workers. Import only trusted caches.
-The default mode exports layers in the final image. `mode=max` also publishes intermediate
-steps, which can include files omitted from the final image. Cache mounts are excluded.
+The default mode exports layers in the final image. For separate caches, `mode=max`
+also publishes intermediate steps, which can include files omitted from the final image.
+Cache mounts are excluded.
 Re-pull older base images missing tar metadata before exporting. Registry cache imports
 can use the Buildx session for authentication. If a cache index is unavailable, for
 example on the first build, Buildx shows a warning and the build continues.
