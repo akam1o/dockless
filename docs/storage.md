@@ -114,11 +114,14 @@ with the lower table and guest working directory supplied to the engine.
 The builder writes `COPY` and heredoc files by guest path. It extracts local `ADD` archives and
 transfers `COPY --from` entries as archives from the source chain. Wildcard matches come from the chain.
 A matching filename with invalid UTF-8 stops the copy and the error names its directory.
-The cache key hashes the copied names, types, modes, owners, links, devices and file contents.
-Every stage starts with a versioned cache key for the name store layout. With `--parents` or
-`--exclude`, `COPY --from` reads a tree written out on the Mac. Exclusions apply before looking up
-a file there. When the destination already has layers, wildcard matches omit character and block
-devices for both archive and Mac copies.
+The builder applies include and exclude patterns while copying the selected entries.
+An explicitly named source must exist even if an exclusion filters it out. When the
+destination already has layers, wildcard matches omit character and block devices.
+
+For a `RUN` bind mount, the builder writes only the selected file or directory to the
+Mac. A build can reuse that copy for read-only mounts of the same source. Writable
+mounts get a separate copy. A cache mount can take its initial contents directly
+from the source chain.
 
 Local `ADD` streams plain, gzip, bzip2, xz and zstd tar archives through the same extractor.
 It rejects GNU sparse files and unknown entry types. It reads concatenated members through

@@ -1,0 +1,106 @@
+# How dockless works
+
+Each container has its own Hypervisor.framework VM. The VM runs Linux user programs
+without a Linux kernel. A macOS process, the engine, handles the programs' system
+calls and page faults. This lets a container start without booting a guest OS,
+use files directly on the Mac and release its memory when it exits.
+
+## From a Docker command to a process
+
+1. The Docker CLI connects to `~/.dockless/docker.sock`. With the
+   [service installed](../README.md#install), launchd starts `dockless serve`
+   on demand. The [server](../Sources/DklCore/API) handles the Docker Engine API,
+   pulls and [builds](builds.md).
+2. Each container has a monitor in a separate session. It starts the engine,
+   records logs and state, applies the restart policy and runs health checks.
+   The server can exit when idle and reconnect to the monitor later.
+3. The engine runs the first process. It also creates processes for
+   [`docker exec` and health checks](exec.md). They share the container's
+   process IDs, sockets, eventfds and futexes. A client passes the command and
+   standard streams over a Unix socket, forwards signals and returns the exit code.
+
+## Running Linux programs
+
+- **CPU.** [Arm64 code](vcpu.md) runs directly at EL0. The guest's EL1 exception
+  vectors return control to the engine. [FEXCore](x86.md) translates 64-bit
+  and 32-bit x86 programs. Each guest thread has a host thread. When vCPUs
+  run short, threads blocked in system calls give theirs back, so the number
+  of threads can exceed the VM's limit of 64 vCPUs.
+- **Memory.** The engine allocates guest RAM in 16 KiB chunks and maps
+  each process's active regions into a 512 GiB host window for system calls.
+  Private chunks use copy-on-write across `fork`. Shared anonymous mappings,
+  files and SysV segments share backing objects.
+- **Processes.** The [engine](../Sources/CDockless/vm) manages guest threads,
+  processes, signals, timers, job control, file descriptors and `/proc`. Faults
+  can reach programs as signals, which matters for JITs and CPU feature probes.
+  A [terminal](../Sources/CDockless/vm/tty.c) uses the Mac's line discipline
+  and guest process groups and sessions.
+- **System calls.** The [system call layer](../Sources/CDockless/sys) converts
+  Linux errors, flags, signals and structures. It implements epoll with kqueue,
+  eventfd with a pipe, timerfd with dispatch timers and inotify with FSEvents.
+  This is how a container can see edits to a project on the Mac.
+
+## Files and images
+
+The [image store](storage.md) reads each layer's tar stream on pull. It stores file
+contents once per layer and maps an index of the tree up to each layer. An open
+image file can refer to a byte range in a layer instead of a separate host file
+descriptor. The engine maps layer data read-only into guest memory as needed.
+Executables and libraries can share the same pages across containers through the
+Mac's page cache. ELF files and files of at least 1 MiB get their own 16 KiB pages.
+
+Each container has a writable directory over its image. The first write or
+metadata change copies an image entry into that directory. A whiteout hides a
+deleted entry. Bind mounts use the original Mac files. See
+[shared files](usage.md#shared-files) for visibility across mappings and hosts.
+
+Outside the image index, the engine checks path components for symlinks. It caches
+verified directories in roots only dockless changes until a removal or rename.
+It also caches whether a file has dockless attributes against its change time.
+A concurrent directory swap during attribute lookup can make a file show the
+Mac's owner and mode until the file's change time advances.
+
+## Security
+
+**Run only trusted images and builds.** dockless is experimental and unaudited.
+Its processes run with your macOS account's rights. The Docker socket has mode
+`0600`. Anyone who can connect to it can run commands as you. Even a socket
+mounted read-only still accepts connections.
+
+- Guest memory belongs to the VM. The engine handles Linux calls in user space,
+  checking file descriptors, address ranges and buffers. It resolves paths
+  inside the container root and rejects unexpected symlinks during host operations.
+  See the [boundary tests](../Tests/IntegrationTests/Guest/boundary.c).
+- Before running guest code, the engine enters a Seatbelt profile. It allows
+  the container root, bind mounts with their requested permissions, the network
+  directory, private scratch space and read-only system libraries. It allows
+  execution of dockless itself. If the profile cannot be installed in full,
+  startup fails. The [GPU](gpu.md) and [audio](audio.md) helpers run outside
+  this profile.
+- The engine allows Unix sockets in the root and bind mounts. A container can
+  make outgoing IP connections, including to the Mac at `10.89.255.254`.
+  Inbound connections are limited to loopback. Docker networks separate names,
+  but a container that knows another container's address can still reach it.
+- **No seccomp profile is applied by default.** Use
+  `docker run --security-opt seccomp=FILE` to apply a Docker profile to a
+  container and its execs. Programs can install their own filters through
+  `seccomp` or `prctl`. User notification (`SCMP_ACT_NOTIFY`) is unsupported.
+- Pulls check SHA-256 manifest, configuration and layer digests, including the
+  uncompressed diff ID. The reader enforces descriptor sizes and rejects
+  paths and whiteouts that escape the root. Device nodes remain guest entries.
+  Registry traffic uses HTTPS, including redirects, with an HTTP fallback for
+  loopback registries. Registry tokens stay with the original host.
+
+## Performance
+
+Image files use the shared index. Accessing a bind mount or a container's own
+files also requires host filesystem calls. To measure the difference on your Mac,
+run [`make bench`](../BUILDING.md#compatibility-and-benchmarks).
+
+## Related work
+
+[Noah](https://github.com/linux-noah/noah) ran Linux x86_64 programs on Intel Macs
+using a Hypervisor.framework VM without a Linux kernel. WSL 1 and gVisor also
+implement Linux system calls, in the Windows kernel and in user space on Linux
+respectively. Docker Desktop, OrbStack, Colima and Apple's `container` run a Linux
+kernel in a VM, which supports [workloads that need kernel features](usage.md#known-limitations).

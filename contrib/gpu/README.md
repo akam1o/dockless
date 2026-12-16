@@ -19,8 +19,8 @@ docker build --platform linux/arm64 --build-arg JOBS=4 -t "$image" contrib/gpu
 docker push "$image"
 ```
 
-Use a registry because dockless does not support `docker load`. Its classic
-builder supports multiple stages, but this Mesa build is unverified there.
+Use a registry to transfer the image to dockless. This Mesa build has not
+been verified with the [built-in builder](../../docs/builds.md).
 
 On the Mac, put `libgfxstream_backend.dylib` and `libvulkan_kosmickrisp.dylib`
 beside `dockless` (included in the release zip, or run `make && make gpu`).
@@ -30,14 +30,14 @@ Developers can override the library directory with `DOCKLESS_GPU` on
 runs in a separate process outside the engine sandbox.
 
 ```sh
-DOCKLESS_HOME="$PWD/.build/gpu-test/home" \
-  bin/dockless serve --socket /tmp/dkl-gpu-d5.sock
+DOCKLESS_HOME="$PWD/.build/gpu-test/home" bin/dockless serve
 ```
 
-In another terminal on the Mac, use the same image name as above.
+In another terminal at the repository root on the Mac, use the same image name as above.
 
 ```sh
-export DOCKER_HOST=unix:///tmp/dkl-gpu-d5.sock
+unset DOCKER_CONTEXT
+export DOCKER_HOST="unix://$PWD/.build/gpu-test/home/docker.sock"
 image=registry.example.com/team/gpu-x:arm64
 docker pull "$image"
 docker run --rm --gpus all "$image"
@@ -62,11 +62,9 @@ Keep it on loopback. X11 TCP is disabled.
    gpu-x: Present complete serial=1 mode=0 msc=42 ust_us=1234567
    ```
 
-   A Metal run on an M4 reached about 60 fps for both applications with
-   correct colors and motion. Compare successive `ust_us` timestamps for
-   the first six frames. Later samples are logged every 60 frames. The cube
-   rate includes startup. A completion can include a skipped frame, so check
-   the pixels in VNC too.
+   Compare successive `ust_us` timestamps for the first six frames.
+   Later samples are logged every 60 frames. The cube rate includes startup.
+   A completion can include a skipped frame, so check colors and motion in VNC too.
 3. The comparison uses `MESA_VK_WSI_DEBUG=sw` for clients only. Rendering
    stays on the GPU. Expect `SW WSI PutImage` or `SW WSI MIT-SHM`. The demo
    exits nonzero if a workload fails or expected path evidence is missing.

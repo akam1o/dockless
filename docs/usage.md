@@ -1,0 +1,172 @@
+# Using dockless
+
+Follow the [installation steps](../README.md#install) first. To check which engine the
+Docker CLI is using, run `docker context show`. Use `docker context ls` to list your
+contexts and `docker context use NAME` to switch back to another one.
+
+## Docker plugins
+
+The Homebrew cask includes the Docker CLI and Compose. For
+[image builds](builds.md), install Buildx with `brew install docker-buildx`.
+Check that Docker can find the plugins you need.
+
+```sh
+docker compose version
+docker buildx version
+```
+
+If Docker can't find an installed Homebrew plugin, print the plugin directory.
+
+```sh
+printf '%s/lib/docker/cli-plugins\n' "$(brew --prefix)"
+```
+
+Add the printed path to the `cliPluginsExtraDirs` array in your Docker CLI
+configuration (`~/.docker/config.json` by default). Keep any existing entries.
+
+## Connecting clients
+
+`dockless service install` lets launchd start the server on the first connection.
+Check it with `dockless service status`. To run the server in the foreground
+without installing the service, use `dockless serve`.
+
+For tools that read Docker contexts, run `docker context use dockless` or set
+`DOCKER_CONTEXT=dockless`. Many libraries, including Docker clients for Go,
+Python and Node.js, look for `DOCKER_HOST` and otherwise try `/var/run/docker.sock`.
+Set `DOCKER_HOST` in the environment of your IDE, application or test runner.
+
+```sh
+export DOCKER_HOST=unix://$HOME/.dockless/docker.sock
+```
+
+When switching back to another engine, unset any `DOCKER_HOST` or `DOCKER_CONTEXT`
+override in that environment. Testcontainers can reach published ports at
+`127.0.0.1`. Its Ryuk cleanup container connects through the mounted Docker socket.
+
+For clients with a socket setting, use the path reported by `dockless service install`
+or `dockless serve`. The default is `~/.dockless/docker.sock`.
+
+## Running containers
+
+Start PostgreSQL, then wait for it to finish initializing before running `docker exec`.
+
+```sh
+docker run -d --name db -e POSTGRES_PASSWORD=pw -p 15432:5432 postgres:17-alpine
+docker exec -it db psql -U postgres
+```
+
+From the Mac, connect to `127.0.0.1:15432`. Other containers on the same network can use
+`db:5432`. Each container has its own `localhost`. Use `host.docker.internal`
+for services on the Mac.
+
+- `-t` provides a terminal with job control, terminal settings and window resizing.
+- `--init` or Compose's `init: true` runs the bundled `docker-init` (tini) as PID 1
+  to reap orphaned processes. For a source install, [build it with Zig](../BUILDING.md#docker-init).
+- `--gpus all` or `--device /dev/dri` enables the experimental [GPU](gpu.md).
+  `--device /dev/snd` enables experimental [audio](audio.md), including microphone
+  capture with macOS permission. Both helpers run outside the engine sandbox.
+  Use them only with trusted images.
+
+### Platforms
+
+dockless pulls OCI images with gzip or zstd layers. One tag can refer to several
+platforms. With no explicit choice, dockless prefers `linux/arm64`, then
+`linux/amd64`, then `linux/386` among the available images.
+
+```sh
+docker run --rm --platform linux/amd64 alpine:3.22 uname -m  # x86_64
+docker run --rm --platform linux/386 alpine:3.22 uname -m    # i686
+```
+
+The [x86 translator](x86.md) can run a 32-bit binary inside an amd64 image if
+the image has its interpreter and libraries. Repeated program launches and JIT
+compilation can be slower on x86. Set-ID x86 programs run as their caller.
+
+### Files and volumes
+
+`-v "$PWD:/app"` mounts the Mac directory directly. You can also mount a single
+file or add `:ro` for read-only access. File watchers inside a container can
+see edits made on the Mac. A new [named volume](storage.md#volumes-and-cache-mounts)
+starts with the contents of the directory it covers and preserves Linux filenames.
+
+The [data directory](storage.md#the-home-directory) defaults to `~/.dockless`.
+Keep `DOCKLESS_HOME` short if you change it. macOS limits Unix socket paths to
+104 bytes. Time Machine normally backs up named volumes, but dockless excludes
+image data, container filesystems and build caches. Store persistent data in
+volumes or bind mounts. Check a path's Time Machine status with `tmutil isexcluded PATH`.
+
+### Docker API
+
+The API supports container lifecycle operations, exec, attach, logs, wait, signals,
+pause, CPU and memory stats, restart policies, health checks, published ports,
+networks, volumes, `docker cp`, image pulls, tagging and removal, BuildKit sessions
+and events. The [compatibility suite](../BUILDING.md#compatibility-and-benchmarks)
+runs Docker's official tests for [popular images](../scripts/compat.sh), including
+PostgreSQL, MySQL, Redis, Node.js and Python. It skips the registry push and pull
+test because that test runs Docker itself inside a privileged container.
+
+## Checking a result
+
+A program can finish successfully even if dockless approximated a Linux operation.
+Before removing a container, check what its processes and execs asked for.
+
+```sh
+dockless unsupported db
+docker inspect -f '{{json .Dockless.Unsupported}}' db
+```
+
+The report lists unsupported system calls, ioctl and fcntl requests, prctl options,
+socket options and some shared mappings. An empty list means there were no recorded
+requests. Common probes with fallbacks, such as testing for io_uring before using
+epoll, are omitted. Builds print warnings after the affected `RUN` step.
+
+## Known limitations
+
+- Use [trusted images](architecture.md#security). The `--privileged` flag grants
+  guest capabilities, but applications still lack Linux namespaces, cgroups,
+  the `mount` system call, iptables, FUSE, raw sockets, ptrace and io_uring.
+  Only limited CPU information is available in `/sys`. Programs cannot create
+  pseudo-terminals with `/dev/ptmx` inside a container.
+- A process can run out of space in the 512 GiB host window when its
+  mappings are scattered across many regions.
+- macOS allows 128 VMs shared across hypervisor users. In practice, plan for
+  about a hundred simultaneous containers at most.
+- Docker networks control which names and aliases appear in each container's
+  `/etc/hosts`. All containers share the `10.89.0.0/16` network and can reach
+  each other by address. The resolver uses the Mac's IPv4 name servers or public
+  fallbacks. Published ports listen on loopback.
+- Stats omit network and block I/O. Events cover only the lifetime of the API server.
+  [Image builds](builds.md) require the default `docker` driver.
+
+### File permissions
+
+Container root maps to your macOS account. Guest permissions include Linux user and
+group IDs, supplementary groups, mode bits, sticky and set-group-ID directories,
+and capabilities selected with `--cap-add` and `--cap-drop`. Files you own in a bind
+mount appear as root's. dockless records guest ownership and modes separately when
+needed so the Mac user can still access the files. Mac programs run outside these
+guest permission checks. A directory mode change made on the Mac may take effect
+inside the container only after a chmod, chown, rename or removal there.
+
+### Shared files
+
+Inside a container, `read` and `write` see changes made through `MAP_SHARED`.
+The Mac, other containers and private mappings may see them only after `msync`
+or `munmap`. A guest read can flush mapped bytes to disk, overwriting a concurrent
+Mac edit to the same bind-mounted range. Simultaneous operations on a shared file
+offset can apply a write to the wrong offset in the mapping.
+
+A lock on a read-only image file does not follow the file when a write copies it
+into the container.
+
+## Upgrading and uninstalling
+
+After `brew upgrade`, the old server exits when it finishes handling requests.
+The next connection starts the new version. Running containers continue.
+Restart containers started before 0.4 to enable `docker exec`. Images and containers
+created by 0.2 need to be pulled or built again after the 0.3 storage change.
+[Volumes created before 0.4](storage.md#the-layout-before-040) stay in `~/.dockless/volumes`.
+
+Use `dockless service uninstall` to remove the launch agent before a normal
+`brew uninstall --cask dockless`. **Adding `--zap` also removes `~/.dockless`,
+including named volumes.** Back up data you need first.

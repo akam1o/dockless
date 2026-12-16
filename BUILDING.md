@@ -78,9 +78,9 @@ whole directory, including the generated IR, configuration and version headers.
 make gpu            # libgfxstream_backend.dylib and libvulkan_kosmickrisp.dylib beside bin/dockless
 ```
 
-`scripts/build-gpu.sh` builds gfxstream and Mesa's KosmicKrisp on the Mac. Allow about 12 minutes
-for a first build on a MacBook Air. It needs network access and the following tools (LLVM is
-for Mesa's build-time compilers only):
+`scripts/build-gpu.sh` builds gfxstream and Mesa's KosmicKrisp on the Mac.
+The first build needs network access and the tools below. Only Mesa's build-time
+compilers use LLVM.
 
 ```sh
 brew install cmake meson ninja pkgconf python llvm spirv-llvm-translator libclc spirv-tools glslang bison

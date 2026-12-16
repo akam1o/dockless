@@ -9,15 +9,15 @@ running in this terminal. Always give the test server a separate
 `DOCKLESS_HOME` and socket to protect the launchd server.
 
 ```bash
-DOCKLESS_HOME="$PWD/.build/gpu-cts/server-home" \
-  bin/dockless serve --socket /tmp/dockless-cts.sock
+DOCKLESS_HOME="$PWD/.build/gpu-cts/server-home" bin/dockless serve
 ```
 
 In a second terminal at the repository root, point the Docker CLI at that
 socket and build the guest image, both CTS binaries, and the case lists.
 
 ```bash
-export DOCKER_HOST=unix:///tmp/dockless-cts.sock
+unset DOCKER_CONTEXT
+export DOCKER_HOST="unix://$PWD/.build/gpu-cts/server-home/docker.sock"
 scripts/gpu/cts/build.sh all
 ```
 
@@ -27,9 +27,8 @@ The Linux build uses the `dockless-cts` image and stages CTS under
 `.build/gpu-cts/linux`. The native build stages CTS under `.build/gpu-cts/mac`.
 
 Try `quick.txt` first with separate output directories. Use the same list
-for both sides of the full comparison. The core list has 54,254 cases. The native run
-takes about 15 minutes and the dockless run about 90 minutes on an M4. The selected tests run without showing windows
-on the Mac.
+for both sides of the full comparison. The core list has 54,254 cases.
+The selected tests run without showing windows on the Mac.
 
 ```bash
 base=.build/gpu-cts

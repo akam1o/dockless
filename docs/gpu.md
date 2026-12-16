@@ -164,12 +164,8 @@ determines which calls the guest driver uses.
   `target=2` and `bind=0x2` and a `PRIME import` with the same `res`.
   `target=0 format=64 bind=0x400000` means an R8 buffer. Check for `PRIME-buffer-blit=no` and
   `Present complete` in both vkcube and glxgears and check colors and updates over VNC.
-
-- Tested on an Apple M4 with a separate renderer process and the engine sandboxed. With VNC
-  connected, direct display gives 61.7 fps for 300 frames of vkcube including startup and 62.6
-  fps for glxgears. Both report `PRIME-buffer-blit=no` and VNC captures show the right colors
-  and shapes. For comparison, software WSI (PutImage) gives 83.0 fps for vkcube and 211 fps for
-  glxgears. Direct display follows Xvnc's screen refresh (60 Hz).
+- With a VNC client connected, direct display follows Xvnc's screen refresh rate.
+  Keep the VNC connection open when comparing direct display with software WSI.
 
 #### Present without a VNC client
 
@@ -181,9 +177,8 @@ determines which calls the guest driver uses.
   the idle fence and sends IdleNotify and CompleteNotify. Reacquiring an image waits for the
   xshmfence of the image IdleNotify put back in the queue. Without VNC, 300 frames of vkcube
   take about 300 seconds, past the test's 45-second limit.
-- Presenting ordinary X pixmaps one at a time on the same Xvnc gives a gap between completion
-  USTs (microseconds) of about 1000 ms without VNC and about 16 ms with VNC connected over
-  loopback. There are 0 pixel requests. This reproduces without a GPU.
+- To reproduce this without a GPU, present ordinary X pixmaps one at a time and compare
+  completion timestamps before and after connecting a VNC client.
 - After Xvnc starts, `gpu-x-demo` connects over VNC in shared mode and keeps the connection open
   without requesting pixels. For comparison, omit this connection with `GPU_X_VIEWER=0` and
   close any external viewers. The [WSI patch](../contrib/gpu/wsi-x11-trace.patch) prints serial,
@@ -382,19 +377,12 @@ The example image and demo select drivers with these environment variables.
 
 ## Test results
 
-Measurements use Xvfb and `MESA_VK_WSI_DEBUG=sw,noshm` in an ubuntu:24.04 container on an Apple
-M4.
+For arm64 and x86-64, check that `vulkaninfo` identifies gfxstream and KosmicKrisp
+and that `glxinfo -B` reports Zink. Try `vkcube --c 300` and `glxgears` with the
+same window size and display settings on each platform. With Xvfb and
+`MESA_VK_WSI_DEBUG=sw,noshm`, large windows incur extra readback and copying
+because the client sends each frame over the X11 socket.
 
-| | arm64 | x86-64(FEX) |
-|---|---|---|
-| `vulkaninfo` | `Virtio-GPU GFXStream (Apple M4)`, Vulkan 1.3.368 | Same (driverName `gfxstream (KosmicKrisp)`) |
-| `glxinfo -B`(Zink) | OpenGL 4.6 core | OpenGL 4.6 core |
-| `vkcube --c 300` | About 280 fps including startup | About 220 fps |
-| `glxgears` (Zink, 300x300) | About 380 fps | About 390 fps |
-| `glxgears` (Zink, 1600x1000) | 2.6–3.1 fps on a busy host (llvmpipe 10–14 fps) | Unmeasured |
-
-- Large windows are slow because the display path reads back GPU memory, copies it on the CPU
-  and sends it over the X11 socket. Rendering itself is fast.
 - **Vulkan CTS** (deqp-vk from VK-GL-CTS vulkan-cts-1.4.7.2) compares 54,254 cases on dockless
   and on KosmicKrisp directly on the Mac. The renderer runs in a separate process and the guest
   driver is Mesa df1275b (`contrib/gpu/mesa-gfxstream-guest.patch`).
@@ -403,44 +391,37 @@ M4.
     basics including basic, smoke, implicit and timeline_semaphore (excluding external
     semaphores such as cross_instance), plus 1/4 of synchronization2.op. It covers 1/2 of
     compute.pipeline.
-
-    | | Pass | NotSupported | QualityWarning | Fail | Crash |
-    |---|---|---|---|---|---|
-    | Mac directly | 26,969 | 27,281 | 4 | 0 | 0 |
-    | dockless | 26,372 | 27,839 | 43 | 0 | 0 |
-
-  - The 1,525 cases that pass directly on the Mac but give NotSupported on dockless need
-    extensions gfxstream omits (1,428 for `workgroup_memory_explicit_layout`, the rest for Metal
-    WSI and buffer_marker). Conversely, 967 cases run only on gfxstream.
-  - The 39 extra QualityWarning results are "Allocation callbacks not called" in
-    `api.object_management.alloc_callback_fail`. The guest driver skips the application's
-    allocation callbacks.
-  - The run takes about 15 minutes directly on the Mac and about 1½ hours on dockless. Some
-    cases take about 10 seconds each on dockless (multiplanar format queries, for example, about
-    1 second on the Mac).
+  - Compare individual cases on the same Mac. A native pass can become `NotSupported`
+    if gfxstream omits a required extension, such as `workgroup_memory_explicit_layout`.
+    Some cases run only on gfxstream.
+  - `api.object_management.alloc_callback_fail` can report a `QualityWarning` because
+    the guest driver skips the application's allocation callbacks.
   - See [scripts/gpu/cts](../scripts/gpu/cts/README.md) for instructions. `build.sh` builds the
     container image, deqp-vk for arm64 and the Mac and the case list. `cts-mac.sh` and
     `cts-dkl.sh` run the tests and `compare.sh` compares results. `cts-run.sh` records a crashed
     case as Crash and continues with the rest. `cts-dkl.sh` recreates the container if the
     renderer crashes or deqp-vk exits abnormally. On dockless, deqp-vk restarts every 500 cases
     (see "The guest driver leaves the node open" below).
-- **Tests specific to dockless** (`.build/gpu-test/stress`). All 7 pass, covering 200
-  computations on 1M elements, 8 threads × 100 iterations, fork, creating and freeing 200 blobs
-  (a leak would exceed the limit of 4096), large allocations up to 256 MiB and 2 concurrent
-  processes.
+- **Stress tests** cover parallel computation, fork, repeated blob allocation and release,
+  large allocations and concurrent processes.
 - The GPU work found 3 general bugs unrelated to the GPU, fixed in 0.3.3: slow sched_yield on
   macOS, write prefaulting and futex deadline overflow.
 
 ## Trying it
 
+From the repository root, start a server with its own data directory and socket.
+
 ```sh
 make && make gpu
-# Start with a separate home and socket from the launchd server
-DOCKLESS_HOME="$PWD/.build/gpu-test/home" \
-  bin/dockless serve --socket /tmp/dkl-gpu-d5.sock
+DOCKLESS_HOME="$PWD/.build/gpu-test/home" bin/dockless serve
+```
 
-# In another terminal, select the gfxstream that ships with arm64 Ubuntu
-export DOCKER_HOST=unix:///tmp/dkl-gpu-d5.sock
+In another terminal at the repository root, select the test server and try
+the gfxstream driver in arm64 Ubuntu.
+
+```sh
+unset DOCKER_CONTEXT
+export DOCKER_HOST="unix://$PWD/.build/gpu-test/home/docker.sock"
 docker run --rm ubuntu:24.04 sh -c 'test ! -e /dev/dri'
 docker run --rm --device /dev/dri ubuntu:24.04 sh -c 'test -c /dev/dri/renderD128'
 docker run --rm --gpus all ubuntu:24.04 sh -ec '
@@ -464,10 +445,8 @@ docker run --rm --gpus all ubuntu:24.04 sh -ec '
   - The GPU renders through Zink and gfxstream. In the DRI3 test above, PRIME passes the image
     and Xvnc copies it to the screen. With the software WSI used for comparison the client sends
     pixels over X11. Neither path needs KMS or an API to pass IOSurfaces.
-  - Copy speed remains an issue. With `MESA_VK_WSI_DEBUG=sw,noshm` each frame goes over the X11
-    socket, giving about 3 fps at 1600x1000. Work remains to get MIT-SHM (SysV shared memory)
-    running (the hang with shm is still uninvestigated) and reduce copying and prefault costs.
-    Estimate several days to 1 week.
+  - The software display path still needs work to reduce copying and prefault costs.
+    Enabling MIT-SHM (SysV shared memory) can cause a hang.
 - **Suspend.** dockless has no container checkpoints yet (docker pause works because the
   renderer keeps its state). Keep GPU state restorable.
   - Start the renderer with `ANDROID_GFXSTREAM_CAPTURE_VK_SNAPSHOT=1` and use
@@ -498,8 +477,8 @@ docker run --rm --gpus all ubuntu:24.04 sh -ec '
     `num_inputs` for the geometry and fragment shader pair to the number after the linked
     outputs (`io.reserved`). Use the same count for smooth line emulation (`__line_coord`). The
     patch touches only `zink_compiler.c`, about 20 lines.
-    With `LD_LIBRARY_PATH` selecting the patched Mesa 25.2.8 (Zink only, about 4 minutes to
-    build in an arm64 container), 0F0F, F0F0, AAAA, 00FF and 0000 all render as in llvmpipe.
+    With `LD_LIBRARY_PATH` selecting the patched Mesa 25.2.8 (Zink only), 0F0F, F0F0, AAAA,
+    00FF and 0000 all render as in llvmpipe.
   - Zink comes from the container's Mesa (Ubuntu's), so production use needs a patched Mesa in
     the container or an upstream fix.
 - **Wide lines.** KosmicKrisp reports `wideLines` as false (Metal lacks it). Zink (25.2.8) has

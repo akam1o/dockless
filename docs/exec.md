@@ -2,9 +2,9 @@
 
 The design and protocol for `docker exec` and healthchecks (since 0.4.0). Items are marked
 **Implemented** or **Planned**.
-`Sources/CDockless/vm/exec.c` (engine), `Sources/CDockless/client.c` (client) and
-`Sources/CDockless/internal.h` (message structs) give the exact details. This page explains what
-they mean.
+The [engine](../Sources/CDockless/vm/exec.c) and [client](../Sources/CDockless/client.c)
+share the [message layouts](../Sources/CDockless/exec_protocol.h) and the
+[code for sending and receiving them](../Sources/CDockless/exec_protocol.c).
 
 ## Overview
 
@@ -59,7 +59,8 @@ fields. The first `sendmsg` of the header passes the client's fds 0, 1 and 2 wit
   1. Flags. A `t` means a terminal (`-t`).
   2. ids. `ruid:euid:suid:rgid:egid:sgid` (as for `--ids`).
   3. Supplementary groups, comma-separated (as for `--groups`).
-  4. Working directory (host path). The client's cwd if inside the root, otherwise the root.
+  4. Working directory. A leading `=` marks a guest path. Otherwise the client sends
+     its host working directory if inside the root, or the root itself.
   5. argc.
   6. argc entries of argv.
   7. All remaining strings are environment variables (`KEY=VALUE`).
@@ -107,8 +108,8 @@ The values of `e` follow runc.
 
 ## How the engine creates a process
 
-`serve` in `vm/exec.c` and `proc_launch` in `vm/task.c` do this work. The container's first
-process also uses `proc_launch`.
+The first process and each exec share [process registration](../Sources/CDockless/vm/process.c)
+and [program loading](../Sources/CDockless/vm/task.c).
 
 - **Implemented** Program lookup. If `argv[0]` contains no `/`, the engine searches PATH from
   the supplied environment or Linux's default if absent. For both the first process and an exec,
@@ -117,8 +118,8 @@ process also uses `proc_launch`.
   applies the supplied ids and supplementary groups. It sets capabilities as for an exec with
   those ids (`ids_exec_caps`). It changes directory and checks execute permission as that user,
   as runc does after switching to the exec user.
-- **Implemented** Working directory. The engine converts the supplied host path to a guest path
-  before changing directory. If it cannot change directory it keeps the supplied path as is.
+- **Implemented** Working directory. The engine resolves the guest path before searching
+  `PATH`. A missing directory or a non-directory component returns 127. Other failures return 126.
 - **Implemented** Limits start at the container's initial values, as in runc. The 3 fds received
   go directly into slots 0, 1 and 2.
 - **Implemented** One newly allocated number serves as pid, pgid and sid. The exec has its own
@@ -172,8 +173,9 @@ failed (-1).
 - **Implemented** At container creation the server gives the engine `--accept-execs`.
 - **Implemented** An exec starts with
   `dockless run --engine-pid PID --exec --ids U:U:U:G:G:G --groups ... ROOT CMD...`. The
-  environment comes through the read end of a pipe made for each launch (`--env-fd 3`), the
-  working directory through the monitor's cwd. The exec monitor records the final state (exited,
+  environment comes through the read end of a pipe made for each launch (`--env-fd 3`).
+  The monitor passes the guest directory with `--workdir` for a name store and uses a host
+  working directory for a legacy root. The exec monitor records the final state (exited,
   exit code and exit time) when the process exits. Like dockerd it waits only 2 more seconds for
   output, even if processes the exec leaves behind hold the output pipe or terminal open.
 - **Implemented** Execs and healthchecks specify the engine's pid at startup. If the peer's pid
