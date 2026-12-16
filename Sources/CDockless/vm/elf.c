@@ -178,8 +178,10 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
   image_t exe, ld = {0};
   uint64_t stack_top = mm_stack_top(m);
   vma_add(m, stack_top - STACK_SIZE, stack_top, PROT_READ | PROT_WRITE, MAP_PRIVATE, -1, 0, 0);
-  vma_add(m, stack_top, stack_top + PG, PROT_READ | PROT_EXEC, MAP_PRIVATE, -1, 0, 0);
-  vma_find(m, stack_top)->tramp = compat ? 3 : m->x86 ? 2 : 1;
+  if (m->x86 == X86_64) {  // x86-64's signal return stub (arm64's and i386's are in the vDSO)
+    vma_add(m, stack_top, stack_top + PG, PROT_READ | PROT_EXEC, MAP_PRIVATE, -1, 0, 0);
+    vma_find(m, stack_top)->special = VMA_TRAMP64;
+  }
   load_gnu_stack = -1;
   r = load_elf_fd(m, fd, compat ? 0x56555000 : m->x86 ? 0x555555554000ull : 0xAAAAAAAA0000ull, &exe, interp, sizeof interp);
   sys_fd_close(fd);
@@ -205,6 +207,8 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
     if ((r = load_elf(m, interp, 0, &ld, NULL, 0))) return r;
     *entry = ld.entry;
   }
+  int64_t vdso = vdso_map(m);  // (after the program and its interpreter, below them, as Linux places it)
+  if (vdso < 0) return (int)vdso;
   m->brk_base = m->brk_cur = PG_ROUND(m->brk_base) + 0x100000;
   // strings, then argv, envp and auxv, in the new mm (the calling task still uses the old one)
   int argc = 0, envc = 0;
@@ -230,6 +234,7 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
                     11, ids->r_uid, 12, ids->e_uid, 13, ids->r_gid, 14, ids->e_gid, 15, platform,
                     16, compat ? 0x078bfbff : m->x86 ? 6 : (1 << 0) | (1 << 1) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8),
                     17, 100, 23, ids->e_uid != ids->r_uid || ids->e_gid != ids->r_gid, 25, rndp, 26, 0, 31, execfn,
+                    33, (uint64_t)vdso, compat ? 32 : 1, compat ? vdso_vsyscall(m) : 0,  // AT_SYSINFO_EHDR; i386's AT_SYSINFO (else AT_IGNORE)
                     0, 0};
   size_t words = 1 + (argc + 1) + (envc + 1) + sizeof aux / 8;
   size_t width = compat ? 4 : 8;

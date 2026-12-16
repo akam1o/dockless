@@ -1280,6 +1280,29 @@ import Testing
         }
     }
 
+    // the vDSO (Guest/vdso.c), arm64's, x86-64's and i386's, under Hypervisor.framework and the translator: all its checks
+    // pass, libc's 200000 clock_gettime calls make no system call (DOCKLESS_STATS counts them: the program's own few
+    // hundred remain), and its realtime is the Mac's
+    @Test func vdsoClocks() throws {
+        let modes = Fixture.hypervisor ? ["0", "1"] : ["1"]
+        for program in ["vdso", "vdso-x86", "vdso-i386"] {
+            for mode in modes {
+                let before = Date().timeIntervalSince1970
+                let r = try F.dockless(["/tmp/dockless-tests/\(program)"], timeout: 60, env: ["DOCKLESS_TRANSLATE": mode, "DOCKLESS_STATS": "1"])
+                let after = Date().timeIntervalSince1970
+                let lines = r.stdout.split(separator: "\n")
+                let what = "\(program) DOCKLESS_TRANSLATE=\(mode): \(r.stdout) \(r.stderr)"
+                #expect(r.status == 0 && lines.count == 12 && lines[10] == "fork ok", "\(what)")
+                let realtime = lines.last.flatMap { $0.hasPrefix("realtime ") ? Double($0.dropFirst(9)) : nil } ?? 0
+                #expect(realtime / 1e9 >= before - 0.01 && realtime / 1e9 <= after + 0.01, "\(realtime) not in \(before)...\(after)")
+                let calls =
+                    r.stderr.split(separator: "\n").first { $0.contains("sys 113:") }
+                    .flatMap { $0.split(separator: ":").last?.split(separator: " ").first.flatMap { Int($0) } } ?? 0
+                #expect(calls > 100 && calls < 2000, "\(calls) clock_gettime system calls: \(what)")
+            }
+        }
+    }
+
     // code a program writes and runs, rewritten in place (cache maintenance) and through mprotect: the new
     // instructions run (the translator drops what it translated from that page)
     @Test func generatedCodeRewritten() throws {

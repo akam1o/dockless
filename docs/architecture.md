@@ -38,7 +38,8 @@ use files directly on the Mac and release its memory when it exits.
   own, so a container's processes exclude each other as on Linux, and a host
   lock per file shows them to [other processes](usage.md#shared-files).
   A [terminal](../Sources/CDockless/vm/tty.c) uses the Mac's line discipline
-  and guest process groups and sessions.
+  and guest process groups and sessions. A [vDSO](vdso.md) answers the time
+  calls of arm64 and x86 programs from a data page, without a system call.
 - **System calls.** The [system call layer](../Sources/CDockless/sys) converts
   Linux errors, flags, signals and structures. It implements epoll with kqueue,
   eventfd with a pipe, timerfd with dispatch timers and inotify with FSEvents.

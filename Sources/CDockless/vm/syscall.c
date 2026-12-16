@@ -876,9 +876,12 @@ int vm_syscall(vtask_t *t) {
       pthread_mutex_unlock(&proc_lock);
       break;
     }
-    case 113: {  // clock_gettime
-      clockid_t id = a[0] == 1 || a[0] == 4 || a[0] == 6 || a[0] == 7 ? CLOCK_MONOTONIC :
-                     a[0] == 2 ? CLOCK_PROCESS_CPUTIME_ID : a[0] == 3 ? CLOCK_THREAD_CPUTIME_ID : CLOCK_REALTIME;
+    case 113: {  // clock_gettime: the vDSO's clocks from its lines (vm/vdso.c), as the vDSO reads them
+      uint64_t ns;
+      int lid = (int)a[0];  // (a clockid_t: the register's upper half is not the caller's, as Linux's int argument)
+      if (!vdso_now(lid, &ns)) { int64_t ts[2] = {(int64_t)(ns / 1000000000), (int64_t)(ns % 1000000000)}; r = user_write(m, a[1], ts, sizeof ts); break; }
+      clockid_t id = lid == 1 || lid == 4 || lid == 6 || lid == 7 ? CLOCK_MONOTONIC :
+                     lid == 2 ? CLOCK_PROCESS_CPUTIME_ID : lid == 3 ? CLOCK_THREAD_CPUTIME_ID : CLOCK_REALTIME;
       struct timespec ts;
       r = clock_gettime(id, &ts) < 0 ? -sys_lerr(errno) : user_write(m, a[1], &ts, sizeof ts);
       break;
@@ -889,9 +892,9 @@ int vm_syscall(vtask_t *t) {
       break;
     }
     case 169: {  // gettimeofday
-      struct timeval tv;
-      if (gettimeofday(&tv, NULL) < 0) { r = -sys_lerr(errno); break; }
-      int64_t out[2] = {tv.tv_sec, tv.tv_usec}, tz = 0;  // (Darwin's tv_usec is 4 bytes)
+      uint64_t ns;
+      vdso_now(0, &ns);  // (CLOCK_REALTIME's line, as the vDSO's gettimeofday)
+      int64_t out[2] = {(int64_t)(ns / 1000000000), (int64_t)(ns % 1000000000 / 1000)}, tz = 0;
       r = a[0] ? user_write(m, a[0], out, sizeof out) : 0;
       if (!r && a[1]) r = user_write(m, a[1], &tz, sizeof tz);
       break;

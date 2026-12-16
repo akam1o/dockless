@@ -70,13 +70,20 @@ void mapped_file_close(mapped_file_t *file, int fd);
 ssize_t mapped_file_read(mapped_file_t *file, void *buf, size_t size, off_t offset);
 void mapped_file_guest(mapped_file_t *file, char *out, size_t n);
 
+enum {  // vma_t's special
+  VMA_VDSO = 1,      // an arm64 vDSO's pages (vm/vdso.c)
+  VMA_TRAMP64 = 2,   // the x86-64 signal return page
+  VMA_VDSO_I386 = 3, // an i386 vDSO's pages
+  VMA_VVAR = 4,      // the vDSO's time data page: the engine's, mapped read-only
+  VMA_VDSO_X86 = 5,  // an x86-64 vDSO's pages
+};
 typedef struct vma {
   uint64_t start, end;
   int prot, flags;  // PROT_*, and MAP_SHARED/MAP_PRIVATE
   mapped_file_t *file;  // private file contents, loaded on fault
   uint64_t off;     // file offset of start
   uint64_t filesz;  // bytes of file behind start; the rest reads as zero
-  int tramp;        // the signal return page
+  int special;      // VMA_*: a page the engine fills, not memory the program asked for
   int locked;       // mlock's, mlockall's (VM_LOCKED): only counted (VmLck, RLIMIT_MEMLOCK), nothing here is swapped out
   struct sobj *obj; // MAP_SHARED file or SysV segment: its pages are the object's, shared by every mapping
   uint64_t obj_off; // object offset of start
@@ -132,6 +139,7 @@ struct mm {
   int lock_future;       // mlockall's MCL_FUTURE: its new areas locked (none after a fork or an exec)
   int membarrier;        // membarrier's registrations: PRIVATE_EXPEDITED 1, its SYNC_CORE 2 (none after an exec)
   int blobs;             // a device object has been mapped here
+  uint64_t vdso;         // the vDSO's ELF header (arm64 and x86-64; 0 for i386)
 };
 static inline uint64_t mm_limit(const mm_t *m) {
   return m->x86 == X86_32 ? I386_LIMIT : m->x86 ? X86_LIMIT : VA_SIZE;
@@ -213,7 +221,6 @@ typedef struct { unsigned char e_ident[16]; uint16_t e_type, e_machine; uint32_t
 typedef struct { uint32_t p_type, p_flags; uint64_t p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align; } phdr_t;
 typedef struct { uint64_t bias, entry, phdr; int phnum; } image_t;
 #define STACK_TOP 0xFFFFFFFFF000ull
-#define TRAMP_VA STACK_TOP  // where a handler without SA_RESTORER returns (Linux's vDSO sigreturn)
 #define STACK_SIZE (8ull << 20)
 #define VCPU_SLOTS 60
 #define VCPU_RESERVE 16
@@ -424,6 +431,11 @@ int vma_add(mm_t *m, uint64_t start, uint64_t end, int prot, int flags, int fd, 
 // the same for a shared object's area (o at obj_off, skew as vma_t's): the object set before any page of it is given one
 void vma_add_obj(mm_t *m, uint64_t start, uint64_t end, int prot, sobj_t *o, uint64_t obj_off, int skew);
 uint64_t vma_gap(mm_t *m, uint64_t len);
+int vdso_now(int64_t id, uint64_t *ns);
+int64_t vdso_map(mm_t *m);
+void vdso_page(int special, uint64_t rel, void *page);
+uint64_t vdso_sigreturn(mm_t *m, int siginfo);
+uint64_t vdso_vsyscall(mm_t *m);
 int fault_in(mm_t *m, uint64_t va, int write);
 int fault_in_locked(mm_t *m, uint64_t va, int write);
 mm_t *mm_fork(mm_t *p);

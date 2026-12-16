@@ -74,6 +74,7 @@ uint64_t chunk_of(mm_t *m, uint64_t va16, uint64_t **ptes) {
 }
 
 // Adjacent pages in one area can share one read and one temporary host descriptor.
+// A page's first contents: zero, the file's bytes, the vDSO's or the signal return code.
 static int pages_init(vma_t *v, uint64_t va, uint64_t pa, size_t len) {
   memset(pa_host(pa), 0, len);
   if (v->file) {
@@ -84,9 +85,9 @@ static int pages_init(vma_t *v, uint64_t va, uint64_t pa, size_t len) {
       sobj_overlay(v->file->dev, v->file->ino, v->off + rel, pa_host(pa), n);  // (what shared mappings wrote and the file lacks yet)
     }
   }
-  if (v->tramp == 3) memcpy(pa_host(pa), "\xb8\xad\0\0\0\xcd\x80\0\x58\xb8\x77\0\0\0\xcd\x80", 16);  // int 0x80: rt_sigreturn, sigreturn
-  else if (v->tramp == 2) memcpy(pa_host(pa), "\xb8\x0f\0\0\0\x0f\x05", 7);  // mov eax,15; syscall
-  else if (v->tramp) { uint32_t *c = pa_host(pa); c[0] = 0xD2801168; c[1] = 0xD4000001; }  // mov x8, #139; svc #0
+  if (v->special == VMA_TRAMP64) memcpy(pa_host(pa), "\xb8\x0f\0\0\0\x0f\x05", 7);  // mov eax,15; syscall
+  else if (v->special == VMA_VDSO || v->special == VMA_VDSO_X86 || v->special == VMA_VDSO_I386)
+    for (size_t o = 0; o < len; o += PG) vdso_page(v->special, va - v->start + o, (char *)pa_host(pa) + o);
   sys_icache_invalidate(pa_host(pa), len);
   return 0;
 }
@@ -439,7 +440,7 @@ static void chunk_validate(mm_t *m, uint64_t va16) {
 // area's protection (an mprotect to writable keeps it so): a write copies it (cow_break). 1 if so
 // (m->lock held)
 static int lay_chunk(mm_t *m, vma_t *v, uint64_t va16) {
-  if (!v->file || v->obj || (v->flags & MAP_SHARED) || v->tramp || va16 < v->start || va16 + CH > v->end) return 0;
+  if (!v->file || v->obj || (v->flags & MAP_SHARED) || v->special || va16 < v->start || va16 + CH > v->end) return 0;
   int lfd;
   uint64_t data, size;
   if (v->file->vfd < 0 || sys_fd_layer(v->file->vfd, &lfd, &data, &size) || (data & (CH - 1))) return 0;
@@ -598,7 +599,7 @@ mm_t *mm_fork(mm_t *p) {
       }
     }
   }
-  c->brk_base = p->brk_base; c->brk_cur = p->brk_cur; c->mmap_top = p->mmap_top;
+  c->brk_base = p->brk_base; c->brk_cur = p->brk_cur; c->mmap_top = p->mmap_top; c->vdso = p->vdso;
   tlb_changed(p);
   pthread_mutex_unlock(&p->lock);
   return c;
@@ -626,7 +627,7 @@ static void vma_merge(mm_t *m, uint64_t start, uint64_t end) {
   for (vma_t *v = m->vmas; v && v->next;) {
     vma_t *n = v->next;
     if (n->start > end) break;
-    if (v->end >= start && vma_continues(v) && !v->tramp && !n->tramp) {
+    if (v->end >= start && vma_continues(v) && !v->special && !n->special) {
       v->end = n->end;
       v->next = n->next;
       free(n);
@@ -646,6 +647,7 @@ int64_t vm_mprotect(mm_t *m, uint64_t addr, uint64_t len, int prot) {
   for (vma_t *v = m->vmas; v && covered < end; v = v->next) {
     if (v->end <= covered) continue;
     if (v->start > covered) return -ENOMEM;
+    if (v->special == VMA_VVAR && (prot & PROT_WRITE)) return -EACCES;  // (the engine's page: Linux's VM_MAYWRITE unset)
     covered = v->end;
   }
   if (covered < end) return -ENOMEM;
@@ -753,10 +755,13 @@ int64_t vm_mincore(mm_t *m, uint64_t start, uint64_t len, uint64_t vec) {
   return 0;
 }
 
-// MADV_DONTNEED: private anonymous pages read as zero afterwards
+// MADV_DONTNEED: private anonymous pages read as zero afterwards; the vDSO's and the signal return page read as
+// they did (Linux faults its special mapping's pages in again), and [vvar] is refused (VM_PFNMAP's EINVAL)
 int64_t vm_madvise(mm_t *m, uint64_t addr, uint64_t len, int advice) {
   if (!mm_range_ok(m, addr, len)) return -EINVAL;
   if (advice != 4 || (addr & (PG - 1))) return 0;
+  for (vma_t *w = m->vmas; w && w->start < PG_ROUND(addr + len); w = w->next)
+    if (w->special == VMA_VVAR && w->end > addr) return -EINVAL;
   fex_invalidate(m->fex, addr, PG_ROUND(addr + len));
   bt_mm_invalidate(m, addr, PG_ROUND(addr + len));
   uint64_t end = PG_ROUND(addr + len);
@@ -769,7 +774,8 @@ int64_t vm_madvise(mm_t *m, uint64_t addr, uint64_t len, int advice) {
     if (!v || va < v->start || va >= v->end) v = vma_find(m, va);  // (the same area while the range is in it)
     if (!v || v->file || (v->flags & MAP_SHARED)) continue;
     if (!(*e & PTE_SINGLE) && chunk_owners(*e & PTE_ADDR) > 1) cow_break(m, CH_TRUNC(va));
-    memset(pa_host(*e & PTE_ADDR), 0, PG);
+    if (v->special) pages_init(v, va, *e & PTE_ADDR, PG);  // (no file behind it: it cannot fail)
+    else memset(pa_host(*e & PTE_ADDR), 0, PG);
   }
   return 0;
 }

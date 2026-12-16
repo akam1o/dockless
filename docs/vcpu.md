@@ -85,7 +85,8 @@ dead mm's ASID is queued, in a ring, with the flush generation of its release an
 again once the 65535 fresh ones are used. If no flush has completed since, the new mm's first task flushes the
 TLBs before it runs, so the old entries cannot serve it. TTBR1 maps a single
 EL1 vector page at KERNEL_VA, also used for VBAR. Creation configures 4 KB page walks,
-memory attributes, EL0 FP/SIMD and counter access, a zero virtual timer offset and, for
+memory attributes, EL0 FP/SIMD and counter access, a zero virtual timer offset (the guest's
+CNTVCT_EL0 is `mach_absolute_time`, which the [vDSO](vdso.md)'s data page assumes) and, for
 TSO, ACTLR_EL1.EnTSO.
 
 Each of 16 entries executes `hvc #index` then `eret`. Vector 8 reports a synchronous EL0
@@ -128,7 +129,9 @@ temporaries; anything else is an undefined-instruction exit. A copied instructio
 does not implement raises SIGILL, which maps back through the block's notes to the guest
 PC as an undefined instruction. Branches compute the next PC into x16. ID registers come
 from the host's `hw.optional.arm.*` features with SVE, SME, MTE, pointer authentication and
-the random-number instructions hidden; pointer-authentication hints are NOPs. `CTR_EL0`
+the random-number instructions hidden; pointer-authentication hints are NOPs. Counter reads (`CNTVCT_EL0`, `CNTFRQ_EL0`, and
+`CNTPCT_EL0` turned into `CNTVCT_EL0`) are copied, so the guest reads the dockless process's own counter, whose base
+need not be `mach_absolute_time`'s; the [vDSO](vdso.md)'s data page is drawn against that counter in this mode. `CTR_EL0`
 says DIC=0, so a JIT issues `ic ivau`, which drops the translations of that page, and of
 any other page, in any address space, whose code came from the same physical page. A W^X JIT
 writes and flushes through one mapping and runs another, and processes share a JIT's buffer,
