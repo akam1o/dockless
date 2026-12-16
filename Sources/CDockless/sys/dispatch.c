@@ -438,7 +438,7 @@ void sys_dispatch(ctx_t *c) {
         case 2: r = R(fcntl(fd, F_SETFD, (int)A2)); break;
         case 3: r = sys_fd_getfl(fd); r = r < 0 ? R(-1) : oflags_d2l((int)r & ~sys_fd_marks(fd)) | largefile(fd); break;  // (a place's mark: not the guest's)
         case 4: r = R(sys_fd_setfl(fd, oflags_l2d((int)A2) & (O_APPEND | O_NONBLOCK))); break;  // (a place's mark kept)
-        case 5: case 6: case 7: case 36: case 37: case 38: {  // record locks; open-file-description ones as POSIX ones
+        case 5: case 6: case 7: case 36: case 37: case 38: {  // record locks: the host's, for a caller without a VM (tests); a guest's are vm/reclock.c's
           // Linux: short type, short whence, off_t start, off_t len, pid_t pid; types RD 0, WR 1, UN 2
           _Alignas(8) uint8_t g[32];
           if (copy_from_guest(A2, g, sizeof g)) { r = -14; break; }
@@ -449,7 +449,6 @@ void sys_dispatch(ctx_t *c) {
           fl.l_start = *(int64_t *)(g + 8);
           fl.l_len = *(int64_t *)(g + 16);
           int dc = (cmd == 5 || cmd == 36) ? F_GETLK : (cmd == 6 || cmd == 37) ? F_SETLK : F_SETLKW;
-          if (dc != F_GETLK && fl.l_type != F_UNLCK && mapped_file_locked(fd)) { r = -37; break; }  // (mappings stop closing its descriptors first; ENOLCK)
           r = R(fcntl(fd, dc, &fl));
           if (!r && dc == F_GETLK) {
             *(int16_t *)g = fl.l_type == F_RDLCK ? 0 : fl.l_type == F_WRLCK ? 1 : 2;
@@ -549,7 +548,7 @@ void sys_dispatch(ctx_t *c) {
       if (!r) sys_dc_invalidate();  // a directory may have moved off its name
       break;
     }
-    case 32: r = R(flock((int)A0, (int)A1)); break;
+    case 32: r = R(flock((int)A0, (int)A1)); break;  // (the host's, as record locks above)
     case 43: case 44: { struct statfs sf; int rr;
       if (nr == 43 && sys_ov_on()) {
         struct ovr o;

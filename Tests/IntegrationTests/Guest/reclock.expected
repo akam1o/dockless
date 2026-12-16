@@ -1,0 +1,62 @@
+parent write 0+10: ok
+parent read 10+10: ok
+child write 0+10: EAGAIN
+child read 5+1: EAGAIN
+child write 10+10: EAGAIN
+child getlk 3+1 write 0+10 parent
+child getlk 20+0 unlocked
+parent getlk own unlocked
+thread write 0+10: ok
+after another fd's close unlocked
+split:
+  at 30 write 0+40 parent
+  at 50 unlocked
+  at 70 write 60+40 parent
+merged:
+  at 0 write 0+100 parent
+a read lock inside:
+  at 49 write 0+50 parent
+  at 54 read 50+10 parent
+  at 59 read 50+10 parent
+seek_cur 5-3: ok
+  held write 12+3 parent
+seek_end -5: ok
+  held write 15+0 parent
+before 0: EINVAL
+bad type: EINVAL
+write lock, read-only fd: EBADF
+read lock, write-only fd: EBADF
+getlk unlock: EINVAL
+lock through O_PATH: EBADF
+flock through O_PATH: EBADF
+after an O_PATH close write 0+1 parent
+setlkw until released: ok
+setlkw, a signal: EINTR got=1
+setlkw, a signal with SA_RESTART: ok got=1
+waiting for 1+1, a deadlock: EDEADLK
+second waited for 0+1: ok
+after the holder's exit unlocked
+ofd write a: ok
+ofd write b: EAGAIN
+posix write b, same process: EAGAIN
+ofd write dup of a: ok
+ofd getlk b write 0+20 -1
+ofd with l_pid: EINVAL
+child ofd write on inherited: ok
+child ofd write on its own open: EAGAIN
+child ofd getlk write 0+20 -1
+child posix getlk write 0+20 -1
+ofd after a's close, dup open write 0+20 -1
+ofd after the last close unlocked
+flock ex a: ok
+flock ex b: EAGAIN
+fcntl write b with a's flock held: ok
+child flock ex on inherited: ok
+child flock sh on its own open: EAGAIN
+flock ex b after a's unlock: ok
+flock wait, a signal: EINTR got=1
+flock wait after the holder's exit: ok
+fcntl32 setlk: 0
+fcntl32 getlk: 0 1 200+10 parent
+after exec, kept write 0+0 parent
+after exec, cloexec unlocked

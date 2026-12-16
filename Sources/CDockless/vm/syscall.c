@@ -213,8 +213,7 @@ static int may_wait(int nr, const uint64_t *a, const sys_args_t *args) {
     case 73: return sys_poll_timed != 2 || sys_poll_ts[0] || sys_poll_ts[1];                               // ppoll with a timeout (read)
     case 22: return (int)a[3] != 0;                                                                        // epoll_pwait
     case 441: return !a[3] || args->times[0] || args->times[1];                                             // epoll_pwait2
-    case 72: case 101: case 115: case 203: case 32: case 137: case 98: return 1;                           // pselect, sleeps, connect, flock
-    case 25: return a[1] == 7 || a[1] == 38;                                                               // F_SETLKW, F_OFD_SETLKW
+    case 72: case 101: case 115: case 203: case 137: case 98: return 1;                                    // pselect, sleeps, connect
     case 76: return !(a[5] & 2);  // splice: either end may wait unless SPLICE_F_NONBLOCK
   }
   return 0;
@@ -983,6 +982,7 @@ int vm_syscall(vtask_t *t) {
       pthread_mutex_unlock(&proc_lock);
       break;
     }
+    case 32: r = reclock_flock(t, (int)a[0], (int)a[1]); break;  // flock: the engine's (vm/reclock.c)
     case 57: {  // close
       pthread_mutex_lock(&proc_lock);
       int h = fd_host(p, (int)a[0]);
@@ -1124,6 +1124,10 @@ int vm_syscall(vtask_t *t) {
       break;
     }
     case 25:  // fcntl: F_DUPFD and F_DUPFD_CLOEXEC make guest numbers
+      if ((int)a[1] == 5 || (int)a[1] == 6 || (int)a[1] == 7 || (int)a[1] == 36 || (int)a[1] == 37 || (int)a[1] == 38) {  // record locks: the engine's (vm/reclock.c; the command an int, as Linux takes it)
+        r = reclock_fcntl(t, (int)a[0], (int)a[1], a[2]);
+        break;
+      }
       if (a[1] == 0 || a[1] == 1030) {
         pthread_mutex_lock(&proc_lock);
         int h = fd_host(p, (int)a[0]);
@@ -1387,6 +1391,8 @@ int vm_syscall(vtask_t *t) {
         int hr = (int)r;
         pthread_mutex_lock(&proc_lock);
         r = fd_adopt(p, hr, 0);
+        // (marked once it is the table's: one refused, EMFILE, is closed as it is, and its number another's next)
+        if (r >= 0 && hr < HREF_MAX && nr == 56 && (saved[2] & 010000000)) hopath[hr] = 1;  // (a record lock's close: none dropped)
         if (r < 0 && dump_open) proc_closed_fd(hr);  // (closed by the failed adoption: its number may be another's next)
         pthread_mutex_unlock(&proc_lock);
       }

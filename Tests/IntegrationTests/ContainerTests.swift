@@ -1527,6 +1527,100 @@ import Testing
         #expect(u.stdout.contains("nofile 2048 8192\nmemlock inf inf\n"))
     }
 
+    // record locks and flock between a container's processes (Guest/reclock.c; Guest/reclock.expected: Linux 6.8's
+    // on arm64, the same for its x86-64 and i386 builds): conflicts and F_GETLK's pid, a close's and exit's
+    // release, execve's keeping, split and merged ranges, OFD locks, F_SETLKW's wake, EINTR and SA_RESTART,
+    // EDEADLK, flock apart from fcntl's locks. Each ISA
+    @Test(arguments: ["reclock", "reclock-amd64", "reclock-i386"]) func recordLocksAsLinux(program: String) throws {
+        let want = try String(contentsOfFile: "\(F.repo)/Tests/IntegrationTests/Guest/reclock.expected", encoding: .utf8)
+        let r = try F.dockless(["/tmp/dockless-tests/\(program)"], timeout: 60)
+        #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr)")
+    }
+
+    // a container's record lock and flock on a bind mount's file, as another container and a Mac process see
+    // them: a conflict each way (flock and fcntl's locks too, as macOS has it), a lock waited for until the
+    // other container lets it go. The holder says when it has the lock (ready) and lets it go when told (go)
+    @Test func recordLocksAcrossContainers() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("reclock-\(UUID().uuidString)").path
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        func appears(_ name: String) -> Bool {
+            let end = Date().addingTimeInterval(30)
+            while Date() < end {
+                if FileManager.default.fileExists(atPath: "\(dir)/\(name)") { return true }
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            return false
+        }
+        func container(_ script: String) throws -> Process {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: F.binary)
+            p.arguments = ["run", "-v", "\(dir):/shared", F.root, "/bin/sh", "-c", script]
+            p.standardOutput = Pipe()
+            try p.run()
+            return p
+        }
+        try F.ready.get()
+        let hold = try container("flock -x /shared/f sh -c 'touch /shared/ready; until [ -e /shared/go ]; do sleep 0.05; done'")
+        defer {
+            FileManager.default.createFile(atPath: "\(dir)/go", contents: nil)
+            hold.waitUntilExit()
+        }
+        #expect(appears("ready"))
+        // the Mac's flock and fcntl lock on the file: both refused while the container holds its flock
+        let fd = open("\(dir)/f", O_RDWR)
+        defer { close(fd) }
+        #expect(flock(fd, LOCK_EX | LOCK_NB) == -1 && errno == EWOULDBLOCK)
+        var fl = Darwin.flock(l_start: 0, l_len: 0, l_pid: 0, l_type: Int16(F_WRLCK), l_whence: Int16(SEEK_SET))
+        #expect(fcntl(fd, F_SETLK, &fl) == -1)
+        // another container: refused at once, then had once the first lets it go
+        let other = try container(
+            "flock -n -x /shared/f true && echo got-it || echo locked-out; touch /shared/waiting; flock -x /shared/f echo waited")
+        #expect(appears("waiting"))
+        FileManager.default.createFile(atPath: "\(dir)/go", contents: nil)
+        let out = (other.standardOutput as! Pipe).fileHandleForReading.readDataToEndOfFile()
+        other.waitUntilExit()
+        hold.waitUntilExit()
+        #expect(String(decoding: out, as: UTF8.self) == "locked-out\nwaited\n")
+        #expect(flock(fd, LOCK_EX | LOCK_NB) == 0)
+        flock(fd, LOCK_UN)
+    }
+
+    // an O_PATH descriptor refuses every lock command (F_GETLK and unlocking too) and lets nothing go, as Linux's
+    // check_fcntl_cmd; and an O_PATH open the descriptor limit refused leaves no mark on the file opened after it
+    @Test(arguments: ["reclock", "reclock-amd64", "reclock-i386"]) func recordLocksThroughOPath(program: String) throws {
+        let r = try F.dockless(["/tmp/dockless-tests/\(program)", "opath"], timeout: 30)
+        #expect(r.stdout == "getlk EBADF unlock EBADF flock EBADF held 1\nrefused EMFILE flock ok lock ok\n", "\(r.stdout) \(r.stderr)")
+    }
+
+    // a container's fcntl lock stays the Mac's to see while the file is mapped, read through and unmapped (a
+    // fault reads through a descriptor it closes, and closing one drops a process's own POSIX locks)
+    @Test func recordLockOutlivesMappingsOfItsFile() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("maplock-\(UUID().uuidString)").path
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        try Data(repeating: UInt8(ascii: "x"), count: 4096).write(to: URL(fileURLWithPath: "\(dir)/f"))
+        try F.ready.get()
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: F.binary)
+        p.arguments = ["run", "-v", "\(dir):/shared", F.root, "/tmp/dockless-tests/reclock", "map", "/shared/f", "/shared/ready", "/shared/go"]
+        try p.run()
+        defer {
+            FileManager.default.createFile(atPath: "\(dir)/go", contents: nil)
+            p.waitUntilExit()
+        }
+        let end = Date().addingTimeInterval(30)
+        while !FileManager.default.fileExists(atPath: "\(dir)/ready") && p.isRunning && Date() < end { Thread.sleep(forTimeInterval: 0.05) }
+        #expect(FileManager.default.fileExists(atPath: "\(dir)/ready"))
+        let fd = open("\(dir)/f", O_RDWR)
+        defer { close(fd) }
+        var fl = Darwin.flock(l_start: 0, l_len: 0, l_pid: 0, l_type: Int16(F_WRLCK), l_whence: Int16(SEEK_SET))
+        #expect(fcntl(fd, F_SETLK, &fl) == -1)
+        FileManager.default.createFile(atPath: "\(dir)/go", contents: nil)
+        p.waitUntilExit()
+        #expect(p.terminationStatus == 0)
+    }
+
     @Test func restartOnlyWhatLinuxRestarts() throws {
         let r = try F.dockless(["/tmp/dockless-tests/eintr"], timeout: 30)
         #expect(

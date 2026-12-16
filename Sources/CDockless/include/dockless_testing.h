@@ -177,7 +177,6 @@ struct mm *mm_new(void);
 void mm_put(struct mm *m);
 struct mm *mm_fork(struct mm *p);
 int64_t vm_mmap(struct mm *m, uint64_t addr, uint64_t len, int prot, int lflags, int fd, uint64_t off);
-int mapped_file_locked(int h);  // what fcntl's record locks tell the mappings
 int64_t vm_mremap(struct mm *m, uint64_t old, uint64_t olen, uint64_t nlen, int flags, uint64_t naddr);
 int64_t vm_mprotect(struct mm *m, uint64_t addr, uint64_t len, int prot);
 int64_t vm_brk(struct mm *m, uint64_t want);

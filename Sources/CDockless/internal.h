@@ -187,7 +187,6 @@ const char *sys_lower_path(void);
 const char *sys_lower_layers(void);
 void sys_dispatch_fds(ctx_t *c, uint8_t mask);  // sys_dispatch, mask: which of x[0..5] are fds
 int sys_fd_dup(int h);
-int mapped_file_locked(int h);  // before a record lock is set through host fd h (vm/mapped_file.c)
 int sys_fd_close(int h);
 ssize_t sys_fd_pread(int h, void *buf, size_t n, off_t off);
 int sys_fd_layer(int h, int *fd, uint64_t *data, uint64_t *size);
@@ -196,6 +195,11 @@ int sys_fd_fstat(int h, struct stat *st);
 int sys_fd_getfl(int h);
 int sys_fd_cloexec(int h);
 int sys_fd_path(int h, char *out);
+int sys_fd_lockfile(int h);   // the host file fd h's record locks and flock are kept on (an image file's: its lock file); -1 none
+int sys_fd_lockid(int h, uint64_t *dev, uint64_t *ino);  // that file's identity, for a close (nothing made, nothing waited for)
+int sys_fd_opath(int h);      // an O_PATH descriptor (an image file's)
+int64_t sys_fd_offset(int h);  // its position
+int64_t sys_fd_size(int h);    // its size
 
 
 const char *sys_fd_anon(int h);  // an eventfd's or timerfd's /proc link: anon_inode:[eventfd], [timerfd]; NULL else

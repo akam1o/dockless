@@ -59,9 +59,6 @@ typedef struct mapped_file {
   int refs;
   int vfd;
   fileport_t port;
-  dev_t dev;  // the host file's, to tell whether it holds record locks
-  ino_t ino;
-  int kept;  // a host fd kept once the file holds record locks, or -1
 } mapped_file_t;
 
 int mapped_file_new(int fd, mapped_file_t **out);
@@ -219,7 +216,9 @@ typedef struct { uint64_t bias, entry, phdr; int phnum; } image_t;
 // count, so one file has one host number and sys/'s per-fd state (eventfd, signalfd, directory
 // streams) stays with it. Close-on-exec belongs to the guest fd.
 #define FD_RESERVED (-2)  // private until EXECBUFFER publishes its sync file
-typedef struct files { int users, n; int *host; uint8_t *cloexec; } files_t;  // -1: free
+// users: the processes sharing it (its fds closed when the last goes); pins: calls holding it as a record lock's
+// owner (vm/reclock.c), which keep the struct alone
+typedef struct files { int users, n; int *host; uint8_t *cloexec; int pins; } files_t;  // -1: free
 #define MAXHOSTFD 65536
 #define HREF_MAX (MAXHOSTFD + 65536)  // host fds, then the image's open files (sys/vfd.c, VFD_BASE)
 #define MAXSFD 128
@@ -351,6 +350,7 @@ extern int vcpu_demand;
 extern int hrefs[HREF_MAX];
 extern uint64_t hwino[HREF_MAX];
 extern uint8_t hkind[HREF_MAX];
+extern uint8_t hopath[HREF_MAX];
 struct vsfds_entry { int used, rfd, wfd, fl; proc_t *p; uint64_t mask; };  // fl: as vino_t's
 extern struct vsfds_entry vsfds[MAXSFD];
 extern vino_t vinos[MAXINO];
@@ -492,6 +492,13 @@ int64_t futex_wake(mm_t *m, uint64_t va, int n, int shared, uint32_t bits);
 int64_t do_futex(vtask_t *t, uint64_t *a);
 uint64_t deliverable(vtask_t *t);
 void wake_waiters(void);
+// record locks and flock (vm/reclock.c)
+int64_t reclock_fcntl(vtask_t *t, int g, int cmd, uint64_t va);
+int64_t reclock_flock(vtask_t *t, int g, int op);
+void reclock_closed(files_t *files, int h);  // (proc_lock held, as the three below but reclock_wake)
+void reclock_files_gone(files_t *files);
+void reclock_released(int h);
+void reclock_wake(void);
 void kick(vtask_t *t);
 int dropped(proc_t *p, int sig);
 uint64_t sig_unignored(proc_t *p, uint64_t d);  // d without the signals p ignores now

@@ -282,20 +282,65 @@ void vfd_lstat(int h, struct lstat *l) {
   if (gone) l->nlink = 0;  // (at no path: no link, as a deleted one's)
 }
 
-// the lock file of the vfd's entry: in dockless's private directory, named after the root and the entry
-static int vf_lockfd(struct vfile *v) {
+// the lock file of the vfd's entry: in dockless's private directory, named after the root and the entry (an
+// image's by its index entry; a name store's directory, which has none, by the inode the guest sees)
+static void vf_lockpath(struct vfile *v, int h, char *p, size_t n) {
+  uint64_t rh = 1469598103934665603ull;
+  for (const char *c = root; *c; c++) rh = (rh ^ (uint8_t)*c) * 1099511628211ull;
+  if (v->e) { snprintf(p, n, "%s/lock.%016llx.%llx", sys_private_dir(), (unsigned long long)rh, (unsigned long long)v->e->st.ino); return; }
+  struct lstat l;
+  vfd_lstat(h, &l);
+  snprintf(p, n, "%s/lock.%016llx.g%llx.%llx", sys_private_dir(), (unsigned long long)rh, (unsigned long long)l.dev, (unsigned long long)l.ino);
+}
+static int vf_lockfd(struct vfile *v, int h) {
   pthread_mutex_lock(&v->mu);
   if (v->lockfd < 0) {
-    uint64_t h = 1469598103934665603ull;
-    for (const char *c = root; *c; c++) h = (h ^ (uint8_t)*c) * 1099511628211ull;
-    uint64_t ino = v->e ? v->e->st.ino : 0;
     char p[1200];
-    snprintf(p, sizeof p, "%s/lock.%016llx.%llx", sys_private_dir(), (unsigned long long)h, (unsigned long long)ino);
+    vf_lockpath(v, h, p, sizeof p);
     v->lockfd = open(p, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
   }
   int fd = v->lockfd;
   pthread_mutex_unlock(&v->mu);
   return fd;
+}
+// what vm/reclock.c needs of fd h for a record lock or flock: the host file its locks are kept on (h itself; an
+// image's file, its entry's lock file, the same for every open of it in this root; -1 none), its position
+// (SEEK_CUR's) and its size (SEEK_END's)
+int sys_fd_lockfile(int h) {
+  struct vfile *v = vf_get(h);
+  return v ? vf_lockfd(v, h) : h;
+}
+// the same file's identity alone, for a close: neither the position's mutex taken (a splice may hold it, waiting)
+// nor a lock file made (none: no lock was ever had on the entry). 0, or -1
+int sys_fd_lockid(int h, uint64_t *dev, uint64_t *ino) {
+  struct vfile *v = vf_get(h);
+  struct stat st;
+  char p[1200];
+  if (v) vf_lockpath(v, h, p, sizeof p);
+  if (v ? stat(p, &st) : fstat(h, &st)) return -1;
+  *dev = (uint64_t)st.st_dev;
+  *ino = st.st_ino;
+  return 0;
+}
+// an O_PATH descriptor: its close drops no POSIX lock, as Linux's (an image's file's alone; a host fd's O_PATH is
+// not told apart)
+int sys_fd_opath(int h) {
+  struct vfile *v = vf_get(h);
+  return v && (v->lflags & 010000000);
+}
+int64_t sys_fd_offset(int h) {
+  struct vfile *v = vf_get(h);
+  if (!v) return lseek(h, 0, SEEK_CUR);
+  pthread_mutex_lock(&v->mu);
+  int64_t pos = (int64_t)v->pos;
+  pthread_mutex_unlock(&v->mu);
+  return pos;
+}
+int64_t sys_fd_size(int h) {
+  struct vfile *v = vf_get(h);
+  struct stat st;
+  if (v) return v->dir ? 0 : vf_size(v);
+  return fstat(h, &st) ? -1 : (int64_t)st.st_size;
 }
 // a host fd standing in for a virtual copy_file_range input
 static int vf_host(struct vfile *v) {
@@ -596,7 +641,7 @@ static void dispatch_fds(ctx_t *c, uint8_t mask) {
   if (how == 1) { sys_dispatch(c); ov_settle(); return; }
   if (how == 3) {  // a lock: taken on a file standing for the entry, the same for every open of it in this root
     struct vfile *v = vf_get((int)c->x[0]);
-    int h = vf_lockfd(v);
+    int h = vf_lockfd(v, (int)c->x[0]);
     if (h < 0) { c->x[0] = (uint64_t)-5; return; }
     c->x[0] = (uint64_t)h;
     sys_dispatch(c);

@@ -160,6 +160,18 @@ or `munmap`. A guest read can flush mapped bytes to disk, overwriting a concurre
 Mac edit to the same bind-mounted range. Simultaneous operations on a shared file
 offset can apply a write to the wrong offset in the mapping.
 
+Record locks (`fcntl`'s POSIX and open file description locks) and `flock` behave
+as on Linux between a container's processes. Other containers and Mac programs see
+all of a container's locks on a regular file as locks of one process. There,
+`fcntl` locks and `flock` conflict with each other, as macOS treats them, and
+`F_GETLK` reports such a lock's process as pid 0. A write lock on a file the
+container cannot open for writing, such as one in a read-only mount, appears to
+them as a read lock, and a read lock on a file it cannot read as a write lock.
+Locks on directories, devices and file systems without macOS locks stay inside
+the container. A descriptor received through a Unix socket does not share the
+sender's open file description locks or `flock`, and those locks end with a
+file's last descriptor even while a shared mapping of it remains.
+
 A lock on a read-only image file does not follow the file when a write copies it
 into the container.
 

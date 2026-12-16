@@ -34,6 +34,7 @@ void wake_waiters(void) {
   gpu_wake();
   pthread_cond_broadcast(&proc_cond);
   for (int b = 0; b < FBUCKETS; b++) { pthread_mutex_lock(&fq[b].lock); for (fwaiter_t *w = fq[b].head; w; w = w->next) pthread_cond_signal(&w->cond); pthread_mutex_unlock(&fq[b].lock); }
+  reclock_wake();
 }
 
 // A SIGEMT interrupts the host call a task waits in (it returns EINTR), but one that lands before the

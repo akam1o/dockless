@@ -34,6 +34,9 @@ use files directly on the Mac and release its memory when it exits.
 - **Processes.** The [engine](../Sources/CDockless/vm) manages guest threads,
   processes, signals, timers, job control, file descriptors and `/proc`. Faults
   can reach programs as signals, which matters for JITs and CPU feature probes.
+  [Record locks and `flock`](../Sources/CDockless/vm/reclock.c) are the engine's
+  own, so a container's processes exclude each other as on Linux, and a host
+  lock per file shows them to [other processes](usage.md#shared-files).
   A [terminal](../Sources/CDockless/vm/tty.c) uses the Mac's line discipline
   and guest process groups and sessions.
 - **System calls.** The [system call layer](../Sources/CDockless/sys) converts

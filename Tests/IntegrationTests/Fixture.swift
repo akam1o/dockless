@@ -29,7 +29,7 @@ enum Fixture {
                 "pidcalls", "pidperms",
                 "eintr", "nocontrol", "pdeath", "opts", "sockmsg", "rightsdrop", "waitmask", "bigio2", "bigread", "siginfo", "longsun", "fdreopen", "owners", "leader", "xkill",
                 "xefd", "threaduid", "abstract", "seccomp", "secprof", "procowner", "rlimits", "v6only", "devpoll", "polldup", "stdflags",
-                "reaped", "orphan", "watches", "inoclose", "storefd", "memfd", "gpudiscovery", "splice", "unaligned",
+                "reaped", "orphan", "watches", "inoclose", "storefd", "memfd", "gpudiscovery", "splice", "unaligned", "reclock",
             ] {
                 try check(run(zig, pie + ["-o", "\(out)/\(p)", "\(guest)/\(p).c"]), "building \(p)")
             }
@@ -57,6 +57,10 @@ enum Fixture {
             }
             try check(run(zig, ["cc", "-O2", "-target", "x86_64-linux-musl", "-static", "-o", "\(out)/x86", "\(guest)/x86.c"]), "building x86")
             try check(run(zig, ["cc", "-O2", "-target", "x86-linux-musl", "-static", "-o", "\(out)/i386", "\(guest)/i386.c"]), "building i386")
+            // record locks the same on each ISA, i386's two struct flocks too (FEX)
+            for (target, name) in [("x86_64-linux-musl", "reclock-amd64"), ("x86-linux-musl", "reclock-i386")] {
+                try check(run(zig, ["cc", "-O2", "-target", target, "-static", "-o", "\(out)/\(name)", "\(guest)/reclock.c"]), "building \(name)")
+            }
             try? FileManager.default.removeItem(atPath: pristine)
             try check(run("/bin/cp", ["-c", "-R", root, pristine]), "cloning the root")
             return .success(())

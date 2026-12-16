@@ -347,37 +347,6 @@ extension Engine {
             #expect(extra.isEmpty)
         }
 
-        @Test func lockedFileKeepsItsBorrowedDescriptor() throws {
-            // Darwin drops a process's record locks on a file when any descriptor of it closes.
-            let b = Box()
-            let path = b.host("/locked")
-            try Data(repeating: 0x41, count: 4096).write(to: URL(fileURLWithPath: path))
-            let fd = open(path, O_RDWR)
-            try #require(fd >= 0)
-            defer { close(fd) }
-            var lock = flock()
-            lock.l_type = Int16(F_WRLCK)
-            lock.l_whence = Int16(SEEK_SET)
-            try #require(fcntl(fd, F_SETLK, &lock) == 0)
-            mapped_file_locked(fd)
-            var original = stat()
-            try #require(fstat(fd, &original) == 0)
-            let others = {
-                try FileManager.default.contentsOfDirectory(atPath: "/dev/fd").compactMap { Int32($0) }.filter { n in
-                    var info = stat()
-                    return n != fd && fstat(n, &info) == 0 && info.st_dev == original.st_dev && info.st_ino == original.st_ino
-                }.count
-            }
-            let m = mm_new()!
-            defer { mm_put(m) }
-            let a: UInt64 = 0x3000_0000
-            try #require(vm_mmap(m, a, 4096, 1, 0x12, fd, 0) == Int64(a))
-            #expect(peek(m, a) == 0x41)
-            #expect(try others() == 1)  // borrowed for the read and kept, never closed
-            munmap(m, a, 4096)
-            #expect(try others() == 0)
-        }
-
         @Test func fileMappings() throws {
             let b = Box()
             var bytes = [UInt8](repeating: 0, count: 3 * 16384 + 100)
