@@ -5,6 +5,11 @@ no disk image to grow, no file sharing layer. The docker CLI, docker compose, de
 Testcontainers talk to dockless as they would to Docker; Linux arm64 programs run natively on Apple
 Silicon, and dockless is their kernel.
 
+> [!IMPORTANT]
+> If a program fails to run under dockless, please
+> [open a dockless issue](https://github.com/tnayuki/dockless/issues) first.
+> Contact the program's maintainers only if you can reproduce the problem on Linux without dockless.
+
 ```sh
 docker run --rm -it alpine:3.22 sh    # 0.2 s, and nothing was booted for it
 docker compose up -d                  # your compose.yaml as it is
