@@ -8,7 +8,6 @@ static uint64_t program_pte(mm_t *m, int prot, int cow) {
   return pte_bits(prot, cow) | (m->x86 ? PTE_UXN : 0);
 }
 
-static void page_init(vma_t *v, uint64_t va, uint64_t pa);
 static void chunk_populate(mm_t *m, uint64_t va16, uint64_t pa16);
 static void vma_insert(mm_t *m, vma_t *v);
 static void cow_break(mm_t *m, uint64_t va16);
@@ -51,34 +50,51 @@ uint64_t chunk_of(mm_t *m, uint64_t va16, uint64_t **ptes) {
   return 0;
 }
 
-// a page's first contents: zero, the file's bytes, or the signal return code
-static void page_init(vma_t *v, uint64_t va, uint64_t pa) {
-  memset(pa_host(pa), 0, PG);
-  if (v->fd >= 0) {
+// Adjacent pages in one area can share one read and one temporary host descriptor.
+static int pages_init(vma_t *v, uint64_t va, uint64_t pa, size_t len) {
+  memset(pa_host(pa), 0, len);
+  if (v->file) {
     uint64_t rel = va - v->start;
     if (rel < v->filesz) {
-      size_t n = v->filesz - rel < PG ? v->filesz - rel : PG;
-      if (sys_fd_pread(v->fd, pa_host(pa), n, v->off + rel) < 0) DBG("vm: page read failed: %s\n", strerror(errno));
+      size_t n = v->filesz - rel < len ? v->filesz - rel : len;
+      if (mapped_file_read(v->file, pa_host(pa), n, v->off + rel) < 0) return errno == EMFILE || errno == ENFILE ? -EMFILE : -EIO;
     }
   }
   if (v->tramp == 3) memcpy(pa_host(pa), "\xb8\xad\0\0\0\xcd\x80\0\x58\xb8\x77\0\0\0\xcd\x80", 16);  // int 0x80: rt_sigreturn, sigreturn
   else if (v->tramp == 2) memcpy(pa_host(pa), "\xb8\x0f\0\0\0\x0f\x05", 7);  // mov eax,15; syscall
   else if (v->tramp) { uint32_t *c = pa_host(pa); c[0] = 0xD2801168; c[1] = 0xD4000001; }  // mov x8, #139; svc #0
-  sys_icache_invalidate(pa_host(pa), PG);
+  sys_icache_invalidate(pa_host(pa), len);
+  return 0;
 }
 
 // give every covered non-object page of a chunk this mm owns alone its frame and contents
 static void chunk_populate(mm_t *m, uint64_t va16, uint64_t pa16) {
   uint64_t *e = pte_walk(m, m->root, va16, 1);
-  int read = 0;
-  for (int k = 0; k < 4; k++) {
-    if (has_frame(e[k])) continue;
-    vma_t *v = vma_find(m, va16 + k * PG);
-    if (!v || v->obj) continue;  // (an object's pages come from it when touched)
-    page_init(v, va16 + k * PG, pa16 + k * PG);
-    e[k] = (pa16 + k * PG) | PTE_SWF;
-    if (v->fd >= 0 && va16 + k * PG - v->start < v->filesz) read = 1;
+  int read = 0, owned = 0, nofd = 0;
+  for (int k = 0; k < 4;) {
+    if (has_frame(e[k])) {
+      if (!(e[k] & PTE_SINGLE)) owned = 1;
+      k++;
+      continue;
+    }
+    uint64_t va = va16 + k * PG;
+    vma_t *v = vma_find(m, va);
+    if (!v || v->obj) { k++; continue; }  // an object's pages come from it when touched
+    int end = k + 1;
+    while (end < 4 && va16 + end * PG < v->end && !has_frame(e[end])) end++;
+    // (a page that reads the file starts its batch: an area's file bytes come before its zeros)
+    int reads = v->file && va - v->start < v->filesz;
+    int err = nofd && reads ? -EMFILE : pages_init(v, va, pa16 + k * PG, (end - k) * PG);
+    if (err == -EMFILE) { nofd = 1; k++; continue; }  // (no descriptor: no other read would get one, but zeros need none)
+    if (err) {
+      if (end - k == 1 || pages_init(v, va, pa16 + k * PG, PG)) { k++; continue; }  // (then page by page: a bad page fails alone)
+      end = k + 1;
+    }
+    if (reads) read = 1;
+    for (; k < end; k++) e[k] = (pa16 + k * PG) | PTE_SWF;
+    owned = 1;
   }
+  if (!owned) chunk_put(pa16);  // all reads failed: leave the pages absent, never publish zeros
   ST_ADD(st_fread, read);
 }
 
@@ -122,7 +138,9 @@ void writeback(mm_t *m, uint64_t start, uint64_t end) {
       }
       continue;
     }
-    if (v->fd < 0 || !(v->flags & MAP_SHARED) || v->end <= start || v->start >= end) continue;
+    if (!v->file || !(v->flags & MAP_SHARED) || v->end <= start || v->start >= end) continue;
+    int fd = mapped_file_open(v->file);
+    if (fd < 0) { DBG("vm: writeback: %s\n", strerror(errno)); continue; }
     uint64_t s0 = v->start > start ? v->start : start, e0 = v->end < end ? v->end : end;
     for (uint64_t va = PG_TRUNC(s0); va < e0; va += PG) {
       uint64_t rel = va - v->start;
@@ -130,8 +148,9 @@ void writeback(mm_t *m, uint64_t start, uint64_t end) {
       uint64_t *e = pte_walk(m, m->root, va, 0);
       if (!e || !has_frame(*e)) continue;
       size_t n = v->filesz - rel < PG ? v->filesz - rel : PG;
-      if (pwrite(v->fd, pa_host(*e & PTE_ADDR), n, v->off + rel) < 0) DBG("vm: writeback: %s\n", strerror(errno));
+      if (pwrite(fd, pa_host(*e & PTE_ADDR), n, v->off + rel) < 0) DBG("vm: writeback: %s\n", strerror(errno));
     }
+    mapped_file_close(v->file, fd);
   }
 }
 
@@ -227,14 +246,15 @@ static void chunk_unline(mm_t *m, uint64_t va16) {
   chunk_put(pa16);  // the reference that covered all four pages
 }
 
-static void vma_add_x(mm_t *m, uint64_t start, uint64_t end, int prot, int flags, int fd, uint64_t off, uint64_t filesz,
+// Takes ownership of file and o. Both must be ready before MAP_FIXED cuts the old range.
+static void vma_add_x(mm_t *m, uint64_t start, uint64_t end, int prot, int flags, mapped_file_t *file, uint64_t off, uint64_t filesz,
                       sobj_t *o, uint64_t obj_off, int skew) {
   writeback(m, start, end);
   unmap_range(m, start, end);  // clear the PTEs before dropping a device object's last VMA reference
   vma_cut(m, start, end);
   vma_t *v = calloc(1, sizeof *v);
   v->start = start; v->end = end; v->prot = prot; v->flags = flags;
-  v->fd = fd >= 0 ? sys_fd_dup(fd) : -1; v->off = off; v->filesz = filesz;
+  v->file = file; v->off = off; v->filesz = filesz;
   v->obj = o; v->obj_off = obj_off; v->skew = skew;  // (the caller's reference to o becomes the area's)
   if (o && o->release) m->blobs = 1;
   v->locked = m->lock_future;  // (mlockall's MCL_FUTURE)
@@ -255,7 +275,7 @@ static void vma_add_x(mm_t *m, uint64_t start, uint64_t end, int prot, int flags
         uint64_t va = edges[k] + i * PG;
         if (va < start || va >= end) continue;
         uint64_t pa = chunk_alloc();
-        page_init(v, va, pa);
+        if (pages_init(v, va, pa, PG)) { chunk_put(pa); continue; }
         e[i] = pa | PTE_SWF | PTE_SINGLE;
       }
       continue;
@@ -264,11 +284,17 @@ static void vma_add_x(mm_t *m, uint64_t start, uint64_t end, int prot, int flags
     chunk_populate(m, edges[k], pa16);
   }
 }
-void vma_add(mm_t *m, uint64_t start, uint64_t end, int prot, int flags, int fd, uint64_t off, uint64_t filesz) {
-  vma_add_x(m, start, end, prot, flags, fd, off, filesz, NULL, 0, 0);
+int vma_add(mm_t *m, uint64_t start, uint64_t end, int prot, int flags, int fd, uint64_t off, uint64_t filesz) {
+  mapped_file_t *file = NULL;
+  if (fd >= 0) {
+    int err = mapped_file_new(fd, &file);
+    if (err) return err;
+  }
+  vma_add_x(m, start, end, prot, flags, file, off, filesz, NULL, 0, 0);
+  return 0;
 }
 void vma_add_obj(mm_t *m, uint64_t start, uint64_t end, int prot, sobj_t *o, uint64_t obj_off, int skew) {
-  vma_add_x(m, start, end, prot, MAP_SHARED, -1, 0, 0, o, obj_off, skew);
+  vma_add_x(m, start, end, prot, MAP_SHARED, NULL, 0, 0, o, obj_off, skew);
 }
 
 // mremap: shrink in place; grow in place where the pages after the mapping are free; else, with
@@ -286,20 +312,19 @@ int64_t vm_mremap(mm_t *m, uint64_t old, uint64_t olen, uint64_t nlen, int flags
   if (v->obj || (v->flags & 3) == MAP_SHARED) return -ENOMEM;
   // the range may run on through areas a growth in place added: anonymous ones alike, end to end
   for (vma_t *w = v; old + olen > w->end; w = w->next)
-    if (!w->next || w->next->start != w->end || w->fd >= 0 || w->next->fd >= 0 || w->next->obj || w->next->prot != w->prot || w->next->flags != w->flags || w->next->locked != w->locked) return -EFAULT;  // (locked and not: two areas, as Linux's)
+    if (!vma_continues(w)) return -EFAULT;  // (locked and not: two areas, as Linux's)
   if (!(flags & FIXED) && nlen <= olen) {
     if (nlen < olen) { unmap_range(m, old + nlen, old + olen); vma_cut(m, old + nlen, old + olen); }
     return old;
   }
   int prot = v->prot, vflags = v->flags, locked = v->locked;  // (locked or not: the new pages as the area, as Linux's VM_LOCKED goes with it, MCL_FUTURE's or not)
   uint64_t off = v->off + (old - v->start), filesz = v->filesz > old - v->start ? v->filesz - (old - v->start) : 0;
-  int fd = v->fd >= 0 ? sys_fd_dup(v->fd) : -1;  // v goes with the old range
   uint64_t r;
   int clash = 0;
   for (vma_t *o = m->vmas; o && !clash; o = o->next) if (o->start < old + nlen && o->end > old + olen) clash = 1;
   if (!(flags & FIXED) && !clash && old + nlen <= m->mmap_top) {  // in place: the new pages after the old
     uint64_t end = old + olen;
-    vma_add(m, end, old + nlen, prot, vflags, fd, off + olen, filesz > olen ? filesz - olen : 0);
+    vma_add_x(m, end, old + nlen, prot, vflags, mapped_file_get(v->file), off + olen, filesz > olen ? filesz - olen : 0, NULL, 0, 0);
     vm_mlock(m, end, old + nlen, locked);
     r = old;
   } else if (!(flags & MAYMOVE)) {
@@ -309,7 +334,7 @@ int64_t vm_mremap(mm_t *m, uint64_t old, uint64_t olen, uint64_t nlen, int flags
     if (!dst) { r = (uint64_t)-ENOMEM; goto out; }
     // readable and writable while the pages come over (the old ones may be PROT_NONE and still hold
     // data), then the mapping's own protection
-    vma_add(m, dst, dst + nlen, prot | PROT_READ | PROT_WRITE, vflags, fd, off, filesz < nlen ? filesz : nlen);
+    vma_add_x(m, dst, dst + nlen, prot | PROT_READ | PROT_WRITE, vflags, mapped_file_get(v->file), off, filesz < nlen ? filesz : nlen, NULL, 0, 0);
     vm_mlock(m, dst, dst + nlen, locked);
     uint64_t n = olen < nlen ? olen : nlen;
     for (uint64_t k = 0; k < n; k += PG) {
@@ -326,7 +351,6 @@ int64_t vm_mremap(mm_t *m, uint64_t old, uint64_t olen, uint64_t nlen, int flags
     r = dst;
   }
 out:
-  if (fd >= 0) sys_fd_close(fd);
   return (int64_t)r;
 }
 
@@ -389,10 +413,10 @@ static void chunk_validate(mm_t *m, uint64_t va16) {
 // area's protection (an mprotect to writable keeps it so): a write copies it (cow_break). 1 if so
 // (m->lock held)
 static int lay_chunk(mm_t *m, vma_t *v, uint64_t va16) {
-  if (v->fd < 0 || v->obj || (v->flags & MAP_SHARED) || v->tramp || va16 < v->start || va16 + CH > v->end) return 0;
+  if (!v->file || v->obj || (v->flags & MAP_SHARED) || v->tramp || va16 < v->start || va16 + CH > v->end) return 0;
   int lfd;
   uint64_t data, size;
-  if (sys_fd_layer(v->fd, &lfd, &data, &size) || (data & (CH - 1))) return 0;
+  if (v->file->vfd < 0 || sys_fd_layer(v->file->vfd, &lfd, &data, &size) || (data & (CH - 1))) return 0;
   uint64_t rel = va16 - v->start, fo = v->off + rel;
   if (rel >= v->filesz || fo < v->off) return 0;  // (past the area's file bytes, or an offset that wrapped: zeros, read)
   if (fo >= size || ((data + fo) & (CH - 1))) return 0;
@@ -414,7 +438,7 @@ static int lay_chunk(mm_t *m, vma_t *v, uint64_t va16) {
 // read-ahead for file mappings: the chunks after one just read, while they are in the same area and
 // have nothing yet (Linux's fault-around) (m->lock held)
 static void fault_around(mm_t *m, vma_t *v, uint64_t va16) {
-  if (v->fd < 0 || v->obj) return;
+  if (!v->file || v->obj) return;
   for (int n = 1; n <= 3; n++) {
     uint64_t c = va16 + n * CH;
     if (c + CH > v->end || c - v->start >= v->filesz) return;
@@ -467,6 +491,7 @@ int fault_in_locked(mm_t *m, uint64_t va, int write) {
       if (!pa16) pa16 = chunk_alloc();
       else if (chunk_owners(pa16) > 1) { cow_break(m, va16); pa16 = chunk_of(m, va16, NULL); }  // shared: copy before writing new pages
       chunk_populate(m, va16, pa16);
+      if (!has_frame(*e)) goto out;
     }
   }
   if (write) {  // a sole owner may still have write-protected PTEs
@@ -573,8 +598,7 @@ static void vma_merge(mm_t *m, uint64_t start, uint64_t end) {
   for (vma_t *v = m->vmas; v && v->next;) {
     vma_t *n = v->next;
     if (n->start > end) break;
-    if (v->end >= start && v->end == n->start && v->prot == n->prot && v->flags == n->flags && v->fd < 0 && n->fd < 0 &&
-        !v->obj && !n->obj && !v->tramp && !n->tramp && v->locked == n->locked) {
+    if (v->end >= start && vma_continues(v) && !v->tramp && !n->tramp) {
       v->end = n->end;
       v->next = n->next;
       free(n);
@@ -714,7 +738,7 @@ int64_t vm_madvise(mm_t *m, uint64_t addr, uint64_t len, int advice) {
     uint64_t *e = pte_walk(m, m->root, va, 0);
     if (!e || !has_frame(*e)) continue;  // (a page without a frame first: most of a GC's range, and no area to look up)
     if (!v || va < v->start || va >= v->end) v = vma_find(m, va);  // (the same area while the range is in it)
-    if (!v || v->fd >= 0 || (v->flags & MAP_SHARED)) continue;
+    if (!v || v->file || (v->flags & MAP_SHARED)) continue;
     if (!(*e & PTE_SINGLE) && chunk_owners(*e & PTE_ADDR) > 1) cow_break(m, CH_TRUNC(va));
     memset(pa_host(*e & PTE_ADDR), 0, PG);
   }

@@ -523,7 +523,7 @@ int vm_syscall(vtask_t *t) {
       // (as vm_mremap: a shared one ENOMEM, a range not of one area's or of those a growth in place added EFAULT)
       if (v && (v->obj || (v->flags & 3) == MAP_SHARED)) v = NULL;
       for (vma_t *w = v; w && a[0] + PG_ROUND(a[1]) > w->end; w = w->next)
-        if (!w->next || w->next->start != w->end || w->fd >= 0 || w->next->fd >= 0 || w->next->obj || w->next->prot != w->prot || w->next->flags != w->flags || w->next->locked != w->locked) { v = NULL; break; }
+        if (!vma_continues(w)) { v = NULL; break; }
       uint64_t grow = PG_ROUND(a[2]) > PG_ROUND(a[1]) ? PG_ROUND(a[2]) - PG_ROUND(a[1]) : 0;
       r = v && v->locked && grow && !lock_room(m, lim, grow) ? -11 : vm_mremap(m, a[0], a[1], a[2], (int)a[3], a[4]);  // (EAGAIN)
       pthread_mutex_unlock(&m->lock);

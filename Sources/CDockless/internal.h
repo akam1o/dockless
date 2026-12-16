@@ -187,6 +187,7 @@ const char *sys_lower_path(void);
 const char *sys_lower_layers(void);
 void sys_dispatch_fds(ctx_t *c, uint8_t mask);  // sys_dispatch, mask: which of x[0..5] are fds
 int sys_fd_dup(int h);
+int mapped_file_locked(int h);  // before a record lock is set through host fd h (vm/mapped_file.c)
 int sys_fd_close(int h);
 ssize_t sys_fd_pread(int h, void *buf, size_t n, off_t off);
 int sys_fd_layer(int h, int *fd, uint64_t *data, uint64_t *size);

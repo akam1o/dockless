@@ -287,6 +287,97 @@ extension Engine {
             #expect(peek(m, s) == 0x54)
         }
 
+        @Test func privateFileSurvivesCloseSplitForkAndMove() throws {
+            let b = Box()
+            let path = b.host("/mapped")
+            var bytes = Data(repeating: 0x11, count: 0x11000)
+            bytes[0x5000] = 0x22
+            bytes[0x9000] = 0x33
+            try bytes.write(to: URL(fileURLWithPath: path))
+            let fd = open(path, O_RDONLY)
+            try #require(fd >= 0)
+            let m = mm_new()!
+            defer { mm_put(m) }
+            let a: UInt64 = 0x4000_0000
+            let mapped = vm_mmap(m, a, 0x10000, rw, 0x12, fd, 4096)
+            close(fd)
+            try #require(mapped == Int64(a))
+            try #require(unlink(path) == 0)
+            try Data(repeating: 0xff, count: bytes.count).write(to: URL(fileURLWithPath: path))
+
+            // No page has faulted in. All pieces must still refer to the unlinked file.
+            try #require(vm_mprotect(m, a + 0x4000, 0x4000, 1) == 0)
+            let c = mm_fork(m)!
+            defer { mm_put(c) }
+            munmap(m, a, 0x10000)
+            let dst = a + 0x20000
+            try #require(vm_mremap(c, a + 0x4000, 0x4000, 0x4000, 3, dst) == Int64(dst))
+            #expect(peek(c, dst) == 0x22)
+            #expect(peek(c, a) == 0x11)
+            #expect(peek(c, a + 0x8000) == 0x33)
+        }
+
+        @Test func privateMappingsDoNotKeepHostDescriptors() throws {
+            let b = Box()
+            let path = b.host("/mapped")
+            try Data([0x41]).write(to: URL(fileURLWithPath: path))
+            let fd = open(path, O_RDWR)
+            try #require(fd >= 0)
+            defer { close(fd) }
+            var original = stat()
+            try #require(fstat(fd, &original) == 0)
+            let m = mm_new()!
+            defer { mm_put(m) }
+            let base: UInt64 = 0x2000_0000
+            for i in 0..<64 {
+                let a = base + UInt64(i) * 0x10000
+                try #require(vm_mmap(m, a, 4096, 1, 0x12, fd, 0) == Int64(a))
+            }
+            let child = mm_fork(m)!
+            defer { mm_put(child) }
+            var value: UInt8 = 0x42
+            try #require(pwrite(fd, &value, 1, 0) == 1)
+            #expect(peek(child, base) == 0x42)
+            #expect(peek(m, base + 63 * 0x10000) == 0x42)
+            // Count only this file's descriptors. Other tests can be doing I/O.
+            let extra = try FileManager.default.contentsOfDirectory(atPath: "/dev/fd").compactMap { Int32($0) }.filter { n in
+                var info = stat()
+                return n != fd && fstat(n, &info) == 0 && info.st_dev == original.st_dev && info.st_ino == original.st_ino
+            }
+            #expect(extra.isEmpty)
+        }
+
+        @Test func lockedFileKeepsItsBorrowedDescriptor() throws {
+            // Darwin drops a process's record locks on a file when any descriptor of it closes.
+            let b = Box()
+            let path = b.host("/locked")
+            try Data(repeating: 0x41, count: 4096).write(to: URL(fileURLWithPath: path))
+            let fd = open(path, O_RDWR)
+            try #require(fd >= 0)
+            defer { close(fd) }
+            var lock = flock()
+            lock.l_type = Int16(F_WRLCK)
+            lock.l_whence = Int16(SEEK_SET)
+            try #require(fcntl(fd, F_SETLK, &lock) == 0)
+            mapped_file_locked(fd)
+            var original = stat()
+            try #require(fstat(fd, &original) == 0)
+            let others = {
+                try FileManager.default.contentsOfDirectory(atPath: "/dev/fd").compactMap { Int32($0) }.filter { n in
+                    var info = stat()
+                    return n != fd && fstat(n, &info) == 0 && info.st_dev == original.st_dev && info.st_ino == original.st_ino
+                }.count
+            }
+            let m = mm_new()!
+            defer { mm_put(m) }
+            let a: UInt64 = 0x3000_0000
+            try #require(vm_mmap(m, a, 4096, 1, 0x12, fd, 0) == Int64(a))
+            #expect(peek(m, a) == 0x41)
+            #expect(try others() == 1)  // borrowed for the read and kept, never closed
+            munmap(m, a, 4096)
+            #expect(try others() == 0)
+        }
+
         @Test func fileMappings() throws {
             let b = Box()
             var bytes = [UInt8](repeating: 0, count: 3 * 16384 + 100)

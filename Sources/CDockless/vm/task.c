@@ -210,8 +210,8 @@ int64_t vm_mmap(mm_t *m, uint64_t addr, uint64_t len, int prot, int lflags, int 
   }
   // shared, but no object for the file: its process's alone (README)
   if ((lflags & 3) == MAP_SHARED) unsupported_note(U_MMAP_SHARED, anon != 0, 0);
-  vma_add(m, addr, addr + len, prot & 7, lflags & 3, anon ? -1 : fd, off, filesz);
-  return addr;
+  int err = vma_add(m, addr, addr + len, prot & 7, lflags & 3, anon ? -1 : fd, off, filesz);
+  return err ? err : (int64_t)addr;
 }
 
 vtask_t *task_new(proc_t *p, mm_t *m, regs_t *start) {

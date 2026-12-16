@@ -243,9 +243,8 @@ void sobj_truncate_st(const struct stat *stp, uint64_t size) {
 
 void sobj_truncate(int hfd, uint64_t size) { struct stat st; if (!sys_fd_fstat(hfd, &st)) sobj_truncate_st(&st, size); }
 
-// what an area holds besides its range: the fd (private file mappings) and the object
-void vma_hold(vma_t *v) { if (v->fd >= 0) v->fd = sys_fd_dup(v->fd); sobj_get(v->obj); }
-void vma_release(vma_t *v) { if (v->fd >= 0) sys_fd_close(v->fd); sobj_put(v->obj); }
+void vma_hold(vma_t *v) { mapped_file_get(v->file); sobj_get(v->obj); }
+void vma_release(vma_t *v) { mapped_file_put(v->file); sobj_put(v->obj); }
 
 // Four 4 KB tables to a RAM chunk. Leaf tables stay live until mm_put.
 uint64_t table_alloc(mm_t *m) {

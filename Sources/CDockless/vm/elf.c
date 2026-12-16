@@ -73,7 +73,8 @@ static int load_elf_fd(mm_t *m, int fd, uint64_t want_base, image_t *im, char *i
     if (load_rie && (prot & PROT_READ)) prot |= PROT_EXEC;  // personality's READ_IMPLIES_EXEC, as for its mmap
     uint64_t start = PG_TRUNC(ph[i].p_vaddr + bias), end = PG_ROUND(ph[i].p_vaddr + bias + ph[i].p_memsz);
     uint64_t lead = (ph[i].p_vaddr + bias) - start;
-    vma_add(m, start, end, prot, MAP_PRIVATE, fd, ph[i].p_offset - lead, ph[i].p_filesz + lead);
+    int err = vma_add(m, start, end, prot, MAP_PRIVATE, fd, ph[i].p_offset - lead, ph[i].p_filesz + lead);
+    if (err) return err;
   }
   if (!phdr)
     for (int i = 0; i < eh.e_phnum; i++)

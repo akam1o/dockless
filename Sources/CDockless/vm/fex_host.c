@@ -43,7 +43,7 @@ int fex_watch(mm_t *m, uint64_t pc, uint64_t *seen) {
     return -1;
   }
   vma_t *v = vma_find(m, base);
-  if (!v || v->end < base + CH || v->obj || v->fd >= 0 || (v->flags & MAP_SHARED) ||
+  if (!v || v->end < base + CH || v->obj || v->file || (v->flags & MAP_SHARED) ||
       !(v->prot & PROT_WRITE) || !(v->prot & PROT_EXEC)) return 0;
   for (int i = 0; i < 4; ++i)
     if (!(e[i] & PTE_VALID) || (e[i] & PTE_SINGLE)) return 0;

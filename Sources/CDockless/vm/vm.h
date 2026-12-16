@@ -22,6 +22,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <string.h>
+#include <sys/fileport.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -52,10 +53,29 @@
 #define PTE_FEX (1ull << 58)  // private JIT chunk, guarded until the next write
 #define PTE_ADDR 0x0000FFFFFFFFF000ull
 
+// Split areas and fork share one reference to the original open file. Image
+// files already have virtual descriptors. A host file needs no live fd.
+typedef struct mapped_file {
+  int refs;
+  int vfd;
+  fileport_t port;
+  dev_t dev;  // the host file's, to tell whether it holds record locks
+  ino_t ino;
+  int kept;  // a host fd kept once the file holds record locks, or -1
+} mapped_file_t;
+
+int mapped_file_new(int fd, mapped_file_t **out);
+mapped_file_t *mapped_file_get(mapped_file_t *file);
+void mapped_file_put(mapped_file_t *file);
+int mapped_file_open(mapped_file_t *file);
+void mapped_file_close(mapped_file_t *file, int fd);
+ssize_t mapped_file_read(mapped_file_t *file, void *buf, size_t size, off_t offset);
+void mapped_file_guest(mapped_file_t *file, char *out, size_t n);
+
 typedef struct vma {
   uint64_t start, end;
   int prot, flags;  // PROT_*, and MAP_SHARED/MAP_PRIVATE
-  int fd;           // file read on fault (a private copy), or -1
+  mapped_file_t *file;  // private file contents, loaded on fault
   uint64_t off;     // file offset of start
   uint64_t filesz;  // bytes of file behind start; the rest reads as zero
   int tramp;        // the signal return page
@@ -67,6 +87,13 @@ typedef struct vma {
                     // the same physical page as in all the other views
   struct vma *next;
 } vma_t;
+
+// mremap and its locked-memory check agree on which adjacent anonymous ranges form one mapping.
+static inline int vma_continues(const vma_t *v) {
+  const vma_t *n = v->next;
+  return n && n->start == v->end && !v->file && !n->file && !v->obj && !n->obj &&
+         n->prot == v->prot && n->flags == v->flags && n->locked == v->locked;
+}
 
 // A shared object: memory every MAP_SHARED mapping of one file (or one SysV segment) uses, in chunks
 // made on first touch. A file's chunks start as its bytes and go back to it on writeback.
@@ -361,7 +388,7 @@ uint64_t chunk_of(mm_t *m, uint64_t va16, uint64_t **ptes);
 void unmap_range(mm_t *m, uint64_t start, uint64_t end);
 void writeback(mm_t *m, uint64_t start, uint64_t end);
 void vma_cut(mm_t *m, uint64_t start, uint64_t end);
-void vma_add(mm_t *m, uint64_t start, uint64_t end, int prot, int flags, int fd, uint64_t off, uint64_t filesz);
+int vma_add(mm_t *m, uint64_t start, uint64_t end, int prot, int flags, int fd, uint64_t off, uint64_t filesz);
 // the same for a shared object's area (o at obj_off, skew as vma_t's): the object set before any page of it is given one
 void vma_add_obj(mm_t *m, uint64_t start, uint64_t end, int prot, sobj_t *o, uint64_t obj_off, int skew);
 uint64_t vma_gap(mm_t *m, uint64_t len);

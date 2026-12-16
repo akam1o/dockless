@@ -449,6 +449,7 @@ void sys_dispatch(ctx_t *c) {
           fl.l_start = *(int64_t *)(g + 8);
           fl.l_len = *(int64_t *)(g + 16);
           int dc = (cmd == 5 || cmd == 36) ? F_GETLK : (cmd == 6 || cmd == 37) ? F_SETLK : F_SETLKW;
+          if (dc != F_GETLK && fl.l_type != F_UNLCK && mapped_file_locked(fd)) { r = -37; break; }  // (mappings stop closing its descriptors first; ENOLCK)
           r = R(fcntl(fd, dc, &fl));
           if (!r && dc == F_GETLK) {
             *(int16_t *)g = fl.l_type == F_RDLCK ? 0 : fl.l_type == F_WRLCK ? 1 : 2;

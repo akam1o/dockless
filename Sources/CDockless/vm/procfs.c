@@ -181,12 +181,12 @@ static void maps_lines(FILE *f, proc_t *p, int smaps) {
   pthread_mutex_lock(&m->lock);
   for (vma_t *v = m->vmas; v; v = v->next) {
     char path[4096] = "";
-    if (v->fd >= 0) sys_fd_guest(v->fd, path, sizeof path);  // (a memfd's "/memfd:NAME (deleted)" too)
+    if (v->file) mapped_file_guest(v->file, path, sizeof path);  // (a memfd's "/memfd:NAME (deleted)" too)
     else if (v->start < mm_stack_top(m) && v->end >= mm_stack_top(m)) strcpy(path, "[stack]");
     else if (v->start >= m->brk_base && v->start < PG_ROUND(m->brk_cur) + PG) strcpy(path, "[heap]");
     else if (v->tramp) strcpy(path, "[vdso]");
     fprintf(f, "%010llx-%010llx %c%c%c%c %08llx 00:00 0 %s%s\n", v->start, v->end, v->prot & PROT_READ ? 'r' : '-', v->prot & PROT_WRITE ? 'w' : '-',
-            v->prot & PROT_EXEC ? 'x' : '-', v->flags & MAP_SHARED ? 's' : 'p', v->fd >= 0 ? v->off : 0, path[0] ? "                          " : "", path);
+            v->prot & PROT_EXEC ? 'x' : '-', v->flags & MAP_SHARED ? 's' : 'p', v->file ? v->off : 0, path[0] ? "                          " : "", path);
     if (!smaps) continue;
     uint64_t rss = 0, shared = 0;
     for (uint64_t va = v->start; va < v->end; va += PG) {
@@ -199,7 +199,7 @@ static void maps_lines(FILE *f, proc_t *p, int smaps) {
     }
     fprintf(f, "Size: %llu kB\nKernelPageSize: 4 kB\nMMUPageSize: 4 kB\nRss: %llu kB\nPss: %llu kB\nShared_Clean: 0 kB\nShared_Dirty: %llu kB\n"
                "Private_Clean: 0 kB\nPrivate_Dirty: %llu kB\nReferenced: %llu kB\nAnonymous: %llu kB\nSwap: 0 kB\nSwapPss: 0 kB\nLocked: 0 kB\n",
-            (v->end - v->start) / 1024, rss * 4, (rss - shared) * 4 + shared * 2, shared * 4, (rss - shared) * 4, rss * 4, v->fd >= 0 ? 0 : rss * 4);
+            (v->end - v->start) / 1024, rss * 4, (rss - shared) * 4 + shared * 2, shared * 4, (rss - shared) * 4, rss * 4, v->file ? 0 : rss * 4);
   }
   pthread_mutex_unlock(&m->lock);
 }
