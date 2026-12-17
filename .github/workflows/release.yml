@@ -28,7 +28,7 @@ jobs:
       - name: Lint
         run: make check
 
-      - name: zig for tini
+      - name: zig, for tini and the integration tests' guest programs
         run: |
           set -euo pipefail
           zig=zig-aarch64-macos-0.17.1
@@ -36,10 +36,20 @@ jobs:
           echo "75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d  $RUNNER_TEMP/$zig.tar.xz" | shasum -a 256 -c -
           tar -xJf "$RUNNER_TEMP/$zig.tar.xz" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/$zig" >> "$GITHUB_PATH"
+          echo "ZIG_GLOBAL_CACHE_DIR=$RUNNER_TEMP/zig-cache" >> "$GITHUB_ENV"
+
+      - name: zig's cache, from an earlier run
+        # The integration tests build their guest programs (Tests/IntegrationTests/Guest) with zig for
+        # arm64, amd64 and i386; from an empty cache each target starts by building musl, a minute each.
+        id: zigcache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/zig-cache
+          key: zig-0.17.1-${{ hashFiles('Tests/IntegrationTests/Guest/**', 'scripts/build-init.sh') }}
+          restore-keys: zig-0.17.1-
 
       - name: Unit tests
-        # The server, builds, pulls and the engine without a VM. The integration tests are not run
-        # here: they create VMs, and a hosted runner is itself a VM without nested virtualization.
+        # The server, builds, pulls and the engine without a VM
         run: make test
 
       - name: Build
@@ -51,6 +61,28 @@ jobs:
         # tini (scripts/build-init.sh), what docker run --init runs a container's command under: a Linux
         # program, not signed; the cask's dockless finds it beside itself
         run: scripts/build-init.sh bin
+
+      - name: Integration tests
+        id: integration
+        # A hosted runner is a VM without nested virtualization: no Hypervisor.framework, so the guests
+        # run under the translator. The bundle is make test's (--skip-build); script gives swift test a
+        # terminal, so its lines come as they happen.
+        timeout-minutes: 45
+        env:
+          DOCKLESS: ${{ github.workspace }}/bin/dockless
+          DOCKLESS_TRANSLATE: '1'
+        run: |
+          script -q /dev/null sh -c 'swift test --skip-build --filter IntegrationTests; echo $? > "$RUNNER_TEMP/integration-status"'
+          exit "$(cat "$RUNNER_TEMP/integration-status")"
+
+      - name: zig's cache, for the next run
+        # A run that got through the tests has every target built: the key's own. One that did not may
+        # have only some (its own key, a fallback a later run starts from but saves over).
+        if: always() && steps.zigcache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/zig-cache
+          key: zig-0.17.1-${{ hashFiles('Tests/IntegrationTests/Guest/**', 'scripts/build-init.sh') }}${{ steps.integration.outcome != 'success' && format('-partial-{0}', github.run_id) || '' }}
 
       - name: The GPU's sources and build, from an earlier run
         id: gpu
