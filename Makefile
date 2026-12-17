@@ -88,6 +88,11 @@ compat-clean:
 bench: release
 	@DOCKLESS="$(CURDIR)/bin/dockless" scripts/bench/run.sh
 
+# the x86 translator's lookups and compiles, from eight threads of an x86-64 JIT-like program
+.PHONY: bench-jit
+bench-jit: release
+	@DOCKLESS="$(CURDIR)/bin/dockless" scripts/bench/jit.sh
+
 .PHONY: install
 install: release
 	@install -d "$(INSTALL_BIN)"
