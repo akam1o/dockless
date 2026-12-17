@@ -13,7 +13,7 @@ using Frame = FEXCore::Core::CpuStateFrame;
 void tell_cpuinfo(Context *ctx);
 
 struct CacheSet;
-constexpr U table_chunks = 16;
+constexpr U table_chunks = 256;
 
 struct fex_thread {
   fex_context *owner;
