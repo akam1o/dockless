@@ -99,26 +99,28 @@ enum Fixture {
         p.standardError = err
         p.standardInput = FileHandle.nullDevice
         do { try p.run() } catch { return Output(stdout: "", stderr: "\(error)", status: -1) }
-        let timer = DispatchSource.makeTimerSource(queue: .global())
-        timer.schedule(deadline: .now() + timeout)
-        timer.setEventHandler {
-            p.terminate()
-            let pid = p.processIdentifier
-            DispatchQueue.global().asyncAfter(deadline: .now() + 5) { if p.isRunning { kill(pid, SIGKILL) } }
-        }
-        timer.resume()
+        // The watchdog and the stderr reader are threads of their own, not GCD's global queues: the tests
+        // block the cooperative threads (one waiting here, the others on Fixture.ready), and on a runner of
+        // 3 CPUs that left no worker for a block queued on .global(), so drained.wait() waited for ever.
+        let done = DispatchSemaphore(value: 0)
+        Thread {
+            if done.wait(timeout: .now() + timeout) == .timedOut {
+                p.terminate()
+                if done.wait(timeout: .now() + 5) == .timedOut, p.isRunning { kill(p.processIdentifier, SIGKILL) }
+            }
+        }.start()
         // both pipes at once: a child stuck writing one never closes the other
         final class Box: @unchecked Sendable { var d = Data() }
         let e = Box()
         let drained = DispatchSemaphore(value: 0)
-        DispatchQueue.global().async {
+        Thread {
             e.d = err.fileHandleForReading.readDataToEndOfFile()
             drained.signal()
-        }
+        }.start()
         let o = out.fileHandleForReading.readDataToEndOfFile()
         drained.wait()
         p.waitUntilExit()
-        timer.cancel()
+        done.signal()
         return Output(stdout: String(decoding: o, as: UTF8.self), stderr: String(decoding: e.d, as: UTF8.self), status: p.terminationStatus, pid: p.processIdentifier)
     }
 
