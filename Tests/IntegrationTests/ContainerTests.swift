@@ -956,6 +956,13 @@ import Testing
         #expect(try F.dockless(["/tmp/dockless-tests/calls", "prio-range"]).stdout == "prio 0 0 1 99 -1 Invalid argument\n")
     }
 
+    // a MAP_SHARED mapping's writes, never synced, seen by a later MAP_PRIVATE mapping of the file (as Linux's page
+    // cache has them): a memfd in a forked child (Weston's format table to Xwayland), a file from its start and from
+    // a page in, a private mapping's untouched pages made before the writes; a page it already copied stays its own
+    @Test func privateMappingSeesSharedWrites() throws {
+        #expect(try F.dockless(["/tmp/dockless-tests/sharedpriv"]).stdout == "memfd 0 file 0 offset 0 untouched 1 copied 1\n")
+    }
+
     // O_NONBLOCK set with fcntl on inotify and signalfd fds (Java's WatchService sets it so): an empty
     // read is EAGAIN, F_GETFL says so, and clearing it takes; O_APPEND kept, O_DIRECT refused, O_ASYNC not kept, Linux's access modes; FIONBIO the same
     @Test func nonblockingByFcntl() throws {

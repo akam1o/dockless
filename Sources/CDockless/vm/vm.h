@@ -59,6 +59,7 @@ typedef struct mapped_file {
   int refs;
   int vfd;
   fileport_t port;
+  uint64_t dev, ino;  // the file's identity, as its shared object (sobj_t) has it
 } mapped_file_t;
 
 int mapped_file_new(int fd, mapped_file_t **out);
@@ -378,6 +379,7 @@ void sobj_get(sobj_t *o);
 int sobj_tryget(sobj_t *o);
 void sobj_put(sobj_t *o);
 uint64_t sobj_chunk(sobj_t *o, size_t i);
+void sobj_overlay(uint64_t dev, uint64_t ino, uint64_t fileoff, uint8_t *dst, size_t len);
 void sobj_written(int hfd, uint64_t fileoff, uint64_t len, const uint8_t *src);
 void sobj_sync(int hfd, uint64_t off, uint64_t len, int reload);
 void sobj_truncate_st(const struct stat *stp, uint64_t size);

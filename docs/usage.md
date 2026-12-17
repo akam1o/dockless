@@ -154,11 +154,13 @@ inside the container only after a chmod, chown, rename or removal there.
 
 ### Shared files
 
-Inside a container, `read` and `write` see changes made through `MAP_SHARED`.
-The Mac, other containers and private mappings may see them only after `msync`
-or `munmap`. A guest read can flush mapped bytes to disk, overwriting a concurrent
-Mac edit to the same bind-mounted range. Simultaneous operations on a shared file
-offset can apply a write to the wrong offset in the mapping.
+Inside a container, `read`, `write` and a new private mapping see changes made
+through `MAP_SHARED`. A private mapping's page already read in keeps what it had,
+where Linux would show the change until the page is written. The Mac and other
+containers may see the changes only after `msync` or `munmap`. A guest read can
+flush mapped bytes to disk, overwriting a concurrent Mac edit to the same
+bind-mounted range. Simultaneous operations on a shared file offset can apply a
+write to the wrong offset in the mapping.
 
 Record locks (`fcntl`'s POSIX and open file description locks) and `flock` behave
 as on Linux between a container's processes. Other containers and Mac programs see

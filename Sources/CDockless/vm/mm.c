@@ -58,6 +58,7 @@ static int pages_init(vma_t *v, uint64_t va, uint64_t pa, size_t len) {
     if (rel < v->filesz) {
       size_t n = v->filesz - rel < len ? v->filesz - rel : len;
       if (mapped_file_read(v->file, pa_host(pa), n, v->off + rel) < 0) return errno == EMFILE || errno == ENFILE ? -EMFILE : -EIO;
+      sobj_overlay(v->file->dev, v->file->ino, v->off + rel, pa_host(pa), n);  // (what shared mappings wrote and the file lacks yet)
     }
   }
   if (v->tramp == 3) memcpy(pa_host(pa), "\xb8\xad\0\0\0\xcd\x80\0\x58\xb8\x77\0\0\0\xcd\x80", 16);  // int 0x80: rt_sigreturn, sigreturn
@@ -120,8 +121,8 @@ void unmap_range(mm_t *m, uint64_t start, uint64_t end) {
   }
 }
 
-// MAP_SHARED file areas: their pages go back to the file when unmapped, synced or dropped (no other
-// process sees them before that)
+// MAP_SHARED file areas: their pages go back to the file when unmapped, synced or dropped (before that,
+// read(2) and a private mapping's newly filled pages see an object's chunks: sobj_sync, sobj_overlay)
 void writeback(mm_t *m, uint64_t start, uint64_t end) {
   for (vma_t *v = m->vmas; v; v = v->next) {
     if (v->obj && v->obj->fd >= 0 && v->end > start && v->start < end) {  // a shared file: its chunks, to its size

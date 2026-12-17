@@ -208,6 +208,26 @@ uint64_t sobj_chunk(sobj_t *o, size_t i) {
   pthread_mutex_unlock(&sobj_lock);
   return pa;
 }
+// A private mapping's page read from the file (mm.c's pages_init): the bytes a shared object of the file
+// holds and has not written back yet replace what the file gave, as an untouched private page on Linux
+// is the page cache's and so sees the shared mappings' writes. Only until the page is first copied in:
+// after that it is the process's own, as Linux's is once written.
+void sobj_overlay(uint64_t dev, uint64_t ino, uint64_t fileoff, uint8_t *dst, size_t len) {
+  if (!ino || !len || !__atomic_load_n(&nfile_sobjs, __ATOMIC_RELAXED)) return;
+  pthread_mutex_lock(&sobj_lock);
+  for (sobj_t *o = sobjs; o; o = o->next) {
+    if (!o->ino || o->dev != dev || o->ino != ino || o->release) continue;
+    for (uint64_t done = 0; done < len;) {
+      uint64_t rel = fileoff + done - (uint64_t)sobj_base(o);  // (the object's offset: every file offset has one)
+      uint64_t i = rel / CH, in = rel % CH, n = CH - in < len - done ? CH - in : len - done;
+      if (i >= o->nchunks) break;
+      if (o->chunks[i]) memcpy(dst + done, (uint8_t *)pa_host(o->chunks[i]) + in, n);
+      done += n;
+    }
+  }
+  pthread_mutex_unlock(&sobj_lock);
+}
+
 // A file mapped MAP_SHARED lives in its object's chunks, which reach the file on msync and munmap.
 // For read and write to agree with the mappings meanwhile, as one page cache makes them on Linux, the
 // object's present chunks are what a read of those bytes returns, and a write lands in them as well

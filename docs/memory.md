@@ -93,6 +93,18 @@ Shared mappings name a `sobj_t`. Each view reaches the same object offset, inclu
 also use an independent frame. This lets an old read finish on its original storage without
 overwriting the replacement or losing writes to neighbors that stayed mapped.
 
+A file's object holds what its shared mappings wrote until `munmap` or `msync` writes it back.
+A private mapping of the same file reads its first contents from the file, then overlays the
+bytes any shared object of the file holds (`sobj_overlay`, keyed by the device and inode
+`mapped_file_t` records). On Linux an untouched private page is the page cache's, so it sees
+the shared writes; Weston hands Xwayland a memfd written so, never synced. The overlay happens
+once, when the page is filled. After that the page is the process's own, so a later shared write
+does not reach it. Linux would still show it until the page is written. Pages are filled a
+16 KiB chunk at a time, with fault-around read-ahead, so this covers more pages than Linux's
+copy-on-write would. Layer pages mapped in place (`lay_chunk`) take no overlay. An image file
+cannot be written in place, since a write copies it up first, so its object only ever holds
+the file's own bytes.
+
 ## Blocking I/O
 
 1. [io_plan](../Sources/CDockless/vm/syscall.c) runs after fd translation. The message paths

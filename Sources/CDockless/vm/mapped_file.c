@@ -20,6 +20,8 @@ int mapped_file_new(int fd, mapped_file_t **out) {
   if (!file) return -ENOMEM;
   file->refs = 1;
   file->vfd = -1;
+  struct stat st;
+  if (!sys_fd_fstat(fd, &st)) { file->dev = (uint64_t)st.st_dev; file->ino = st.st_ino; }
   if (fd >= VFD_BASE) {
     file->vfd = sys_fd_dup(fd);
     if (file->vfd < 0) { free(file); return -EBADF; }
