@@ -8,6 +8,8 @@
 //   setfattr set PATH NAME VALUE   one set (VALUE "-": removed)
 //   setfattr caps PATH PRM EFF     PATH given file capabilities (security.capability, a v2): PRM permitted (hex), EFF
 //                                  the effective bit
+//   setfattr dump PATH...          each PATH's attributes, a line each: "PATH: name=value ..." (sorted, bytes outside
+//                                  printable ASCII as \ooo)
 //   setfattr nnp PROG [ARGS...]    PROG run with no_new_privs set
 //   setfattr raw                   what this process may do with its capabilities: capget's sets, AT_SECURE, and
 //                                  a raw ICMP socket (CAP_NET_RAW's)
@@ -65,6 +67,24 @@ static void names(const char *what, const char *path) {
   qsort(v, (size_t)k, sizeof *v, cmp);
   printf("%s:", what);
   for (int i = 0; i < k; i++) printf(" %s", v[i]);
+  printf("\n");
+}
+static void dump(const char *path) {
+  char l[4096], *v[64], val[256];
+  ssize_t n = llistxattr(path, l, sizeof l);
+  if (n < 0) { printf("%s: %s\n", path, en(errno)); return; }
+  int k = 0;
+  for (char *p = l; p < l + n && k < 64; p += strlen(p) + 1) v[k++] = p;
+  qsort(v, (size_t)k, sizeof *v, cmp);
+  printf("%s:", path);
+  for (int i = 0; i < k; i++) {
+    ssize_t vl = lgetxattr(path, v[i], val, sizeof val);
+    printf(" %s=", v[i]);
+    for (ssize_t j = 0; j < vl; j++) {
+      unsigned char c = (unsigned char)val[j];
+      if (c > 0x20 && c < 0x7f && c != '\\') putchar(c); else printf("\\%03o", c);
+    }
+  }
   printf("\n");
 }
 static void drop(int cap) {
@@ -313,6 +333,10 @@ int main(int argc, char **argv) {
     if (setxattr(argv[2], "security.capability", v, sizeof v, 0)) { perror(argv[2]); return 1; }
     return 0;
   }
+  if (argc >= 3 && !strcmp(argv[1], "dump")) {
+    for (int i = 2; i < argc; i++) dump(argv[i]);
+    return 0;
+  }
   if (argc >= 3 && !strcmp(argv[1], "nnp")) {
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) { perror("prctl"); return 1; }
     execv(argv[2], argv + 2);
@@ -328,6 +352,6 @@ int main(int argc, char **argv) {
            d[0].permitted | (unsigned long long)d[1].permitted << 32, getauxval(AT_SECURE), fd >= 0 ? "0" : en(errno));
     return 0;
   }
-  fprintf(stderr, "usage: setfattr calls DIR IMAGEFILE | mount DIR [RODIR] | set PATH NAME VALUE | caps PATH PRM EFF | nnp PROG [ARGS...] | raw\n");
+  fprintf(stderr, "usage: setfattr calls DIR IMAGEFILE | mount DIR [RODIR] | set PATH NAME VALUE | caps PATH PRM EFF | dump PATH... | nnp PROG [ARGS...] | raw\n");
   return 2;
 }

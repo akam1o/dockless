@@ -184,7 +184,9 @@ reader sees the entry without them and a crash leaves neither. As on Linux, a wr
 change of owner removes a file's `security.capability`. A commit writes the store's attributes back as the
 records above (the NTFS ones as the `MSWINDOWS` and `LIBARCHIVE` records they came from), however many
 names there are. It never writes the root's, as Docker's diff never carries the root. An archive extracted
-into a store (`docker cp`, `ADD`) sets the attributes its records carry.
+into a store (`docker cp`, `ADD`) sets the attributes its records carry. The archive of a stage's files that
+`COPY --from` reads, and a build's exported image, carry all of them. `docker cp` out of a container carries
+only `security.capability`, as Docker's does.
 
 #### File capabilities
 

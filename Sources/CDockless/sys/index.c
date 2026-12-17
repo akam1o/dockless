@@ -2343,6 +2343,32 @@ fail:
 
 // ---- docker cp out of a store: the tree at g as a tar on fd, its top entry named top; Linux's names,
 // owners and modes as the store and the image have them (PAX records where ustar's fields fall short)
+// a store inode's extended attributes as a table's entry holds them, appended to *xa (*xal bytes, *cap room): 0,
+// or -1 (the names as many as the store has: past listxattr's 64 KB too, which a layer's records may give)
+static int ns_xa(nstore *s, uint64_t ino, char **xa, size_t *xal, size_t *cap) {
+  static __thread char v[65536];
+  char *names = NULL;
+  int64_t n;
+  for (;;) {  // (sized first; one set meanwhile: sized again)
+    if ((n = ns_listxattr(s, ino, NULL, 0)) <= 0) return n < 0 ? -1 : 0;
+    char *g = realloc(names, (size_t)n);
+    if (!g) { free(names); return -1; }
+    names = g;
+    if ((n = ns_listxattr(s, ino, names, (size_t)n)) != -34) break;
+  }
+  int r = n < 0 ? -1 : 0;
+  for (int64_t at = 0; !r && at < n;) {
+    size_t nl = strnlen(names + at, (size_t)(n - at));
+    int64_t vl = ns_getxattr(s, ino, names + at, v, sizeof v);
+    if (vl >= 0 && xa_append(xa, xal, cap, names + at, nl, v, (size_t)vl)) r = -1;
+    at += (int64_t)nl + 1;
+  }
+  free(names);
+  return r;
+}
+
+// xattrs: what of an entry's extended attributes the archive carries: 0 none, 1 all (a stage's files copied, an
+// image's exported), 2 security.capability alone (docker cp's archive of a container's, as Docker's)
 struct tw {
   int fd;
   const struct ix *x;
@@ -2352,7 +2378,31 @@ struct tw {
   dkl_copy_filter filter;
   void *ctx;
   size_t prefix;
+  int xattrs;
+  char *xa;
+  size_t xal, xacap;
 };
+// the extended attributes of the entry tw_write writes (the store's ino, or the image's e), in w->xa
+static int tw_xattrs(struct tw *w, uint64_t ino, const struct idx_ent *e) {
+  w->xal = 0;
+  if (!w->xattrs) return 0;
+  const char *raw = NULL;
+  size_t rl = 0;
+  if (ino && w->xattrs == 1) return ns_xa(w->s, ino, &w->xa, &w->xal, &w->xacap);
+  if (ino) {  // (security.capability alone: that one asked for)
+    static __thread char v[24];
+    int64_t vl = ns_getxattr(w->s, ino, "security.capability", v, sizeof v);
+    return vl >= 0 ? xa_append(&w->xa, &w->xal, &w->xacap, "security.capability", 19, v, (size_t)vl) : 0;
+  }
+  raw = ix_xattrs(w->x, e, &rl);
+  int r = 0;
+  size_t at = 0, nl;
+  const char *nm, *v;
+  uint32_t vl;
+  while (!r && xa_next(raw, rl, &at, &nm, &nl, &v, &vl))
+    if (w->xattrs == 1 || !strcmp(nm, "security.capability")) r = xa_append(&w->xa, &w->xal, &w->xacap, nm, nl, v, vl);
+  return r;
+}
 static int tw_put(int fd, const void *b, size_t n) {
   for (const char *p = b; n;) {
     ssize_t k = write(fd, p, n);
@@ -2387,12 +2437,15 @@ static int tw_hdr1(int fd, const char *name, char type, uint32_t perm, uint32_t 
   snprintf(h + 148, 8, "%06o", sum);
   return tw_put(fd, h, 512);
 }
+// (with the entry's extended attributes, tw_xattrs's, but for a hard link's)
 static int tw_hdr(struct tw *w, const char *name, char type, uint32_t perm, uint32_t uid, uint32_t gid, uint64_t size, int64_t mtime_ns, const char *link, uint64_t rdev) {
+  size_t xal = type == '1' ? 0 : w->xal;
   if (w->hash) {  // COPY key: the archive's entries without their times or padding
     uint64_t fields[] = {type, perm, uid, gid, size, rdev};
     CC_SHA256_Update(w->hash, fields, sizeof fields);
     CC_SHA256_Update(w->hash, name, (CC_LONG)strlen(name) + 1);
     if (link) CC_SHA256_Update(w->hash, link, (CC_LONG)strlen(link) + 1);
+    if (xal) CC_SHA256_Update(w->hash, w->xa, (CC_LONG)xal);
     return 0;
   }
   int fd = w->fd;
@@ -2405,11 +2458,17 @@ static int tw_hdr(struct tw *w, const char *name, char type, uint32_t perm, uint
   if (uid > 07777777) { snprintf(v, sizeof v, "%u", uid); pl += tw_rec(pax + pl, sizeof pax - pl, "uid", v); }
   if (gid > 07777777) { snprintf(v, sizeof v, "%u", gid); pl += tw_rec(pax + pl, sizeof pax - pl, "gid", v); }
   if (size > 077777777777ull) { snprintf(v, sizeof v, "%llu", (unsigned long long)size); pl += tw_rec(pax + pl, sizeof pax - pl, "size", v); }
-  if (pl) {
+  if (pl >= sizeof pax) return -1;
+  char *xr = NULL;
+  size_t xrl = 0, xrc = 0;
+  if (xal && pax_xattrs(&xr, &xrl, &xrc, w->xa, xal)) { free(xr); return -1; }
+  if (pl || xrl) {
     static const char zero[512];
-    if (pl >= sizeof pax) return -1;
-    if (tw_hdr1(fd, "././@PaxHeader", 'x', 0644, 0, 0, pl, mt, NULL, 0) || tw_put(fd, pax, pl) || tw_put(fd, zero, (512 - (pl & 511)) & 511)) return -1;
+    size_t all = pl + xrl;
+    if (tw_hdr1(fd, "././@PaxHeader", 'x', 0644, 0, 0, all, mt, NULL, 0) || tw_put(fd, pax, pl) || (xrl && tw_put(fd, xr, xrl)) ||
+        tw_put(fd, zero, (512 - (all & 511)) & 511)) { free(xr); return -1; }
   }
+  free(xr);
   return tw_hdr1(fd, name, type, perm, uid, gid, size, mt, link, rdev);
 }
 // a regular file's contents from a host fd or the image's entry, padded to the block
@@ -2447,6 +2506,7 @@ static int tw_write(struct tw *w, uint64_t ino, const struct ns_attr *a, const s
   }
   int64_t mt = a ? a->mtime : e->st.mtime * 1000000000 + e->st.mtime_ns;
   uint32_t nlink = a ? a->nlink : e->st.nlink;
+  if (tw_xattrs(w, a ? ino : 0, a ? NULL : e)) return -1;
   if (w->first_copy) {  // a first layer's copy: new files, one per name (their times kept, as BuildKit's copy)
     uid = gid = 0;
     nlink = 1;
@@ -2560,9 +2620,10 @@ int dkl_copy_source(const char *lower, const char *g, int first_copy, unsigned c
   else if (digest) {
     CC_SHA256_CTX sha;
     CC_SHA256_Init(&sha);
-    struct tw t = {.fd = -1, .x = &x, .first_copy = first_copy, .hash = &sha};
+    struct tw t = {.fd = -1, .x = &x, .first_copy = first_copy, .hash = &sha, .xattrs = 1};
     links_reset();
     if (tw_entry(&t, 0, NULL, e, NULL, g)) mode = -1;
+    free(t.xa);
     links_reset();
     CC_SHA256_Final(digest, &sha);
   }
@@ -2577,9 +2638,10 @@ static int store_tar(const char *lower, const char *upper, const char *g, const 
     links_reset();
     const struct idx_ent *e = copy_source(&x, g);
     if (e && (!first_copy || first_copy_type(e->st.mode))) {
-      struct tw t = {.fd = fd, .x = &x, .first_copy = first_copy, .filter = filter, .ctx = ctx, .prefix = strlen(top)};
+      struct tw t = {.fd = fd, .x = &x, .first_copy = first_copy, .filter = filter, .ctx = ctx, .prefix = strlen(top), .xattrs = 1};
       static const char zero[1024];
       r = tw_entry(&t, 0, NULL, e, NULL, top);
+      free(t.xa);
       if (!r) r = tw_put(fd, zero, sizeof zero);
     }
     links_reset();
@@ -2593,13 +2655,14 @@ static int store_tar(const char *lower, const char *upper, const char *g, const 
   int r = -1;
   links_reset();
   if (!tar_path(g, canon, sizeof canon) && !sx_walk(s, &x, canon, &w) && w.where) {
-    struct tw t = {.fd = fd, .x = &x, .s = s};
+    struct tw t = {.fd = fd, .x = &x, .s = s, .xattrs = 2};
     const struct idx_ent *below = NULL;  // (the image's directory under the store's, where it shows)
     if (w.where == 1 && S_ISDIR(w.a.mode)) {
       if (!strcmp(canon, "/")) below = w.e;
       else if (w.plow) { below = ix_find(&x, canon, strlen(canon)); if (below && !S_ISDIR(below->st.mode)) below = NULL; }
     }
     r = tw_entry(&t, w.ino, w.where == 1 ? &w.a : NULL, w.where == 2 ? w.e : NULL, below, top);
+    free(t.xa);
     static const char zero[1024];
     if (!r) r = tw_put(fd, zero, sizeof zero);
   }
@@ -2686,26 +2749,8 @@ struct sxc { struct tarout *t; nstore *s; char *buf; struct { uint64_t ino; char
 // the store's extended attributes of ino as a table's entry holds them, in c->xa (c->xal bytes): 0, or -1
 // (the names as many as the store has: past listxattr's 64 KB too, which a layer's records may give)
 static int sx_xattrs(struct sxc *c, uint64_t ino) {
-  static __thread char v[65536];
   c->xal = 0;
-  char *names = NULL;
-  int64_t n;
-  for (;;) {  // (sized first; one set meanwhile: sized again)
-    if ((n = ns_listxattr(c->s, ino, NULL, 0)) <= 0) return n < 0 ? -1 : 0;
-    char *g = realloc(names, (size_t)n);
-    if (!g) { free(names); return -1; }
-    names = g;
-    if ((n = ns_listxattr(c->s, ino, names, (size_t)n)) != -34) break;
-  }
-  int r = n < 0 ? -1 : 0;
-  for (int64_t at = 0; !r && at < n;) {
-    size_t nl = strnlen(names + at, (size_t)(n - at));
-    int64_t vl = ns_getxattr(c->s, ino, names + at, v, sizeof v);
-    if (vl >= 0 && xa_append(&c->xa, &c->xal, &c->xacap, names + at, nl, v, (size_t)vl)) r = -1;
-    at += (int64_t)nl + 1;
-  }
-  free(names);
-  return r;
+  return ns_xa(c->s, ino, &c->xa, &c->xal, &c->xacap);
 }
 static int sx_commit_dir(struct sxc *c) {
   struct sx_dir *d = NULL;

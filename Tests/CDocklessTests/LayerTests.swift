@@ -464,6 +464,41 @@ extension Engine {
         #expect(sys(5, box.c("/"), box.c("user.r2"), box.c("v"), 1, 0) == 0 && listx(box, b, "/") == ["user.r2"])
     }
 
+    // a stage's files archived (COPY --from's source, dkl_copy_tar): every attribute, as SCHILY.xattr records;
+    // a container's for docker cp (dkl_store_tar): security.capability alone, as Docker's
+    @Test func archivedExtendedAttributes() throws {
+        let s = Store()
+        try xattrLayers(s)
+        func archive(_ write: (Int32) -> Int32) throws -> Data {
+            let path = s.base + "/out-\(UUID().uuidString).tar"
+            let fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0o600)
+            try #require(fd >= 0)
+            let r = write(fd)
+            close(fd)
+            try #require(r == 0)
+            return try Data(contentsOf: URL(fileURLWithPath: path))
+        }
+        func has(_ d: Data, _ s: String) -> Bool { d.range(of: Data(s.utf8)) != nil }
+        let copied = try archive { dkl_copy_tar(s.chain("two"), "/cap", "cap", $0, 0, nil, nil) }
+        #expect(has(copied, "SCHILY.xattr.security.capability=\u{1}\u{2}\u{3}\n") && has(copied, "SCHILY.xattr.user.k=k\n"))
+        let dir = try archive { dkl_copy_tar(s.chain("two"), "/d", "d", $0, 0, nil, nil) }
+        #expect(has(dir, "SCHILY.xattr.user.dir=d\n"))
+        let box = storeBox(s.chain("two"))
+        defer {
+            dkl_test_overlay_close()
+            dkl_root_destroy(box.base + "/store")
+        }
+        let cp = try archive { dkl_store_tar(s.chain("two"), box.base + "/store", "/cap", "cap", $0) }
+        #expect(has(cp, "SCHILY.xattr.security.capability=") && !has(cp, "user.k"))
+        let v2: [UInt8] = [1, 0, 0, 2, 0, 0x20] + [UInt8](repeating: 0, count: 14)
+        let value = box.buf(20)
+        value.copyMemory(from: v2, byteCount: 20)
+        #expect(sys(5, box.c("/plain"), box.c("security.capability"), addr(value), 20, 0) == 0)
+        #expect(sys(5, box.c("/plain"), box.c("user.p"), box.c("p"), 1, 0) == 0)
+        let stored = try archive { dkl_store_tar(s.chain("two"), box.base + "/store", "/plain", "plain", $0) }
+        #expect(has(stored, "SCHILY.xattr.security.capability=") && !has(stored, "user.p"))
+    }
+
     // a store's extended attributes made a layer (dkl_layer_commit: SCHILY.xattr records, the NTFS ones as
     // the MSWINDOWS and LIBARCHIVE records they came from) and read back from its chain
     @Test func committedExtendedAttributes() throws {

@@ -1667,6 +1667,55 @@ import Testing
         #expect(Fixture.words(Self.text(try Self.call("GET", "/containers/bn/logs?stdout=1&stderr=1").body)) == "upper lower readme small")
     }
 
+    // extended attributes a RUN step set (file capabilities, user.* on a file and a directory) kept in its layer:
+    // seen by a later stage built on it, carried by COPY --from, in the image's layer as SCHILY.xattr records (the
+    // archive a push sends; a pull reads them back, LayerTests.extendedAttributes)
+    @Test func buildsKeepExtendedAttributes() throws {
+        let server = try Self.startServer()
+        defer {
+            _ = try? Self.call("DELETE", "/containers/bx?force=1")
+            _ = try? Self.call("DELETE", "/images/bx:1")
+            Self.stopServer(server)
+        }
+        try Self.alpine()
+        let program = URL(fileURLWithPath: Fixture.root + "/tmp/dockless-tests/setfattr")
+        let df = """
+            FROM alpine:3.22 AS a
+            COPY setfattr /s
+            RUN cp /bin/busybox /bin/x && /s caps /bin/x 2000 1 && touch /f && /s set /f user.a b && mkdir /d && /s set /d user.dir 1
+            FROM a AS later
+            RUN /s dump /bin/x /f /d > /later
+            FROM alpine:3.22
+            COPY --from=a /s /s
+            COPY --from=a /bin/x /bin/x
+            COPY --from=a /f /f
+            COPY --from=a /d /d
+            COPY --from=later /later /later
+            RUN /s dump /bin/x /f /d > /copied
+            """
+        try Self.build("bx:1", df, executable: program)
+        let cmd = "cat /later /copied; /s dump /bin/x /f /d"
+        #expect(try Self.call("POST", "/containers/create?name=bx", ["Image": "bx:1", "Cmd": ["sh", "-c", cmd]]).status == 201)
+        #expect(try Self.call("POST", "/containers/bx/start").status == 204)
+        #expect(try Self.json("POST", "/containers/bx/wait")["StatusCode"] as? Int == 0)
+        let caps = "security.capability=\\001\\000\\000\\002\\000\\040\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000"
+        let lines = "/bin/x: \(caps)\n/f: user.a=b\n/d: user.dir=1\n"
+        #expect(Self.text(try Self.call("GET", "/containers/bx/logs?stdout=1&stderr=1").body) == lines + lines + lines)
+        // the image's layers exported: the first stage's RUN layer has the records
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let archive = root.appendingPathComponent("image.tar")
+        try Self.build("", df, options: ["--target", "a", "-o", "type=oci,dest=\(archive.path)"], executable: program)
+        try Fixture.check(Fixture.run("/usr/bin/tar", ["-xf", archive.path, "-C", root.path]), "extracting OCI archive")
+        var records = Set<String>()
+        for blob in try FileManager.default.contentsOfDirectory(atPath: root.path + "/blobs/sha256") {
+            let r = Fixture.run("/bin/sh", ["-c", "gzip -dc < '\(root.path)/blobs/sha256/\(blob)' 2>/dev/null | strings | grep -o 'SCHILY.xattr.[a-z.]*=[a-z0-9]*'"])
+            records.formUnion(r.stdout.split(separator: "\n").map(String.init))
+        }
+        #expect(records == ["SCHILY.xattr.security.capability=", "SCHILY.xattr.user.a=b", "SCHILY.xattr.user.dir=1"], "\(records)")
+    }
+
     // a named volume in a name store: a copy of the image's directory at first, names that differ only in case,
     // seen by the next container; read-only where mounted so; a build's cache mount keeps such names too
     @Test func volumesKeepLinuxNames() throws {
