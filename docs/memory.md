@@ -70,6 +70,8 @@ bytes against stores by a running guest CPU.
 ## Faults and writes
 
 [fault_in_locked](../Sources/CDockless/vm/mm.c) checks the VMA on a miss or protection fault.
+`vma_find` tries the last area it returned, then binary-searches an array of the sorted VMA
+list. Linking or unlinking an area marks the array stale and the next lookup rebuilds it.
 It populates the chunk and installs the permitted PTEs. For an ordinary file read fault it can
 also populate up to three following chunks in the same area. An aligned private mapping can
 initially use the layer's own immutable pages. Guest CPU faults and host copies share this

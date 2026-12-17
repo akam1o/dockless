@@ -130,6 +130,9 @@ struct mm {
   int asid_stale;        // a recycled ASID no flush has cleared since its last mm went: the first to run flushes
   uint64_t serial;       // unique for the lifetime of any cached leaf table
   vma_t *vmas, *last_vma;  // the last hit, cleared before cutting or merging areas
+  vma_t **vidx;          // vmas in order, for vma_find's binary search; rebuilt after an area is linked or unlinked
+  size_t nvidx, cap_vidx;
+  int vidx_stale;
   uint64_t brk_base, brk_cur, mmap_top;
   uint64_t *tables;      // chunks holding page tables, freed with the mm
   size_t ntables, cap_tables;

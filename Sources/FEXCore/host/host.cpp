@@ -14,9 +14,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <malloc/malloc.h>
+#include <map>
 #include <memory>
 #include <mutex>
-#include <set>
 #include <sys/mman.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -171,11 +171,31 @@ struct fex_context {
   bool draining = false;
   bool stress = getenv("DKL_TEST_FEX_RESET") != nullptr;
   std::unordered_set<U> compiled; // stats only, across resets
-  std::set<U> translated_pages; // conservative until the arena is reset
+  // Guest page -> RIPs of the blocks whose source bytes touch it. An
+  // invalidation visits only the blocks on its pages, not the whole map.
+  std::map<U, std::vector<U>> page_blocks;
   U reset_count = 0, reset_start = 0;
   U next_code = code, next_task = tasks;
   U task_size() const { return stride + (compat ? sizeof gdt : 0); }
   Impl *core() { return static_cast<Impl *>(ctx.get()); }
+  // Add a block to or remove it from the pages its source spans. Even an
+  // empty block is on its first page, so a range around it still finds it.
+  void index(U rip, U end, bool add) {
+    for (U addr = rip & ~(page - 1); addr < std::max(end, rip + 1); addr += page) {
+      if (add) {
+        page_blocks[addr].push_back(rip);
+        continue;
+      }
+      auto at = page_blocks.find(addr);
+      if (at == page_blocks.end()) continue;
+      auto &v = at->second;
+      if (auto k = std::find(v.begin(), v.end(), rip); k != v.end()) {
+        *k = v.back();
+        v.pop_back();
+      }
+      if (v.empty()) page_blocks.erase(at);
+    }
+  }
 
   // mm.lock protects admission and retirement. Only a restart from the
   // dispatcher (or destruction) releases a task's reference to the arena.
@@ -189,7 +209,7 @@ struct fex_context {
     for (auto t : live) t->clear();
     incoming.clear();
     blocks.clear();
-    translated_pages.clear();
+    page_blocks.clear();
     fault_pc.clear();
     patches.clear();
     resets.add(reset_start);
@@ -505,31 +525,39 @@ void fex_stop(fex_thread *t) {
 void fex_invalidate(fex_context *c, U begin, U end) {
   if (!c || begin >= end) return;
   U start = start_time();
-  // Most mapping changes touch only data. Rule them out without
-  // scanning the entire block map. A stale page can only cost a scan.
-  auto first = c->translated_pages.lower_bound(begin & ~(page - 1));
-  if (first == c->translated_pages.end() || *first >= end) {
+  // Most mapping changes touch only data and find no indexed page.
+  std::vector<U> hit;
+  for (auto at = c->page_blocks.lower_bound(begin & ~(page - 1)); at != c->page_blocks.end() && at->first < end; ++at)
+    hit.insert(hit.end(), at->second.begin(), at->second.end());
+  if (hit.empty()) {
     invalidations.add(start);
     return;
   }
-  // A retired source may still be running. Disconnect its exits too, so
-  // it cannot keep looping through a retired target or be linked again.
-  auto removed = std::erase_if(c->blocks, [&](const auto &i) {
-    if (i.first >= end || i.second.end <= begin) return false;
-    if (auto in = c->incoming.find(i.first); in != c->incoming.end())
+  // A block spanning several pages in the range is listed on each.
+  std::sort(hit.begin(), hit.end());
+  hit.erase(std::unique(hit.begin(), hit.end()), hit.end());
+  size_t removed = 0;
+  for (U rip : hit) {
+    auto i = c->blocks.find(rip);
+    if (i == c->blocks.end() || rip >= end || i->second.end <= begin) continue;
+    // A retired source may still be running. Disconnect its exits too, so
+    // it cannot keep looping through a retired target or be linked again.
+    if (auto in = c->incoming.find(rip); in != c->incoming.end())
       for (U site : in->second) c->patch(site, site + 4);
-    for (auto [rip, site] : i.second.exits) {
-      auto in = c->incoming.find(rip);
+    for (auto [to, site] : i->second.exits) {
+      auto in = c->incoming.find(to);
       std::erase(in->second, site);
       if (in->second.empty()) c->incoming.erase(in);
       c->patch(site, site + 4);
     }
     for (auto t : c->live) {
-      for (auto &link : t->bucket(i.first).ways)
-        if (link.rip == i.first) __atomic_store_n(&link.target, 0, __ATOMIC_RELEASE);
+      for (auto &link : t->bucket(rip).ways)
+        if (link.rip == rip) __atomic_store_n(&link.target, 0, __ATOMIC_RELEASE);
     }
-    return true;
-  });
+    c->index(rip, i->second.end, false);
+    c->blocks.erase(i);
+    removed++;
+  }
   if (vm_stats) __atomic_fetch_add(&retired, removed, __ATOMIC_RELAXED);
   invalidations.add(start);
 }
@@ -613,8 +641,7 @@ static int lookup(fex_thread *t, regs_t *r) {
       U dest = c->next_code;
       U target = dest + offset;
       it = c->blocks.emplace(pc, Block{target, end, {}}).first;
-      for (U addr = pc & ~(page - 1); addr < it->second.end; addr += page)
-        c->translated_pages.insert(addr);
+      c->index(pc, it->second.end, true);
       // Resolve backward and self links in the private copy. No other vCPU
       // can enter this block until publication and cache maintenance finish.
       for (auto [rip, off] : exits) {

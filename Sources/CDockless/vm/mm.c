@@ -54,13 +54,35 @@ mm_t *mm_new(void) {
   return m;
 }
 
+// The areas in an array, in list order. Bounds that move in place keep the order; only a link or unlink
+// marks it stale.
+static void vma_reindex(mm_t *m) {
+  size_t n = 0;
+  for (vma_t *v = m->vmas; v; v = v->next) {
+    if (n == m->cap_vidx) {
+      m->cap_vidx = m->cap_vidx ? m->cap_vidx * 2 : 64;
+      m->vidx = realloc(m->vidx, m->cap_vidx * sizeof *m->vidx);
+      if (!m->vidx) DIE("out of memory for the area index");
+    }
+    m->vidx[n++] = v;
+  }
+  m->nvidx = n;
+  m->vidx_stale = 0;
+}
+
 vma_t *vma_find(mm_t *m, uint64_t va) {
-  // Fault-around and sequential copies usually stay in one area. The list is sorted.
+  // Fault-around and sequential copies usually stay in one area. Others take a binary search.
   vma_t *v = m->last_vma;
-  if (!v || v->start > va) v = m->vmas;
-  for (; v && v->start <= va; v = v->next)
-    if (va < v->end) { m->last_vma = v; return v; }
-  return NULL;
+  if (v && v->start <= va && va < v->end) return v;
+  if (m->vidx_stale) vma_reindex(m);
+  size_t lo = 0, hi = m->nvidx;
+  while (lo < hi) {  // the first area ending after va
+    size_t mid = lo + (hi - lo) / 2;
+    if (m->vidx[mid]->end <= va) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo == m->nvidx || m->vidx[lo]->start > va) return NULL;
+  return m->last_vma = m->vidx[lo];
 }
 
 // The common chunk behind va16, if any. A page with its own reference is independent of
@@ -201,12 +223,14 @@ void vma_cut(mm_t *m, uint64_t start, uint64_t end) {
       if (v->filesz > start - v->start) v->filesz = start - v->start;
       tail->next = v->next;
       v->next = tail;
+      m->vidx_stale = 1;
       break;
     }
     if (v->start >= start && v->end <= end) {
       *pp = v->next;
       vma_release(v);
       free(v);
+      m->vidx_stale = 1;
       continue;
     }
     if (v->start < start) {
@@ -228,10 +252,11 @@ static void vma_insert(mm_t *m, vma_t *v) {
   while (*pp && (*pp)->start < v->start) pp = &(*pp)->next;
   v->next = *pp;
   *pp = v;
+  m->vidx_stale = 1;
 }
 
 // v cut in two at at (v's start < at < its end): the part from at an area of its own, after v, returned
-static vma_t *vma_split(vma_t *v, uint64_t at) {
+static vma_t *vma_split(mm_t *m, vma_t *v, uint64_t at) {
   vma_t *t = malloc(sizeof *t);
   *t = *v;
   vma_hold(t);
@@ -244,6 +269,7 @@ static vma_t *vma_split(vma_t *v, uint64_t at) {
   if (v->filesz > cut) v->filesz = cut;
   t->next = v->next;
   v->next = t;
+  m->vidx_stale = 1;
   return t;
 }
 
@@ -255,8 +281,8 @@ static void chunk_unline(mm_t *m, uint64_t va16) {
   int any = 0;
   for (vma_t *v = m->vmas; v && v->start < va16 + CH; v = v->next) {
     if (v->end <= va16 || !v->obj || v->skew) continue;
-    if (v->start < va16) v = vma_split(v, va16);
-    if (v->end > va16 + CH) vma_split(v, va16 + CH);
+    if (v->start < va16) v = vma_split(m, v, va16);
+    if (v->end > va16 + CH) vma_split(m, v, va16 + CH);
     v->skew = 1;
     any = 1;
   }
@@ -556,6 +582,7 @@ mm_t *mm_fork(mm_t *p) {
     *tail = n;
     tail = &n->next;
   }
+  c->vidx_stale = 1;
   for (vma_t *v = p->vmas; v; v = v->next) {
     for (uint64_t va16 = CH_TRUNC(v->start); va16 < v->end; va16 += CH) {
       uint64_t *e;
@@ -613,6 +640,7 @@ void mm_put(mm_t *m) {
   for (size_t k = 0; k < m->njit; k++) chunk_put(m->jit_chunks[k]);
   free(m->jit_chunks);
   for (vma_t *v = m->vmas; v;) { vma_t *n = v->next; unmap_range(m, v->start, v->end); vma_release(v); free(v); v = n; }
+  free(m->vidx);
   for (size_t k = 0; k < m->ntables; k++) chunk_put(m->tables[k]);
   free(m->tables);
   pthread_mutex_destroy(&m->lock);
@@ -631,6 +659,7 @@ static void vma_merge(mm_t *m, uint64_t start, uint64_t end) {
       v->end = n->end;
       v->next = n->next;
       free(n);
+      m->vidx_stale = 1;
       continue;
     }
     v = n;
