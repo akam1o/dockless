@@ -25,6 +25,7 @@ final class DockerfileFrontend: @unchecked Sendable {
     var links: [String: BuildEvaluation] = [:]
     var capture = false
     var deferResult = false
+    var epoch: Int64?  // the exporters' SOURCE_DATE_EPOCH (ImageTimes.exporterEpoch)
     private var deferred: [String: BuildEvaluation] = [:]
     private(set) var evaluation: BuildEvaluation?
     var policy: SourcePolicy?
@@ -86,22 +87,34 @@ final class DockerfileFrontend: @unchecked Sendable {
         }
         if let pending = lock.withLock({ deferred[ref] }) {
             let info = metadata
-            evaluation = BuildEvaluation { try Self.register(pending.value(), info) }
+            let epoch = epoch
+            evaluation = BuildEvaluation { try Self.register(pending.value(), info, epoch: epoch) }
             return ref
         }
-        return try Self.register(ref, metadata)
+        return try Self.register(ref, metadata, epoch: epoch)
     }
 
-    static func register(_ ref: String, _ metadata: [String: Data]) throws -> String {
+    // the image of the frontend's result: its config, with the snapshot's layers and the times
+    // BuildKit's exporter adds (ImageTimes); epoch: the exporters' SOURCE_DATE_EPOCH, else the frontend's
+    static func register(_ ref: String, _ metadata: [String: Data], epoch: Int64? = nil) throws -> String {
         let dir = Store.home + "/i/" + ref
         let snapshot = ref.isEmpty ? [:] : API.imageConfigJSON(ref)
         guard let data = metadata["containerimage.config"], var config = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw Failure("Dockerfile frontend: missing image config")
         }
-        config["rootfs"] = snapshot["rootfs"] ?? (["type": "layers", "diff_ids": []] as [String: Any])
+        let rootfs = snapshot["rootfs"] ?? (["type": "layers", "diff_ids": []] as [String: Any])
+        config["rootfs"] = rootfs
         config[ExternalCache.inlineKey] = snapshot[ExternalCache.inlineKey]
+        let layers = ((rootfs as? [String: Any])?["diff_ids"] as? [Any])?.count ?? 0
+        let base = metadata[ImageTimes.baseConfigKey].flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        let sde = try epoch ?? metadata[ImageTimes.epochKey].flatMap { try ImageTimes.parseEpoch(String(decoding: $0, as: UTF8.self), key: "SOURCE_DATE_EPOCH") }
+        let steps = ref.isEmpty ? nil : (try? String(contentsOfFile: dir + "/" + ImageTimes.stepsFile, encoding: .utf8)).map { $0.map { $0 == "1" } }
+        ImageTimes.patch(&config, layers: layers, layerTime: layers == 0 ? nil : snapshot["created"] as? String, epoch: sde, base: base, steps: steps)
         let out = try JSONSerialization.data(withJSONObject: config, options: [.sortedKeys, .withoutEscapingSlashes])
-        return try Store.registerLayers(chain: ref.isEmpty ? nil : Store.lower(ofImage: dir), config: out, tag: nil)
+        let id = try Store.registerLayers(chain: ref.isEmpty ? nil : Store.lower(ofImage: dir), config: out, tag: nil)
+        // (kept with this image too: a parent frontend of a nested one registers its result again)
+        if let steps { try? steps.map { $0 ? "1" : "0" }.joined().write(toFile: Store.home + "/i/" + id + "/" + ImageTimes.stepsFile, atomically: true, encoding: .utf8) }
+        return id
     }
 
     func call(_ path: String, _ data: Data) throws -> Data {
@@ -175,6 +188,7 @@ final class DockerfileFrontend: @unchecked Sendable {
                 let child = DockerfileFrontend(context: context, dockerfile: dockerfile, options: request.options, arch: arch, session: session)
                 child.inputs = request.inputs.isEmpty ? inputs : request.inputs
                 child.capture = capture
+                child.epoch = epoch
                 child.cache = cache
                 child.policy = policy
                 child.links = links

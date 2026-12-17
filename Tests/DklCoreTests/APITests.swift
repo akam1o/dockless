@@ -412,7 +412,8 @@ enum Wire {
         #expect(Wire.call("GET", "/images/unit/img:2/json?platform=linux/arm64").json["Id"] as? String == "sha256:\(id)")
         #expect(Wire.call("GET", "/images/unit/img:2/json?platform=\(Wire.q(#"{"os":"linux","architecture":"amd64"}"#))").status == 404)
         #expect(Wire.call("GET", "/images/unit/img:2/json?platform=linux/s390x").status == 400)
-        #expect(Wire.call("GET", "/images/\(id.prefix(10))/history").list.count == 1)
+        #expect(Wire.call("GET", "/images/\(id.prefix(10))/history").list.isEmpty)  // (no history in its config: none, as Docker's)
+        #expect(inspect["Created"] as? String == "2026-01-02T03:04:05Z")
         #expect(Wire.call("GET", "/images/none:1/json").status == 404)
         #expect(Wire.call("POST", "/images/unit/img:2/tag?repo=unit/other&tag=3").status == 201)
         #expect(Wire.call("POST", "/images/unit/img:2/tag").status == 400)
@@ -426,6 +427,68 @@ enum Wire {
         #expect(Wire.call("POST", "/images/create?fromImage=x&platform=linux/s390x").status == 400)
         #expect(Wire.call("POST", "/images/prune").status == 200)
         #expect(API.familiar("docker.io/library/redis:7") == "redis:7" && API.familiar("ghcr.io/o/r@sha256:abc") == "ghcr.io/o/r@sha256:abc")
+    }
+
+    // an image's times as Docker shows them: the config's, never the time of the question (issue #12)
+    @Test func imageTimesAndHistory() throws {
+        let base = TestEnv.image("unit/times-base:1")
+        let diffs = (API.imageConfigJSON(base)["rootfs"] as? [String: Any])?["diff_ids"] as? [String] ?? []
+        let history: [[String: Any]] = [
+            ["created": "2026-03-04T05:06:07.5Z", "created_by": "COPY a / # buildkit", "comment": "buildkit.dockerfile.v0"],
+            ["created": "2026-03-04T05:06:07.5Z", "created_by": "CMD [\"sh\"]", "comment": "buildkit.dockerfile.v0", "empty_layer": true],
+        ]
+        let cfg: [String: Any] = [
+            "architecture": "arm64", "os": "linux", "created": "2026-03-04T05:06:07.5Z", "config": [String: Any](), "history": history,
+            "rootfs": ["type": "layers", "diff_ids": diffs],
+        ]
+        let chain = Store.lower(ofImage: "\(Store.home)/i/\(base)")
+        let built = try Store.registerLayers(chain: chain, config: JSONSerialization.data(withJSONObject: cfg, options: [.sortedKeys]), tag: "unit/times:1")
+        defer {
+            _ = Wire.call("DELETE", "/images/unit/times:1")
+            _ = Wire.call("DELETE", "/images/unit/times-base:1")
+        }
+        let inspect = Wire.call("GET", "/images/unit/times:1/json").json
+        #expect(inspect["Created"] as? String == "2026-03-04T05:06:07.5Z")
+        #expect(inspect["Comment"] as? String == "buildkit.dockerfile.v0")
+        let tagged = API.date((inspect["Metadata"] as? [String: Any])?["LastTagTime"] as? String ?? "")
+        #expect(tagged.map { abs($0.timeIntervalSinceNow) < 600 } == true)
+        let items = Wire.call("GET", "/images/unit/times:1/history").list
+        #expect(items.map { $0["CreatedBy"] as? String } == ["CMD [\"sh\"]", "COPY a / # buildkit"])
+        #expect(items.map { $0["Created"] as? Int } == [1_772_600_767, 1_772_600_767])
+        #expect(items[0]["Id"] as? String == "sha256:\(built)" && items[0]["Tags"] as? [String] == ["unit/times:1"])
+        #expect(items[1]["Id"] as? String == "<missing>" && items[1]["Tags"] is NSNull)
+        #expect(items[0]["Size"] as? Int == 0 && (items[1]["Size"] as? Int ?? 0) > 0)
+        #expect(Wire.call("GET", "/images/unit/times:1/history?platform=linux/arm64").list.count == 2)
+        #expect(Wire.call("GET", "/images/unit/times:1/history?platform=linux/amd64").status == 404)
+        // newest first; since= and before= by those times
+        let list = Wire.call("GET", "/images/json").list.compactMap { $0["Id"] as? String }
+        #expect((list.firstIndex(of: "sha256:\(built)") ?? .max) < (list.firstIndex(of: "sha256:\(base)") ?? -1))
+        let since = Wire.call("GET", "/images/json?filters=\(Wire.q(#"{"since":["unit/times-base:1"]}"#))").list.compactMap { $0["Id"] as? String }
+        #expect(since.contains("sha256:\(built)") && !since.contains("sha256:\(base)"))
+        let before = Wire.call("GET", "/images/json?filters=\(Wire.q(#"{"before":["unit/times:1"]}"#))").list.compactMap { $0["Id"] as? String }
+        #expect(before.contains("sha256:\(base)") && !before.contains("sha256:\(built)"))
+        // within one second, by the fraction
+        var later = cfg
+        later["created"] = "2026-03-04T05:06:07.9Z"
+        later["history"] = [[String: Any]]()
+        let close = try Store.registerLayers(chain: chain, config: JSONSerialization.data(withJSONObject: later, options: [.sortedKeys]), tag: "unit/times-close:1")
+        defer { _ = Wire.call("DELETE", "/images/unit/times-close:1") }
+        let closer = Wire.call("GET", "/images/json?filters=\(Wire.q(#"{"since":["unit/times:1"]}"#))").list.compactMap { $0["Id"] as? String }
+        #expect(closer.contains("sha256:\(close)") && !closer.contains("sha256:\(built)"))
+        // a config from before 0.6 with more items with layers than layers: those over have none
+        var old = cfg
+        old["created"] = "2026-03-05T00:00:00Z"
+        old["history"] = history + [["created_by": "RUN true # buildkit"]]
+        _ = try Store.registerLayers(chain: chain, config: JSONSerialization.data(withJSONObject: old, options: [.sortedKeys]), tag: "unit/times-old:1")
+        defer { _ = Wire.call("DELETE", "/images/unit/times-old:1") }
+        let oldItems = Wire.call("GET", "/images/unit/times-old:1/history")
+        #expect(oldItems.status == 200 && oldItems.list.first?["Size"] as? Int == 0 && oldItems.list.count == 3)
+        // a config without a time: no Created, and 0 in the list, both the same each time asked
+        let bare = try TestEnv.layerless("unit/times-bare:1")
+        defer { _ = Wire.call("DELETE", "/images/unit/times-bare:1") }
+        #expect(Wire.call("GET", "/images/unit/times-bare:1/json").json["Created"] == nil)
+        let bareID = "sha256:" + (bare as NSString).lastPathComponent
+        #expect(Wire.call("GET", "/images/json").list.first { $0["Id"] as? String == bareID }?["Created"] as? Int == 0)
     }
 
     @Test func createMergesTheImageAndChecksTheRequest() {

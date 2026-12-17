@@ -163,7 +163,9 @@ extension Build.Builder {
                     let parent = stages[inputs[base]]
                     st.chain = parent.chain
                     st.diffs = parent.diffs
+                    st.steps = parent.steps
                 }
+                let layersBefore = st.diffs.count
                 var proxy: [String] = []
                 var normalized: Data?
                 if vertex.kind == 2 {
@@ -229,6 +231,7 @@ extension Build.Builder {
                     cached = true
                 }
                 externalCache?.collect(st)
+                st.steps.append(st.diffs.count > layersBefore)  // (a step that changed nothing makes none)
             }
             refs[vertex.digest] = stages.count
             stages.append(st)
@@ -236,7 +239,10 @@ extension Build.Builder {
         guard let result = stages.last else { throw Failure("LLB: no result") }
         let inline = try externalCache?.inlineCache(for: result.diffs, arch: result.arch)
         let config = try Self.config(result, created: Self.created(result, noCache: noCache), inlineCache: inline)
-        return (result.arch, try Store.registerLayers(chain: result.chain, config: config, tag: nil))
+        let id = try Store.registerLayers(chain: result.chain, config: config, tag: nil)
+        // which steps made layers, for the history of a frontend's image of this result (ImageTimes)
+        try? result.steps.map { $0 ? "1" : "0" }.joined().write(toFile: "\(Store.home)/i/\(id)/\(ImageTimes.stepsFile)", atomically: true, encoding: .utf8)
+        return (result.arch, id)
     }
 
     private func llbMounts(_ payload: LLBMessage, _ inputs: [Int]) throws -> [Mount] {

@@ -128,7 +128,20 @@ extension API {
             if let refFilter = r.filters["reference"] { ids = ids.filter { id in (refs[id] ?? []).contains { t in refFilter.contains { t == $0 || t.hasPrefix($0 + ":") } } } }
             if let lf = r.filters["label"] { ids = ids.filter { matchesLabels((imageConfigJSON($0)["config"] as? [String: Any])?["Labels"] as? [String: String] ?? [:], lf) } }
             if r.filters["dangling"]?.first == "true" { ids = ids.filter { refs[$0] == nil } }
-            conn.json(200, ids.map { imageSummary($0, refs[$0] ?? []) })
+            // since= and before=: images made after or before the one named, by the configs' times (one
+            // without a time is neither; a named one without, no bound)
+            let configs = Dictionary(uniqueKeysWithValues: ids.map { ($0, imageConfigJSON($0)) })
+            func created(_ cfg: [String: Any]) -> Time? { (cfg["created"] as? String).flatMap(time) }
+            for (key, later) in [("since", true), ("before", false)] {
+                for name in r.filters[key] ?? [] {
+                    guard let other = imageID(name) else { throw APIError(404, "No such image: \(name)") }
+                    guard let t = created(configs[other] ?? imageConfigJSON(other)) else { continue }
+                    ids = ids.filter { id in created(configs[id]!).map { later ? $0 > t : $0 < t } ?? false }
+                }
+            }
+            let seconds = configs.mapValues(imageCreated)
+            ids.sort { seconds[$0]! != seconds[$1]! ? seconds[$0]! > seconds[$1]! : $0 < $1 }  // newest first, as Docker's
+            conn.json(200, ids.map { imageSummary($0, refs[$0] ?? [], config: configs[$0]) })
             return true
         }
         if m == "POST" && p.count == 2 && p[1] == "create" {
@@ -165,18 +178,15 @@ extension API {
         let action = ["json", "tag", "history", "push", "get"].contains(p.last!) && p.count > 2 ? p.last! : ""
         let name = (action.isEmpty ? p[1...] : p[1..<(p.count - 1)]).joined(separator: "/")
         switch (m, action) {
-        case ("GET", "json"):
+        case ("GET", "json"), ("GET", "history"):
             guard var id = imageID(name) else { throw APIError(404, "No such image: \(name)") }
-            if let pl = r.q("platform"), !pl.isEmpty {  // docker image inspect --platform: that platform's image under the name
+            if let pl = r.q("platform"), !pl.isEmpty {  // docker image inspect/history --platform: that platform's image under the name
                 let a = try platformArch(pl)
                 let ref = name.hasPrefix("sha256:") ? String(name.dropFirst(7)) : name
                 guard let d = Store.imageDir(ref, arch: a) else { throw APIError(404, "No such image: \(name) (for linux/\(a))") }
                 id = (d as NSString).lastPathComponent
             }
-            conn.json(200, imageInspect(id, imageRefs()[id] ?? []))
-        case ("GET", "history"):
-            guard let id = imageID(name) else { throw APIError(404, "No such image: \(name)") }
-            conn.json(200, [["Id": "sha256:\(id)", "Created": 0, "CreatedBy": "", "Tags": imageRefs()[id] ?? [], "Size": imageSize(id), "Comment": ""]])
+            conn.json(200, action == "json" ? imageInspect(id, imageRefs()[id] ?? []) : imageHistory(id, imageRefs()[id] ?? []))
         case ("POST", "tag"):
             guard let id = imageID(name) else { throw APIError(404, "No such image: \(name)") }
             guard let repo = r.q("repo"), !repo.isEmpty else { throw APIError(400, "repository name required") }

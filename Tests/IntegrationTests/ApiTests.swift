@@ -1289,6 +1289,62 @@ import Testing
         #expect(annotations["io.containerd.image.name"] == "docker.io/library/" + tag)
     }
 
+    // A built image keeps one time, its first build's, as Docker's does (issue #12): not the time of the
+    // question, and the same again from the cache; SOURCE_DATE_EPOCH sets it.
+    @Test func buildKitImageTimes() throws {
+        let server = try Self.startServer()
+        let tag = "times-\(getpid()):test"
+        defer {
+            for t in [tag, tag + "-epoch", tag + "-meta", tag + "-steps", tag + "-nested"] { _ = try? Self.call("DELETE", "/images/" + t) }
+            Self.stopServer(server)
+        }
+        typealias JSON = [String: Any]
+        let recipe = "FROM scratch\nCOPY hello.txt /\nCMD [\"/hello\"]"
+        let files = ["hello.txt": "hello \(UUID().uuidString)"]
+        try Self.build(tag, recipe, files: files)
+        let first = try Self.json("GET", "/images/" + tag + "/json")
+        let created = try #require(first["Created"] as? String)
+        let date = try #require(ISO8601DateFormatter().date(from: String(created.prefix(19)) + "Z"))  // (built here: UTC)
+        let seconds = Int(date.timeIntervalSince1970)
+        #expect(abs(Double(seconds) - Date().timeIntervalSince1970) < 600)
+        usleep(1_100_000)
+        #expect(try Self.json("GET", "/images/" + tag + "/json")["Created"] as? String == created)
+        let listed = try JSONSerialization.jsonObject(with: Self.call("GET", "/images/json").body) as? [JSON] ?? []
+        #expect(listed.first { $0["Id"] as? String == first["Id"] as? String }?["Created"] as? Int == seconds)
+        let history = try JSONSerialization.jsonObject(with: Self.call("GET", "/images/" + tag + "/history").body) as? [JSON] ?? []
+        #expect(history.map { $0["Created"] as? Int } == [seconds, seconds])
+        #expect((history.last?["CreatedBy"] as? String)?.hasPrefix("COPY hello.txt /") == true && (history.last?["Size"] as? Int ?? 0) > 0)
+        // all from the cache: the same image, the same time
+        try Self.build(tag, recipe, files: files)
+        let again = try Self.json("GET", "/images/" + tag + "/json")
+        #expect(again["Id"] as? String == first["Id"] as? String && again["Created"] as? String == created)
+        // SOURCE_DATE_EPOCH: the image's time and every history item's
+        try Self.build(tag + "-epoch", recipe, options: ["--build-arg", "SOURCE_DATE_EPOCH=1700000000"], files: files)
+        let epoch = try Self.json("GET", "/images/" + tag + "-epoch/json")
+        #expect(epoch["Created"] as? String == "2023-11-14T22:13:20Z")
+        let id = try #require((epoch["Id"] as? String)?.dropFirst(7))
+        let config = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: Self.home + "/i/" + id + "/config.json"))) as? JSON)
+        #expect((config["history"] as? [JSON])?.map { $0["created"] as? String } == ["2023-11-14T22:13:20Z", "2023-11-14T22:13:20Z"])
+        // metadata alone over a base image: the base's last time
+        try Self.alpine()
+        try Self.build(tag + "-meta", "FROM alpine:3.22\nENV TIMES=1")
+        let base = try Self.json("GET", "/images/alpine:3.22/json")
+        let baseID = try #require((base["Id"] as? String)?.dropFirst(7))
+        let baseConfig = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: Self.home + "/i/" + baseID + "/config.json"))) as? JSON)
+        let baseTime = (baseConfig["history"] as? [JSON])?.last?["created"] as? String
+        let meta = try Self.json("GET", "/images/" + tag + "-meta/json")
+        #expect(baseTime != nil && meta["Created"] as? String == baseTime)
+        // a step that changes nothing makes no layer: its history item has none, the next its own
+        // (and through the nested frontend `# syntax=` runs, which registers the result twice)
+        for (suffix, syntax) in [("-steps", ""), ("-nested", "# syntax=docker/dockerfile:1\n")] {
+            try Self.build(tag + suffix, syntax + "FROM alpine:3.22\nRUN true\nCOPY hello.txt /", files: files)
+            let steps = try JSONSerialization.jsonObject(with: Self.call("GET", "/images/" + tag + suffix + "/history").body) as? [JSON] ?? []
+            let copy = steps.first { ($0["CreatedBy"] as? String)?.hasPrefix("COPY hello.txt") == true }
+            let run = steps.first { ($0["CreatedBy"] as? String)?.hasPrefix("RUN") == true }
+            #expect((copy?["Size"] as? Int ?? 0) > 0 && run?["Size"] as? Int == 0, "\(suffix)")
+        }
+    }
+
     @Test func buildKitOCIArchive() throws {
         let server = try Self.startServer()
         defer { Self.stopServer(server) }

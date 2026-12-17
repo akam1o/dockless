@@ -30,6 +30,39 @@ enum API {
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return f.string(from: d)
     }
+    // an RFC 3339 time as image configs and Go write them (a fraction of any length, Z or an offset):
+    // its whole seconds since 1970 and its nanoseconds, compared exactly (no rounding into the next second)
+    struct Time: Comparable {
+        var seconds: Int
+        var nanos: Int
+        static func < (a: Time, b: Time) -> Bool { (a.seconds, a.nanos) < (b.seconds, b.nanos) }
+    }
+    nonisolated(unsafe) static let rfc3339: ISO8601DateFormatter = {  // (its parsing is thread-safe)
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+    static func time(_ s: String) -> Time? {
+        let u = Array(s.utf8)
+        guard u.count >= 20 else { return nil }
+        var i = 19
+        var nanos = 0
+        if u[i] == UInt8(ascii: ".") {
+            var digits = 0
+            i += 1
+            while i < u.count, (48...57).contains(u[i]) {
+                if digits < 9 {
+                    nanos = nanos * 10 + Int(u[i] - 48)
+                    digits += 1
+                }
+                i += 1
+            }
+            for _ in digits..<9 { nanos *= 10 }
+        }
+        guard let d = rfc3339.date(from: String(decoding: u[..<19], as: UTF8.self) + String(decoding: u[i...], as: UTF8.self)) else { return nil }
+        return Time(seconds: Int(d.timeIntervalSince1970), nanos: nanos)
+    }
+    static func date(_ s: String) -> Date? { time(s).map { Date(timeIntervalSince1970: TimeInterval($0.seconds) + TimeInterval($0.nanos) / 1e9) } }
     static func newID() -> String {
         var b = [UInt8](repeating: 0, count: 32)
         arc4random_buf(&b, b.count)

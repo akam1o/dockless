@@ -39,6 +39,7 @@ enum Build {
         var chain: String?  // the parent of the next layer, nil until the first commit
         var lower = ""  // the table under root, including chains/empty
         var diffs: [String] = []  // its layers' diff IDs, the base's first
+        var steps: [Bool] = []  // for each LLB operation on the way from its image: whether it made a layer
     }
 
     static func architecture(_ platform: String) throws -> String {

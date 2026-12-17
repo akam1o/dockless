@@ -86,6 +86,25 @@ or fetches a Bearer token through the build session. Token endpoints must share 
 origin, with an exception for Docker Hub's authentication service. Upload redirects and custom
 frontends are unsupported.
 
+## Image times
+
+As with Docker Engine, a built image records when it was built. The config's `created`
+and each history entry's time come from the build, and `docker image ls`,
+`docker image inspect` and `docker image history` show them. A rebuild served entirely
+from the local build cache produces the same image with the same time. `--no-cache`, a changed
+step or a build restored from an external cache gives it a new one. Every layer a build adds
+shares the time of its final snapshot, where BuildKit records each layer's own time.
+A step that changes no files adds no layer, where BuildKit adds an empty one, so its
+history entry is marked as empty. A build that only changes metadata,
+such as `ENV` or `LABEL`, takes the base image's last history time, as BuildKit does.
+A Dockerfile build over a changed context reruns its `COPY` steps, even when the copied
+files are unchanged. The image then gets a new time.
+
+Set `SOURCE_DATE_EPOCH` with `--build-arg SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)`,
+or `source-date-epoch` on an image output, to clamp the image time and the times of new
+history entries. History entries from the base image keep their times. The
+`rewrite-timestamp` output option is ignored, so file times inside the layers are not clamped.
+
 ## Provenance and software bills of materials
 
 Registry pushes and OCI archives support `--annotation` on the index, manifests and

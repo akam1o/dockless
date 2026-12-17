@@ -32,8 +32,15 @@ extension API {
         guard m != nil || Store.isDir(Store.volume(name)) else { return nil }
         return [
             "Name": name, "Driver": "local", "Mountpoint": Store.volume(name), "Labels": m?["Labels"] ?? [String: String](), "Scope": "local",
-            "Options": [String: String](), "CreatedAt": m?["CreatedAt"] as? String ?? now(),
+            "Options": [String: String](), "CreatedAt": m?["CreatedAt"] as? String ?? volumeDirTime(name),
         ]
+    }
+    // a volume without a record (one `dockless run -v NAME:...` made): when its directory was made
+    // (Docker's local driver reports the directory's time)
+    static func volumeDirTime(_ name: String) -> String {
+        var st = stat()
+        guard stat(Store.volume(name), &st) == 0 else { return now() }
+        return iso(Date(timeIntervalSince1970: TimeInterval(st.st_birthtimespec.tv_sec)))
     }
     // lock held
     static func volumeUsers(_ name: String) -> [Ctr] {
@@ -119,23 +126,76 @@ extension API {
         let r = ref.hasPrefix("sha256:") ? String(ref.dropFirst(7)) : ref
         return Store.imageDir(r).map { ($0 as NSString).lastPathComponent }
     }
-    static func imageSummary(_ id: String, _ refs: [String]) -> [String: Any] {
-        let cfg = imageConfigJSON(id)
-        let created = (cfg["created"] as? String).flatMap { ISO8601DateFormatter().date(from: String($0.prefix(19)) + "Z") }
+    static func imageSummary(_ id: String, _ refs: [String], config: [String: Any]? = nil) -> [String: Any] {
+        let cfg = config ?? imageConfigJSON(id)
         return [
-            "Id": "sha256:\(id)", "ParentId": "", "RepoTags": refs, "RepoDigests": [String](), "Created": Int(created?.timeIntervalSince1970 ?? 0),
+            "Id": "sha256:\(id)", "ParentId": "", "RepoTags": refs, "RepoDigests": [String](), "Created": imageCreated(cfg),
             "Size": imageSize(id), "SharedSize": -1, "Labels": (cfg["config"] as? [String: Any])?["Labels"] ?? [String: String](), "Containers": -1,
         ]
     }
+    // as Docker's: no Created when the config has no time (not the time of the question); Comment,
+    // the last history item's; LastTagTime, when a reference to it was last set, as containerd's
+    // image store keeps it (or 1970's, as it starts from, for an image no reference names)
     static func imageInspect(_ id: String, _ refs: [String]) -> [String: Any] {
         let cfg = imageConfigJSON(id)
-        return [
-            "Id": "sha256:\(id)", "RepoTags": refs, "RepoDigests": [String](), "Parent": "", "Comment": "", "Created": cfg["created"] as? String ?? now(),
-            "DockerVersion": "", "Author": cfg["author"] as? String ?? "", "Config": cfg["config"] ?? [String: Any](), "Architecture": cfg["architecture"] as? String ?? "arm64",
-            "Os": "linux",
+        var out: [String: Any] = [
+            "Id": "sha256:\(id)", "RepoTags": refs, "RepoDigests": [String](), "Parent": "",
+            "Comment": cfg["comment"] as? String ?? ((cfg["history"] as? [[String: Any]])?.last?["comment"] as? String ?? ""),
+            "DockerVersion": cfg["docker_version"] as? String ?? "", "Author": cfg["author"] as? String ?? "", "Config": cfg["config"] ?? [String: Any](),
+            "Architecture": cfg["architecture"] as? String ?? "arm64", "Os": cfg["os"] as? String ?? "linux",
             "Size": imageSize(id), "GraphDriver": ["Name": "dockless", "Data": [String: String]()],
-            "RootFS": ["Type": "layers", "Layers": (cfg["rootfs"] as? [String: Any])?["diff_ids"] ?? [String]()], "Metadata": ["LastTagTime": now()],
+            "RootFS": ["Type": "layers", "Layers": (cfg["rootfs"] as? [String: Any])?["diff_ids"] ?? [String]()],
+            "Metadata": ["LastTagTime": iso(lastTagTime(id) ?? Date(timeIntervalSince1970: 0))],
         ]
+        if let created = cfg["created"] as? String, !created.isEmpty { out["Created"] = created }
+        if let variant = cfg["variant"] as? String, !variant.isEmpty { out["Variant"] = variant }
+        return out
+    }
+    // the config's time in seconds, 0 without one (as Docker's image list)
+    static func imageCreated(_ cfg: [String: Any]) -> Int { (cfg["created"] as? String).flatMap(time)?.seconds ?? 0 }
+    // the latest time a reference file naming the image was written (a tag, a build's, a pull's)
+    static func lastTagTime(_ id: String) -> Date? {
+        let d = "\(Store.home)/refs"
+        var latest: Date?
+        for f in (try? FileManager.default.contentsOfDirectory(atPath: d)) ?? [] where !f.hasPrefix(".") {
+            let path = "\(d)/\(f)"
+            guard Store.refID(path) == id || Store.refImages(path).values.contains(id) else { continue }
+            var st = stat()
+            guard stat(path, &st) == 0 else { continue }
+            let t = Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec) + TimeInterval(st.st_mtimespec.tv_nsec) / 1e9)
+            if latest.map({ t > $0 }) ?? true { latest = t }
+        }
+        return latest
+    }
+    // docker history: the config's history, newest first, each item with a layer the size of its
+    // layer; the image's id and tags on the newest, <missing> below (as for a pulled image: the
+    // store keeps no parent images); none without history, as Docker's
+    static func imageHistory(_ id: String, _ refs: [String]) -> [[String: Any]] {
+        let cfg = imageConfigJSON(id)
+        let diffs = ((cfg["rootfs"] as? [String: Any])?["diff_ids"] as? [String]) ?? []
+        var out: [[String: Any]] = []
+        var layer = 0
+        for item in (cfg["history"] as? [[String: Any]]) ?? [] {
+            var size = 0
+            if item["empty_layer"] as? Bool != true {
+                // (an image built before 0.6 can have more items with layers than layers, where
+                // Docker's would be refused: the ones over have none)
+                var st = stat()
+                if layer < diffs.count, stat("\(Store.home)/layers/\(diffs[layer].dropFirst(7))", &st) == 0 { size = Int(st.st_size) }
+                layer += 1
+            }
+            out.append(
+                [
+                    "Id": "<missing>", "Created": (item["created"] as? String).flatMap(time)?.seconds ?? 0,
+                    "CreatedBy": item["created_by"] as? String ?? "", "Comment": item["comment"] as? String ?? "", "Size": size, "Tags": NSNull(),
+                ])
+        }
+        out.reverse()
+        if !out.isEmpty {
+            out[0]["Id"] = "sha256:\(id)"
+            out[0]["Tags"] = refs.isEmpty ? NSNull() : refs
+        }
+        return out
     }
 }
 

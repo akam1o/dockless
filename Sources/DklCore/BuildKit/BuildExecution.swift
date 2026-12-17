@@ -44,6 +44,7 @@ extension BuildCoordinator {
             try FileSync.receive(mux, name: "context", into: context)
         }
         let exporters = try Self.exporters(req)
+        let epoch = try ImageTimes.exporterEpoch(exporters, options: opts)
         var names: [String] = []
         for exporter in exporters where ["image", "moby"].contains(exporter.kind) {
             names += (exporter.attrs["name"] ?? "").split(separator: ",").map(String.init)
@@ -89,6 +90,7 @@ extension BuildCoordinator {
             if definition.isEmpty {
                 let fe = DockerfileFrontend(context: context, dockerfile: df, options: options, arch: arch, session: mux)
                 fe.capture = maximum
+                fe.epoch = epoch
                 fe.deferResult = lazy && inputs["context"] == nil && !(opts["platform"] ?? "").contains(",") && opts["requestid"] == nil
                 fe.cache = job.cache
                 fe.policy = policy
