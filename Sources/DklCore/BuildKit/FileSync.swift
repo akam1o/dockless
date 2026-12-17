@@ -14,6 +14,7 @@ final class FileSync: ChannelInboundHandler {
     private var next: UInt32 = 0
     private var files: [UInt32: (String, Int64)] = [:]
     private var links: [(String, String)] = []
+    private var times: [(String, Int64)] = []  // each entry's modification time (ns), as the client's stat gave it
     private var input = RPCBuffer()
     private var listed = false, sentFinish = false, finished = false
 
@@ -93,6 +94,7 @@ final class FileSync: ChannelInboundHandler {
             else { throw Failure("filesync: invalid path or too many files") }
             let path = root + "/" + stat.path
             let mode = mode_t(stat.mode & 0o777)
+            times.append((path, stat.modTime))
             func preserveMode() throws {
                 guard GuestMetadata.setMode(path, mode) else {
                     throw Failure("filesync: recording mode")
@@ -138,6 +140,13 @@ final class FileSync: ChannelInboundHandler {
             guard sentFinish else { throw Failure("filesync: early finish") }
             for (path, target) in links {
                 guard symlink(target, path) == 0 else { throw Failure("filesync: symlink") }
+            }
+            // the client's times, as BuildKit's receiver keeps them (COPY gives them on); last, and the
+            // deepest first, so making an entry never moves its directory's time again
+            for (path, ns) in times.reversed() {
+                let t = timespec(tv_sec: Int(ns / 1_000_000_000), tv_nsec: Int(ns % 1_000_000_000))
+                let ts = [t, t]
+                guard utimensat(AT_FDCWD, path, ts, AT_SYMLINK_NOFOLLOW) == 0 else { throw Failure("filesync: times of \(path)") }
             }
             finished = true
             done.succeed(())

@@ -20,6 +20,7 @@ paths, and macOS caps those at 104 bytes.
 | `blobs/sha256/<hex>.part.<pid>` | a blob being fetched; one a stopped pull left is kept a day for the next pull to resume |
 | `refs/<ref>` | the image (config digest) a reference names, one per platform pulled under it |
 | `i/<id>/config.json`, `i/<id>/chain` | an image's config, and its top chain's ID (empty: no layers) |
+| `i/<id>/steps`, `i/<id>/base`, `i/<id>/base-history` | a built image's layer time for each step, and how many of its layers and history items are its base image's (kept for `rewrite-timestamp` and an output's own epoch) |
 | `tar-metadata/<diffID>` | compressed tar framing and references to regular file contents for OCI export |
 | `layers/<diffID>` | the contents of the files one layer added (the lower layer, below) |
 | `chains/<chainID>` | the table of an image's tree up to one layer (the lower layer, below) |

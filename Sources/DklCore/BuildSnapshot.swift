@@ -27,9 +27,20 @@ extension Build.Builder {
     }
     // a step's result, by its key: the stage's chain and diff IDs (lines: the chain's ID or "-", then the diff IDs)
     static func cachePath(_ key: String) -> String { "\(Store.home)/b/lcache/\(key)" }
+    // beside a cache entry: the layer times of its steps before it (ImageTimes), as the build that made
+    // it had them, so a hit gives its chain the times that go with it
+    // (an entry, its steps' times and its own time read and written in one hold of locks/lcache: a
+    // rebuild of the key meanwhile does not give one build's chain another's times)
+    static func cacheStepsPath(_ key: String) -> String { cachePath(key) + ".steps" }
     static func cacheHit(_ st: inout Stage) throws -> Bool {
         do {
-            let l = ((try? String(contentsOfFile: cachePath(st.key), encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+            let (text, steps, time) = Store.withLock("lcache") {
+                (
+                    (try? String(contentsOfFile: cachePath(st.key), encoding: .utf8)) ?? "", ImageTimes.readSteps(file: cacheStepsPath(st.key)),
+                    ImageTimes.fileTime(cachePath(st.key))
+                )
+            }
+            let l = text.split(separator: "\n").map(String.init)
             guard let top = l.first, top == "-" || Store.isID(top) else { return false }
             let lower = top == "-" ? nil : "\(Store.home)/chains/\(top)"
             let diffs = Array(l.dropFirst())
@@ -44,6 +55,8 @@ extension Build.Builder {
             try resetRoot(&st)
             st.diffs = diffs
             st.snap = st.key
+            if let steps { st.steps = steps }
+            st.cachedAt = time
             return true
         }
     }
@@ -53,7 +66,12 @@ extension Build.Builder {
         try commit(&st)
         Store.mkdirs("\(Store.home)/b/lcache")
         let top = st.chain.map { ($0 as NSString).lastPathComponent } ?? "-"
-        try ([top] + st.diffs).joined(separator: "\n").appending("\n").write(toFile: cachePath(st.key), atomically: true, encoding: .utf8)
+        let key = st.key
+        st.cachedAt = try Store.withLock("lcache") { [st] in
+            ImageTimes.writeSteps(st.steps, file: cacheStepsPath(key))
+            try ([top] + st.diffs).joined(separator: "\n").appending("\n").write(toFile: cachePath(key), atomically: true, encoding: .utf8)
+            return ImageTimes.fileTime(cachePath(key))
+        }
         st.snap = st.key
     }
     // The root holds only the changes since the last commit.

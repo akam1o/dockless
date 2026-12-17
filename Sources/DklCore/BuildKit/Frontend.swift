@@ -25,7 +25,7 @@ final class DockerfileFrontend: @unchecked Sendable {
     var links: [String: BuildEvaluation] = [:]
     var capture = false
     var deferResult = false
-    var epoch: Int64?  // the exporters' SOURCE_DATE_EPOCH (ImageTimes.exporterEpoch)
+    var epoch: Int64??  // the exporters' SOURCE_DATE_EPOCH (ImageTimes.exporterEpoch; nil: not given)
     private var deferred: [String: BuildEvaluation] = [:]
     private(set) var evaluation: BuildEvaluation?
     var policy: SourcePolicy?
@@ -95,8 +95,9 @@ final class DockerfileFrontend: @unchecked Sendable {
     }
 
     // the image of the frontend's result: its config, with the snapshot's layers and the times
-    // BuildKit's exporter adds (ImageTimes); epoch: the exporters' SOURCE_DATE_EPOCH, else the frontend's
-    static func register(_ ref: String, _ metadata: [String: Data], epoch: Int64? = nil) throws -> String {
+    // BuildKit's exporter adds (ImageTimes); epoch: the exporters' SOURCE_DATE_EPOCH, else (not given)
+    // the frontend's
+    static func register(_ ref: String, _ metadata: [String: Data], epoch: Int64?? = nil) throws -> String {
         let dir = Store.home + "/i/" + ref
         let snapshot = ref.isEmpty ? [:] : API.imageConfigJSON(ref)
         guard let data = metadata["containerimage.config"], var config = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -107,13 +108,19 @@ final class DockerfileFrontend: @unchecked Sendable {
         config[ExternalCache.inlineKey] = snapshot[ExternalCache.inlineKey]
         let layers = ((rootfs as? [String: Any])?["diff_ids"] as? [Any])?.count ?? 0
         let base = metadata[ImageTimes.baseConfigKey].flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-        let sde = try epoch ?? metadata[ImageTimes.epochKey].flatMap { try ImageTimes.parseEpoch(String(decoding: $0, as: UTF8.self), key: "SOURCE_DATE_EPOCH") }
-        let steps = ref.isEmpty ? nil : (try? String(contentsOfFile: dir + "/" + ImageTimes.stepsFile, encoding: .utf8)).map { $0.map { $0 == "1" } }
+        let resolved = try metadata[ImageTimes.epochKey].flatMap { try ImageTimes.parseEpoch(String(decoding: $0, as: UTF8.self), key: "SOURCE_DATE_EPOCH") }
+        let sde: Int64? = epoch ?? resolved
+        let steps = ref.isEmpty ? nil : ImageTimes.readSteps(dir)
         ImageTimes.patch(&config, layers: layers, layerTime: layers == 0 ? nil : snapshot["created"] as? String, epoch: sde, base: base, steps: steps)
         let out = try JSONSerialization.data(withJSONObject: config, options: [.sortedKeys, .withoutEscapingSlashes])
         let id = try Store.registerLayers(chain: ref.isEmpty ? nil : Store.lower(ofImage: dir), config: out, tag: nil)
         // (kept with this image too: a parent frontend of a nested one registers its result again)
-        if let steps { try? steps.map { $0 ? "1" : "0" }.joined().write(toFile: Store.home + "/i/" + id + "/" + ImageTimes.stepsFile, atomically: true, encoding: .utf8) }
+        if let steps { ImageTimes.writeSteps(steps, to: Store.home + "/i/" + id) }
+        // (for rewrite-timestamp and another output's epoch: the base image's layers and history items,
+        // as the frontend gave them)
+        let baseLayers = ((base?["rootfs"] as? [String: Any])?["diff_ids"] as? [Any])?.count
+        ImageTimes.writeNumber(baseLayers.map { Int64(min($0, layers)) }, ImageTimes.baseFile, to: Store.home + "/i/" + id)
+        ImageTimes.writeNumber((base?["history"] as? [Any]).map { Int64($0.count) }, ImageTimes.baseHistoryFile, to: Store.home + "/i/" + id)
         return id
     }
 

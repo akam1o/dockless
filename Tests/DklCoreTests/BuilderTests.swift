@@ -94,6 +94,12 @@ import Testing
         let records = try JSONDecoder().decode([ExternalCache.Record].self, from: bytes)
         #expect(records.first?.layers?.first?.layer == 0)
         #expect(try decode([first, last], nil).records.isEmpty)
+        // the layers' times: the history's items with layers, in order (as BuildKit's import reads them)
+        var timed: [String: Any] = ["rootfs": ["type": "layers", "diff_ids": [first, last]] as [String: Any], "moby.buildkit.cache.v0": value]
+        timed["history"] = [["created": "2025-01-01T00:00:00Z"], ["created": "2026-01-01T00:00:00Z", "empty_layer": true], ["created": "2026-12-17T00:00:00Z"]]
+        let withTimes = try ExternalCache.Index.decode(JSONSerialization.data(withJSONObject: timed), manifest: manifest)
+        #expect(withTimes.layers.map { $0.annotations.createdAt } == ["2025-01-01T00:00:00Z", "2026-12-17T00:00:00Z"])
+        #expect(index.layers.map { $0.annotations.createdAt } == [nil, nil])
         #expect(throws: Failure.self) { try decode([first], value) }
         #expect(throws: Failure.self) { try decode([first, last], "invalid!") }
     }
@@ -364,6 +370,35 @@ import Testing
         try fileCopy(b, stage, "/" + file, destination, unpack: true)
     }
 
+    // another output's epoch over an unclamped image: the base image's history, its metadata items
+    // after its last layer too, keeps its times; the build's own are clamped
+    @Test func clampedKeepsTheBaseHistory() throws {
+        let base = TestEnv.image("unit/clamp-base:1")
+        defer { _ = Store.removeImage("unit/clamp-base:1") }
+        let dir = "\(Store.home)/i/\(base)"
+        let diffs = Store.diffIDs(ofImage: dir)
+        let config: [String: Any] = [
+            "architecture": "arm64", "os": "linux", "config": [String: Any](), "created": "2026-06-01T00:00:00Z",
+            "rootfs": ["type": "layers", "diff_ids": diffs],
+            "history": [
+                ["created": "2025-01-01T00:00:00Z", "created_by": "ADD rootfs"],
+                ["created": "2025-01-01T00:00:01Z", "created_by": "CMD [\"sh\"]", "empty_layer": true],
+                ["created": "2026-06-01T00:00:00Z", "created_by": "ENV A=1", "empty_layer": true],
+            ],
+        ]
+        let id = try Store.registerLayers(
+            chain: Store.lower(ofImage: dir), config: JSONSerialization.data(withJSONObject: config, options: [.sortedKeys]), tag: "unit/clamp:1")
+        defer { _ = Store.removeImage("unit/clamp:1") }
+        ImageTimes.writeNumber(2, ImageTimes.baseHistoryFile, to: "\(Store.home)/i/\(id)")
+        #expect(try ImageTimes.clamped(id, epoch: nil) == id)
+        let clamped = try ImageTimes.clamped(id, epoch: 1_600_000_000)
+        defer { _ = Store.removeImage(clamped) }
+        let history = API.imageConfigJSON(clamped)["history"] as? [[String: Any]] ?? []
+        #expect(history.map { $0["created"] as? String } == ["2025-01-01T00:00:00Z", "2025-01-01T00:00:01Z", "2020-09-13T12:26:40Z"])
+        #expect(API.imageConfigJSON(clamped)["created"] as? String == "2020-09-13T12:26:40Z")
+        #expect(ImageTimes.readNumber(ImageTimes.baseHistoryFile, "\(Store.home)/i/\(clamped)") == 2)
+    }
+
     @Test func scratchCache() throws {
         let b = Build.Builder()
         b.dir = TestEnv.dir("scratch")
@@ -466,7 +501,7 @@ import Testing
         try #require(setxattr(plain + "/tool", "dev.tnayuki.dockless.owner", "42:43", 5, 0, XATTR_NOFOLLOW) == 0)
         try localInput(b)
         try fileCopy(b, st, "/tool", "/tool", mode: 0o755, owner: (42, 43))
-        // COPY timestamps a new file at creation. Compare the two tar streams at the same second.
+        // COPY keeps the source's time (to the second, as layers carry it). Compare the two tar streams at the same second.
         let file = try #require(Layers.stat(lower: st.lower, upper: st.root, "/tool"))
         var times = Array(repeating: timeval(tv_sec: Int(file.mtime), tv_usec: 0), count: 2)
         try #require(utimes(plain + "/tool", &times) == 0)
@@ -476,6 +511,24 @@ import Testing
         #expect(st.diffs == ["sha256:" + diff])
         #expect(st.lower == st.chain)
         #expect(st.diffs == ["sha256:" + (st.chain! as NSString).lastPathComponent])
+    }
+
+    // a local source's files: what its include patterns select and the directories on the way to it,
+    // with their modification times; a directory nothing selected is under left out
+    @Test func contextSelection() throws {
+        let b = Build.Builder()
+        b.dir = TestEnv.dir("selection")
+        b.sdir = b.dir
+        let root = context(["good.txt": "g", "a/b/deep.txt": "d", "unrelated/sub/other.md": "o", "top.md": "t"])
+        var old = Array(repeating: timeval(tv_sec: 1_000_000, tv_usec: 0), count: 2)
+        try #require(utimes(root + "/good.txt", &old) == 0)
+        let st = try b.fromStage("scratch")
+        defer { Store.unpin("build") }
+        try Build.Builder.importContext(root, into: Build.Builder.stageStore(st), excluding: [], including: [["**", "*.txt"]])
+        func has(_ path: String) -> Bool { Layers.stat(lower: st.lower, upper: st.root, path) != nil }
+        #expect(has("/good.txt") && has("/a/b/deep.txt") && has("/a/b"))
+        #expect(!has("/top.md") && !has("/unrelated") && !has("/unrelated/sub"))
+        #expect(Layers.stat(lower: st.lower, upper: st.root, "/good.txt")?.mtime == 1_000_000)
     }
 
     @Test func scratchCopyFrom() throws {
@@ -502,7 +555,7 @@ import Testing
         let lower = st.lower
         for name in ["/out/x", "/out/y", "/out"] {
             let entry = try #require(Layers.stat(lower: lower, upper: st.root, name))
-            #expect(entry.mtime > 123)
+            if name != "/out" { #expect(entry.mtime == 123) }  // (the source's time, as BuildKit's copy keeps it)
             var times = Array(repeating: timeval(tv_sec: Int(entry.mtime), tv_usec: 0), count: 2)
             try #require(utimes(plain + name, &times) == 0)
         }

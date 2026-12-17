@@ -12,10 +12,18 @@ final class BuildCoordinator: @unchecked Sendable {
         var metadata: [String: Data] = [:]
         var definition = Data()
         var evaluation: BuildEvaluation?
+        // SOURCE_DATE_EPOCH by platform: the one each image was made with, and the frontend's own;
+        // unclamped: the images made with none, the outputs asking for different ones (each applies
+        // its own at export)
+        var epochs: [String: Int64] = [:]
+        var frontendEpochs: [String: Int64] = [:]
+        var unclamped = false
         func resolved() throws -> Output {
             guard let evaluation, let arch = images.keys.first else { return self }
             let final = try evaluation.value()
-            return Output(id: final, names: names, images: [arch: final], metadata: metadata, definition: definition)
+            var out = Output(id: final, names: names, images: [arch: final], metadata: metadata, definition: definition)
+            (out.epochs, out.frontendEpochs, out.unclamped) = (epochs, frontendEpochs, unclamped)
+            return out
         }
     }
     final class Job: @unchecked Sendable {
@@ -257,7 +265,7 @@ final class BuildCoordinator: @unchecked Sendable {
         if request.frontend.isEmpty && request.definition.isEmpty {
             output = try wait(channel, seconds: 86400) { job.result }.get()
         } else {
-            output = try execute(job, request.frontend, request.options, request.definition, request.inputs, channel)
+            output = try execute(job, request.frontend, request.options, request.definition, request.inputs, channel, raw: request.frontend.isEmpty)
         }
         guard let output = try output?.resolved() else {
             success = true

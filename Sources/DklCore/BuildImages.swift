@@ -39,6 +39,11 @@ extension Build.Builder {
                 st.diffs = diffs
             }
             try Self.resetRoot(&st)
+            if snapshot { st.steps = ImageTimes.readSteps(idir) ?? [] }  // (a snapshot's own steps' layer times)
+            // its layers as a raw LLB image's history tells them: their times, from its history's items with layers
+            let full = (try? JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: idir + "/config.json")))) as? [String: Any]
+            let times = ((full?["history"] as? [[String: Any]]) ?? []).filter { $0["empty_layer"] as? Bool != true }.map { $0["created"] as? String }
+            st.baseLayers = st.diffs.indices.map { (created: $0 < times.count ? times[$0] : nil, by: "pulled from " + image) }
             if let c = Self.baseConfig(idir) {  // what the image's config sets carries on, but its ONBUILD
                 for e in (c["Env"] as? [Any])?.compactMap({ $0 as? String }) ?? [] {
                     let kv = e.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)

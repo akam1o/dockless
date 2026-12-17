@@ -25,6 +25,7 @@ final class ExternalCache: @unchecked Sendable {
             let mediaType: String
             let diffID: String
             let size: Int64
+            var createdAt: String? = nil  // when the layer was made (BuildKit writes Go's zero time for none)
         }
     }
     struct Record: Codable {
@@ -59,11 +60,15 @@ final class ExternalCache: @unchecked Sendable {
                 diffs.count == manifest.layers.count, diffs.count <= 4096
             else { throw Failure("invalid inline cache") }
             var index = Index()
+            // the layers' times: the config's history items with layers, in order (as BuildKit's import)
+            let times = ((image["history"] as? [[String: Any]]) ?? []).filter { $0["empty_layer"] as? Bool != true }.map { $0["created"] as? String }
             for (i, layer) in manifest.layers.enumerated() {
                 guard Store.validDigest(layer.digest), Store.validDigest(diffs[i]), layer.size > 0, layer.size <= Registry.maxBlob,
                     [ExternalCache.layerType, "application/vnd.docker.image.rootfs.diff.tar.gzip"].contains(layer.mediaType)
                 else { throw Failure("invalid inline cache layer") }
-                index.layers.append(.init(blob: layer.digest, parent: i - 1, annotations: .init(mediaType: layer.mediaType, diffID: diffs[i], size: layer.size)))
+                let created = i < times.count ? times[i] : nil
+                index.layers.append(
+                    .init(blob: layer.digest, parent: i - 1, annotations: .init(mediaType: layer.mediaType, diffID: diffs[i], size: layer.size, createdAt: created)))
             }
             index.records = try decoder.decode([Record].self, from: bytes)
             return index
@@ -71,6 +76,7 @@ final class ExternalCache: @unchecked Sendable {
     }
     private let lock = NSLock()
     private var snapshots: [String: (arch: String, diffs: [String])] = [:]
+    private var times: [String: String] = [:]  // the layers' times, by their chain (the diff IDs up to them, joined)
     private var sources: [Source] = []
     private var loaded = Set<String>()
     private let pin = "cache-" + UUID().uuidString
@@ -123,6 +129,20 @@ final class ExternalCache: @unchecked Sendable {
         guard inline || separate, !stage.diffs.isEmpty else { return }
         lock.withLock {
             snapshots[stage.key] = (stage.arch, stage.diffs)
+            // the steps' layers are the last ones, in order (for a separate cache's records; from the
+            // top down to one already known, as an earlier step's collection gave the rest)
+            if separate {
+                let made = stage.steps.compactMap { $0 }
+                let first = max(0, stage.diffs.count - made.count)
+                let joined = stage.diffs.joined(separator: ",")
+                var end = joined.endIndex
+                for (j, t) in zip(first..<stage.diffs.count, made.suffix(stage.diffs.count - first)).reversed() {
+                    let key = String(joined[..<end])
+                    if times[key] == t { break }
+                    times[key] = t
+                    if j > 0 { end = joined.index(end, offsetBy: -(stage.diffs[j].utf8.count + 1)) }
+                }
+            }
             if separate { Store.withLayersLock(exclusive: false) { Store.pin(pin, [], layers: stage.diffs) } }
         }
     }
@@ -162,6 +182,9 @@ final class ExternalCache: @unchecked Sendable {
             }
             stage.chain = parent
             stage.diffs = diffs
+            stage.madeAt = ImageTimes.given(layers.last?.annotations.createdAt)
+            // (the steps before: the times of the restored chain's layers under its top)
+            stage.steps = ImageTimes.realign(stage.steps, layerTimes: layers.dropLast().map { ImageTimes.given($0.annotations.createdAt) })
             try Build.Builder.resetRoot(&stage)
             stage.snap = stage.key
             return true
@@ -175,7 +198,7 @@ final class ExternalCache: @unchecked Sendable {
             entry.attrs["mode"] == "max" || finals.contains { $0.starts(with: diffs) }
         }
         let output = try OCIOutput()
-        try output.prepareCache(records)
+        try output.prepareCache(records, times: lock.withLock { times })
         if entry.kind == "registry" {
             try RegistryPush(entry.attrs["ref"]!).push(output, using: session)
             return nil

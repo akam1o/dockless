@@ -90,20 +90,31 @@ frontends are unsupported.
 
 As with Docker Engine, a built image records when it was built. The config's `created`
 and each history entry's time come from the build, and `docker image ls`,
-`docker image inspect` and `docker image history` show them. A rebuild served entirely
-from the local build cache produces the same image with the same time. `--no-cache`, a changed
-step or a build restored from an external cache gives it a new one. Every layer a build adds
-shares the time of its final snapshot, where BuildKit records each layer's own time.
+`docker image inspect` and `docker image history` show them. Each layer keeps the time
+it was made: a step served from the local build cache keeps its cached layer's time, so a
+rebuild served entirely from the cache produces the same image with the same time.
+`--no-cache` or a changed step gives the steps it reruns new times. A layer restored from
+a registry, local or inline cache keeps the time the cache records for it, and an exported
+cache records each layer's time, as BuildKit's does.
 A step that changes no files adds no layer, where BuildKit adds an empty one, so its
 history entry is marked as empty. A build that only changes metadata,
 such as `ENV` or `LABEL`, takes the base image's last history time, as BuildKit does.
-A Dockerfile build over a changed context reruns its `COPY` steps, even when the copied
-files are unchanged. The image then gets a new time.
+A raw LLB build, with no frontend, gets BuildKit's default image config with a history
+entry for each layer.
+
+A local source takes only the paths the frontend lists for it (a Dockerfile's `COPY` and
+`ADD` sources), and a `COPY` step's cache key is the content of what it copies. A change
+elsewhere in the context, or to another copied file, keeps the step in the cache.
+`COPY` keeps the modification times the client sends for the context's files, to the second
+(a layer's tar headers carry whole seconds).
 
 Set `SOURCE_DATE_EPOCH` with `--build-arg SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)`,
 or `source-date-epoch` on an image output, to clamp the image time and the times of new
-history entries. History entries from the base image keep their times. The
-`rewrite-timestamp` output option is ignored, so file times inside the layers are not clamped.
+history entries. History entries from the base image keep their times. With
+`rewrite-timestamp=true` on the output, the files in the build's own layers that are newer
+than the epoch get it as their time. The base image's layers are left as they are,
+and an unchanged build gives the same image again. Each output uses its own
+`source-date-epoch` if it sets one; an empty value turns off the epoch the Dockerfile set.
 
 ## Provenance and software bills of materials
 

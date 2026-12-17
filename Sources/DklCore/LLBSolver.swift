@@ -107,6 +107,7 @@ extension Build.Builder {
                     try Self.commit(&st)
                     Self.keyNext(&st.key, st.diffs.joined(separator: ","))
                     st.snap = st.key
+                    Self.sourceMade(&st)
                 } else if source.hasPrefix("local://") || source.hasPrefix("git://") {
                     let root: String
                     if source == "local://context" && !ctx.isEmpty {
@@ -117,11 +118,15 @@ extension Build.Builder {
                         throw Failure("LLB: missing source provider")
                     }
                     var ignore: [Pattern] = []
+                    var follow: [String]?
+                    var include: [String]?
                     for attr in payload.all(2) where source.hasPrefix("local://") {
                         let entry = try LLBMessage(attr)
                         let key = try entry.text(1)
                         switch key {
-                        case "local.differ", "local.unique", "local.sharedkeyhint", "local.followpaths", "local.session": break
+                        case "local.differ", "local.unique", "local.sharedkeyhint", "local.session": break
+                        case "local.followpaths": follow = try JSONDecoder().decode([String].self, from: entry.one(2))
+                        case "local.includepattern": include = try JSONDecoder().decode([String].self, from: entry.one(2))
                         case "local.excludepatterns":
                             let patterns = try JSONDecoder().decode([String].self, from: entry.one(2))
                             ignore = patterns.compactMap(Self.pattern)
@@ -129,7 +134,14 @@ extension Build.Builder {
                         }
                     }
                     st = try fromStage("scratch", arch: arch)
-                    try Self.importContext(root, into: Self.stageStore(st), excluding: ignore)
+                    // only what the build reads (the frontend's paths of COPY and ADD), as BuildKit's
+                    // client sends: the key below, so a change elsewhere in the context keeps the cache
+                    var including: [[String]]?
+                    if follow != nil || include != nil {
+                        let paths = (include ?? []).map { Self.cleanPath($0).split(separator: "/").map(String.init) } + Self.followPaths(root, follow ?? [])
+                        including = paths.isEmpty || paths.contains { $0.isEmpty } ? nil : paths  // (none given: all, as fsutil)
+                    }
+                    try Self.importContext(root, into: Self.stageStore(st), excluding: ignore, including: including)
                     try Self.commit(&st)
                     // The staging tar includes the time of each copy. Use the
                     // COPY checksum of the filtered tree so later builds can
@@ -137,6 +149,8 @@ extension Build.Builder {
                     let digest = try Layers.copySource(st.lower, "/", firstLayer: false, dry: true).digest
                     Self.keyNext(&st.key, "context-v1|" + Store.hex(digest))
                     st.snap = st.key
+                    st.local = true
+                    Self.sourceMade(&st)
                 } else {
                     throw Failure("LLB: unsupported source \(source)")
                 }
@@ -164,6 +178,8 @@ extension Build.Builder {
                     st.chain = parent.chain
                     st.diffs = parent.diffs
                     st.steps = parent.steps
+                    st.notes = parent.notes
+                    st.baseLayers = parent.baseLayers
                 }
                 let layersBefore = st.diffs.count
                 var proxy: [String] = []
@@ -186,7 +202,7 @@ extension Build.Builder {
                 }
                 if let normalized { cacheDigests[vertex.digest] = "sha256:" + Store.sha256(normalized) }
                 st.key = cacheDigests[vertex.digest] ?? vertex.digest
-                Self.keyNext(&st.key, "llb-v3|\(arch)|" + inputs.map { stages[$0].key }.joined(separator: "|"))
+                Self.keyNext(&st.key, "llb-v3|\(arch)|" + (try contentKeys(vertex.kind == 2 ? nil : payload, inputs)).joined(separator: "|"))
                 try Self.resetRoot(&st)
                 let skip = noCache || graph.uncached.contains(vertex.digest)
                 if try skip || !(Self.cacheHit(&st) || externalCache?.restore(&st) == true) {
@@ -230,19 +246,102 @@ extension Build.Builder {
                 } else {
                     cached = true
                 }
+                // (a step that changed nothing makes no layer); its layer's time: when the snapshot was
+                // first made, as the cache entry for its key was written (or the external cache's record)
+                st.steps.append(st.diffs.count > layersBefore ? st.madeAt ?? st.cachedAt ?? ImageTimes.now() : nil)
                 externalCache?.collect(st)
-                st.steps.append(st.diffs.count > layersBefore)  // (a step that changed nothing makes none)
+                st.notes.append(
+                    vertex.kind == 2
+                        ? (try? payload.message(1).all(1).map(LLBMessage.string)).map { "mount / from exec " + $0.joined(separator: " ") } : nil)
             }
             refs[vertex.digest] = stages.count
             stages.append(st)
         }
         guard let result = stages.last else { throw Failure("LLB: no result") }
+        self.result = result
         let inline = try externalCache?.inlineCache(for: result.diffs, arch: result.arch)
-        let config = try Self.config(result, created: Self.created(result, noCache: noCache), inlineCache: inline)
+        let config = try resultConfig?(result, inline) ?? Self.config(result, created: Self.created(result, noCache: noCache), inlineCache: inline)
         let id = try Store.registerLayers(chain: result.chain, config: config, tag: nil)
         // which steps made layers, for the history of a frontend's image of this result (ImageTimes)
-        try? result.steps.map { $0 ? "1" : "0" }.joined().write(toFile: "\(Store.home)/i/\(id)/\(ImageTimes.stepsFile)", atomically: true, encoding: .utf8)
+        ImageTimes.writeSteps(result.steps, to: "\(Store.home)/i/\(id)")
         return (result.arch, id)
+    }
+
+    // a source's layer (a download's, a local or Git source's files), made now: its step's time
+    private static func sourceMade(_ st: inout Stage) {
+        st.steps = st.diffs.isEmpty ? [nil] : [ImageTimes.now()]
+        st.notes = [nil]
+    }
+
+    // The inputs' keys. A local source a FileOp only copies from is keyed by the contents of what it
+    // copies (as BuildKit's content checksum of a COPY's sources), not by all its files: a change
+    // elsewhere in the context keeps the step's cache. A copy with include or exclude patterns, an
+    // owner looked up in the source, a path through a symbolic link or one not found keeps the
+    // source's own key.
+    private func contentKeys(_ fileOp: LLBMessage?, _ inputs: [Int]) throws -> [String] {
+        var keys = inputs.map { stages[$0].key }
+        guard let fileOp else { return keys }
+        let actions = try fileOp.all(2).map(LLBMessage.init)
+        // the inputs a named owner is looked up in (a copy's owner, field 3; a mkfile's or mkdir's, 4)
+        var owners = Set<Int>()
+        for action in actions {
+            for (kind, field) in [(4, 3), (5, 4), (6, 4)] where !action.all(kind).isEmpty {
+                let item = try action.message(kind)
+                guard !item.all(field).isEmpty else { continue }
+                let owner = try item.message(field)
+                for n in [1, 2] where !owner.all(n).isEmpty {
+                    let option = try owner.message(n)
+                    if !option.all(1).isEmpty { owners.insert(try option.message(1).int(2)) }
+                }
+            }
+        }
+        for (k, index) in inputs.enumerated() where stages[index].local && !owners.contains(k) {
+            var copies: [LLBMessage] = []
+            var onlyCopied = true
+            for action in actions {
+                if action.int(1) == k { onlyCopied = false }
+                if action.int(2) == k {
+                    if action.all(4).isEmpty { onlyCopied = false } else { copies.append(try action.message(4)) }
+                }
+            }
+            guard onlyCopied, !copies.isEmpty, let store = try? Self.stageStore(stages[index]) else { continue }
+            let lower = stages[index].lower
+            // no symbolic link on the way to a path, nor at it
+            func plain(_ path: String) -> Bool {
+                var at = ""
+                for part in Self.cleanPath(path).split(separator: "/") {
+                    at += "/" + part
+                    if store.mode(at) & UInt32(S_IFMT) == UInt32(S_IFLNK) { return false }
+                }
+                return true
+            }
+            var digests: [String] = []
+            var keyed = true
+            for copy in copies {
+                // (patterns select within what is copied: the whole source's key)
+                guard copy.all(12).isEmpty, copy.all(13).isEmpty, copy.all(16).isEmpty else {
+                    keyed = false
+                    break
+                }
+                let source = Self.cleanPath(try copy.text(1))
+                // what the copy takes: a wildcard's matches, as it expands them
+                guard let paths = try? (copy.int(9) == 0 ? [source] : Self.copyPaths(source, chain: lower, first: false, allowEmpty: true)) else {
+                    keyed = false
+                    break
+                }
+                digests.append(source + ":")
+                for path in paths {
+                    guard plain(path), let d = try? Layers.copySource(lower, path, firstLayer: false, dry: true).digest else {
+                        keyed = false
+                        break
+                    }
+                    digests.append(path + "=" + Store.hex(d))
+                }
+                if !keyed { break }
+            }
+            if keyed { keys[k] = "copy-content-v2|" + digests.joined(separator: ",") }
+        }
+        return keys
     }
 
     private func llbMounts(_ payload: LLBMessage, _ inputs: [Int]) throws -> [Mount] {

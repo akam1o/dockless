@@ -2050,9 +2050,8 @@ static int tw_write(struct tw *w, uint64_t ino, const struct ns_attr *a, const s
   }
   int64_t mt = a ? a->mtime : e->st.mtime * 1000000000 + e->st.mtime_ns;
   uint32_t nlink = a ? a->nlink : e->st.nlink;
-  if (w->first_copy) {  // copyTree's new files, one per name
+  if (w->first_copy) {  // a first layer's copy: new files, one per name (their times kept, as BuildKit's copy)
     uid = gid = 0;
-    mt = (int64_t)time(NULL) * 1000000000;
     nlink = 1;
     if (!first_copy_type(m)) return 0;  // skipped inside a directory
   }
@@ -2428,13 +2427,17 @@ static int stage_replace(struct dkl_stage *g, const char *p, char *c, uint64_t *
   return 0;
 }
 int dkl_stage_symlink(void *h, const char *p, const char *target, uint32_t uid, uint32_t gid) {
+  return dkl_stage_symlink_at(h, p, target, uid, gid, -1);
+}
+// the same, with its modification time (ns since 1970; -1: now)
+int dkl_stage_symlink_at(void *h, const char *p, const char *target, uint32_t uid, uint32_t gid, int64_t mtime) {
   struct dkl_stage *g = h;
   char c[4096];
   uint64_t pino;
   const char *nm;
   size_t nl;
   int r = stage_replace(g, p, c, &pino, &nm, &nl);
-  return r ? r : sx_make(g->s, pino, nm, nl, S_IFLNK | 0777, uid, gid, 0, target, NULL, NULL, -1, -1, NULL);
+  return r ? r : sx_make(g->s, pino, nm, nl, S_IFLNK | 0777, uid, gid, 0, target, NULL, NULL, mtime, mtime, NULL);
 }
 static int stage_fill_fd(void *arg, int fd) {
   int in = *(int *)arg;
@@ -2445,13 +2448,34 @@ static int stage_fill_fd(void *arg, int fd) {
 }
 // a regular file at p, its contents what fd reads to its end
 int dkl_stage_file(void *h, const char *p, int fd, uint32_t mode, uint32_t uid, uint32_t gid) {
+  return dkl_stage_file_at(h, p, fd, mode, uid, gid, -1);
+}
+// the same, with its modification time (ns since 1970; -1: now)
+int dkl_stage_file_at(void *h, const char *p, int fd, uint32_t mode, uint32_t uid, uint32_t gid, int64_t mtime) {
   struct dkl_stage *g = h;
   char c[4096];
   uint64_t pino;
   const char *nm;
   size_t nl;
   int r = stage_replace(g, p, c, &pino, &nm, &nl);
-  return r ? r : sx_make(g->s, pino, nm, nl, S_IFREG | (mode & 07777), uid, gid, 0, NULL, stage_fill_fd, &fd, -1, -1, NULL);
+  return r ? r : sx_make(g->s, pino, nm, nl, S_IFREG | (mode & 07777), uid, gid, 0, NULL, stage_fill_fd, &fd, mtime, mtime, NULL);
+}
+// a directory's modification time (ns since 1970), set once what is in it is there
+int dkl_stage_dir_time(void *h, const char *p, int64_t mtime) {
+  struct dkl_stage *g = h;
+  char c[4096];
+  uint64_t ino;
+  struct sxw w;
+  if (tar_path(p, c, sizeof c)) return -22;
+  if (!strcmp(c, "/")) return ns_utimes(g->s, NS_ROOT, mtime, mtime);
+  links_reset();
+  int r = sx_walk(g->s, &g->x, c, &w);
+  if (!r && w.where == 1 && S_ISDIR(w.a.mode)) ino = w.ino;
+  else if (!r && w.where == 2 && S_ISDIR(w.e->st.mode)) r = sx_up(g->s, &g->x, c, 0, 0, &ino);
+  else if (!r) r = -20;
+  if (!r) r = ns_utimes(g->s, ino, mtime, mtime);
+  links_reset();
+  return r;
 }
 // a mount point dockless made at p, gone if nothing was put in it: 1 removed, 0 not
 int dkl_stage_remove_empty(void *h, const char *p) {

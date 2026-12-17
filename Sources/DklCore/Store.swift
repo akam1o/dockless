@@ -457,7 +457,7 @@ public enum Store {
             chains.insert((lw as NSString).lastPathComponent)
             for b in Layers.blobs(lw) { layerIDs.insert(b) }
         }
-        for k in (try? FileManager.default.contentsOfDirectory(atPath: "\(home)/b/lcache")) ?? [] {  // what builds' cache names
+        for k in (try? FileManager.default.contentsOfDirectory(atPath: "\(home)/b/lcache")) ?? [] where isID(k) {  // what builds' cache names
             let l = ((try? String(contentsOfFile: "\(home)/b/lcache/\(k)", encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
             guard let top = l.first else { continue }
             chains.insert(top)

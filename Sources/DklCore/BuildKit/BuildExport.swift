@@ -5,8 +5,16 @@ import SwiftProtobuf
 extension BuildCoordinator {
     func export(_ output: Output, job: Job, channel: Channel, response: inout [String: String]) throws {
         let request = job.request
-        let id = output.id
         let exporters = try Self.exporters(request)
+        // each output's images: the solved ones, or their layers' times rewritten where it asks for that
+        // (the cache below is the solve's, as BuildKit's)
+        var rewritten: [String: String] = [:]
+        var clamped: [String: String] = [:]
+        let outputs = try exporters.map {
+            try rewriteTimestamps(clampTimes(output, exporter: $0, job: job, done: &clamped), exporter: $0, job: job, done: &rewritten)
+        }
+        let primary = zip(exporters, outputs).first { ["image", "moby"].contains($0.0.kind) }?.1 ?? outputs.first ?? output
+        let id = primary.id
         condition.lock()
         var snapshot = job.history
         snapshot.completed = BuildHistory.now()
@@ -30,6 +38,7 @@ extension BuildCoordinator {
         var digest = "sha256:" + id
         var configDigest = digest
         for (index, exporter) in exporters.enumerated() {
+            let output = outputs[index]
             let finish = start(job, "exporting to " + exporter.kind)
             defer { finish() }
             let push = exporter.attrs["push"] == "true"
@@ -66,8 +75,13 @@ extension BuildCoordinator {
                 }
             }
         }
+        // each name an image output gives: its images
+        var refs = Dictionary(output.names.map { ($0, output.images) }, uniquingKeysWith: { first, _ in first })
+        for (exporter, out) in zip(exporters, outputs) where ["image", "moby"].contains(exporter.kind) && out.images != output.images {
+            for name in (exporter.attrs["name"] ?? "").split(separator: ",").map(String.init) where refs[name] != nil { refs[name] = out.images }
+        }
         Store.withLock("refs") {
-            for name in output.names { Store.writeRef(name, output.images) }
+            for name in output.names { Store.writeRef(name, refs[name] ?? output.images) }
         }
         response["containerimage.digest"] = digest
         response["containerimage.config.digest"] = configDigest
@@ -80,6 +94,74 @@ extension BuildCoordinator {
                 response["cache.manifest"] = descriptor
             }
         }
+    }
+
+    // a solve whose outputs ask for different epochs made its images with none: this output's own
+    // (its source-date-epoch, else the build argument, else the frontend's) applied to each image's
+    // config, once an image and epoch (done)
+    private func clampTimes(_ output: Output, exporter: Bk_Exporter, job: Job, done: inout [String: String]) throws -> Output {
+        guard output.unclamped, ["image", "moby", "oci", "docker"].contains(exporter.kind) else { return output }
+        let given = try ImageTimes.exporterEpoch(exporter, options: job.request.options)
+        var out = output
+        var images: [String: String] = [:]
+        out.epochs = [:]
+        for (arch, image) in output.images {
+            let epoch: Int64? = given ?? output.frontendEpochs[arch]
+            out.epochs[arch] = epoch
+            let key = image + "@" + (epoch.map(String.init) ?? "")
+            if let made = done[key] {
+                images[arch] = made
+                continue
+            }
+            let made = try ImageTimes.clamped(image, epoch: epoch)
+            done[key] = made
+            images[arch] = made
+        }
+        guard images != output.images, let id = Registry.preferredImage(images) else { return out }
+        var clamped = Output(id: id, names: output.names, images: images, metadata: output.metadata, definition: output.definition)
+        (clamped.epochs, clamped.frontendEpochs) = (out.epochs, output.frontendEpochs)
+        return clamped
+    }
+
+    // rewrite-timestamp=true on an output, with SOURCE_DATE_EPOCH (its own source-date-epoch, else the
+    // one each platform's image was made with, as this solve made it): each image with its own layers'
+    // file times clamped (RewriteTimestamp), once an image and epoch (done); without an epoch BuildKit
+    // only warns
+    private func rewriteTimestamps(_ output: Output, exporter: Bk_Exporter, job: Job, done: inout [String: String]) throws -> Output {
+        guard try ImageTimes.bool(exporter.attrs["rewrite-timestamp"], key: "rewrite-timestamp") else { return output }
+        let given = try ImageTimes.exporterEpoch(exporter, options: job.request.options)
+        var images: [String: String] = [:]
+        var missing = false
+        for (arch, image) in output.images {
+            let epoch: Int64? = given ?? output.epochs[arch]
+            guard let epoch else {
+                missing = true
+                images[arch] = image
+                continue
+            }
+            let key = image + "@" + String(epoch)
+            if let made = done[key] {
+                images[arch] = made
+                continue
+            }
+            let step = start(job, "rewriting layers with source-date-epoch \(epoch)")
+            defer { step() }
+            let made = try RewriteTimestamp.image(image, epoch: epoch)
+            done[key] = made
+            images[arch] = made
+        }
+        if missing {
+            warning(
+                job,
+                try Bk_VertexWarning.with {
+                    $0.level = 1
+                    $0.short = Data("rewrite-timestamp is specified, but no source-date-epoch was found".utf8)
+                }.serializedData())
+        }
+        guard images != output.images, let id = Registry.preferredImage(images) else { return output }
+        var out = Output(id: id, names: output.names, images: images, metadata: output.metadata, definition: output.definition)
+        (out.epochs, out.frontendEpochs) = (output.epochs, output.frontendEpochs)
+        return out
     }
 
     static func exporters(_ req: Bk_Solve) throws -> [Bk_Exporter] {

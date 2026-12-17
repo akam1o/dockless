@@ -30,7 +30,8 @@ import Testing
     static let sock = "/tmp/dockless-api-test-\(getpid()).sock"  // short: a unix socket's path is capped at 104 bytes, a checkout's is not
 
     static func build(
-        _ tag: String, _ text: String, options: [String] = [], files: [String: String] = [:], executable: URL? = nil, command: String = "build", stdin: Bool = false
+        _ tag: String, _ text: String, options: [String] = [], files: [String: String] = [:], executable: URL? = nil, command: String = "build", stdin: Bool = false,
+        prepare: ((URL) throws -> Void)? = nil
     ) throws {
         let tools = "\(Fixture.data)/tools"
         try Fixture.check(Fixture.run("/bin/sh", ["\(Fixture.repo)/scripts/fetch-docker-tools.sh", tools]), "fetching Docker clients")
@@ -42,6 +43,7 @@ import Testing
         let p = Process()
         for (path, contents) in files { try Data(contents.utf8).write(to: dir.appendingPathComponent(path)) }
         if let executable { try FileManager.default.copyItem(at: executable, to: dir.appendingPathComponent(executable.lastPathComponent)) }
+        try prepare?(dir)
         p.executableURL = URL(fileURLWithPath: tools + "/docker")
         p.arguments = ["--host", "unix://" + sock, "buildx", command] + (tag.isEmpty ? [] : ["--load", "-t", tag]) + options + [dir.path]
         if stdin {
@@ -1343,6 +1345,104 @@ import Testing
             let run = steps.first { ($0["CreatedBy"] as? String)?.hasPrefix("RUN") == true }
             #expect((copy?["Size"] as? Int ?? 0) > 0 && run?["Size"] as? Int == 0, "\(suffix)")
         }
+    }
+
+    // each layer's own time; COPY keeps the context's file times; a file the build does not read
+    // keeps the cache; rewrite-timestamp clamps the new layers' files
+    @Test func buildKitLayerTimes() throws {
+        let server = try Self.startServer()
+        let tag = "layertimes-\(getpid()):test"
+        let container = "layertimes-\(getpid())"
+        defer {
+            _ = try? Self.call("DELETE", "/containers/" + container + "?force=1")
+            for t in [tag, tag + "-rt"] { _ = try? Self.call("DELETE", "/images/" + t) }
+            Self.stopServer(server)
+        }
+        typealias JSON = [String: Any]
+        let recipe = "FROM scratch\nCOPY old.txt /\nCOPY two.txt /\nCMD [\"/x\"]"
+        let old = "old \(UUID().uuidString)"
+        func context(two: String, unrelated: String, oldTime: Int = 1_577_923_200) -> (URL) throws -> Void {
+            { dir in
+                for (name, text) in [("old.txt", old), ("two.txt", two), ("unrelated.txt", unrelated)] {
+                    try Data(text.utf8).write(to: dir.appendingPathComponent(name))
+                }
+                try FileManager.default.setAttributes(
+                    [.modificationDate: Date(timeIntervalSince1970: TimeInterval(oldTime))], ofItemAtPath: dir.appendingPathComponent("old.txt").path)
+            }
+        }
+        func history(_ ref: String) throws -> [Int] {
+            let items = try JSONSerialization.jsonObject(with: Self.call("GET", "/images/" + ref + "/history").body) as? [JSON] ?? []
+            return items.compactMap { $0["Created"] as? Int }
+        }
+        // the time of a file in the image, from its archive's header
+        func fileTime(_ ref: String, _ path: String) throws -> Int64 {
+            _ = try? Self.call("DELETE", "/containers/" + container + "?force=1")
+            #expect(try Self.call("POST", "/containers/create?name=" + container, ["Image": ref]).status == 201)
+            let tar = [UInt8](try Self.call("GET", "/containers/" + container + "/archive?path=" + path).body)
+            try #require(tar.count >= 512)
+            let field = String(decoding: tar[136..<148].prefix { $0 != 0 && $0 != 0x20 }, as: UTF8.self)
+            return Int64(field, radix: 8) ?? -1
+        }
+        try Self.build(tag, recipe, prepare: context(two: "two 1", unrelated: "a"))
+        let first = try Self.json("GET", "/images/" + tag + "/json")
+        #expect(try fileTime(tag, "/old.txt") == 1_577_923_200)
+        let times = try history(tag)
+        #expect(times.count == 3)  // (newest first: CMD, COPY two.txt, COPY old.txt)
+        // a change the build does not read: all from the cache, the same image
+        try Self.build(tag, recipe, prepare: context(two: "two 1", unrelated: "b"))
+        #expect(try Self.json("GET", "/images/" + tag + "/json")["Id"] as? String == first["Id"] as? String)
+        // a changed second file: the first layer keeps its time, the second has a later one
+        usleep(1_100_000)
+        try Self.build(tag, recipe, prepare: context(two: "two 2", unrelated: "b"))
+        let later = try history(tag)
+        let third = try Self.json("GET", "/images/" + tag + "/json")["Id"] as? String
+        #expect(later.count == 3 && times.count == 3 && later[2] == times[2] && later[1] > times[1], "\(times) \(later)")
+        // rewrite-timestamp: a new file later than the epoch gets it, an older one keeps its own; the same image again
+        let options = ["--build-arg", "SOURCE_DATE_EPOCH=1600000000", "--output", "type=image,name=\(tag)-rt,rewrite-timestamp=true"]
+        try Self.build("", recipe, options: options, prepare: context(two: "two 2", unrelated: "b"))
+        let rewritten = try Self.json("GET", "/images/" + tag + "-rt/json")
+        #expect(rewritten["Created"] as? String == "2020-09-13T12:26:40Z")
+        #expect(try fileTime(tag + "-rt", "/two.txt") == 1_600_000_000)
+        #expect(try fileTime(tag + "-rt", "/old.txt") == 1_577_923_200)
+        let rootfs = { (image: JSON) in (image["RootFS"] as? JSON)?["Layers"] as? [String] }
+        let plain = try Self.json("GET", "/images/" + tag + "/json")
+        #expect(rootfs(rewritten) != nil && rootfs(rewritten) != rootfs(plain))
+        try Self.build("", recipe, options: options, prepare: context(two: "two 2", unrelated: "b"))
+        #expect(try Self.json("GET", "/images/" + tag + "-rt/json")["Id"] as? String == rewritten["Id"] as? String)
+        // over a base image: its layers left as they are, the build's own rewritten
+        try Self.alpine()
+        let overBase = ["--build-arg", "SOURCE_DATE_EPOCH=1600000000", "--output", "type=image,name=\(tag)-rt,rewrite-timestamp=1"]
+        try Self.build("", "FROM alpine:3.22\nCOPY two.txt /", options: overBase, prepare: context(two: "two 2", unrelated: "b"))
+        let baseLayers = rootfs(try Self.json("GET", "/images/alpine:3.22/json")) ?? []
+        let builtLayers = rootfs(try Self.json("GET", "/images/" + tag + "-rt/json")) ?? []
+        #expect(!baseLayers.isEmpty && builtLayers.count == baseLayers.count + 1 && Array(builtLayers.prefix(baseLayers.count)) == baseLayers)
+        #expect(try fileTime(tag + "-rt", "/two.txt") == 1_600_000_000)
+        // all from the cache after a --no-cache build over a touched first file: the chain the cache
+        // restores, with the times that go with it (the same image as before)
+        try Self.build(tag, recipe, options: ["--no-cache"], prepare: context(two: "two 3", unrelated: "b", oldTime: 1_600_000_000))
+        try Self.build(tag, recipe, prepare: context(two: "two 2", unrelated: "b", oldTime: 1_600_000_000))
+        let restored = try Self.json("GET", "/images/" + tag + "/json")["Id"] as? String
+        #expect(third != nil && restored == third)
+        // a wildcard COPY is keyed by its matches alone: a change to another file keeps it (and the
+        // steps before the change) in the cache, a new match does not
+        let wild = "FROM scratch\nCOPY p*.json /\nCOPY . /all/\nCMD [\"/x\"]"
+        func files(_ extra: [String: String]) -> (URL) throws -> Void {
+            { dir in
+                for (name, text) in ["package.json": "{}", "main.c": "int main;"].merging(extra, uniquingKeysWith: { $1 }) {
+                    try Data(text.utf8).write(to: dir.appendingPathComponent(name))
+                }
+            }
+        }
+        try Self.build(tag, wild, prepare: files([:]))
+        let w1 = try history(tag)
+        usleep(1_100_000)
+        try Self.build(tag, wild, prepare: files(["main.c": "int main(void);"]))
+        let w2 = try history(tag)
+        #expect(w1.count == 3 && w2.count == 3 && w2[2] == w1[2] && w2[1] > w1[1], "\(w1) \(w2)")
+        usleep(1_100_000)
+        try Self.build(tag, wild, prepare: files(["main.c": "int main(void);", "pack.json": "[]"]))
+        let w3 = try history(tag)
+        #expect(w3.count == 3 && w3[2] > w2[2], "\(w2) \(w3)")
     }
 
     @Test func buildKitOCIArchive() throws {

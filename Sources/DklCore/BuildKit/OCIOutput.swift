@@ -33,7 +33,9 @@ final class OCIOutput {
     }
     deinit { Store.rmrf(directory.path) }
 
-    func hash(_ file: URL) throws -> (String, UInt64) {
+    func hash(_ file: URL) throws -> (String, UInt64) { try Self.hash(file) }
+    static func fileDigest(_ path: String) throws -> String { try hash(URL(fileURLWithPath: path)).0 }
+    static func hash(_ file: URL) throws -> (String, UInt64) {
         let handle = try FileHandle(forReadingFrom: file)
         defer { try? handle.close() }
         var sha = SHA256()
@@ -272,7 +274,8 @@ final class OCIOutput {
 }
 
 extension OCIOutput {
-    func prepareCache(_ records: [String: [String]]) throws {
+    // times: the layers' times, by their chain (the diff IDs up to them, joined with commas)
+    func prepareCache(_ records: [String: [String]], times: [String: String] = [:]) throws {
         try FileManager.default.createDirectory(at: directory.appendingPathComponent("blobs/sha256"), withIntermediateDirectories: true)
         var index = ExternalCache.Index()
         var compressed: [String: Blob] = [:]
@@ -280,7 +283,9 @@ extension OCIOutput {
         var descriptors: [JSON] = []
         for key in records.keys.sorted() {
             var parent = -1
+            var chain: [String] = []
             for diff in records[key]! {
+                chain.append(diff)
                 guard Store.validDigest(diff) else { throw Failure("invalid cache diff ID") }
                 let link = String(parent) + ":" + diff
                 if let n = chains[link] {
@@ -300,7 +305,9 @@ extension OCIOutput {
                     compressed[diff] = blob
                     descriptors.append(blob.descriptor)
                 }
-                index.layers.append(.init(blob: blob.digest, parent: parent, annotations: .init(mediaType: blob.type, diffID: diff, size: Int64(blob.size))))
+                let created = times[chain.joined(separator: ",")]
+                index.layers.append(
+                    .init(blob: blob.digest, parent: parent, annotations: .init(mediaType: blob.type, diffID: diff, size: Int64(blob.size), createdAt: created)))
                 parent = index.layers.count - 1
                 chains[link] = parent
             }

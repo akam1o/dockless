@@ -113,6 +113,10 @@ __attribute__((visibility("default"))) int dkl_stage_mkdir(void *stage, const ch
 // a symlink, or a regular file with what FD reads, at P in place of what is there (not a directory)
 __attribute__((visibility("default"))) int dkl_stage_symlink(void *stage, const char *p, const char *target, uint32_t uid, uint32_t gid);
 __attribute__((visibility("default"))) int dkl_stage_file(void *stage, const char *p, int fd, uint32_t mode, uint32_t uid, uint32_t gid);
+// the same with a modification time (ns since 1970, -1: now); a directory's, once its entries are in it
+__attribute__((visibility("default"))) int dkl_stage_file_at(void *stage, const char *p, int fd, uint32_t mode, uint32_t uid, uint32_t gid, int64_t mtime);
+__attribute__((visibility("default"))) int dkl_stage_symlink_at(void *stage, const char *p, const char *target, uint32_t uid, uint32_t gid, int64_t mtime);
+__attribute__((visibility("default"))) int dkl_stage_dir_time(void *stage, const char *p, int64_t mtime);
 // a mount point made at P removed if nothing was put in it (1: removed)
 __attribute__((visibility("default"))) int dkl_stage_remove_empty(void *stage, const char *p);
 // 1 when the store holds nothing

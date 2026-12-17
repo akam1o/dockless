@@ -3,7 +3,10 @@ import NIOCore
 import SwiftProtobuf
 
 extension BuildCoordinator {
-    func execute(_ job: Job, _ frontend: String, _ opts: [String: String], _ definition: Data, _ inputs: [String: Data], _ channel: Channel, lazy: Bool = false) throws
+    // raw: a build request's own definition, not a frontend's or a gateway client's solve
+    func execute(
+        _ job: Job, _ frontend: String, _ opts: [String: String], _ definition: Data, _ inputs: [String: Data], _ channel: Channel, lazy: Bool = false, raw: Bool = false
+    ) throws
         -> Output
     {
         if let size = opts["shm-size"], Int64(size).map({ $0 >= 0 }) != true { throw Failure("invalid /dev/shm size") }
@@ -44,7 +47,9 @@ extension BuildCoordinator {
             try FileSync.receive(mux, name: "context", into: context)
         }
         let exporters = try Self.exporters(req)
-        let epoch = try ImageTimes.exporterEpoch(exporters, options: opts)
+        let (epoch, unclamped) = try ImageTimes.sharedEpoch(exporters, options: opts)
+        var epochs: [String: Int64] = [:]  // (each platform's image's, and the frontend's own)
+        var frontendEpochs: [String: Int64] = [:]
         var names: [String] = []
         for exporter in exporters where ["image", "moby"].contains(exporter.kind) {
             names += (exporter.attrs["name"] ?? "").split(separator: ",").map(String.init)
@@ -99,6 +104,9 @@ extension BuildCoordinator {
                 fe.progress = { [self] in start(job, $0) }
                 fe.warning = { [self] in warning(job, $0) }
                 let image = try fe.run()
+                let resolved = try fe.metadata[ImageTimes.epochKey].flatMap { try ImageTimes.parseEpoch(String(decoding: $0, as: UTF8.self), key: "SOURCE_DATE_EPOCH") }
+                frontendEpochs[arch] = resolved
+                epochs[arch] = epoch ?? resolved
                 if maximum {
                     condition.lock()
                     job.provenance[arch] = BuildProvenance(options: options, definition: fe.definition)
@@ -116,7 +124,9 @@ extension BuildCoordinator {
                     // Buildx forwards buildinfo to each dependent as input metadata.
                     // The opaque reference is live only during the producing job.
                     metadata["containerimage.buildinfo"] = try JSONEncoder().encode(["dockless.ref": image])
-                    return Output(id: image, names: names, images: [arch: image], metadata: metadata, definition: fe.definition, evaluation: evaluation)
+                    var out = Output(id: image, names: names, images: [arch: image], metadata: metadata, definition: fe.definition, evaluation: evaluation)
+                    (out.epochs, out.frontendEpochs, out.unclamped) = (epochs, frontendEpochs, unclamped)
+                    return out
                 }
                 images[arch] = image
                 if !(opts["platform"] ?? "").contains(",") {
@@ -135,12 +145,22 @@ extension BuildCoordinator {
                 builder.targetArch = arch
                 let graph = try LLBGraph(definition)
                 builder.checkedImages = try policy?.check(graph, arch: arch) ?? [:]
+                // a client's own LLB with no frontend (buildctl): the image BuildKit's exporter makes of it
+                // (with the solver's inline cache records, and its steps for rewrite-timestamp), the
+                // only one registered
+                if raw { builder.resultConfig = { st, inline in try ImageTimes.rawConfig(st, epoch: epoch ?? nil, inlineCache: inline) } }
                 let (output, id) = try builder.solve(graph, noCache: opts["no-cache"] != nil)
+                if raw, let result = builder.result {
+                    epochs[output] = epoch ?? nil
+                    ImageTimes.writeNumber(Int64(min(result.baseLayers.count, result.diffs.count)), ImageTimes.baseFile, to: Store.home + "/i/" + id)
+                }
                 images[output] = id
             }
         }
         guard let id = Registry.preferredImage(images) else { throw Failure("missing build image") }
-        return Output(id: id, names: names, images: images, metadata: resultMetadata, definition: resultDefinition)
+        var out = Output(id: id, names: names, images: images, metadata: resultMetadata, definition: resultDefinition)
+        (out.epochs, out.frontendEpochs, out.unclamped) = (epochs, frontendEpochs, unclamped)
+        return out
     }
 
     private func linkInputs(_ inputs: [String: Data], options opts: [String: String], to fe: DockerfileFrontend) throws {

@@ -98,6 +98,12 @@ extension Layers {
         func mkdir(_ p: String, mode: mode_t, uid: Int = -1, gid: Int = -1) -> Int32 { dkl_stage_mkdir(h, p, UInt32(mode), Int64(uid), Int64(gid)) }
         func symlink(_ p: String, _ target: String, uid: Int, gid: Int) -> Int32 { dkl_stage_symlink(h, p, target, UInt32(uid), UInt32(gid)) }
         func file(_ p: String, from fd: Int32, mode: mode_t, uid: Int, gid: Int) -> Int32 { dkl_stage_file(h, p, fd, UInt32(mode), UInt32(uid), UInt32(gid)) }
+        // with a modification time (ns since 1970)
+        func file(_ p: String, from fd: Int32, mode: mode_t, uid: Int, gid: Int, mtime: Int64) -> Int32 {
+            dkl_stage_file_at(h, p, fd, UInt32(mode), UInt32(uid), UInt32(gid), mtime)
+        }
+        func symlink(_ p: String, _ target: String, uid: Int, gid: Int, mtime: Int64) -> Int32 { dkl_stage_symlink_at(h, p, target, UInt32(uid), UInt32(gid), mtime) }
+        func dirTime(_ p: String, _ mtime: Int64) -> Int32 { dkl_stage_dir_time(h, p, mtime) }
         func removeEmpty(_ p: String) -> Bool { dkl_stage_remove_empty(h, p) == 1 }
         var isEmpty: Bool { dkl_stage_empty(h) == 1 }
     }

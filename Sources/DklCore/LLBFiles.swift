@@ -111,7 +111,7 @@ extension Build.Builder {
 
     // Expand one component at a time using the image index. A literal source
     // that is missing is an error even if an empty wildcard is permitted.
-    private static func copyPaths(_ path: String, chain: String, first: Bool, allowEmpty: Bool) throws -> [String] {
+    static func copyPaths(_ path: String, chain: String, first: Bool, allowEmpty: Bool) throws -> [String] {
         func wildcard(_ s: String) -> Bool { s.contains { "*?[".contains($0) } }
         guard wildcard(path) else { return [path] }
         var paths = ["/"]

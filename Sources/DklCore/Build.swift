@@ -39,7 +39,12 @@ enum Build {
         var chain: String?  // the parent of the next layer, nil until the first commit
         var lower = ""  // the table under root, including chains/empty
         var diffs: [String] = []  // its layers' diff IDs, the base's first
-        var steps: [Bool] = []  // for each LLB operation on the way from its image: whether it made a layer
+        var steps: [String?] = []  // for each LLB operation since its image: when the layer it made was made (nil: none)
+        var madeAt: String?  // when an external cache's layer restored for this step was made
+        var cachedAt: String?  // when the build cache's entry for this step was made, read with it
+        var local = false  // a local or git source's files (keyed by their contents)
+        var notes: [String?] = []  // for each step, what BuildKit would describe its layer as (nil: no description)
+        var baseLayers: [(created: String?, by: String)] = []  // its image's layers, as BuildKit's history of a raw LLB image tells them
     }
 
     static func architecture(_ platform: String) throws -> String {
@@ -61,6 +66,10 @@ enum Build {
         var buildSession: BuildStream?
         var sources = BuildSources()
         var checkedImages: [String: String] = [:]
+        var result: Stage?  // the last solve's result
+        // the config a solve's result is registered with (its stage, the inline cache records), when
+        // not the solver's own (a raw LLB build's: BuildKit's exporter's, so no second image)
+        var resultConfig: ((Stage, String?) throws -> Data)?
         var links: [String: BuildEvaluation] = [:]
         var externalCache: ExternalCache?
         var ctx = ""

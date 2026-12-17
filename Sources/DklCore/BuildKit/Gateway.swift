@@ -140,7 +140,9 @@ extension BuildCoordinator {
                     })
                 return
             }
-            let output = try execute(job, req.frontend, req.options, req.definition, req.inputs, channel, lazy: !req.evaluate)
+            // (a client's own LLB with no frontend, as buildctl sends it: BuildKit's exporter's image of it)
+            let output = try execute(
+                job, req.frontend, req.options, req.definition, req.inputs, channel, lazy: !req.evaluate, raw: req.frontend.isEmpty && !req.definition.isEmpty)
             let id = output.id
             condition.lock()
             job.pending[id] = output

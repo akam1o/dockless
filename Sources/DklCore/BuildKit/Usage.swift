@@ -12,6 +12,7 @@ extension BuildCoordinator {
         }
         // Keep the lookup keys and timestamps of snapshots shared with images.
         for key in usage.unshared where unlink(Build.Builder.cachePath(key)) == 0 {
+            unlink(Build.Builder.cacheStepsPath(key))
             Store.rmrf(Build.Builder.createdDir(key))
         }
         if !usage.unshared.isEmpty { Store.sweepLayers() }
