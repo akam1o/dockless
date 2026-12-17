@@ -14,6 +14,13 @@ final class FakeRegistry: @unchecked Sendable {
     let port: Int
     var routes: [String: (String, Data)] = [:]
     var hits: [String] = []
+    var ranges: [String] = []  // the Range headers asked with, by path ("path bytes=N-")
+    var cut: [String: Int] = [:]  // a path's next answer: its whole length said, this much sent, the connection closed
+    var ignoreRange = false  // a server without ranges: the whole body (200) whatever is asked
+    var rangeChunk: Int? = nil  // a range answered with at most this much of the rest (206, its Content-Range saying so)
+    var unknownTotal = false  // a range's Content-Range without the size ("/*")
+    var badContentRange = false  // a range answered with a 206 whose Content-Range is no use
+    var partialUnasked = false  // a request without a range answered with a 206
     let lock = NSLock()
 
     init() {
@@ -50,15 +57,49 @@ final class FakeRegistry: @unchecked Sendable {
             req += b[0..<n]
             if req.first == 0x16 { return }  // a TLS handshake: dropped, as a plain HTTP server would
         }
-        let path = String(String(decoding: req, as: UTF8.self).split(separator: " ")[1])
+        let text = String(decoding: req, as: UTF8.self)
+        let path = String(text.split(separator: " ")[1])
+        let range = text.split(separator: "\r\n").first { $0.lowercased().hasPrefix("range:") }.map { $0.dropFirst(6).trimmingCharacters(in: .whitespaces) }
         lock.lock()
         hits.append(path)
+        if let range { ranges.append("\(path) \(range)") }
         let r = routes[path]
+        let cutAt = cut.removeValue(forKey: path)
+        let whole = ignoreRange
+        let chunk = rangeChunk
+        let star = unknownTotal
+        let bad = badContentRange
+        let unasked = partialUnasked
         lock.unlock()
-        let body = r?.1 ?? Data("{}".utf8)
-        let head = "HTTP/1.1 \(r == nil ? "404 Not Found" : "200 OK")\r\nContent-Type: \(r?.0 ?? "application/json")\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
-        let all = Data(head.utf8) + body
+        var body = r?.1 ?? Data("{}".utf8)
+        var status = r == nil ? "404 Not Found" : "200 OK"
+        var extra = ""
+        if let r, !whole, let range, range.hasPrefix("bytes="), range.hasSuffix("-"), let from = Int(range.dropFirst(6).dropLast()) {
+            if from >= r.1.count {
+                status = "416 Range Not Satisfiable"
+                body = Data()
+                extra = "Content-Range: bytes */\(r.1.count)\r\n"
+            } else {
+                status = "206 Partial Content"
+                let to = min(r.1.count, from + (chunk ?? r.1.count))
+                body = r.1.subdata(in: from..<to)
+                extra =
+                    bad
+                    ? "Content-Range: bytes 0-18446744073709551615/18446744073709551615\r\n"
+                    : "Content-Range: bytes \(from)-\(to - 1)/\(star ? "*" : String(r.1.count))\r\n"
+            }
+        }
+        if let r, range == nil, unasked {
+            status = "206 Partial Content"
+            extra = "Content-Range: bytes 0-\(r.1.count - 1)/\(r.1.count)\r\n"
+        }
+        let head = "HTTP/1.1 \(status)\r\nContent-Type: \(r?.0 ?? "application/json")\r\nContent-Length: \(body.count)\r\n\(extra)Connection: close\r\n\r\n"
+        let all = Data(head.utf8) + body.prefix(cutAt ?? body.count)
         _ = all.withUnsafeBytes { Darwin.write(c, $0.baseAddress!, $0.count) }
+        if cutAt != nil {  // (closed after the client has all that was sent: a FIN, never a reset that could drop it)
+            shutdown(c, SHUT_WR)
+            while Darwin.read(c, &b, b.count) > 0 {}
+        }
     }
 
     // a blob by its digest
@@ -295,6 +336,102 @@ final class FakeRegistry: @unchecked Sendable {
             let lower = Store.lower(ofImage: "\(Store.home)/i/\(out.ids[refs[k]] ?? "")") ?? ""
             #expect(Layers.read(lower: lower, upper: "", "/base.txt") == "shared base" && Layers.read(lower: lower, upper: "", "/\(name).txt") == name)
         }
+    }
+
+    // a blob whose transfer is cut off is fetched on from where it stopped (Range), and what a pull that was
+    // stopped left is taken up by the next; a server that ignores ranges sends it whole, and a leftover that
+    // is not the blob's start is fetched again from nothing
+    @Test func blobsAreFetchedOnFromWhereTheyStopped() throws {
+        _ = TestEnv.home
+        let reg = FakeRegistry()
+        let repo = "team/big"
+        var bytes = [UInt8](repeating: 0, count: 300_000)
+        for i in bytes.indices { bytes[i] = UInt8(truncatingIfNeeded: i &* 2_654_435_761 >> 13) }
+        let data = Data(bytes)
+        let digest = reg.blob(repo, data)
+        let hex = String(digest.dropFirst(7))
+        let url = "/v2/\(repo)/blobs/\(digest)"
+        let c = Registry.Client(Store.Ref("127.0.0.1:\(reg.port)/\(repo)"))
+        let dir = "\(Store.home)/blobs/sha256"
+        func fetch() throws -> Data {
+            let p = try c.blob(digest, size: UInt64(data.count))
+            defer { unlink(p) }
+            return try Data(contentsOf: URL(fileURLWithPath: p))
+        }
+        var dead: pid_t = 999_999
+        while kill(dead, 0) == 0 || errno != ESRCH { dead -= 1 }
+        Store.mkdirs(dir)
+        // what a pull that is gone left: the blob's first n bytes (no transfer's timing in it)
+        func leave(_ n: Int) throws { try data.prefix(n).write(to: URL(fileURLWithPath: "\(dir)/\(hex).part.\(dead)")) }
+        // cut off once: the rest asked for with a Range, from as far as the client had it (none, when the
+        // reset reached the client before any of the bytes did: then the blob is fetched again whole)
+        reg.cut[url] = 100_000
+        #expect(try fetch() == data)
+        let from = reg.ranges.first.flatMap { Int($0.dropFirst(url.count + 7).dropLast()) } ?? 0
+        #expect(reg.ranges.isEmpty || (reg.ranges.count == 1 && from > 0 && from <= 100_000), "\(reg.ranges)")
+        // a pull that is gone left the first 120000 bytes: the next asks for the rest only
+        try leave(120_000)
+        reg.ranges = []
+        #expect(try fetch() == data)
+        #expect(reg.ranges == ["\(url) bytes=120000-"])
+        #expect(!FileManager.default.fileExists(atPath: "\(dir)/\(hex).part.\(dead)"))
+        // a ranged transfer cut off as well: what the file had is kept, the next range from no earlier
+        try leave(120_000)
+        reg.ranges = []
+        reg.cut[url] = 50_000
+        #expect(try fetch() == data)
+        let again = reg.ranges.dropFirst().first.flatMap { Int($0.dropFirst(url.count + 7).dropLast()) } ?? 0
+        #expect(reg.ranges.count == 2 && reg.ranges[0] == "\(url) bytes=120000-" && again >= 120_000 && again <= 170_000, "\(reg.ranges)")
+        // a server that answers a range with part of the rest: the rest asked for again until it is all there
+        reg.rangeChunk = 70_000
+        try leave(10_000)
+        reg.ranges = []
+        #expect(try fetch() == data)
+        #expect(reg.ranges == ["\(url) bytes=10000-", "\(url) bytes=80000-", "\(url) bytes=150000-", "\(url) bytes=220000-", "\(url) bytes=290000-"])
+        // the same with the size left out ("/*"): the size the manifest declared
+        reg.unknownTotal = true
+        try leave(10_000)
+        reg.ranges = []
+        #expect(try fetch() == data)
+        #expect(reg.ranges.count == 5)
+        reg.unknownTotal = false
+        reg.rangeChunk = nil
+        // a 206 whose Content-Range is no use (and would overflow): the whole blob again, without a range
+        reg.badContentRange = true
+        try leave(10_000)
+        reg.ranges = []
+        #expect(try fetch() == data)
+        #expect(reg.ranges == ["\(url) bytes=10000-"])
+        reg.badContentRange = false
+        #expect(Registry.Get.contentRange("bytes 5-4/9") == nil && Registry.Get.contentRange("bytes 0-9/9") == nil)
+        #expect(Registry.Get.contentRange("bytes 3-4/*").map { [$0.0, $0.1] } == [3, 4])
+        // a 206 to a request that asked for no range: refused before its body
+        reg.partialUnasked = true
+        let fh = FileHandle(forWritingAtPath: "/dev/null")!
+        let g = Registry.Get(.file(fh))
+        g.plainHTTP = true
+        #expect(g.run("http://127.0.0.1:\(reg.port)\(url)", authorization: nil, accept: nil) == 0 && g.written == 0)
+        reg.partialUnasked = false
+        // the server sends the whole of it anyway: kept from its start, not appended
+        reg.ignoreRange = true
+        reg.cut[url] = 50_000
+        #expect(try fetch() == data)
+        reg.ignoreRange = false
+        // a leftover that is something else: the whole blob again
+        try Data(repeating: 7, count: 1000).write(to: URL(fileURLWithPath: "\(dir)/\(hex).part.\(dead)"))
+        #expect(try fetch() == data)
+        // a leftover as long as the blob but wrong: a 416, then from nothing
+        try Data(repeating: 7, count: data.count).write(to: URL(fileURLWithPath: "\(dir)/\(hex).part.\(dead)"))
+        #expect(try fetch() == data)
+        #expect(!(((try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []).contains { $0.contains(".part.") }))
+        // the sweep leaves a blob's part a day (for a pull to take it up), an image's leftovers not
+        try Data(count: 10).write(to: URL(fileURLWithPath: "\(dir)/\(hex).part.\(dead)"))
+        Registry.sweep()
+        #expect(FileManager.default.fileExists(atPath: "\(dir)/\(hex).part.\(dead)"))
+        var old = [timeval(tv_sec: time(nil) - 2 * 86400, tv_usec: 0), timeval(tv_sec: time(nil) - 2 * 86400, tv_usec: 0)]
+        utimes("\(dir)/\(hex).part.\(dead)", &old)
+        Registry.sweep()
+        #expect(!FileManager.default.fileExists(atPath: "\(dir)/\(hex).part.\(dead)"))
     }
 
     @Test func plainHTTPStaysOnLoopback() {

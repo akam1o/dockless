@@ -17,6 +17,7 @@ paths, and macOS caps those at 104 bytes.
 | Path | What |
 |---|---|
 | `blobs/sha256/<hex>` | layers and configs as fetched (a layer is removed once it has been read in) |
+| `blobs/sha256/<hex>.part.<pid>` | a blob being fetched; one a stopped pull left is kept a day for the next pull to resume |
 | `refs/<ref>` | the image (config digest) a reference names, one per platform pulled under it |
 | `i/<id>/config.json`, `i/<id>/chain` | an image's config, and its top chain's ID (empty: no layers) |
 | `tar-metadata/<diffID>` | compressed tar framing and references to regular file contents for OCI export |
@@ -49,6 +50,17 @@ suffix keeps Spotlight out of `store.noindex/`. Spotlight ignores `.metadata_nev
 below a volume's root.
 
 ## Images (the lower layer)
+
+A pull fetches a blob into `<hex>.part.<pid>` and verifies its digest before renaming it.
+A transfer that is cut off resumes with a `Range` request from the end of the file. A later
+pull also resumes a part that a pull which has gone left behind: it rehashes the part first.
+If the server sends only part of the rest, the pull asks for the remainder. If the server
+ignores the range, the pull starts the file over. If the server refuses it (416) or answers
+with an unusable `Content-Range`, the pull fetches the whole blob again and asks that server for
+no more ranges for it. A blob finished by a range request that does not match its digest is
+fetched whole again too.
+Retries end after four failures in a row; a retry that gets the file further than before does
+not count as one.
 
 A pull reads each layer's tar once. Both pulls and build commits record the bytes needed
 to reproduce its diff ID. The store discards the input tar after import.

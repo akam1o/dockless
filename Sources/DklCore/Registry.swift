@@ -41,6 +41,7 @@ public enum Registry {
         }
         private let sink: Sink
         private let limit: UInt64  // the size the manifest declared for what is fetched, or the general cap
+        private let declared: UInt64?  // that size, when there is one
         private let done = DispatchSemaphore(value: 0)
         private(set) var body = Data()
         private(set) var hasher = SHA256()
@@ -53,9 +54,18 @@ public enum Registry {
         var followRedirects = true
         private var redirects = 0
         private var failed = false
+        private let from: UInt64  // a file fetched on from here (Range), what is before it already in the file and hashed
+        private(set) var rangeRefused = false  // a 416 to that Range: what the file has is no prefix of the content
+        private(set) var more = false  // a 206 whose Content-Range says the content goes on past it
 
-        init(_ sink: Sink, limit: UInt64? = nil) {
+        init(_ sink: Sink, limit: UInt64? = nil, from: (offset: UInt64, hasher: SHA256)? = nil) {
             self.sink = sink
+            self.declared = limit
+            self.from = from?.offset ?? 0
+            if let from {
+                written = from.offset
+                hasher = from.hasher
+            }
             switch sink {
             case .memory: self.limit = min(limit ?? UInt64(Registry.maxDoc), UInt64(Registry.maxDoc))
             case .file: self.limit = min(limit ?? Registry.maxBlob, Registry.maxBlob)
@@ -81,8 +91,8 @@ public enum Registry {
             func remove(_ t: URLSessionTask) { _ = lock.withLock { gets.removeValue(forKey: t.taskIdentifier) } }
             func urlSession(_ s: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void)
             {
-                get(dataTask)?.response(response)
-                completionHandler(.allow)
+                // (a response refused, a range not asked for: its body not read)
+                completionHandler(get(dataTask)?.response(response) == false ? .cancel : .allow)
             }
             func urlSession(_ s: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) { get(dataTask)?.data(data, dataTask) }
             func urlSession(
@@ -98,11 +108,50 @@ public enum Registry {
             }
         }
 
-        func response(_ r: URLResponse) {
-            guard let h = r as? HTTPURLResponse else { return }
+        // false: the body is not wanted
+        func response(_ r: URLResponse) -> Bool {
+            guard let h = r as? HTTPURLResponse else { return true }
             status = h.statusCode
             challenge = h.value(forHTTPHeaderField: "WWW-Authenticate") ?? ""
             lastModified = h.value(forHTTPHeaderField: "Last-Modified")
+            if status == 206 && from == 0 {  // (part of it, not asked for: refused before its body)
+                failed = true
+                return false
+            }
+            guard from > 0, case .file(let fh) = sink else { return true }
+            if status == 206 {  // the rest, from where the file ends (bytes <from>-<last>/<size or *>); else the whole of it
+                guard let (first, last, total) = Get.contentRange(h.value(forHTTPHeaderField: "Content-Range")), first == from else {
+                    rangeRefused = true  // (no range to go on with: like a 416, the whole content without one, at once)
+                    failed = true
+                    return false
+                }
+                if let size = total ?? declared, size > 0, last < size - 1 { more = true }  // (more of it after this part)
+            } else if status == 416 {
+                rangeRefused = true
+                failed = true
+                return false
+            } else if (200..<300).contains(status) {  // the Range ignored: the whole content, from the start
+                do {
+                    try fh.truncate(atOffset: 0)
+                    written = 0
+                    hasher = SHA256()
+                } catch {
+                    failed = true
+                    return false
+                }
+            }
+            return true
+        }
+        // Content-Range's "bytes <first>-<last>/<size>" (or "/*"): first <= last, last < size; nil if it is not that
+        static func contentRange(_ value: String?) -> (UInt64, UInt64, UInt64?)? {
+            guard let v = value?.trimmingCharacters(in: .whitespaces).lowercased(), v.hasPrefix("bytes ") else { return nil }
+            let parts = v.dropFirst(6).split(separator: "/", omittingEmptySubsequences: false)
+            guard parts.count == 2 else { return nil }
+            let span = parts[0].split(separator: "-", omittingEmptySubsequences: false)
+            guard span.count == 2, let first = UInt64(span[0]), let last = UInt64(span[1]), first <= last else { return nil }
+            if parts[1] == "*" { return (first, last, nil) }
+            guard let size = UInt64(parts[1]), last < size else { return nil }
+            return (first, last, size)
         }
         func data(_ d: Data, _ task: URLSessionTask) {
             if failed { return }
@@ -119,17 +168,19 @@ public enum Registry {
                 }
                 body.append(d)
             case .file(let fh):
-                written += UInt64(d.count)
-                if written > limit {
+                // written counts only what is in the file: a fetch after this one goes on from there
+                if written + UInt64(d.count) > limit {
                     failed = true
                     task.cancel()
                     return
                 }
-                hasher.update(data: d)
                 do { try fh.write(contentsOf: d) } catch {
                     failed = true
                     task.cancel()
+                    return
                 }
+                written += UInt64(d.count)
+                hasher.update(data: d)
             }
         }
         // HTTPS only, five hops at most, and the registry's token stays with the registry (a blob is
@@ -155,6 +206,7 @@ public enum Registry {
             var req = URLRequest(url: u)
             if let authorization { req.setValue(authorization, forHTTPHeaderField: "Authorization") }
             if let accept { req.setValue(accept, forHTTPHeaderField: "Accept") }
+            if from > 0 { req.setValue("bytes=\(from)-", forHTTPHeaderField: "Range") }
             let task = Get.session.dataTask(with: req)
             (Get.session.delegate as! Router).add(task, self)
             task.resume()
@@ -203,65 +255,132 @@ public enum Registry {
             self.authorize = authorize
         }
 
-        func get(_ url: String, accept: String?, limit: UInt64? = nil, file: (() throws -> FileHandle)? = nil) throws -> Get {
-            var g = Get(.memory)
+        // file: where the content goes, holding from.offset bytes of it already (hashed into from.hasher); a
+        // fetch cut off is taken up again where the file ends, with a Range
+        func get(_ url: String, accept: String?, limit: UInt64? = nil, file: FileHandle? = nil, from: (offset: UInt64, hasher: SHA256)? = nil) throws -> Get {
+            var g: Get? = nil
+            var whole = false  // a range refused once: the server's ranges are not gone back to, every fetch from the start
             // HTTPS first; a registry on loopback that does not speak it is tried over HTTP, as Docker does
             func fetch(_ u: String) throws -> Int {
-                g = Get(try file.map { .file(try $0()) } ?? .memory, limit: limit)
-                g.plainHTTP = ref.loopback
-                g.loopbackOnly = ref.loopback
-                return g.run(u, authorization: authorization, accept: accept)
+                var have = from
+                if let g, file != nil { have = whole ? nil : (g.written, g.hasher) }
+                if let file { try file.truncate(atOffset: have?.offset ?? 0) }  // (a write cut short: the file ends where the hash does)
+                let n = Get(file.map { .file($0) } ?? .memory, limit: limit, from: have.flatMap { $0.offset > 0 ? $0 : nil })
+                n.plainHTTP = ref.loopback
+                n.loopbackOnly = ref.loopback
+                g = n
+                return n.run(u, authorization: authorization, accept: accept)
             }
             func address(_ u: String) -> String { plain && u.hasPrefix("https://") ? "http://" + u.dropFirst(8) : u }
-            for attempt in 0..<4 {
-                if attempt > 0 { sleep(UInt32(attempt * 2)) }
+            // Four failures in a row end it. One that took a file further than it has been does not count (the
+            // blob is so long: that ends too; a server that ignores the range and starts over gets no further).
+            var failures = 0
+            var furthest = from?.offset ?? 0
+            var authorized = false
+            while failures < 4 {
+                if failures > 0 { sleep(UInt32(failures * 2)) }
                 var st = try fetch(address(url))
+                if st == 0 && g!.rangeRefused && !whole {  // (the file is no start of it: all of it, at once, measured from nothing)
+                    whole = true
+                    furthest = 0
+                    st = try fetch(address(url))
+                }
                 if st == 0 && ref.loopback && !plain {
                     plain = true
                     st = try fetch(address(url))
                 }
-                if st != 0 && st < 500 && st != 429 { break }  // (429: the registry's rate limit; waiting helps)
-            }
-            if g.status == 401 {
-                if let authorize {
-                    authorization = try authorize(g.challenge)
-                } else if let token = Registry.fetchToken(g.challenge) {
-                    authorization = "Bearer " + token
-                } else {
-                    return g
+                if st == 401 && !authorized {  // a token on the first 401, then the same fetch again, its file as it is
+                    authorized = true
+                    if let authorize {
+                        authorization = try authorize(g!.challenge)
+                    } else if let token = Registry.fetchToken(g!.challenge) {
+                        authorization = "Bearer " + token
+                    } else {
+                        return g!
+                    }
+                    continue
                 }
-                _ = try fetch(address(url))
+                let further = file != nil && g!.written > furthest
+                if further { furthest = g!.written }
+                if st == 206 && g!.more {  // (the server sent part of the rest: the rest of it next)
+                    failures = further ? 0 : failures + 1
+                    continue
+                }
+                if st != 0 && st < 500 && st != 429 { break }  // (429: the registry's rate limit; waiting helps)
+                failures = further ? 0 : failures + 1  // (one that got further: again at once)
             }
-            return g
+            return g!
         }
 
         // a blob into blobs/sha256/<hex>, verified; nothing cached is trusted unverified
         // size: what the manifest declared; more than that is not read
+        // What a pull that was stopped left of it (blobs/sha256/<hex>.part.<pid> of a pid gone) is taken up:
+        // read again for its hash, and fetched on from where it ends.
         func blob(_ digest: String, size: UInt64?) throws -> String {
             guard Store.validDigest(digest) else { throw Failure("refusing digest \(digest.prefix(80))") }
             let dir = "\(Store.home)/blobs/sha256"
             Store.mkdirs(dir)
-            let path = "\(dir)/\(digest.dropFirst(7))"
+            let hex = String(digest.dropFirst(7))
+            let path = "\(dir)/\(hex)"
             unlink(path)
             let tmp = "\(path).part.\(getpid())"
-            var opened: [FileHandle] = []
-            defer { for h in opened { try? h.close() } }
-            let g = try get("\(ref.base)/v2/\(ref.repo)/blobs/\(digest)", accept: nil, limit: size) {
-                unlink(tmp)
-                let fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
-                if fd < 0 { throw Failure("\(tmp): \(String(cString: strerror(errno)))") }
-                let h = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-                opened.append(h)
-                return h
+            unlink(tmp)
+            Registry.adoptPart(dir: dir, hex: hex, to: tmp)
+            let fd = open(tmp, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            if fd < 0 { throw Failure("\(tmp): \(String(cString: strerror(errno)))") }
+            let fh = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            defer { try? fh.close() }
+            let from = Registry.prefix(fh, limit: min(size ?? Registry.maxBlob, Registry.maxBlob))
+            let url = "\(ref.base)/v2/\(ref.repo)/blobs/\(digest)"
+            var g = try get(url, accept: nil, limit: size, file: fh, from: from)
+            var got = Store.hex(g.hasher.finalize())
+            if g.status == 206 && got != hex {  // what the file had was not the blob's start after all: the whole of it
+                try fh.truncate(atOffset: 0)
+                g = try get(url, accept: nil, limit: size, file: fh)
+                got = Store.hex(g.hasher.finalize())
             }
-            let got = Store.hex(g.hasher.finalize())
-            if g.status != 200 || got != digest.dropFirst(7) {
+            if (g.status != 200 && g.status != 206) || got != hex {
                 unlink(tmp)
-                throw Failure("blob \(digest.prefix(19)): \(g.status != 200 ? "download failed" : "digest mismatch")")
+                throw Failure("blob \(digest.prefix(19)): \(g.status != 200 && g.status != 206 ? "download failed" : "digest mismatch")")
             }
             if rename(tmp, path) != 0 { throw Failure("\(path): \(String(cString: strerror(errno)))") }
             return path
         }
+    }
+
+    // a part of blob <hex> a pull that is gone left: renamed to tmp, the newest if several
+    static func adoptPart(dir: String, hex: String, to tmp: String) {
+        var best: (String, Int)? = nil
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? [] where name.hasPrefix("\(hex).part.") {
+            guard let pid = pid_t(name.dropFirst(hex.count + 6)), kill(pid, 0) != 0 && errno == ESRCH else { continue }
+            var st = stat()
+            guard lstat("\(dir)/\(name)", &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { continue }
+            if best.map({ st.st_mtimespec.tv_sec > $0.1 }) ?? true { best = (name, st.st_mtimespec.tv_sec) }
+        }
+        if let best { rename("\(dir)/\(best.0)", tmp) }
+    }
+
+    // what a file holds already, and its hash; one longer than the blob may be is emptied
+    static func prefix(_ fh: FileHandle, limit: UInt64) -> (offset: UInt64, hasher: SHA256)? {
+        var h = SHA256()
+        var n: UInt64 = 0
+        var buf = [UInt8](repeating: 0, count: 1 << 20)  // (one buffer: FileHandle's reads would pile up until the pool drains)
+        let fd = fh.fileDescriptor
+        if lseek(fd, 0, SEEK_SET) < 0 { n = limit + 1 }
+        while n <= limit {
+            let got = buf.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
+            if got < 0 && errno == EINTR { continue }
+            if got < 0 { n = limit + 1 }
+            if got <= 0 { break }
+            n += UInt64(got)
+            if n > limit { break }
+            buf.withUnsafeBytes { h.update(bufferPointer: UnsafeRawBufferPointer(rebasing: $0[0..<got])) }
+        }
+        if n == 0 || n > limit {
+            try? fh.truncate(atOffset: 0)
+            return nil
+        }
+        return (n, h)
     }
 
     // a descriptor's declared size, when it has a sane one
@@ -276,12 +395,16 @@ public enum Registry {
         + "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
 
     // the image id (its config digest's hex), stored under i/ and named by refs/
-    // what pulls that were killed left: i/<id>.tmp.<pid> and blobs/sha256/<hex>.part.<pid> of pids gone
+    // what pulls that were killed left: i/<id>.tmp.<pid>, and blobs/sha256/<hex>.part.<pid> a day old, of pids gone
     static func sweep() {
         for (dir, mark) in [("\(Store.home)/i", ".tmp."), ("\(Store.home)/blobs/sha256", ".part.")] {
             for name in (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? [] {
                 guard let r = name.range(of: mark, options: .backwards), let pid = pid_t(name[r.upperBound...]) else { continue }
-                if kill(pid, 0) != 0 && errno == ESRCH { Store.rmrf("\(dir)/\(name)") }
+                guard kill(pid, 0) != 0 && errno == ESRCH else { continue }
+                // a blob's part stays a day, for a pull of it again to take up
+                var st = stat()
+                if mark == ".part.", lstat("\(dir)/\(name)", &st) == 0, time(nil) - st.st_mtimespec.tv_sec < 86400 { continue }
+                Store.rmrf("\(dir)/\(name)")
             }
         }
     }
