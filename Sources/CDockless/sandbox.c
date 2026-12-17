@@ -132,6 +132,13 @@ void enter_sandbox(const char *rootdir, const char *self) {
       if (strlcat(prof, rule, sizeof prof) >= sizeof prof) sandbox_fail("profile too long");
     }
   }
+  if (fex_cache_path()) {  // x86 translations kept across runs: this image's directory only (run.c)
+    char q[2100], q2[2100], alt2[PATH_MAX], rule[4400];
+    sbpl_quote(q, sizeof q, fex_cache_path());
+    nofirmlink(fex_cache_path(), alt2, sizeof alt2); sbpl_quote(q2, sizeof q2, alt2);
+    snprintf(rule, sizeof rule, "(allow file-read* file-write* (subpath %s) (subpath %s))", q, q2);
+    if (strlcat(prof, rule, sizeof prof) >= sizeof prof) sandbox_fail("profile too long");
+  }
   if (dkl_tty_path()) {  // -t: the terminal dockless was started in
     char q[2100], rule[2300];
     sbpl_quote(q, sizeof q, dkl_tty_path());

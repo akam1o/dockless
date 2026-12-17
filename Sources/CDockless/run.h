@@ -27,3 +27,5 @@ extern int sandbox_check(pid_t pid, const char *operation, int type, ...);  // l
 
 // shared between this module's files
 void enter_sandbox(const char *root, const char *self);
+void fex_cache_dir(const char *dir);  // (FEXCore: x86 translations kept across runs)
+const char *fex_cache_path(void);

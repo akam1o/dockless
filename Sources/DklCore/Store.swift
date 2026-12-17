@@ -7,6 +7,7 @@
 //   b/                   builds under way, and the build cache
 //   layers/<diffID>      a layer's files' contents, once (CDockless's sys/index.c)
 //   chains/<chainID>     the table of an image's tree up to a layer
+//   cache.noindex/x86/<chainID>  x86 translations kept across runs of that image (docs/x86.md)
 // What dockless 0.1 left there (images as unpacked trees, containers as their clones) is not read, nor
 // 0.2's images (their chains a table of the format before, their layers' contents packed).
 //   volumes/<name>       named volumes made before 0.4.0 (directories of the Mac's)
@@ -14,10 +15,11 @@
 //                        named volumes (v/<name>), build cache mounts (m/<sha256>)
 // On an APFS volume (refused otherwise: the store clones within itself). Kept out of Time Machine (a sticky
 // exclusion on the directory, which a rename keeps): what can be fetched or made again (blobs, refs, i,
-// layers, chains, b, tmp) and each container's root, whole. Backed up: volumes (what a container keeps
-// there may be nothing but that copy; `tmutil addexclusion` on volumes/ or on one of them leaves them out,
-// and dockless never clears an exclusion), containers' records and logs, settings. Spotlight skips
-// ~/.dockless, a hidden directory (.metadata_never_index is not heeded below a volume's root).
+// layers, chains, b, tmp, cache.noindex) and each container's root, whole. Backed up: volumes (what a
+// container keeps there may be nothing but that copy; `tmutil addexclusion` on volumes/ or on one of them
+// leaves them out, and dockless never clears an exclusion), containers' records and logs, settings.
+// Spotlight skips ~/.dockless, a hidden directory (.metadata_never_index is not heeded below a volume's
+// root), and a directory named .noindex wherever the home is: store.noindex, cache.noindex.
 import CDockless
 import CryptoKit
 import Darwin
@@ -68,7 +70,7 @@ public enum Store {
     }
 
     // what a backup leaves out, whole, beneath the store's top (made now, so each is excluded from the start)
-    static let rebuildable = ["blobs", "refs", "i", "layers", "chains", "b", "tmp"]
+    static let rebuildable = ["blobs", "refs", "i", "layers", "chains", "b", "tmp", "cache.noindex"]
 
     // the store's re-creatable parts out of backups (they and the containers' roots, which may hold a
     // name store each: names.db and data/ backed up together or not at all), each excluded when made here
@@ -539,6 +541,9 @@ public enum Store {
             for f in (try? FileManager.default.contentsOfDirectory(atPath: "\(home)/\(sub)")) ?? [] where isID(f) && !keep.contains(f) {
                 unlink("\(home)/\(sub)/\(f)")
             }
+        }
+        for f in (try? FileManager.default.contentsOfDirectory(atPath: "\(home)/cache.noindex/x86")) ?? [] where isID(f) && !chains.contains(f) {
+            rmrf("\(home)/cache.noindex/x86/\(f)")
         }
     }
 

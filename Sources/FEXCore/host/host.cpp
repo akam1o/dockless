@@ -1,4 +1,5 @@
 #include "FEXHost.h"
+#include "Disk.h"
 #include "DarwinFeatures.h"
 #include <FEXCore/Config/Config.h>
 #include <FEXCore/Core/Context.h>
@@ -13,6 +14,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
+#include <mach-o/loader.h>
 #include <malloc/malloc.h>
 #include <map>
 #include <memory>
@@ -21,6 +24,7 @@
 #include <sys/sysctl.h>
 #include <unistd.h>
 #include <vector>
+#include <xxhash.h>
 
 #include "Interface/Context/Context.h"
 #include "Interface/Core/CPUBackend.h"
@@ -93,14 +97,16 @@ struct Sample {
   }
 };
 static U start_time() { return vm_stats ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0; }
-static Sample misses, hits, reused, compiles, polls, resets, invalidations;
+static Sample misses, hits, reused, loaded, compiles, polls, resets, invalidations;
 static U distinct, retired;
 static void translation_stats();
 void fex_print_stats() {
   misses.print("miss");
   hits.print("host hit");
   reused.print("reuse");
+  loaded.print("disk hit");
   translation_stats();
+  disk::stats();
   compiles.print("compile");
   polls.print("poll");
   resets.print("reset");
@@ -359,6 +365,34 @@ static void configure() {
   Set(CONFIG_DISKCACHE, "0");
 }
 
+// A translation depends on this build of FEXCore and the engine, how they are
+// configured and the CPU features FEX sees: the disk cache's key.
+static void open_disk(const GuestCPU &cpu) {
+  Dl_info info{};
+  if (!dladdr(reinterpret_cast<void *>(&fex_create), &info) || !info.dli_fbase) return;
+  auto header = static_cast<const mach_header_64 *>(info.dli_fbase);
+  auto cmd = reinterpret_cast<const load_command *>(header + 1);
+  uint8_t key[16 + 4 + 4 + sizeof cpu.registers]{};
+  bool found = false;
+  for (uint32_t i = 0; i < header->ncmds; i++) {
+    if (cmd->cmd == LC_UUID) {
+      memcpy(key, reinterpret_cast<const uuid_command *>(cmd)->uuid, 16);
+      found = true;
+    }
+    cmd = reinterpret_cast<const load_command *>(reinterpret_cast<const uint8_t *>(cmd) + cmd->cmdsize);
+  }
+  if (!found) return;
+  uint32_t format = 1, translate = vcpu_translate;
+  memcpy(key + 16, &format, 4);
+  memcpy(key + 20, &translate, 4);
+  memcpy(key + 24, &cpu.registers, sizeof cpu.registers);
+  auto hash = XXH3_128bits(key, sizeof key);
+  uint8_t out[16];
+  memcpy(out, &hash.low64, 8);
+  memcpy(out + 8, &hash.high64, 8);
+  disk::open(out);
+}
+
 fex_context *fex_create(mm *m, int compat) {
   static std::once_flag once;
   std::call_once(once, configure);
@@ -366,6 +400,8 @@ fex_context *fex_create(mm *m, int compat) {
   c->space = m;
   c->compat = compat;
   static const GuestCPU cpu;
+  static std::once_flag disk_once;
+  std::call_once(disk_once, open_disk, cpu);
   auto features = cpu.host;
   features.ProcessFeatures.Is64BitMode = !compat;
   c->ctx = Context::CreateNewContext(features);
@@ -571,6 +607,7 @@ struct Translation {
   std::vector<uint8_t> input, arm;
   std::vector<FEXCore::Core::DebugData::DirectExit> exits;
   std::vector<FEXCore::Core::DebugDataGuestOpcode> ops;
+  disk::Entry view() const { return {pc, end, entry, low, compat, input, arm, exits, ops}; }
 };
 struct TranslationSlot {
   std::unique_ptr<Translation> block;
@@ -586,15 +623,11 @@ struct TranslationSlot {
     std::lock_guard guard(mutex());
     return block.get();
   }
-  void save(bool compat, U pc, U end, U entry, uint8_t *arm, U size, const FEXCore::Core::DebugData &debug) {
-    auto &d = decoding;
-    if (d.crossed || d.writable || d.low >= d.high || end > d.base + page) return;
-    auto &exits = debug.DirectExits;
-    auto &ops = debug.GuestOpcodes;
-    if (size + d.high - d.low + exits.size() * sizeof(exits[0]) + ops.size() * sizeof(ops[0]) > 2048) return;
+  void save(const disk::Entry &e) {
+    if (e.arm.size() + e.input.size() + e.exits.size_bytes() + e.ops.size_bytes() > 2048) return;
     auto copy = std::unique_ptr<Translation>(new Translation{
-      pc, end, entry, d.low, compat, {d.bytes + d.low, d.bytes + d.high}, {arm, arm + size},
-      {exits.begin(), exits.end()}, {ops.begin(), ops.end()}});
+      e.pc, e.end, e.entry, e.low, e.compat, {e.input.begin(), e.input.end()}, {e.arm.begin(), e.arm.end()},
+      {e.exits.begin(), e.exits.end()}, {e.ops.begin(), e.ops.end()}});
     std::lock_guard guard(mutex());
     if (!block) block.swap(copy);
   }
@@ -602,6 +635,24 @@ struct TranslationSlot {
 
 TranslationSlot TranslationSlot::slots[16384];
 std::mutex TranslationSlot::locks[64];
+
+// Only a decode confined to one non-writable page is checked by its bytes alone.
+static bool stable_source(U end) {
+  auto &d = decoding;
+  return !d.crossed && !d.writable && d.low < d.high && end <= d.base + page;
+}
+
+// DOCKLESS_X86_CACHE=verify: a translation found on disk, compiled again.
+static void verify(const disk::Entry &a, const disk::Entry &b) {
+  auto same = [](auto x, auto y) { return x.size_bytes() == y.size_bytes() && !memcmp(x.data(), y.data(), x.size_bytes()); };
+  if (a.end == b.end && a.entry == b.entry && a.low == b.low && same(a.input, b.input) && same(a.arm, b.arm) &&
+      same(a.exits, b.exits) && same(a.ops, b.ops))
+    return;
+  size_t at = 0;
+  while (at < std::min(a.arm.size(), b.arm.size()) && a.arm[at] == b.arm[at]) at++;
+  fprintf(stderr, "[dockless] x86 disk cache: %#llx differs (Arm %zu/%zu bytes, first at %zu)\n", a.pc, a.arm.size(),
+          b.arm.size(), at);
+}
 
 static void translation_stats() {
   U count = 0, bytes = sizeof(TranslationSlot::slots) + sizeof(TranslationSlot::locks);
@@ -665,11 +716,16 @@ static int lookup(fex_thread *t, regs_t *r) {
     };
     auto &slot = TranslationSlot::at(c->compat ? pc ^ 0x2000 : pc);
     const Translation *saved = slot.get();
-    if (!decoding.writable && saved && saved->compat == c->compat && saved->pc == pc &&
-        !memcmp(saved->input.data(), decoding.bytes + saved->low, saved->input.size())) {
-      reused.add(start);
-      auto arm = saved->arm; // private copy for branch patching
-      publish(saved->end, saved->entry, arm.data(), arm.size(), saved->exits, saved->ops);
+    disk::Entry hit{};
+    bool reuse = !decoding.writable && saved && saved->compat == c->compat && saved->pc == pc &&
+                 !memcmp(saved->input.data(), decoding.bytes + saved->low, saved->input.size());
+    if (reuse) hit = saved->view();
+    bool on_disk = !reuse && !decoding.writable && disk::find(c->compat, pc, decoding.bytes, hit);
+    if (reuse || (on_disk && disk::mode() != disk::verify)) {
+      (reuse ? reused : loaded).add(start);
+      if (on_disk && !saved) slot.save(hit);
+      std::vector<uint8_t> arm(hit.arm.begin(), hit.arm.end()); // private copy for branch patching
+      publish(hit.end, hit.entry, arm.data(), arm.size(), hit.exits, hit.ops);
     } else {
       FEXCore::Allocator::InitializeThread();
       t->jit->CurrentFrame->State.rip = pc;
@@ -689,8 +745,17 @@ static int lookup(fex_thread *t, regs_t *r) {
       if (vm_stats && c->compiled.insert(pc).second) __atomic_fetch_add(&distinct, 1, __ATOMIC_RELAXED);
       U end = std::max(pc + 1, result.StartAddr + result.Length);
       U offset = entry->second - b.BlockBegin;
-      if (!saved) slot.save(c->compat, pc, end, offset, b.BlockBegin, b.Size, *result.DebugData);
-      publish(end, offset, b.BlockBegin, b.Size, result.DebugData->DirectExits, result.DebugData->GuestOpcodes);
+      auto &debug = *result.DebugData;
+      if (stable_source(end)) {
+        auto &d = decoding;
+        disk::Entry made{pc, end, offset, d.low, c->compat, {d.bytes + d.low, d.high - d.low}, {b.BlockBegin, b.Size},
+                         {debug.DirectExits.data(), debug.DirectExits.size()},
+                         {debug.GuestOpcodes.data(), debug.GuestOpcodes.size()}};
+        if (!saved) slot.save(made);
+        if (on_disk) verify(hit, made);
+        else disk::save(made);
+      }
+      publish(end, offset, b.BlockBegin, b.Size, debug.DirectExits, debug.GuestOpcodes);
     }
     decoding = {};
     if (c->draining) return 0;

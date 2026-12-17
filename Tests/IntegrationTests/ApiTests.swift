@@ -1171,12 +1171,12 @@ import Testing
         }
     }
 
-    static func run386(_ image: String, _ args: [String] = []) throws -> String {
+    static func run386(_ image: String, _ args: [String] = [], platform: String = "linux/386") throws -> String {
         let tools = "\(Fixture.data)/tools"
         let run = Fixture.run(
-            "\(tools)/docker", ["--host", "unix://" + sock, "run", "--rm", "--pull=never", "--platform=linux/386", image] + args,
+            "\(tools)/docker", ["--host", "unix://" + sock, "run", "--rm", "--pull=never", "--platform=\(platform)", image] + args,
             env: ["DOCKER_CONFIG": "\(tools)/config"])
-        try Fixture.check(run, "running \(image) on linux/386")
+        try Fixture.check(run, "running \(image) on \(platform)")
         return run.stdout
     }
 
@@ -1198,6 +1198,28 @@ import Testing
             #expect(try Self.json("GET", "/images/\(arch)-run:1/json")["Architecture"] as? String == arch)
         }
         #expect(try Self.run386("386-run:1", ["/program"]) == "i686 renamed\ni386 ok\n")
+        // the translations kept for the image (docs/x86.md): written by the first run, all found by the next
+        let id = try #require((try Self.json("GET", "/images/amd64-run:1/json")["Id"] as? String)?.dropFirst(7))
+        let chain = try String(contentsOfFile: "\(Self.home)/i/\(id)/chain", encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        let cache = "\(Self.home)/cache.noindex/x86/\(chain)"
+        let segments = { ((try? FileManager.default.contentsOfDirectory(atPath: cache)) ?? []).filter { $0.hasSuffix(".seg") }.sorted() }
+        try? FileManager.default.removeItem(atPath: cache)  // (an earlier run's segments, perhaps another mode's)
+        #expect(try Self.run386("amd64-run:1", ["/program", "child"], platform: "linux/amd64") == "child /program\n")
+        let written = segments()
+        #expect(!written.isEmpty)
+        #expect(try Self.run386("amd64-run:1", ["/program", "child"], platform: "linux/amd64") == "child /program\n")
+        #expect(segments() == written)
+        // more than eight segments: the next run merges them into one, removing the inputs once it is in place
+        let first = try #require(written.first)
+        for i in 0..<8 {
+            try FileManager.default.copyItem(atPath: "\(cache)/\(first)", toPath: "\(cache)/\(first.prefix(32))-0-copy\(i).seg")
+        }
+        #expect(try Self.run386("amd64-run:1", ["/program", "child"], platform: "linux/amd64") == "child /program\n")
+        let merged = segments()
+        #expect(merged.count == 1, "\(merged), from \(written)")
+        #expect(Set(merged).isDisjoint(with: written))
+        _ = try Self.call("DELETE", "/images/amd64-run:1")  // (its chain, and so its translations, kept while a build's cache names it)
+        #expect(FileManager.default.fileExists(atPath: cache) == FileManager.default.fileExists(atPath: "\(Self.home)/chains/\(chain)"))
     }
 
     @Test func buildKitLinux386Image() throws {

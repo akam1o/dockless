@@ -24,6 +24,9 @@ extern "C" {
 #endif
 extern int vm_stats;
 FEX_API void fex_print_stats(void);
+// Translations kept across runs under dir, set before the sandbox (docs/x86.md); NULL: none
+FEX_API void fex_cache_dir(const char *dir);
+FEX_API const char *fex_cache_path(void);
 void *fex_map_frame(mm_t *m, uint64_t va);
 FEX_API void fex_enter(fex_thread *t, pthread_mutex_t *lock);
 void *fex_map(mm_t *m, uint64_t va, int prot);

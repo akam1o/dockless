@@ -101,6 +101,32 @@ static int mkdirs(const char *path) {
   }
 }
 
+// x86 translations kept across runs (docs/x86.md): HOME/cache.noindex/x86/<the image's chain ID> for
+// an image read as a layer, HOME/chains/<ID> (.noindex: out of Spotlight wherever the home is). Each
+// image has its own directory, the only one of them this engine's sandbox lets it write, so a
+// container cannot plant code in another image's runs.
+static void x86_cache_dir(void) {
+  const char *lower = sys_lower_path(), *opt = getenv("DOCKLESS_X86_CACHE");
+  if (!lower || (opt && !strcmp(opt, "0"))) return;
+  char home[PATH_MAX], real[PATH_MAX], dir[PATH_MAX], id[65];
+  if (strlcpy(home, lower, sizeof home) >= sizeof home) return;
+  char *slash = strrchr(home, '/');
+  if (!slash || slash == home || strlen(slash + 1) != 64 || strspn(slash + 1, "0123456789abcdef") != 64) return;
+  strlcpy(id, slash + 1, sizeof id);
+  *slash = 0;
+  char *chains = strrchr(home, '/');
+  if (!chains || strcmp(chains, "/chains")) return;
+  *chains = 0;
+  if (realpath(home, real)) strlcpy(home, real, sizeof home);  // (the sandbox matches resolved paths)
+  snprintf(dir, sizeof dir, "%s/cache.noindex", home);
+  mkdir(dir, 0700);
+  strlcat(dir, "/x86", sizeof dir);
+  mkdir(dir, 0700);
+  if (snprintf(real, sizeof real, "%s/%s", dir, id) >= (int)sizeof real) return;
+  mkdir(real, 0700);  // (there before the sandbox names it, under both of its spellings)
+  fex_cache_dir(real);
+}
+
 // the guest's environment: the options', else Linux's defaults and the caller's TERM and LANG
 static char **env_or_default(const dkl_options *o) {
   static char *defenv[8];
@@ -209,6 +235,7 @@ int dkl_exec(const dkl_options *o, const char *path, char *const argv[]) {
   memfd_sweep();
   atexit(memfd_cleanup);
   atexit(proc_cleanup);
+  x86_cache_dir();
   enter_sandbox(rootbuf, selfreal);
 
   char **genv = env_or_default(o);
