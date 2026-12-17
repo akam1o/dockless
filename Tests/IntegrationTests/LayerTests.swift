@@ -118,6 +118,224 @@ import Testing
         sed -i 's/ash/ASH/' /etc/shells; grep -c ASH /etc/shells
         """
 
+    // a layer's extended attributes (PAX SCHILY.xattr records, and a Windows layer's MSWINDOWS ones) on the
+    // image's files, as getfattr shows them: by path, through a descriptor, from an x86-64 program; NTFS
+    // metadata asked for by name only; a POSIX ACL, which nothing enforces, not at all. Kept when the file is
+    // copied up into a store
+    @Test(arguments: [false, true]) func extendedAttributes(store: Bool) throws {
+        let base = try Self.chain.get()
+        let dir = "\(F.data)/layers-store/xattr-\(UUID().uuidString.prefix(8))"
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        // (a tar written here: the Mac's tar writes neither a Linux name's record alone nor a Windows one)
+        func header(_ name: String, _ type: Character, _ size: Int) -> Data {
+            var h = [UInt8](repeating: 0, count: 512)
+            func put(_ s: String, _ at: Int) { for (i, b) in s.utf8.enumerated() { h[at + i] = b } }
+            put(name, 0)
+            put(type == "5" ? "0000755" : "0000644", 100)
+            put("0000000", 108)
+            put("0000000", 116)
+            put(String(format: "%011o", size), 124)
+            put("00000000000", 136)
+            h[156] = type.asciiValue!
+            put("ustar", 257)
+            put("00", 263)
+            for i in 148..<156 { h[i] = 32 }
+            put(String(format: "%06o", h.reduce(0) { $0 + Int($1) }), 148)
+            h[154] = 0
+            return Data(h)
+        }
+        func entry(_ name: String, _ type: Character, _ body: Data) -> Data { header(name, type, body.count) + body + Data(count: (512 - body.count % 512) % 512) }
+        func pax(_ records: [(String, Data)]) -> Data {
+            var out = Data()
+            for (k, v) in records {
+                let body = 1 + k.utf8.count + 1 + v.count + 1
+                var len = body + 1
+                while String(len).count + body > len { len += 1 }
+                out += Data("\(len) \(k)=".utf8) + v + Data("\n".utf8)
+            }
+            return entry("PaxHeader", "x", out)
+        }
+        var tar = pax([("SCHILY.xattr.user.dir", Data("d".utf8))]) + entry("srv/xa/", "5", Data())
+        tar += pax([
+            ("SCHILY.xattr.user.greeting", Data("hello world".utf8)), ("SCHILY.xattr.user.bin", Data([0x61, 0, 0x62])), ("MSWINDOWS.fileattr", Data("32".utf8)),
+            ("SCHILY.xattr.system.posix_acl_access", Data([2, 0, 0, 0, 1, 0, 6, 0, 0xff, 0xff, 0xff, 0xff])),
+        ])
+        tar += entry("srv/xa/file", "0", Data("contents\n".utf8)) + entry("srv/xa/plain", "0", Data()) + Data(count: 1024)
+        let blob = "\(dir)/xattr.tar"
+        try tar.write(to: URL(fileURLWithPath: blob))
+        let diff = SHA256.hash(data: tar).map { String(format: "%02x", $0) }.joined()
+        var err = [CChar](repeating: 0, count: 512)
+        let chain = "\(F.data)/layers-store/chains/\(diff)-on-\(base.suffix(8))"  // (beside the base's: its layers' data is in layers/ there)
+        try #require(dkl_layer_import(base, blob, diff, chain, &err, err.count) == 0, "\(String(decoding: err.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self))")
+        let up = upper("xattr", store: store)
+        let script = """
+            g=/tmp/dockless-tests/getfattr
+            $g /srv/xa/file; $g -f /srv/xa/file; /tmp/dockless-tests/getfattr-x86 /srv/xa/file
+            $g -n system.ntfs_attrib /srv/xa/file; $g /srv/xa; $g -h /srv/xa/plain; $g -n user.none /srv/xa/plain 2>&1
+            $g -n system.posix_acl_access /srv/xa/file 2>&1
+            chmod 600 /srv/xa/file && $g /srv/xa/file
+            $g -d /srv/xa/file; $g -p /srv/xa/file 2>&1; $g -u 1000 -f -n user.greeting /srv/xa/file 2>&1
+            /tmp/dockless-tests/setfattr set /srv/xa/file user.added yes 2>&1 && $g /srv/xa/file; exit 0
+            """
+        let r = F.run(F.binary, ["run", "--lower", chain, up, "/bin/sh", "-c", script])
+        let file = "# file: /srv/xa/file\nuser.greeting=\"hello world\"\nuser.bin=\"a\\000b\"\n"
+        var want = file + file + file + "# file: /srv/xa/file\nsystem.ntfs_attrib=\" \\000\\000\\000\"\n"
+        want += "# file: /srv/xa\nuser.dir=\"d\"\n# file: /srv/xa/plain\n# file: /srv/xa/plain\n/srv/xa/plain: user.none: No data available\n"
+        want += "# file: /srv/xa/file\n/srv/xa/file: system.posix_acl_access: No data available\n"
+        // (copied up: the store keeps them, names in its order; a root without a store has none to keep)
+        let copied = store ? "# file: /srv/xa/file\nuser.bin=\"a\\000b\"\nuser.greeting=\"hello world\"\n" : "# file: /srv/xa/file\n"
+        want += copied + copied  // (and by /dev/fd/N: the file the descriptor has open)
+        // an O_PATH descriptor: EBADF; a user.* value through a descriptor: the caller's permission, as by path
+        want += "# file: /srv/xa/file\n/srv/xa/file: Bad file descriptor\n# file: /srv/xa/file\n/srv/xa/file: user.greeting: Permission denied\n"
+        // one set beside the image's (copied up with them); a root without a store has no place for it
+        want += store ? "# file: /srv/xa/file\nuser.added=\"yes\"\nuser.bin=\"a\\000b\"\nuser.greeting=\"hello world\"\n" : "/srv/xa/file: user.added: Not supported\n"
+        #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr.prefix(300))")
+    }
+
+    // setting and removing extended attributes in a store, as Linux's setxattr(2) and removexattr(2) answer
+    // (setfattr.c's lines): flags, limits, namespaces and who may set them, by path, link and descriptor; the
+    // change's ctime and IN_ATTRIB; the image's file copied up first. Then a bind mount's file, which has none
+    // and takes none (EOPNOTSUPP, as Docker Desktop's shares; the Mac file's own never shown), and a read-only
+    // mount's (EROFS first)
+    @Test func settingExtendedAttributes() throws {
+        let up = upper("xset", store: true)
+        let r = try layered(up, ["/bin/sh", "-c", "mkdir /tmp/x && /tmp/dockless-tests/setfattr calls /tmp/x /etc/motd"])
+        let want = """
+            set: 0
+            create-there: EEXIST
+            replace-none: ENODATA
+            replace: 0
+            get: "22"
+            flags: EINVAL
+            empty-name: ERANGE
+            name-256: ERANGE
+            name-255: 0
+            remove-255: 0
+            value-65537: E2BIG
+            empty-value: 0
+            get-empty: ""
+            bad-value: EFAULT
+            prefix-alone: EINVAL
+            no-namespace: EOPNOTSUPP
+            acl: EOPNOTSUPP
+            system-other: EOPNOTSUPP
+            no-file: ENOENT
+            link-user: EPERM
+            link-trusted: 0
+            link-own: "1"
+            followed: 0
+            target: "1"
+            fifo-user: EPERM
+            fifo-trusted: 0
+            dir: 0
+            trusted: 0
+            security: 0
+            caps-v2: 0
+            caps-v3-size: 20
+            caps-v3: 0
+            caps-v3-root: "\\001\\000\\000\\002\\000 \\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000"
+            caps-v3-other: 0
+            caps-v3-other-size: 24
+            caps-write-fd: 1
+            caps-written: ENODATA
+            caps-v1: EINVAL
+            caps-bad-rev: EINVAL
+            ntfs-attrib: 0
+            ntfs-get: " \\000\\000\\000"
+            ntfs-attrib-size: EINVAL
+            ntfs-crtime-size: EINVAL
+            ntfs-remove: EPERM
+            listed: security.capability
+            remove: 0
+            remove-again: ENODATA
+            remove-acl: ENODATA
+            remove-other: EOPNOTSUPP
+            lremove: 0
+            left: security.other trusted.t user.e user.via
+            fset: 0
+            fset-create: EEXIST
+            fremove: 0
+            fset-opath: EBADF
+            fremove-opath: EBADF
+            fset-badfd: EBADF
+            rmdir-fset: 0
+            rmdir: 0
+            rmdir-fstat: 40750 0
+            rmdir-fget: 1
+            rmdir-fset-after: 0
+            rmdir-fremove: 0
+            rmdir-flist: user.e
+            ctime-changed: 1
+            in-attrib: 1
+            image-remove-none: ENODATA
+            image-replace-none: ENODATA
+            image-not-copied: 1
+            image: 0
+            image-listed: user.new
+            image-contents-kept: 1
+            image-fd-get: 1
+            image-fd-set: 0
+            image-listed-fd: user.fd user.new
+            noadmin-trusted: EPERM
+            noadmin-trusted-remove: EPERM
+            noadmin-trusted-get: ENODATA
+            noadmin-security: EPERM
+            nosetfcap-caps: EPERM
+            nosetfcap-caps-remove: EPERM
+            noadmin-listed: security.other user.e user.via
+            noadmin-user: 0
+            user-not-writable: EACCES
+            user-not-writable-remove: EACCES
+            user-own: 0
+            user-sticky-other: EPERM
+            user-sticky-below: 0
+            ntfs-other: EPERM
+            ntfs-own: 0
+            caps-unprivileged: EPERM
+            flags-unsearchable: EINVAL
+            unsearchable: EACCES
+
+            """
+        #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr.prefix(300))")
+        #expect(has(up, "/etc/motd"))  // (copied up)
+
+        let m = upper("xmount")
+        let ro = upper("xro")
+        FileManager.default.createFile(atPath: m + "/f", contents: nil)
+        FileManager.default.createFile(atPath: ro + "/f", contents: nil)
+        for (k, v) in [("com.apple.test", "mac"), ("user.mac", "hi")] { #expect(setxattr(m + "/f", k, v, v.utf8.count, 0, 0) == 0) }
+        let b = try layered(upper("xm", store: true), ["/tmp/dockless-tests/setfattr", "mount", "/m", "/r"], options: ["-v", "\(m):/m", "-v", "\(ro):/r:ro"])
+        let mounted = """
+            listed-first: EOPNOTSUPP
+            set: EOPNOTSUPP
+            create-there: EOPNOTSUPP
+            replace-none: EOPNOTSUPP
+            get: EOPNOTSUPP
+            get-mac: EOPNOTSUPP
+            trusted: EOPNOTSUPP
+            security: EOPNOTSUPP
+            set-mac: EOPNOTSUPP
+            dir: EOPNOTSUPP
+            fset: EOPNOTSUPP
+            fremove: EOPNOTSUPP
+            listed: EOPNOTSUPP
+            link-list: EOPNOTSUPP
+            remove: EOPNOTSUPP
+            remove-again: EOPNOTSUPP
+            ro-set: EROFS
+            ro-remove: EROFS
+            ro-fset: EROFS
+
+            """
+        #expect(b.status == 0 && b.stdout == mounted, "\(b.stdout) \(b.stderr.prefix(300))")
+        #expect(getxattr(m + "/d", "user.d", nil, 0, 0, 0) == -1 && getxattr(m + "/f", "user.m", nil, 0, 0, 0) == -1)  // (nothing reached the Mac's files)
+        #expect(getxattr(m + "/f", "com.apple.test", nil, 0, 0, 0) == 3 && getxattr(m + "/f", "user.mac", nil, 0, 0, 0) == 2)
+        // the same with a plain root (no layers): its bind mounts found by path too
+        for n in ["/d", "/l"] { try? FileManager.default.removeItem(atPath: m + n) }
+        let p = F.run(F.binary, ["run", "-v", "\(m):/m", "-v", "\(ro):/r:ro", F.root, "/tmp/dockless-tests/setfattr", "mount", "/m", "/r"])
+        #expect(p.status == 0 && p.stdout == mounted, "\(p.stdout) \(p.stderr.prefix(300))")
+    }
+
     // reading: what the unpacked root shows, from the image alone; nothing copied into the root for it
     // (a link's own mode and a directory's size left out: Linux's are 0777 and 4096, the unpacked root's the Mac's)
     @Test(arguments: [false, true]) func readsAsUnpacked(store: Bool) throws {

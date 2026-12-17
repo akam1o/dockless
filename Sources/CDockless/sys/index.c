@@ -19,7 +19,7 @@
 #include <copyfile.h>
 #include <sys/clonefile.h>
 
-#define IDX_MAGIC 0x3458444958444b44ull  // "DKXDIX4": 3 was 0.2's, its layers' contents packed (not read)
+#define IDX_MAGIC 0x3558444958444b44ull  // "DKXDIX5": 5 added extended attributes, 4 was 0.3–0.5's, 3 0.2's (none read)
 #define NOBLOB 0xffffffffu
 // A layer's data file as one a guest can map in place: a header of LAYER_HDR bytes (LAYER_MAGIC, then
 // zeros), then the files' contents. Those of a file likely to be mapped (any ELF file, and any of 1 MB
@@ -51,6 +51,7 @@ struct ix {
   const char *strs;
   const uint32_t *buckets, *children;
   const struct idx_blob *blobs;
+  const struct idx_xattr *xattrs;  // (NULL: none has any)
   int fd, *bfd;
   uint64_t dev;
 };
@@ -82,6 +83,7 @@ static int ix_open(struct ix *x, const char *path) {
   x->buckets = (const void *)((const char *)m + h->buckets_off);
   x->children = (const void *)((const char *)m + h->children_off);
   x->blobs = (const void *)((const char *)m + h->blobs_off);
+  x->xattrs = h->xattrs_off ? (const void *)((const char *)m + h->xattrs_off) : NULL;
   x->bfd = calloc(h->nblobs ? h->nblobs : 1, sizeof *x->bfd);
   char dir[PATH_MAX];
   strlcpy(dir, path, sizeof dir);
@@ -168,9 +170,103 @@ int idx_where(const struct idx_ent *e, int *fd, uint64_t *data, uint64_t *size) 
   return 0;
 }
 
+// ---- an entry's extended attributes: records of name, NUL, a uint32_t length (unaligned) and the value,
+// in the order the layer gave them, one per name (docs/storage.md, "Extended attributes")
+// the next record of xa[0..n) at *at: 1 and its name and value, 0 at the end (or at a record cut short)
+static int xa_next(const char *xa, size_t n, size_t *at, const char **name, size_t *nl, const char **v, uint32_t *vl) {
+  if (*at >= n) return 0;
+  const char *nm = xa + *at, *z = memchr(nm, 0, n - *at);
+  if (!z || (size_t)(xa + n - (z + 1)) < 4) return 0;
+  uint32_t l;
+  memcpy(&l, z + 1, 4);
+  if (l > (size_t)(xa + n - (z + 5))) return 0;
+  *name = nm; *nl = (size_t)(z - nm); *v = z + 5; *vl = l;
+  *at = (size_t)(z + 5 + l - xa);
+  return 1;
+}
+// getxattr(2)'s answer from records: the value's length (n 0: only that), -ERANGE, -ENODATA
+static int64_t xa_get(const char *xa, size_t n, const char *name, void *out, size_t cap) {
+  size_t at = 0, nl, want = strlen(name);
+  const char *nm, *v;
+  uint32_t vl;
+  while (xa_next(xa, n, &at, &nm, &nl, &v, &vl))
+    if (nl == want && !memcmp(nm, name, nl)) {
+      if (!cap) return vl;
+      if (vl > cap) return -34;
+      memcpy(out, v, vl);
+      return vl;
+    }
+  return -61;
+}
+// listxattr(2)'s: the names, each NUL-terminated (cap 0: their size), -ERANGE
+static int64_t xa_list(const char *xa, size_t n, char *out, size_t cap) {
+  size_t at = 0, nl, used = 0;
+  const char *nm, *v;
+  uint32_t vl;
+  while (xa_next(xa, n, &at, &nm, &nl, &v, &vl)) {
+    if (cap && used + nl + 1 > cap) return -34;
+    if (cap) memcpy(out + used, nm, nl + 1);
+    used += nl + 1;
+  }
+  return (int64_t)used;
+}
+static const char *ix_xattrs(const struct ix *x, const struct idx_ent *e, size_t *n) {
+  if (!x->xattrs) { *n = 0; return NULL; }
+  const struct idx_xattr *a = &x->xattrs[e - x->ents];
+  *n = a->len;
+  return x->strs + a->off;
+}
+int64_t idx_getxattr(const struct idx_ent *e, const char *name, void *out, size_t n) {
+  size_t l;
+  const char *xa = ix_xattrs(&G, e, &l);
+  return xa_get(xa, l, name, out, n);
+}
+int64_t idx_listxattr(const struct idx_ent *e, char *out, size_t n) {
+  size_t l;
+  const char *xa = ix_xattrs(&G, e, &l);
+  return xa_list(xa, l, out, n);
+}
+// a copy-up's: the image entry's attributes onto the store's inode, each tried (0, or the first error)
+static int xa_up(const char *xa, size_t n, nstore *s, uint64_t ino) {
+  size_t at = 0, nl;
+  const char *nm, *v;
+  uint32_t vl;
+  char name[256];
+  int first = 0;
+  while (xa_next(xa, n, &at, &nm, &nl, &v, &vl)) {
+    if (nl >= sizeof name) continue;
+    memcpy(name, nm, nl + 1);
+    int r = ns_setxattr(s, ino, name, v, vl, 0);
+    if (r && !first) first = r;
+  }
+  return first;
+}
+// records as ns_make_x takes them, pointing into xa (a name of 256 bytes or more left out, as xa_up leaves it):
+// 0 and *xs (the caller's to free; NULL for none), or -ENOMEM
+static int xa_array(const char *xa, size_t n, struct ns_xattr **xs, size_t *count) {
+  size_t at = 0, nl, k = 0;
+  const char *nm, *v;
+  uint32_t vl;
+  *xs = NULL; *count = 0;
+  while (xa_next(xa, n, &at, &nm, &nl, &v, &vl)) k++;
+  if (!k) return 0;
+  struct ns_xattr *a = malloc(k * sizeof *a);
+  if (!a) return -12;
+  for (at = 0, k = 0; xa_next(xa, n, &at, &nm, &nl, &v, &vl);)
+    if (nl && nl < 256) a[k++] = (struct ns_xattr){nm, v, vl};
+  *xs = a; *count = k;
+  return 0;
+}
+// a copy-up's: the image entry's attributes, for ns_make_x to set with the entry
+int idx_xattrs(const struct idx_ent *e, struct ns_xattr **xs, size_t *n) {
+  size_t l;
+  const char *xa = ix_xattrs(&G, e, &l);
+  return xa_array(xa, l, xs, n);
+}
+
 // ---- a table being made: entries by path (a deleted one keeps its slot, mode 0), strings, layers
 static unsigned tmp_seq(void);
-struct bent { struct idx_ent e; int layer; };
+struct bent { struct idx_ent e; int layer; struct idx_xattr xa; };
 struct ixb {
   struct bent *ents; size_t n, cap;
   char *strs; size_t sl, scap;
@@ -243,8 +339,10 @@ static int b_write(struct ixb *b, const char *out) {
   size_t live = 0;
   for (size_t i = 0; i < b->n; i++) if (b->ents[i].e.st.mode) live++;
   struct idx_ent *ents = calloc(live ? live : 1, sizeof *ents);
+  struct idx_xattr *xas = calloc(live ? live : 1, sizeof *xas);
+  int any_xa = 0;
   live = 0;
-  for (size_t i = 0; i < b->n; i++) if (b->ents[i].e.st.mode) ents[live++] = b->ents[i].e;
+  for (size_t i = 0; i < b->n; i++) if (b->ents[i].e.st.mode) { xas[live] = b->ents[i].xa; any_xa |= xas[live].len != 0; ents[live++] = b->ents[i].e; }
   uint32_t nb = 16;
   while (nb < live * 2) nb <<= 1;
   uint32_t *bk = calloc(nb, sizeof *bk);
@@ -293,7 +391,8 @@ static int b_write(struct ixb *b, const char *out) {
   h.buckets_off = h.entries_off + live * sizeof *ents;
   h.children_off = h.buckets_off + (uint64_t)nb * sizeof *bk;
   h.blobs_off = h.children_off + (uint64_t)at * sizeof *children;
-  h.strings_off = h.blobs_off + (uint64_t)b->nblobs * sizeof *b->blobs;
+  h.xattrs_off = any_xa ? h.blobs_off + (uint64_t)b->nblobs * sizeof *b->blobs : 0;
+  h.strings_off = h.blobs_off + (uint64_t)b->nblobs * sizeof *b->blobs + (any_xa ? live * sizeof *xas : 0);
   h.size = h.strings_off + b->sl;
   char tmp[PATH_MAX];
   snprintf(tmp, sizeof tmp, "%s.tmp.%d.%u", out, getpid(), tmp_seq());
@@ -304,10 +403,10 @@ static int b_write(struct ixb *b, const char *out) {
     ok = fwrite(&h, sizeof h, 1, w) == 1 && fwrite(pad, h.entries_off - sizeof h, 1, w) == 1 &&
          (!live || fwrite(ents, sizeof *ents, live, w) == live) && fwrite(bk, sizeof *bk, nb, w) == nb &&
          (!at || fwrite(children, sizeof *children, at, w) == at) && (!b->nblobs || fwrite(b->blobs, sizeof *b->blobs, b->nblobs, w) == b->nblobs) &&
-         (!b->sl || fwrite(b->strs, 1, b->sl, w) == b->sl);
+         (!any_xa || fwrite(xas, sizeof *xas, live, w) == live) && (!b->sl || fwrite(b->strs, 1, b->sl, w) == b->sl);
     ok = fclose(w) == 0 && ok;
   }
-  free(ents); free(bk); free(parent); free(count); free(dirs); free(children);
+  free(ents); free(xas); free(bk); free(parent); free(count); free(dirs); free(children);
   if (!ok || rename(tmp, out)) { unlink(tmp); return -1; }
   return 0;
 }
@@ -351,6 +450,10 @@ static int b_load(struct ixb *b, const char *parent) {
     y->e = *e;
     y->e.path_off = po; y->e.path_len = pl; y->e.name_off = no; y->e.hash = hh;
     if (e->link_len) y->e.link_off = b_str(b, x.strs + e->link_off, e->link_len);
+    size_t xl;
+    const char *xa = ix_xattrs(&x, e, &xl);
+    y->xa.len = (uint32_t)xl;
+    y->xa.off = xl ? b_str(b, xa, xl) : 0;
     y->layer = -1;
     if ((e->st.ino & ((1ull << 40) - 1)) >= b->next_ino) b->next_ino = (e->st.ino & ((1ull << 40) - 1)) + 1;
   }
@@ -524,7 +627,7 @@ static void b_parents(struct ixb *b, const char *p, size_t n, int layer, int64_t
     x = b_put(b, p, i);
     memset(&x->e.st, 0, sizeof x->e.st);
     x->e.st.mode = S_IFDIR | 0755; x->e.st.ino = (1ull << 40) | b->next_ino++; x->e.st.mtime = x->e.st.atime = x->e.st.ctime = mtime;
-    x->e.blob = NOBLOB; x->e.link_len = 0; x->layer = layer;
+    x->e.blob = NOBLOB; x->e.link_len = 0; x->layer = layer; x->xa.len = 0;
   }
 }
 // Both readers leave the payload to the caller. Layer import hashes the whole
@@ -560,7 +663,118 @@ struct tar_entry {
   uint32_t uid, gid, perm;
   int64_t mtime, mtime_ns;
   uint64_t size, ma, mi;
+  char *xa;  // its extended attributes, as a table's entry holds them (xa_next); the caller's to free
+  size_t xal, xacap;
+  char *xk;  // the names its LIBARCHIVE.xattr records gave, as they are in the key (%-escaped), NUL after each; the caller's to free
+  size_t xkl, xkcap;
 };
+// a record (name, v[0..vl)) after the *n bytes of *xa: 0, or -1 out of memory
+static int xa_append(char **xa, size_t *n, size_t *cap, const char *name, size_t nl, const void *v, size_t vl) {
+  size_t need = *n + nl + 5 + vl;
+  if (need > *cap) {
+    char *g = realloc(*xa, need * 2);
+    if (!g) return -1;
+    *xa = g; *cap = need * 2;
+  }
+  char *w = *xa + *n;
+  memcpy(w, name, nl); w[nl] = 0;
+  uint32_t l32 = (uint32_t)vl;
+  memcpy(w + nl + 1, &l32, 4);
+  if (vl) memcpy(w + nl + 5, v, vl);
+  *n = need;
+  return 0;
+}
+// whether a LIBARCHIVE.xattr record of t's had the key's name n[0..nl) (as it is, %-escaped)
+static int xa_paired(const struct tar_entry *t, const char *n, size_t nl) {
+  size_t at = 0, l;
+  const char *nm, *v;
+  uint32_t vl;
+  while (xa_next(t->xk, t->xkl, &at, &nm, &l, &v, &vl)) if (l == nl && !memcmp(nm, n, nl)) return 1;
+  return 0;
+}
+// the attribute named n[0..nl) taken out of t's (none: nothing)
+static void xa_drop(struct tar_entry *t, const char *n, size_t nl) {
+  size_t at = 0, l;
+  const char *nm, *ov;
+  uint32_t ol;
+  for (size_t start = 0; xa_next(t->xa, t->xal, &at, &nm, &l, &ov, &ol); start = at)
+    if (l == nl && !memcmp(nm, n, nl)) { memmove(t->xa + start, t->xa + at, t->xal - at); t->xal -= at - start; return; }
+}
+// name = v[0..vl) among t's attributes, in place of one of that name
+static int xa_set(struct tar_entry *t, const char *name, size_t nl, const void *v, size_t vl) {
+  xa_drop(t, name, nl);
+  return xa_append(&t->xa, &t->xal, &t->xacap, name, nl, v, vl);
+}
+static size_t b64_decode(const char *s, size_t n, unsigned char *out) {  // (stops at the first byte not base64's)
+  size_t o = 0;
+  uint32_t acc = 0;
+  int bits = 0;
+  for (size_t i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)s[i];
+    int d = c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26 : c >= '0' && c <= '9' ? c - '0' + 52 : c == '+' ? 62 : c == '/' ? 63 : -1;
+    if (d < 0) break;
+    acc = (acc << 6) | (uint32_t)d;
+    if ((bits += 6) >= 8) { bits -= 8; out[o++] = (unsigned char)(acc >> bits); }
+  }
+  return o;
+}
+static int hexval(char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
+// A PAX record kept as an extended attribute of the entry it comes before (docs/storage.md, "Extended
+// attributes"): SCHILY.xattr.<name> (GNU tar's, Go's: the value's bytes) and LIBARCHIVE.xattr.<name>
+// (bsdtar's: the name %-escaped, the value base64), and the NTFS metadata Windows layers carry, under
+// ntfs-3g's names and in its forms: MSWINDOWS.fileattr (decimal) as system.ntfs_attrib (a little-endian
+// uint32), MSWINDOWS.rawsd (a self-relative security descriptor, base64) as system.ntfs_acl (its bytes),
+// LIBARCHIVE.creationtime (seconds.fraction since 1970) as system.ntfs_crtime (a little-endian uint64 of
+// 100 ns since 1601). One the engine does not keep is left out: a name of 256 bytes or more, one in none of
+// Linux's namespaces (a Mac's com.apple.*, which bsdtar writes), a POSIX ACL or another system.* name but
+// the NTFS ones (sys_xattr_kept), a value over 64 KB. 1 a record of these, 0 another, -1 out of memory
+static int xa_pax(struct tar_entry *t, const char *k, size_t kl, const char *v, size_t vl) {
+  char name[256];
+  size_t nl = 0;
+  unsigned char num[8], *dec = NULL;
+  const void *val = v;
+  int r = 1;
+  if (kl > 13 && !memcmp(k, "SCHILY.xattr.", 13)) {
+    if ((nl = kl - 13) >= sizeof name) return 1;
+    // bsdtar writes each name twice, LIBARCHIVE.xattr.N and then SCHILY.xattr.N, N %-escaped in both: the
+    // one the LIBARCHIVE record decoded is the name (a SCHILY record alone keeps its name as it is)
+    if (xa_paired(t, k + 13, nl)) return 1;
+    memcpy(name, k + 13, nl);
+  } else if (kl > 17 && !memcmp(k, "LIBARCHIVE.xattr.", 17)) {
+    if (xa_append(&t->xk, &t->xkl, &t->xkcap, k + 17, kl - 17, NULL, 0)) return -1;
+    for (size_t i = 17; i < kl; i++) {
+      if (nl + 1 >= sizeof name) return 1;
+      int hi, lo;
+      if (k[i] == '%' && i + 2 < kl && (hi = hexval(k[i + 1])) >= 0 && (lo = hexval(k[i + 2])) >= 0) { name[nl++] = (char)(hi << 4 | lo); i += 2; }
+      else name[nl++] = k[i];
+    }
+    if (!(dec = malloc(vl + 1))) return -1;
+    vl = b64_decode(v, vl, dec); val = dec;
+  } else if (kl == 18 && !memcmp(k, "MSWINDOWS.fileattr", 18)) {
+    char b[24];
+    snprintf(b, sizeof b, "%.*s", (int)(vl < 23 ? vl : 23), v);
+    uint32_t a = (uint32_t)strtoul(b, NULL, 10);
+    for (int i = 0; i < 4; i++) num[i] = (unsigned char)(a >> (8 * i));
+    memcpy(name, "system.ntfs_attrib", nl = 18); val = num; vl = 4;
+  } else if (kl == 15 && !memcmp(k, "MSWINDOWS.rawsd", 15)) {
+    if (!(dec = malloc(vl + 1))) return -1;
+    vl = b64_decode(v, vl, dec); val = dec;
+    memcpy(name, "system.ntfs_acl", nl = 15);
+  } else if (kl == 23 && !memcmp(k, "LIBARCHIVE.creationtime", 23)) {
+    char b[48];
+    snprintf(b, sizeof b, "%.*s", (int)(vl < 47 ? vl : 47), v);
+    int64_t sec = strtoll(b, NULL, 10), frac = 0;
+    char *dot = strchr(b, '.');
+    if (dot) { char ns[10] = "000000000"; memcpy(ns, dot + 1, strnlen(dot + 1, 9)); frac = strtoll(ns, NULL, 10); }
+    uint64_t nt = (uint64_t)((sec + 11644473600ll) * 10000000ll + (b[0] == '-' ? -frac : frac) / 100);
+    for (int i = 0; i < 8; i++) num[i] = (unsigned char)(nt >> (8 * i));
+    memcpy(name, "system.ntfs_crtime", nl = 18); val = num; vl = 8;
+  } else return 0;
+  name[nl] = 0;
+  if (strlen(name) == nl && sys_xattr_kept(name) && vl <= 65536 && xa_set(t, name, nl, val, vl)) r = -1;
+  free(dec);
+  return r;
+}
 // 1 entry, 0 end, -1 error. PAX and GNU extensions belong to the next entry.
 static int tar_next(struct tarin *t, struct tar_entry *entry, int layer, char *err, size_t errlen) {
 #define FAIL(reason) do { snprintf(err, errlen, "%s", (reason)); status = -1; goto done; } while (0)
@@ -571,6 +785,7 @@ static int tar_next(struct tarin *t, struct tar_entry *entry, int layer, char *e
   int64_t pax_size = -1, pax_uid = -1, pax_gid = -1;
   char hdr[512];
   int zeros = 0;
+  entry->xal = entry->xkl = 0;
   for (;;) {
     ssize_t k = tar_read(t, hdr, 512);
     if (k < 0) FAIL(layer ? "the layer is not a readable tar" : "the archive is not a readable tar");
@@ -605,7 +820,9 @@ static int tar_next(struct tarin *t, struct tar_entry *entry, int layer, char *e
         char *kv = sp ? sp + 1 : NULL, *eq = kv && kv < end ? memchr(kv, '=', (size_t)(end - kv)) : NULL;
         if (!sp || end[-1] != '\n') break;
         if (!layer && eq && eq - kv >= 11 && !memcmp(kv, "GNU.sparse.", 11)) { free(d); FAIL("unsupported GNU sparse archive entry"); }
-        if (eq && eq < end - 1 && type == 'x') {
+        int kept = eq && type == 'x' ? xa_pax(entry, kv, (size_t)(eq - kv), eq + 1, (size_t)(end - 1 - (eq + 1))) : 0;  // (its value's bytes, NULs and all)
+        if (kept < 0) { free(d); FAIL("out of memory"); }
+        if (!kept && eq && eq < end - 1 && type == 'x') {
           size_t vl = (size_t)(end - 1 - (eq + 1));
           char *v = strndup(eq + 1, vl);
           if (!v) { free(d); FAIL("out of memory"); }
@@ -652,6 +869,7 @@ done:
 int dkl_layer_import(const char *parent, const char *blob, const char *diffid, const char *out, char *err, size_t errlen) {
 #define FAIL(...) do { snprintf(err, errlen, __VA_ARGS__); goto fail; } while (0)
   struct ixb b = {0};
+  struct tar_entry entry = {0};
   char *buf = NULL;
   struct tarin t;
   memset(&t, 0, sizeof t);
@@ -701,7 +919,6 @@ int dkl_layer_import(const char *parent, const char *blob, const char *diffid, c
   enum { BUFSZ = 1 << 20 };
   if (!(buf = malloc(BUFSZ))) FAIL("out of memory");
   for (;;) {
-    struct tar_entry entry;
     int next = tar_next(&t, &entry, 1, err, errlen);
     if (next < 0) goto fail;
     if (!next) break;
@@ -746,6 +963,8 @@ int dkl_layer_import(const char *parent, const char *blob, const char *diffid, c
       s->mtime = s->atime = s->ctime = mtime; s->mtime_ns = s->atime_ns = s->ctime_ns = mtime_ns;
       s->size = 0; s->rdev = 0;
       x->e.link_len = 0; x->e.blob = NOBLOB;
+      x->xa.len = (uint32_t)entry.xal;
+      x->xa.off = entry.xal ? b_str(&b, entry.xa, entry.xal) : 0;
       if (body) {  // where the contents start: a page of their own, or packed off any 16 KB boundary
         uint64_t at = (dl + align - 1) & ~(align - 1);
         if (align < LAYER_HDR && !(at & (LAYER_HDR - 1))) at += 16;
@@ -768,6 +987,7 @@ int dkl_layer_import(const char *parent, const char *blob, const char *diffid, c
           uint32_t nl = y->e.st.nlink;
           x->e.st = y->e.st;
           x->e.blob = y->e.blob; x->e.data = y->e.data; x->e.st.ino = ino; x->e.st.nlink = nl;
+          x->xa = y->xa;  // (the inode's, as Linux keeps them)
           for (size_t i = 0; i < b.n; i++) if (b.ents[i].e.st.mode && b.ents[i].e.st.ino == ino) b.ents[i].e.st.nlink = nl;
           break;
         }
@@ -830,6 +1050,8 @@ fail:
   if (staging[0]) unlink(staging);
   if (d.fd >= 0) { close(d.fd); unlink(dtmp); }
   free(buf);
+  free(entry.xa);
+  free(entry.xk);
   tar_close(&t);
   b_free(&b);
   return r;
@@ -1183,23 +1405,98 @@ static void tar_device(char *h, uint64_t rdev) {
   tar_devnum(h + 329, ((rdev >> 8) & 0xfff) | ((rdev >> 32) & ~0xfffull));
   tar_devnum(h + 337, (rdev & 0xff) | ((rdev >> 12) & 0xffffff00));
 }
+// a PAX record "len key=value\n" appended to *rec (its value's bytes as they are): 0, or -1 out of memory
+static int pax_rec(char **rec, size_t *rl, size_t *cap, const char *k, const void *v, size_t vl) {
+  size_t body = 1 + strlen(k) + 1 + vl + 1, len = body + 1;
+  while ((size_t)snprintf(NULL, 0, "%zu", len) + body > len) len++;
+  if (*rl + len > *cap) {
+    char *g = realloc(*rec, (*rl + len) * 2);
+    if (!g) return -1;
+    *rec = g; *cap = (*rl + len) * 2;
+  }
+  char *w = *rec + *rl;
+  int h = snprintf(w, len + 1 - vl - 1, "%zu %s=", len, k);
+  memcpy(w + h, v, vl);
+  w[h + vl] = '\n';
+  *rl += len;
+  return 0;
+}
+static size_t b64_encode(const unsigned char *s, size_t n, char *out) {
+  static const char a[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  size_t o = 0;
+  for (size_t i = 0; i < n; i += 3) {
+    uint32_t v = (uint32_t)s[i] << 16 | (i + 1 < n ? (uint32_t)s[i + 1] << 8 : 0) | (i + 2 < n ? s[i + 2] : 0);
+    out[o++] = a[v >> 18]; out[o++] = a[(v >> 12) & 63];
+    out[o++] = i + 1 < n ? a[(v >> 6) & 63] : '=';
+    out[o++] = i + 2 < n ? a[v & 63] : '=';
+  }
+  return o;
+}
+// an entry's extended attributes (xa_next's records) as the PAX records xa_pax reads back
+static int pax_xattrs(char **rec, size_t *rl, size_t *cap, const char *xa, size_t n) {
+  size_t at = 0, nl;
+  const char *nm, *v;
+  uint32_t vl;
+  while (xa_next(xa, n, &at, &nm, &nl, &v, &vl)) {
+    char k[1100], num[48];
+    int r;
+    if (!strcmp(nm, "system.ntfs_attrib") && vl == 4) {
+      const unsigned char *b = (const unsigned char *)v;
+      snprintf(num, sizeof num, "%u", (unsigned)(b[0] | b[1] << 8 | b[2] << 16 | (uint32_t)b[3] << 24));
+      r = pax_rec(rec, rl, cap, "MSWINDOWS.fileattr", num, strlen(num));
+    } else if (!strcmp(nm, "system.ntfs_crtime") && vl == 8) {
+      uint64_t t = 0;
+      for (int i = 7; i >= 0; i--) t = t << 8 | (unsigned char)v[i];
+      int64_t ticks = (int64_t)t - 11644473600ll * 10000000ll;
+      uint64_t mag = ticks < 0 ? (uint64_t)-ticks : (uint64_t)ticks;  // (the sign the whole number's, as xa_pax reads it)
+      snprintf(num, sizeof num, "%s%llu.%07llu", ticks < 0 ? "-" : "", (unsigned long long)(mag / 10000000), (unsigned long long)(mag % 10000000));
+      r = pax_rec(rec, rl, cap, "LIBARCHIVE.creationtime", num, strlen(num));
+    } else if (!strcmp(nm, "system.ntfs_acl")) {
+      char *b = malloc((size_t)vl / 3 * 4 + 8);
+      if (!b) return -1;
+      r = pax_rec(rec, rl, cap, "MSWINDOWS.rawsd", b, b64_encode((const unsigned char *)v, vl, b));
+      free(b);
+    } else if (!strchr(nm, '=')) {
+      snprintf(k, sizeof k, "SCHILY.xattr.%s", nm);
+      r = pax_rec(rec, rl, cap, k, v, vl);
+    } else {  // (a name a PAX key cannot hold as it is: bsdtar's record, the name %-escaped, the value base64)
+      size_t o = (size_t)snprintf(k, sizeof k, "LIBARCHIVE.xattr.");
+      for (const char *c = nm; *c && o + 4 < sizeof k; c++) o += (size_t)(*c == '=' || *c == '%' ? snprintf(k + o, sizeof k - o, "%%%02X", (unsigned char)*c) : (k[o] = *c, 1));
+      k[o] = 0;
+      char *b = malloc((size_t)vl / 3 * 4 + 8);
+      if (!b) return -1;
+      r = pax_rec(rec, rl, cap, k, b, b64_encode((const unsigned char *)v, vl, b));
+      free(b);
+    }
+    if (r) return r;
+  }
+  return 0;
+}
+static void to_hdr_x(struct tarout *t, const char *name, char type, uint32_t mode, uint32_t uid, uint32_t gid, uint64_t size, int64_t mtime, const char *link, uint64_t rdev, const char *xa, size_t xal);
 static void to_hdr(struct tarout *t, const char *name, char type, uint32_t mode, uint32_t uid, uint32_t gid, uint64_t size, int64_t mtime, const char *link, uint64_t rdev) {
-  // a pax record first when a name or a number does not fit ustar's fields
+  to_hdr_x(t, name, type, mode, uid, gid, size, mtime, link, rdev, NULL, 0);
+}
+// (xa: the entry's extended attributes, as xa_next reads them)
+static void to_hdr_x(struct tarout *t, const char *name, char type, uint32_t mode, uint32_t uid, uint32_t gid, uint64_t size, int64_t mtime, const char *link, uint64_t rdev, const char *xa, size_t xal) {
+  // a pax record first when a name or a number does not fit ustar's fields, or for extended attributes
   size_t nl = strlen(name), ll = link ? strlen(link) : 0;
-  if (nl > 100 || ll > 100 || size > 077777777777ull || uid > 07777777 || gid > 07777777) {
-    char rec[16384], one[8300];
-    size_t rl = 0;
-    #define REC(k, v) do { int body = snprintf(one, sizeof one, " %s=%s\n", k, v); int len = body + 1; while ((int)snprintf(NULL, 0, "%d", len) + body > len) len++; rl += (size_t)snprintf(rec + rl, sizeof rec - rl, "%d%s", len, one); } while (0)
-    char num[32];
-    if (nl > 100) REC("path", name);
-    if (ll > 100) REC("linkpath", link);
-    if (size > 077777777777ull) { snprintf(num, sizeof num, "%llu", (unsigned long long)size); REC("size", num); }
-    if (uid > 07777777) { snprintf(num, sizeof num, "%u", uid); REC("uid", num); }
-    if (gid > 07777777) { snprintf(num, sizeof num, "%u", gid); REC("gid", num); }
-    #undef REC
-    to_hdr(t, "PaxHeader", 'x', 0644, 0, 0, rl, mtime, NULL, 0);
-    to_put(t, rec, rl);
-    to_pad(t);
+  if (nl > 100 || ll > 100 || size > 077777777777ull || uid > 07777777 || gid > 07777777 || xal) {
+    char *rec = NULL, num[32];
+    size_t rl = 0, cap = 0;
+    int bad = 0;
+    if (nl > 100) bad |= pax_rec(&rec, &rl, &cap, "path", name, nl);
+    if (ll > 100) bad |= pax_rec(&rec, &rl, &cap, "linkpath", link, ll);
+    if (size > 077777777777ull) { snprintf(num, sizeof num, "%llu", (unsigned long long)size); bad |= pax_rec(&rec, &rl, &cap, "size", num, strlen(num)); }
+    if (uid > 07777777) { snprintf(num, sizeof num, "%u", uid); bad |= pax_rec(&rec, &rl, &cap, "uid", num, strlen(num)); }
+    if (gid > 07777777) { snprintf(num, sizeof num, "%u", gid); bad |= pax_rec(&rec, &rl, &cap, "gid", num, strlen(num)); }
+    if (xal) bad |= pax_xattrs(&rec, &rl, &cap, xa, xal);
+    if (bad) t->bad = 1;
+    else {
+      to_hdr(t, "PaxHeader", 'x', 0644, 0, 0, rl, mtime, NULL, 0);
+      to_put(t, rec, rl);
+      to_pad(t);
+    }
+    free(rec);
   }
   char h[512];
   memset(h, 0, sizeof h);
@@ -1721,8 +2018,10 @@ out:
 
 // ---- the store's entries made by the server (outside any engine): each a host object first, then its row
 // a new entry under dir; a regular file's contents from fill(arg, fd) (NULL: empty); times in ns (-1: now)
-static int sx_make(nstore *s, uint64_t dir, const char *nm, size_t nl, uint32_t mode, uint32_t uid, uint32_t gid, uint64_t rdev,
-                   const char *target, int (*fill)(void *, int), void *arg, int64_t atime, int64_t mtime, uint64_t *ino) {
+// (xa: its extended attributes, set with it; NULL for none)
+static int sx_make_x(nstore *s, uint64_t dir, const char *nm, size_t nl, uint32_t mode, uint32_t uid, uint32_t gid, uint64_t rdev,
+                     const char *target, int (*fill)(void *, int), void *arg, int64_t atime, int64_t mtime, const struct ns_xattr *xa, size_t nxa,
+                     uint64_t *ino) {
   uint64_t id = 0, i = 0;
   char h[1200];
   int r;
@@ -1738,12 +2037,16 @@ static int sx_make(nstore *s, uint64_t dir, const char *nm, size_t nl, uint32_t 
       if (r) { unlink(h); return r; }
     }
   }
-  r = ns_make(s, dir, nm, nl, mode, uid, gid, rdev, id, target, target ? strlen(target) : 0, &i);
+  r = ns_make_x(s, dir, nm, nl, mode, uid, gid, rdev, id, target, target ? strlen(target) : 0, xa, nxa, &i);
   if (r) { if (id) unlink(h); return r; }
   if (id) ns_mark(h, i);
   if (!S_ISREG(mode) && mtime >= 0) ns_utimes(s, i, atime, mtime);
   if (ino) *ino = i;
   return 0;
+}
+static int sx_make(nstore *s, uint64_t dir, const char *nm, size_t nl, uint32_t mode, uint32_t uid, uint32_t gid, uint64_t rdev,
+                   const char *target, int (*fill)(void *, int), void *arg, int64_t atime, int64_t mtime, uint64_t *ino) {
+  return sx_make_x(s, dir, nm, nl, mode, uid, gid, rdev, target, fill, arg, atime, mtime, NULL, 0, ino);
 }
 struct sx_ifill { const struct ix *x; const struct idx_ent *e; };
 static int sx_fill_image(void *arg, int fd) {
@@ -1768,8 +2071,14 @@ static int sx_from_image(nstore *s, const struct ix *x, const struct idx_ent *e,
   if (S_ISLNK(m)) snprintf(t, sizeof t, "%.*s", (int)e->link_len, x->strs + e->link_off);
   struct sx_ifill f = {x, e};
   uint64_t i;
-  int r = sx_make(s, dir, nm, nl, m, e->st.uid, e->st.gid, e->st.rdev, S_ISLNK(m) ? t : NULL, S_ISREG(m) ? sx_fill_image : NULL, &f,
-                  e->st.atime * 1000000000 + e->st.atime_ns, e->st.mtime * 1000000000 + e->st.mtime_ns, &i);
+  size_t xl, nxa;
+  const char *xa = ix_xattrs(x, e, &xl);
+  struct ns_xattr *xs;
+  int r = xa_array(xa, xl, &xs, &nxa);
+  if (r) return r;
+  r = sx_make_x(s, dir, nm, nl, m, e->st.uid, e->st.gid, e->st.rdev, S_ISLNK(m) ? t : NULL, S_ISREG(m) ? sx_fill_image : NULL, &f,
+                e->st.atime * 1000000000 + e->st.atime_ns, e->st.mtime * 1000000000 + e->st.mtime_ns, xs, nxa, &i);
+  free(xs);
   if (r) return r;
   if (S_ISREG(m) && e->st.nlink > 1) {
     struct linked *l = realloc(tl_links, (tl_nlinks + 1) * sizeof *l);
@@ -1887,6 +2196,20 @@ static int sx_fill_tar(void *arg, int fd) {
   return 0;
 }
 struct sx_dtime { uint64_t ino; int64_t mtime; };
+// the store's root about to be given an archive's "./" attributes: its own from then on (NS_XATTRS), the image
+// root's copied in first while it had none, as the guest's first change copies them (sys/xattr.c). 0, or -1
+static int sx_root_own(nstore *s, const struct ix *x) {
+  struct ns_attr a;
+  if (ns_getattr(s, NS_ROOT, &a)) return -1;
+  if (a.flags & NS_XATTRS) return 0;
+  struct ns_xattr *xs = NULL;
+  size_t nx = 0, l;
+  const struct idx_ent *e = x && ns_listxattr(s, NS_ROOT, NULL, 0) <= 0 ? ix_find(x, "/", 1) : NULL;
+  if (e && xa_array(ix_xattrs(x, e, &l), l, &xs, &nx)) return -1;
+  int r = ns_xattr_change(s, NS_ROOT, xs, nx, NS_XATTRS, 0, NULL, NULL, 0, 0);
+  free(xs);
+  return r ? -1 : 0;
+}
 int dkl_store_put(const char *lower, const char *upper, const char *g, const char *tarpath, int64_t own_uid, int64_t own_gid, int32_t fmode, int keep_dir_modes, char *err, size_t errlen) {
 #define FAIL(...) do { snprintf(err, errlen, __VA_ARGS__); goto fail; } while (0)
   struct ix x;
@@ -1896,6 +2219,7 @@ int dkl_store_put(const char *lower, const char *upper, const char *g, const cha
   t.fd = -1;
   int r = -1, have_x = 0;
   char *buf = NULL;
+  struct tar_entry entry = {0};
   struct sx_dtime *dt = NULL;
   size_t ndt = 0;
   char base[4096];
@@ -1916,7 +2240,6 @@ int dkl_store_put(const char *lower, const char *upper, const char *g, const cha
   enum { BUFSZ = 1 << 20 };
   if (!(buf = malloc(BUFSZ))) FAIL("out of memory");
   for (;;) {
-    struct tar_entry entry;
     int next = tar_next(&t, &entry, 0, err, errlen);
     if (next < 0) goto fail;
     if (!next) break;
@@ -1978,6 +2301,7 @@ int dkl_store_put(const char *lower, const char *upper, const char *g, const cha
           if (e) FAIL("%s: %s", name, strerror(-e));
         }
       }
+      if (ino && entry.xal) xa_up(entry.xa, entry.xal, s, ino);  // (as Docker's extraction, one the store refuses left out)
       if (ino && S_ISDIR(mode)) {
         struct sx_dtime *d2 = realloc(dt, (ndt + 1) * sizeof *dt);
         if (d2) { dt = d2; dt[ndt].ino = ino; dt[ndt].mtime = mtime; ndt++; }
@@ -1985,6 +2309,7 @@ int dkl_store_put(const char *lower, const char *upper, const char *g, const cha
     } else if (mode && S_ISDIR(mode)) {  // ("." : the directory itself)
       if (!keep_dir_modes) ns_chmod(s, top, perm);
       ns_chown(s, top, uid, gid);
+      if (entry.xal && (top != NS_ROOT || !sx_root_own(s, have_x ? &x : NULL))) xa_up(entry.xa, entry.xal, s, top);
       struct sx_dtime *d2 = realloc(dt, (ndt + 1) * sizeof *dt);
       if (d2) { dt = d2; dt[ndt].ino = top; dt[ndt].mtime = mtime; ndt++; }
     }
@@ -2007,6 +2332,8 @@ fail:
   links_reset();
   free(dt);
   free(buf);
+  free(entry.xa);
+  free(entry.xk);
   tar_close(&t);
   if (s) ns_close(s);
   if (have_x) ix_close(&x);
@@ -2355,7 +2682,31 @@ fail:;
 
 // ---- a build stage's store made a layer: its entries as a layer's tar, in name order (whiteouts as
 // .wh. entries, an opaque directory with .wh..wh..opq), as the older layout's are written from host files
-struct sxc { struct tarout *t; nstore *s; char *buf; struct { uint64_t ino; char *name; } *links; size_t nlinks; };
+struct sxc { struct tarout *t; nstore *s; char *buf; struct { uint64_t ino; char *name; } *links; size_t nlinks; char *xa; size_t xal, xacap; };
+// the store's extended attributes of ino as a table's entry holds them, in c->xa (c->xal bytes): 0, or -1
+// (the names as many as the store has: past listxattr's 64 KB too, which a layer's records may give)
+static int sx_xattrs(struct sxc *c, uint64_t ino) {
+  static __thread char v[65536];
+  c->xal = 0;
+  char *names = NULL;
+  int64_t n;
+  for (;;) {  // (sized first; one set meanwhile: sized again)
+    if ((n = ns_listxattr(c->s, ino, NULL, 0)) <= 0) return n < 0 ? -1 : 0;
+    char *g = realloc(names, (size_t)n);
+    if (!g) { free(names); return -1; }
+    names = g;
+    if ((n = ns_listxattr(c->s, ino, names, (size_t)n)) != -34) break;
+  }
+  int r = n < 0 ? -1 : 0;
+  for (int64_t at = 0; !r && at < n;) {
+    size_t nl = strnlen(names + at, (size_t)(n - at));
+    int64_t vl = ns_getxattr(c->s, ino, names + at, v, sizeof v);
+    if (vl >= 0 && xa_append(&c->xa, &c->xal, &c->xacap, names + at, nl, v, (size_t)vl)) r = -1;
+    at += (int64_t)nl + 1;
+  }
+  free(names);
+  return r;
+}
 static int sx_commit_dir(struct sxc *c) {
   struct sx_dir *d = NULL;
   int r = sx_push(&d, 0, c->s, NS_ROOT, NULL);
@@ -2370,23 +2721,23 @@ static int sx_commit_dir(struct sxc *c) {
       continue;
     }
     struct ns_attr a;
-    if (d->len + k >= 4096 || ns_getattr(c->s, ent->ino, &a)) { r = -1; break; }
+    if (d->len + k >= 4096 || ns_getattr(c->s, ent->ino, &a) || sx_xattrs(c, ent->ino)) { r = -1; break; }
     int64_t mt = a.mtime / 1000000000;
     if (S_ISDIR(a.mode)) {
       char dn[4400];
       snprintf(dn, sizeof dn, "%s/", name);
-      to_hdr(c->t, dn, '5', a.mode, a.uid, a.gid, 0, mt, NULL, 0);
+      to_hdr_x(c->t, dn, '5', a.mode, a.uid, a.gid, 0, mt, NULL, 0, c->xa, c->xal);
       if (a.flags & NS_OPAQUE) { snprintf(dn, sizeof dn, "%s/.wh..wh..opq", name); to_hdr(c->t, dn, '0', 0, 0, 0, 0, mt, NULL, 0); }
       r = sx_push(&d, d->len + k, c->s, ent->ino, NULL);
     } else if (S_ISLNK(a.mode)) {
       char tg[4096];
       int64_t n = ns_readlink(c->s, ent->ino, tg, sizeof tg - 1);
       tg[n < 0 ? 0 : n] = 0;
-      to_hdr(c->t, name, '2', 0777, a.uid, a.gid, 0, mt, tg, 0);
+      to_hdr_x(c->t, name, '2', 0777, a.uid, a.gid, 0, mt, tg, 0, c->xa, c->xal);
     } else if (S_ISCHR(a.mode) || S_ISBLK(a.mode)) {
-      to_hdr(c->t, name, S_ISCHR(a.mode) ? '3' : '4', a.mode, a.uid, a.gid, 0, mt, NULL, a.rdev);
+      to_hdr_x(c->t, name, S_ISCHR(a.mode) ? '3' : '4', a.mode, a.uid, a.gid, 0, mt, NULL, a.rdev, c->xa, c->xal);
     } else if (S_ISFIFO(a.mode)) {
-      to_hdr(c->t, name, '6', a.mode, a.uid, a.gid, 0, mt, NULL, 0);
+      to_hdr_x(c->t, name, '6', a.mode, a.uid, a.gid, 0, mt, NULL, 0, c->xa, c->xal);
     } else if (S_ISREG(a.mode)) {
       size_t l = 0;
       if (a.nlink > 1) for (; l < c->nlinks; l++) if (c->links[l].ino == ent->ino) break;
@@ -2405,7 +2756,7 @@ static int sx_commit_dir(struct sxc *c) {
         if (fd < 0 || fstat(fd, &st)) { if (fd >= 0) close(fd); r = -1; break; }
         size = (uint64_t)st.st_size;
       }
-      to_hdr(c->t, name, '0', a.mode, a.uid, a.gid, size, mt, NULL, 0);
+      to_hdr_x(c->t, name, '0', a.mode, a.uid, a.gid, size, mt, NULL, 0, c->xa, c->xal);
       for (uint64_t left = size; left;) {
         ssize_t n = read(fd, c->buf, left < 65536 ? (size_t)left : 65536);
         if (n <= 0) { memset(c->buf, 0, 65536); n = (ssize_t)(left < 65536 ? left : 65536); }
@@ -2420,7 +2771,7 @@ static int sx_commit_dir(struct sxc *c) {
   return r;
 }
 static int sx_commit_tar(struct tarout *t, const char *upper, char *err, size_t errlen) {
-  struct sxc c = {t, NULL, malloc(65536), NULL, 0};
+  struct sxc c = {t, NULL, malloc(65536), NULL, 0, NULL, 0, 0};
   int r = -1;
   if (c.buf && !ns_open(upper, 0, &c.s)) {
     r = sx_commit_dir(&c);
@@ -2430,6 +2781,7 @@ static int sx_commit_tar(struct tarout *t, const char *upper, char *err, size_t 
   for (size_t i = 0; i < c.nlinks; i++) free(c.links[i].name);
   free(c.links);
   free(c.buf);
+  free(c.xa);
   return r;
 }
 

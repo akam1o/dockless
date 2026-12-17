@@ -981,6 +981,21 @@ int in_caller_mount(const char *path, int fd) {
   for (int i = 0; i < nmnt; i++) if (mnts[i].caller && under(path, mnts[i].host)) return 1;
   return 0;
 }
+// a host path (or, path NULL, what fd has open) inside a bind mount's directory: the Mac's own files, not root's
+int in_host_mount(const char *path, int fd) {
+  if (!nmnt) return 0;
+  char h[4096];
+  if (!path) {
+    if (fcntl(fd, F_GETPATH, h) < 0) return 0;
+    path = h;
+  }
+  if (root[0] && under(path, root)) {  // (root's own below a mount's source: not the mount's)
+    for (int i = 0; i < nmnt; i++) if (under(path, mnts[i].host) && strlen(mnts[i].host) > strlen(root)) return 1;
+    return 0;
+  }
+  for (int i = 0; i < nmnt; i++) if (under(path, mnts[i].host)) return 1;
+  return 0;
+}
 int fd_read_only(int fd) {
   if (!nmnt) return 0;
   char h[4096];

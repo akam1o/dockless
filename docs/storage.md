@@ -82,13 +82,109 @@ to reproduce its diff ID. The store discards the input tar after import.
   rest are packed, 16-byte aligned, and never start on a 16 KB boundary.
 - **`chains/<chainID>`** is a table of the tree up to that layer: a hash table from canonical guest path to
   an entry (`struct idx_ent`). An entry holds the stat Linux gives, a symlink's target, a directory's
-  children, and where a file's bytes are: which layer's data file, at what offset. A table holds metadata
-  only. dockless maps it read-only.
+  children, and where a file's bytes are: which layer's data file, at what offset. Its extended attributes
+  are in a section of their own (below). A table holds metadata only. dockless maps it read-only.
 - **`chains/empty`** is the shared lower table for a root without an image chain. It contains
   only `/` and references no blobs. It is published by rename and survives a sweep, which collects only
-  chain IDs. It never enters an image or a cache key. The first layer's chain ID is its diff ID.
+  chain IDs. It never enters an image or a cache key. The first layer's chain ID is its diff ID. A
+  container that names it makes it again when it is of another version, since no pull does.
 - **Versions.** `IDX_MAGIC` and `LAYER_MAGIC` are the formats' versions. Files of another version are not
-  read, and a pull writes them again.
+  read, and a pull writes them again. `DKXDIX5` (0.6.0) added extended attributes; an image whose table is
+  `DKXDIX4` is not read, so a pull fetches its layers again and a build makes it again.
+
+### Extended attributes
+
+An entry is one logical model in both layers: the stat Linux gives, a symlink's target, and extended
+attributes. The upper layer keeps them in `names.db`'s `xattr` table. The lower layer keeps them in its
+table: the header's `xattrs_off` points at one `struct idx_xattr` (an offset and a length into the string
+area) per entry, in entry order, and is 0 when no entry has any. A lookup never reads that section, so an
+entry stays the size it was. In the string area an entry's attributes are records: the name, a NUL, the
+value's length (a host `uint32_t`, unaligned) and the value's bytes. There is one record per name, in the
+order the layer gave them.
+
+The import reads them from a layer's PAX records:
+
+| PAX record | attribute | value |
+|---|---|---|
+| `SCHILY.xattr.<name>` (GNU tar, Go, BuildKit) | `<name>` | the record's bytes |
+| `LIBARCHIVE.xattr.<name>` (bsdtar; the name %-escaped) | `<name>` | the record base64-decoded |
+| `MSWINDOWS.fileattr` (decimal) | `system.ntfs_attrib` | a little-endian `uint32_t` |
+| `MSWINDOWS.rawsd` (base64) | `system.ntfs_acl` | the self-relative security descriptor's bytes |
+| `LIBARCHIVE.creationtime` (seconds.fraction since 1970) | `system.ntfs_crtime` | a little-endian `uint64_t` of 100 ns units since 1601 |
+
+The NTFS names and forms are ntfs-3g's, reserved for a Windows layer's metadata. A later record of the
+same name replaces an earlier one. bsdtar writes each attribute twice, `LIBARCHIVE.xattr.<name>` and then
+`SCHILY.xattr.<name>`, with the name %-escaped in both. A `SCHILY.xattr` record whose key a
+`LIBARCHIVE.xattr` record of the entry had is that pair's second record, so it is skipped. A `SCHILY.xattr`
+record alone keeps its name as it is. Only names the guest could set are kept: `user.`, `trusted.`,
+`security.` and the three NTFS names. A name outside Linux's namespaces, such as the `com.apple.*` ones a
+Mac's bsdtar writes, is left out. So are POSIX ACLs (`system.posix_acl_access`, `system.posix_acl_default`)
+and other `system.*` names: no permission check reads them, the guest could not remove them, and a commit
+would write them out again. A name of 256 bytes or more or a value over 64 KB is left out too. A hard link has its target's attributes. A layer that writes an entry
+again replaces the entry's attributes.
+
+The guest's `getxattr`, `lgetxattr`, `fgetxattr`, `listxattr`, `llistxattr` and `flistxattr` read them in
+either layer: the store's where it has the entry, else the image's. A descriptor reads the file it has open,
+or that file's copy in the store once it has been copied up, even after the file has been removed. A
+directory removed while open keeps its store inode until the last close, as Linux keeps the inode: `fstat`
+gives that inode's stat with no link, and its attributes can still be read, set and removed through the
+descriptor. An image's directory copied up while open, through the descriptor or by its path, keeps its
+copy's inode the same way. The root
+is always the store's, so it shows the image root's attributes until the first change to the root's. That
+change copies them into the store's root, as a copy-up would, in the change's own transaction, so a change
+that fails copies nothing. From then on the root has its own, even after all of them are removed. An archive
+extracted onto the root (`docker cp` to `/`) whose `./` entry has attributes does the same.
+`system.ntfs_*` is returned when asked for by name and never listed, as ntfs-3g does. As on Linux,
+`trusted.*` is read and listed only with `CAP_SYS_ADMIN`. A `user.*` value needs read permission on a
+regular file or directory, through a descriptor too. An `O_PATH` descriptor gets `EBADF`. The 64 KB limit
+of a listing counts only the names the caller sees.
+
+`setxattr`, `lsetxattr`, `fsetxattr`, `removexattr`, `lremovexattr` and `fremovexattr` change them in the
+store, with Linux's checks in Linux's order (`fs/xattr.c`, `security/commoncap.c`):
+
+- The arguments come first. Flags other than `XATTR_CREATE` and `XATTR_REPLACE` get `EINVAL`. An empty name
+  or one over 255 bytes gets `ERANGE`, and a value over 64 KB gets `E2BIG`.
+- Then the file. A read-only bind mount or volume gets `EROFS`, and an `O_PATH` descriptor `EBADF`. A
+  descriptor needs no write access.
+- Then the caller. `trusted.*` needs `CAP_SYS_ADMIN`. `security.capability` needs `CAP_SETFCAP`, and any other
+  `security.*` needs `CAP_SYS_ADMIN`. `user.*` is only on a regular file or a directory. In a sticky directory
+  it needs the directory's owner or `CAP_FOWNER`, and it always needs write permission. Each of these failures
+  is `EPERM`, except write permission, which is `EACCES`.
+- Then the name. A namespace's prefix alone (`user.`) gets `EINVAL`. A name outside `user.`, `trusted.`,
+  `security.` and the names below gets `EOPNOTSUPP`. `XATTR_CREATE` gets `EEXIST` when the name is there,
+  and `XATTR_REPLACE` gets `ENODATA` when it is not.
+
+The file's ctime changes and an inotify watch gets `IN_ATTRIB`. An image's file is copied up first, with its
+attributes, so the new one sits beside them. A change that fails (a removal of a name the image's file does
+not have, say) copies nothing up. A descriptor of the image's file sets on that copy. Once
+another file has its path, the descriptor gets `ENOENT`.
+
+Some names have rules of their own:
+
+- `security.capability` must be a v2 value (20 bytes) or a v3 value (24 bytes, with its namespace root's
+  uid), else `EINVAL`. A v3 value for uid 0 is kept as the v2 value Linux reads it back as.
+- `system.posix_acl_access` and `system.posix_acl_default` get `EOPNOTSUPP` when set and `ENODATA` when
+  removed or read. dockless's permission checks do not read ACLs, so a stored ACL would grant nothing.
+- `system.ntfs_attrib`, `system.ntfs_acl` and `system.ntfs_crtime` can be set by the file's owner or with
+  `CAP_FOWNER`, as ntfs-3g allows. An attribute word must be 4 bytes, a time 8 bytes, and a security
+  descriptor at least its 20-byte header, else `EINVAL`. They are never removed (`EPERM`, as ntfs-3g
+  answers). This lets a Windows container's tools change a file's NTFS metadata, and a commit writes it out
+  as the `MSWINDOWS` and `LIBARCHIVE` records it came from. Other `system.*` names get `EOPNOTSUPP`.
+
+A bind mount has no extended attributes, as Docker Desktop's file shares have none (they are mounted
+`no_xattr`). Reading, listing, setting and removing one there all get `EOPNOTSUPP`, after the checks that
+come first on Linux: the arguments, `EROFS` for a read-only mount, and the caller's permission. The Mac's
+own attributes (`com.apple.*`, dockless's records) never reach the guest, and the guest's never reach the
+Mac's files. A program that needs them uses a volume, as with Docker Desktop. A root that is a plain
+directory (no name store) and dockless's own files (`/proc`, devices) have none either: reading one there
+gets `ENODATA`, a listing is empty, and setting one gets `EOPNOTSUPP`.
+
+A copy-up carries the image entry's attributes into the store in the same transaction as the entry, so no
+reader sees the entry without them and a crash leaves neither. As on Linux, a write, a truncation or a
+change of owner removes a file's `security.capability`. A commit writes the store's attributes back as the
+records above (the NTFS ones as the `MSWINDOWS` and `LIBARCHIVE` records they came from), however many
+names there are. It never writes the root's, as Docker's diff never carries the root. An archive extracted
+into a store (`docker cp`, `ADD`) sets the attributes its records carry.
 
 ## The container file system (the upper layer)
 

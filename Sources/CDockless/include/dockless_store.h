@@ -24,6 +24,7 @@ struct ns_attr {
   int64_t ctime, mtime, atime;
 };
 #define NS_OPAQUE 1u  // flags: a directory that hides the image's of the same name (the overlay's)
+#define NS_XATTRS 2u  // flags: the root, given the image's root's extended attributes (its own since)
 
 // a directory's entry; ino 0 (and mode 0) a whiteout
 struct ns_dent {
@@ -52,6 +53,10 @@ int64_t ns_readlink(nstore *s, uint64_t ino, char *out, size_t n);
 
 int ns_make(nstore *s, uint64_t parent, const char *name, size_t n, uint32_t mode, uint32_t uid, uint32_t gid, uint64_t rdev, uint64_t data,
             const char *target, size_t tl, uint64_t *ino);
+// ns_make with the new inode's extended attributes (a copy-up's: the image entry's), set in the same transaction
+struct ns_xattr { const char *name; const void *value; size_t size; };
+int ns_make_x(nstore *s, uint64_t parent, const char *name, size_t n, uint32_t mode, uint32_t uid, uint32_t gid, uint64_t rdev, uint64_t data,
+              const char *target, size_t tl, const struct ns_xattr *xa, size_t nxa, uint64_t *ino);
 int ns_link(nstore *s, uint64_t ino, uint64_t parent, const char *name, size_t n);
 int ns_unlink(nstore *s, uint64_t parent, const char *name, size_t n, int dir, int whiteout);
 int ns_rename(nstore *s, uint64_t p1, const char *n1, size_t l1, uint64_t p2, const char *n2, size_t l2, unsigned fl);
@@ -67,6 +72,10 @@ int64_t ns_getxattr(nstore *s, uint64_t ino, const char *name, void *out, size_t
 int ns_setxattr(nstore *s, uint64_t ino, const char *name, const void *v, size_t n, int flags);
 int ns_removexattr(nstore *s, uint64_t ino, const char *name);
 int64_t ns_listxattr(nstore *s, uint64_t ino, char *out, size_t n);
+// ns_setxattr (remove 0) or ns_removexattr (1) of name (NULL: neither), in one transaction with what comes first
+// while ino lacks flag mark (0: nothing): the attributes seed set on it and mark added (a failed change: neither)
+int ns_xattr_change(nstore *s, uint64_t ino, const struct ns_xattr *seed, size_t nseed, uint32_t mark, int remove, const char *name, const void *v,
+                    size_t n, int flags);
 
 int ns_whiteout(nstore *s, uint64_t parent, const char *name, size_t n);
 int ns_unwhite(nstore *s, uint64_t parent, const char *name, size_t n);

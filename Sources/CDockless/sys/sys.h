@@ -175,6 +175,7 @@ ssize_t tmpfs_write(int fd, const void *buf, size_t len, const struct iovec *iov
 void tmpfs_statfs(const char *path, int fd, uint64_t *out);
 int truncate_nfa(const char *p, off_t len);
 int fd_read_only(int fd);
+int in_host_mount(const char *path, int fd);
 int in_caller_mount(const char *path, int fd);
 int at_path_w(int dirfd, const char *guest, char *out, int follow);
 void host_to_guest(const char *host, char *out, size_t n);
@@ -192,6 +193,7 @@ void owned_by_creator_asked(const char *path, int fd, int asked);
 void guest_made_mode(const char *path, int fd, mode_t asked);
 void setid_opened(int fd, int truncated);  // a non-root guest's write takes set-ID bits away (identity.c)
 void setid_written(int fd);
+void caps_given(uint64_t ino);  // (a store's inode just given security.capability)
 void setid_truncated(const char *path);
 uint32_t guest_mode(const struct stat *st, const char *path, int fd);
 int set_mode(const char *path, int fd, mode_t m);
@@ -273,7 +275,11 @@ int sp_call(ctx_t *c, int64_t *r);
 int64_t do_epoll_ctl(int ep, int op, int fd, struct lepoll_event *ev);
 int64_t do_epoll_wait(int ep, struct lepoll_event *out, int max, int ms);
 // the image as a lower layer (index.c), the layers (overlay.c), its open files (vfd.c)
-struct idx_hdr { uint64_t magic; uint32_t nbuckets, nentries; uint64_t entries_off, buckets_off, children_off, strings_off, data_off, size, blobs_off; uint32_t nchildren, nblobs; };
+// xattrs_off: nentries struct idx_xattr, the entries' extended attributes in the string area, in their own
+// section (an entry stays as a lookup reads it); 0 when no entry has any
+struct idx_hdr { uint64_t magic; uint32_t nbuckets, nentries; uint64_t entries_off, buckets_off, children_off, strings_off, data_off, size, blobs_off; uint32_t nchildren, nblobs; uint64_t xattrs_off; };
+// records of a name, its NUL, the value's length (a host uint32_t, unaligned) and the value (none: length 0)
+struct idx_xattr { uint32_t off, len; };
 struct idx_blob { char name[72]; };  // a layer's data file in layers/ (its diff id); "": the table's own
 struct idx_ent { uint64_t hash; uint32_t path_off, path_len, link_off, link_len, child_start, child_count, name_off, blob; uint64_t data; struct lstat st; };
 int idx_setup(void);
@@ -291,6 +297,13 @@ uint32_t idx_nchildren(const struct idx_ent *e);
 const struct idx_ent *idx_child(const struct idx_ent *e, uint32_t i);
 ssize_t idx_pread(const struct idx_ent *e, void *buf, size_t n, uint64_t off);
 int idx_where(const struct idx_ent *e, int *fd, uint64_t *data, uint64_t *size);
+int64_t idx_getxattr(const struct idx_ent *e, const char *name, void *out, size_t n);
+int64_t idx_listxattr(const struct idx_ent *e, char *out, size_t n);
+struct nstore;
+struct ns_xattr;
+int idx_xattrs(const struct idx_ent *e, struct ns_xattr **xs, size_t *n);
+int perm_read(const struct lstat *l);
+int perm_xattr_write(const struct lstat *l, const char *name);
 struct ovr { int where; const struct idx_ent *e; int lower_vis; struct stat ust; char canon[4096]; size_t cl; char host[4096]; int held; };  // where: 0 missing, 1 root, 2 image; host: (not the layers', in a mount) its host path, if resolved
 struct ov_dent { char name[256]; uint8_t type; uint64_t ino; };
 void ov_setup(void);
@@ -345,6 +358,31 @@ extern mode_t ov_umask;  // the guest's umask (the store's entries are made with
 int ov_ns_create_at(struct ovr *o, uint32_t mode, uint64_t rdev, const char *target, char *hp, uint64_t *ino);
 int ov_ns_create(int dirfd, const char *guest, uint32_t mode, uint64_t rdev, const char *target, char *hp);
 int ov_ns_entry(int dirfd, const char *guest, int follow, uint64_t *ino, struct stat *st);
+int ov_ns_entry_of(const struct ovr *o, uint64_t *ino);
+// extended attributes (xattr.c): what a value is read from (the image's entry e, a store's inode ino; neither:
+// no place for any, nox a bind mount's file, which has none: EOPNOTSUPP), and what a change is made to
+// (XT_LAYERS: the store's inode ino, the entry o names or up gives, copied up first; XT_HOST: a bind mount's
+// file, EOPNOTSUPP; XT_NONE: none), its stat l as the guest sees it, ro in a read-only mount
+struct xsrc { const struct idx_ent *e; uint64_t ino; int nox; };
+enum { XT_NONE, XT_LAYERS, XT_HOST };
+struct xtgt {
+  int kind, ro;
+  uint64_t ino;
+  const struct ovr *o;
+  int (*up)(struct xtgt *t, uint64_t *ino);
+  void *ctx;
+  const struct idx_ent *e;  // the image's entry, while not copied up
+  struct lstat l;
+  char canon[4096];
+};
+int64_t sys_xattr_answer(int get, const struct xsrc *s, const struct lstat *l, uint64_t name_va, uint64_t buf, uint64_t size);
+int sys_xattr_args(int set, uint64_t name_va, uint64_t val_va, uint64_t size, uint64_t flags, char name[257], uint8_t **v);
+int sys_xattr_root_own(uint64_t ino);
+int sys_xattr_kept(const char *n);
+int64_t sys_xattr_apply(int set, struct xtgt *t, const char *name, uint8_t *v, size_t n, int flags);
+int64_t sys_xattr_path(int nr, const char *gp, const uint64_t *x);
+int64_t sys_xattr_fd(int nr, int h, const uint64_t *x);
+int stat_host(int fd, const char *path, struct stat *st);
 void ov_upper_lstat(const struct ovr *o, struct lstat *l);
 const char *sys_mount_guest(int i);
 extern __thread const char *dkl_cwd, *dkl_gcwd;

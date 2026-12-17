@@ -17,6 +17,7 @@ struct vfile {
   int gone;       // its entry replaced by a rename (vf_lock): at no path now, as Linux's deleted one
   struct vfile *lnext, *lprev;  // the open ones, for vfd_renamed (vf_lock)
   int slot;                     // its place in vft
+  uint64_t ino;                 // a name store's entry opened (a directory of its own, a link): its inode there, the file itself
   struct ov_dent *list;
   int nlist;
 };
@@ -43,6 +44,17 @@ int vfd_canon(int h, char *out) {
 
 static int vf_upfd(struct vfile *v);
 static void vf_put(struct vfile *v);
+// (a name store's) the store's inode of the directory v has open: the one it was opened as, or its copy
+// there, looked for at its path while it has one and kept once found (a rename moves the copy, a removal
+// leaves it without a name: the same inode still); 0 none
+static uint64_t vf_dir_ino(struct vfile *v) {
+  uint64_t ino = __atomic_load_n(&v->ino, __ATOMIC_ACQUIRE);
+  char vc[4096];
+  if (ino || !v->dir || !sys_ns_on() || vf_canon(v, vc) || ov_ns_walk(vc, strlen(vc), &ino)) return ino;
+  uint64_t none = 0;
+  if (!__atomic_compare_exchange_n(&v->ino, &none, ino, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return none;
+  return ino;
+}
 // the image's file h has open (not a directory), as ov_resolve gives an entry of the image's: that very
 // file opened anew, whatever has its path now (1; o->held 1: a write must find it still there, or its
 // copy; 3: gone, replaced or removed, read only, as a deleted file reopened); copied into root since
@@ -76,6 +88,7 @@ int vfd_open(const struct ovr *o, int lflags) {
   if (lflags & 010000000) v->lflags &= 040000 | 0100000 | 010000000;
   else v->lflags |= 0400000;
   v->cloexec = (lflags & 02000000) != 0; v->host = -1; v->lockfd = -1; v->upfd = -1; v->seen = ov_gen();
+  v->ino = o->where == 1 && sys_ns_on() ? (uint64_t)o->ust.st_ino : 0;
   pthread_mutex_init(&v->mu, NULL);
   v->canon = strdup(o->canon);
   os_unfair_lock_lock(&vf_lock);
@@ -108,21 +121,26 @@ static size_t below(const char *c, const char *dir) {  // c at dir or below it: 
 }
 // an entry about to be removed or replaced (ov_names held for writing): the image's open files at path
 // or below it, copied into root since (written through another open), keep that copy open, so they read
-// what was written still once the copy has no name
+// what was written still once the copy has no name; an open directory copied into the name store since
+// keeps that copy's inode, as Linux's keeps the inode (its stat, its extended attributes) till the last close
 void vfd_pin(const char *path) {
   struct vfile **pin = NULL;
   int n = 0, cap = 0;
   os_unfair_lock_lock(&vf_lock);
   for (struct vfile *v = vf_live; v; v = v->lnext) {
-    if (v->dir || v->gone || !v->canon || !below(v->canon, path) || __atomic_load_n(&v->upfd, __ATOMIC_ACQUIRE) >= 0) continue;
+    if (v->gone || !v->canon || !below(v->canon, path)) continue;
+    if (v->dir ? !sys_ns_on() || __atomic_load_n(&v->ino, __ATOMIC_ACQUIRE) : __atomic_load_n(&v->upfd, __ATOMIC_ACQUIRE) >= 0) continue;
     if (n == cap) { struct vfile **m = realloc(pin, (size_t)(cap = cap ? 2 * cap : 16) * sizeof *m); if (!m) break; pin = m; }
     __atomic_add_fetch(&v->refs, 1, __ATOMIC_ACQ_REL);  // (held while looked at, outside vf_lock)
     pin[n++] = v;
   }
   os_unfair_lock_unlock(&vf_lock);
   for (int k = 0; k < n; k++) {
-    __atomic_store_n(&pin[k]->seen, ov_gen() - 1, __ATOMIC_RELEASE);  // (looked for now, whatever was seen before)
-    vf_upfd(pin[k]);
+    if (pin[k]->dir) vf_dir_ino(pin[k]);
+    else {
+      __atomic_store_n(&pin[k]->seen, ov_gen() - 1, __ATOMIC_RELEASE);  // (looked for now, whatever was seen before)
+      vf_upfd(pin[k]);
+    }
     vf_put(pin[k]);
   }
   free(pin);
@@ -268,6 +286,17 @@ void vfd_lstat(int h, struct lstat *l) {
     struct ovr o;
     strlcpy(o.canon, vc, sizeof o.canon); o.cl = strlen(vc); o.ust = st;
     ov_upper_lstat(&o, l);
+    return;
+  }
+  uint64_t ino = gone && sys_ns_on() ? (v->dir ? vf_dir_ino(v) : __atomic_load_n(&v->ino, __ATOMIC_ACQUIRE)) : 0;
+  if (ino && !ov_ns_getattr(ino, &st)) {  // removed, the store's: that inode still, with no link (a directory of both layers: the image's number)
+    ov_ns_lstat(&st, l);
+    if (v->e && S_ISDIR(st.st_mode) && S_ISDIR(idx_mode(v->e))) {
+      struct lstat il;
+      idx_stat(v->e, &il);
+      l->ino = il.ino; l->size = il.size; l->blocks = il.blocks;
+    }
+    l->nlink = 0;
     return;
   }
   if (v->dir && !gone && up_get(vc, strlen(vc), &st) == 1) {  // a directory root has too: root's
@@ -475,6 +504,18 @@ static int vf_meta_path(struct vfile *v, char *p) {  // fchmod and the like: the
   ov_bump();
   return 0;
 }
+// (vf_call, with a name store) fsetxattr and fremovexattr on the image's entry v has open: copied up, the
+// store's inode of that copy (ENOENT once its path names another file: the image's as it was, read only)
+static int vf_xattr_up(struct xtgt *t, uint64_t *ino) {
+  struct vfile *v = t->ctx;
+  if (!t->canon[0]) return -2;
+  int r = ov_copy_up(t->canon, strlen(t->canon));
+  if (r) return r;
+  ov_bump();
+  if (v->dir) return ov_ns_walk(t->canon, strlen(t->canon), ino) ? -2 : 0;
+  int u = vf_upfd(v);
+  return u >= 0 && (*ino = ov_ns_object(u)) ? 0 : -2;
+}
 // (vf_call, with a name store) fchmod, fchown, fchownat and utimensat on the entry v has open: copied up, its
 // inode's (a regular file's times: its host file's)
 static int64_t vf_ns_meta(struct vfile *v, int nr, const ctx_t *c) {
@@ -582,10 +623,37 @@ static int vf_call(ctx_t *c, uint8_t mask) {
       o[0] = 0xEF53; o[1] = sf.f_bsize; o[2] = sf.f_blocks; o[3] = sf.f_bfree; o[4] = sf.f_bavail; o[5] = sf.f_files; o[6] = sf.f_ffree;
       o[8] = 255; o[9] = sf.f_bsize; r = copy_to_guest(x[1], o, sizeof o); break;
     }
-    case 7: r = -95; break;   // fsetxattr: EOPNOTSUPP
-    case 10: r = -61; break;  // fgetxattr: ENODATA
-    case 13: r = 0; break;   // flistxattr: none
-    case 16: r = -61; break;  // fremovexattr: ENODATA
+    case 7: case 10: case 13: case 16: {  // fsetxattr, fgetxattr, flistxattr, fremovexattr (O_PATH: EBADF)
+      if (v->lflags & 010000000) { r = -9; break; }
+      char name[257];
+      uint8_t *val = NULL;
+      int set = nr == 7;
+      if ((nr == 7 || nr == 16) && (r = sys_xattr_args(set, x[1], x[2], x[3], x[4], name, &val))) break;
+      // the file opened: the store's entry it is (opened as one, or copied up since), else the image's
+      uint64_t ino = 0;
+      int u = sys_ns_on() ? vf_upfd(v) : -1;
+      static __thread struct xtgt t;
+      memset(&t, 0, offsetof(struct xtgt, canon));
+      int gone = vf_canon(v, t.canon);
+      size_t cl = strlen(t.canon);
+      if (u >= 0) ino = ov_ns_object(u);  // (a file copied up: that copy, removed or not)
+      else if (v->dir) ino = vf_dir_ino(v);  // (a directory: the store's, or its copy there since, removed or not)
+      else ino = __atomic_load_n(&v->ino, __ATOMIC_ACQUIRE);
+      vfd_lstat((int)x[0], &t.l);
+      if (nr == 10 || nr == 13) {
+        if (ino && v->e && !gone && !strcmp(t.canon, "/") && !sys_xattr_root_own(ino)) ino = 0;  // (the root: as by its path)
+        struct xsrc src = {ino ? NULL : v->e, ino, 0};
+        r = sys_xattr_answer(nr == 10, &src, &t.l, x[1], x[nr == 10 ? 2 : 1], x[nr == 10 ? 3 : 2]);
+        break;
+      }
+      if (gone) t.canon[0] = 0;
+      t.kind = sys_ns_on() ? XT_LAYERS : XT_NONE;
+      t.ro = !gone && ov_tree_ro(t.canon, cl);
+      t.ino = ino;
+      if (!ino) { t.up = vf_xattr_up; t.ctx = v; t.e = v->e; }
+      r = sys_xattr_apply(set, &t, name, val, set ? (size_t)x[3] : 0, (int)x[4]);
+      break;
+    }
     case 52: case 55: case 54: case 88: {
       if (sys_ns_on()) { r = vf_ns_meta(v, nr, c); break; }
       char p[8192];

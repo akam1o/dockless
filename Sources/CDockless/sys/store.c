@@ -323,12 +323,18 @@ static void data_gone(nstore *s, uint64_t id) {
 }
 
 // a new name for a new inode: a directory, a symlink (target), or a file, FIFO or socket whose host object
-// is data (ns_data_new's id, made already; 0 for none). EEXIST when the name is taken (a whiteout is replaced)
+// is data (ns_data_new's id, made already; 0 for none), with its extended attributes xa (none: NULL). EEXIST
+// when the name is taken (a whiteout is replaced)
 static int t_make(nstore *s, uint64_t parent, const char *name, size_t n, uint32_t mode, uint32_t uid, uint32_t gid, uint64_t rdev, uint64_t data,
-            const char *target, size_t tl, uint64_t *ino) {
+            const char *target, size_t tl, const struct ns_xattr *xa, size_t nxa, uint64_t *ino) {
   int e = name_ok(name, n);
   if (e) return e;
   if (S_ISLNK(mode) && (!tl || tl >= 4096)) return tl ? -36 : -2;
+  for (size_t k = 0; k < nxa; k++) {  // (Linux's limits, as t_setxattr's)
+    size_t xl = strlen(xa[k].name);
+    if (!xl || xl > 255) return -34;
+    if (xa[k].size > 65536) return -7;
+  }
   pthread_mutex_lock(&s->mu);
   int r = begin(s);
   if (r) goto out;
@@ -354,6 +360,13 @@ static int t_make(nstore *s, uint64_t parent, const char *name, size_t n, uint32
   if ((r = run(x))) goto undo;
   uint64_t i = (uint64_t)sqlite3_last_insert_rowid(s->db);
   if ((r = ent_put(s, parent, name, n, i)) || (S_ISDIR(mode) && (r = nl_add(s, parent, 1))) || (r = dir_touch(s, parent, t))) goto undo;
+  for (size_t k = 0; k < nxa; k++) {
+    x = Q(s, Q_X_SET);
+    sqlite3_bind_int64(x, 1, (int64_t)i);
+    bname(x, 2, xa[k].name, strlen(xa[k].name));
+    sqlite3_bind_blob(x, 3, xa[k].size ? xa[k].value : "", (int)xa[k].size, SQLITE_TRANSIENT);
+    if ((r = run(x))) goto undo;
+  }
   if ((r = commit(s))) goto undo;
   if (ino) *ino = i;
   goto out;
@@ -689,62 +702,74 @@ static int64_t t_getxattr(nstore *s, uint64_t ino, const char *name, void *out, 
   pthread_mutex_unlock(&s->mu);
   return r;
 }
-// flags: Linux's XATTR_CREATE (1: EEXIST when there) and XATTR_REPLACE (2: ENODATA when not)
-static int t_setxattr(nstore *s, uint64_t ino, const char *name, const void *v, size_t n, int flags) {
-  size_t nl = strlen(name);
-  if (!nl || nl > 255) return -34;
+// (in a transaction) name set (flags: Linux's XATTR_CREATE, 1: EEXIST when there, and XATTR_REPLACE, 2: ENODATA
+// when not) or removed (ENODATA when not there), the inode's ctime the change's
+static int x_change_in(nstore *s, uint64_t ino, int remove, const char *name, size_t nl, const void *v, size_t n, int flags) {
+  sqlite3_stmt *x;
+  int r;
+  if (remove) {
+    x = Q(s, Q_X_DEL);
+    sqlite3_bind_int64(x, 1, (int64_t)ino);
+    bname(x, 2, name, nl);
+    if ((r = run(x))) return r;
+    if (!sqlite3_changes(s->db)) return -61;
+  } else {
+    x = Q(s, Q_X_GET);
+    sqlite3_bind_int64(x, 1, (int64_t)ino);
+    bname(x, 2, name, nl);
+    int have = sqlite3_step(x) == SQLITE_ROW;
+    sqlite3_reset(x);
+    if ((flags & 1) && have) return -17;
+    if ((flags & 2) && !have) return -61;
+    x = Q(s, Q_X_SET);
+    sqlite3_bind_int64(x, 1, (int64_t)ino);
+    bname(x, 2, name, nl);
+    sqlite3_bind_blob(x, 3, n ? v : "", (int)n, SQLITE_TRANSIENT);
+    if ((r = run(x))) return r;
+  }
+  x = Q(s, Q_SET_CTIME);
+  sqlite3_bind_int64(x, 1, (int64_t)ino);
+  sqlite3_bind_int64(x, 2, ns_now());
+  return run(x);
+}
+// an extended attribute set or removed (name NULL: neither), in one transaction with what comes first while the
+// inode lacks flag mark (0: nothing): the attributes seed set on it and mark added. A change that fails
+// leaves neither
+static int t_xattr_change(nstore *s, uint64_t ino, const struct ns_xattr *seed, size_t nseed, uint32_t mark, int remove, const char *name,
+                          const void *v, size_t n, int flags) {
+  size_t nl = name ? strlen(name) : 0;
+  if (name && (!nl || nl > 255)) return -34;
   if (n > 65536) return -7;  // E2BIG
   pthread_mutex_lock(&s->mu);
   int r = begin(s);
   if (r) goto out;
   struct ns_attr a;
   if ((r = get_locked(s, ino, &a))) goto undo;
-  sqlite3_stmt *x = Q(s, Q_X_GET);
-  sqlite3_bind_int64(x, 1, (int64_t)ino);
-  bname(x, 2, name, nl);
-  int have = sqlite3_step(x) == SQLITE_ROW;
-  sqlite3_reset(x);
-  if ((flags & 1) && have) { r = -17; goto undo; }
-  if ((flags & 2) && !have) { r = -61; goto undo; }
-  x = Q(s, Q_X_SET);
-  sqlite3_bind_int64(x, 1, (int64_t)ino);
-  bname(x, 2, name, nl);
-  sqlite3_bind_blob(x, 3, n ? v : "", (int)n, SQLITE_TRANSIENT);
-  sqlite3_stmt *c = NULL;
-  if ((r = run(x))) goto undo;
-  c = Q(s, Q_SET_CTIME);
-  sqlite3_bind_int64(c, 1, (int64_t)ino);
-  sqlite3_bind_int64(c, 2, ns_now());
-  if ((r = run(c)) || (r = commit(s))) goto undo;
-  goto out;
+  if (mark && !(a.flags & mark)) {
+    for (size_t k = 0; k < nseed && !r; k++) {
+      sqlite3_stmt *x = Q(s, Q_X_SET);
+      sqlite3_bind_int64(x, 1, (int64_t)ino);
+      bname(x, 2, seed[k].name, strlen(seed[k].name));
+      sqlite3_bind_blob(x, 3, seed[k].size ? seed[k].value : "", (int)seed[k].size, SQLITE_TRANSIENT);
+      r = run(x);
+    }
+    sqlite3_stmt *f = Q(s, Q_SET_FLAGS);
+    sqlite3_bind_int64(f, 1, (int64_t)ino);
+    sqlite3_bind_int64(f, 2, a.flags | mark);
+    if (r || (r = run(f))) goto undo;
+  }
+  if (name && (r = x_change_in(s, ino, remove, name, nl, v, n, flags))) goto undo;
+  if (!(r = commit(s))) goto out;
 undo:
   rollback(s);
 out:
   pthread_mutex_unlock(&s->mu);
   return r;
 }
-static int t_removexattr(nstore *s, uint64_t ino, const char *name) {
-  size_t nl = strlen(name);
-  if (!nl || nl > 255) return -34;
-  pthread_mutex_lock(&s->mu);
-  int r = begin(s);
-  if (!r) {
-    sqlite3_stmt *x = Q(s, Q_X_DEL);
-    sqlite3_bind_int64(x, 1, (int64_t)ino);
-    bname(x, 2, name, nl);
-    r = run(x);
-    if (!r && !sqlite3_changes(s->db)) r = -61;  // ENODATA
-    if (!r) {
-      sqlite3_stmt *c = Q(s, Q_SET_CTIME);
-      sqlite3_bind_int64(c, 1, (int64_t)ino);
-      sqlite3_bind_int64(c, 2, ns_now());
-      r = run(c);
-    }
-    if (r || (r = commit(s))) rollback(s);
-  }
-  pthread_mutex_unlock(&s->mu);
-  return r;
+static int t_setxattr(nstore *s, uint64_t ino, const char *name, const void *v, size_t n, int flags) {
+  return t_xattr_change(s, ino, NULL, 0, 0, 0, name, v, n, flags);
 }
+static int t_removexattr(nstore *s, uint64_t ino, const char *name) { return t_xattr_change(s, ino, NULL, 0, 0, 1, name, NULL, 0, 0); }
 // the names, each NUL-terminated, as listxattr(2) gives them (n 0: the size wanted)
 static int64_t t_listxattr(nstore *s, uint64_t ino, char *out, size_t n) {
   pthread_mutex_lock(&s->mu);
@@ -885,10 +910,14 @@ int ns_getattr(nstore *s, uint64_t ino, struct ns_attr *a) {
 int64_t ns_readlink(nstore *s, uint64_t ino, char *out, size_t n) { ROUTE(ino); return t_readlink(s_, RAW(ino), out, n); }
 int ns_make(nstore *s, uint64_t parent, const char *name, size_t n, uint32_t mode, uint32_t uid, uint32_t gid, uint64_t rdev, uint64_t data,
             const char *target, size_t tl, uint64_t *ino) {
+  return ns_make_x(s, parent, name, n, mode, uid, gid, rdev, data, target, tl, NULL, 0, ino);
+}
+int ns_make_x(nstore *s, uint64_t parent, const char *name, size_t n, uint32_t mode, uint32_t uid, uint32_t gid, uint64_t rdev, uint64_t data,
+              const char *target, size_t tl, const struct ns_xattr *xa, size_t nxa, uint64_t *ino) {
   ROUTE(parent);
   RW();
   uint64_t i = 0;
-  int r = t_make(s_, RAW(parent), name, n, mode, uid, gid, rdev, data, target, tl, &i);
+  int r = t_make(s_, RAW(parent), name, n, mode, uid, gid, rdev, data, target, tl, xa, nxa, &i);
   if (r) return r;
   if (ino) *ino = TAG(i);
   if (s->notify) tell(s, 0x100, parent, name, n, TAG(i), mode, 0, 0);
@@ -952,6 +981,12 @@ int ns_list(nstore *s, uint64_t dir, int whiteouts, struct ns_dent **out, int *c
 int64_t ns_getxattr(nstore *s, uint64_t ino, const char *name, void *out, size_t n) { ROUTE(ino); return t_getxattr(s_, RAW(ino), name, out, n); }
 int ns_setxattr(nstore *s, uint64_t ino, const char *name, const void *v, size_t n, int flags) { ROUTE(ino); RW(); ATTRIB(t_setxattr(s_, RAW(ino), name, v, n, flags)); }
 int ns_removexattr(nstore *s, uint64_t ino, const char *name) { ROUTE(ino); RW(); ATTRIB(t_removexattr(s_, RAW(ino), name)); }
+int ns_xattr_change(nstore *s, uint64_t ino, const struct ns_xattr *seed, size_t nseed, uint32_t mark, int remove, const char *name, const void *v,
+                    size_t n, int flags) {
+  ROUTE(ino);
+  RW();
+  ATTRIB(t_xattr_change(s_, RAW(ino), seed, nseed, mark, remove, name, v, n, flags));
+}
 int64_t ns_listxattr(nstore *s, uint64_t ino, char *out, size_t n) { ROUTE(ino); return t_listxattr(s_, RAW(ino), out, n); }
 int ns_whiteout(nstore *s, uint64_t parent, const char *name, size_t n) { ROUTE(parent); RW(); return t_whiteout(s_, RAW(parent), name, n); }
 int ns_unwhite(nstore *s, uint64_t parent, const char *name, size_t n) { ROUTE(parent); RW(); return t_unwhite(s_, RAW(parent), name, n); }

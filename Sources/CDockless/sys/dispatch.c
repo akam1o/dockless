@@ -258,7 +258,7 @@ static int device_stat(struct stat *st) {
 }
 
 // A followed /proc/self/fd/N or /dev/fd/N names a host dup. Darwin's devfs gives it its own inode.
-static int stat_host(int fd, const char *path, struct stat *st) {
+int stat_host(int fd, const char *path, struct stat *st) {
   if (!path) {
     if (fstat(fd, st)) return -1;
     device_stat(st);
@@ -1027,19 +1027,15 @@ void sys_dispatch(ctx_t *c) {
           (A3 && copy_to_guest(A3, &(int64_t){c->args->out + put}, 8))) { r = -14; break; }
       r = put; break;
     }
-    // extended attributes: none on any file, as a filesystem without user ones answers (ls -l asks for
-    // security.selinux and the ACLs: ENODATA, not ENOSYS, which it prints). The file first, as Linux finds it.
-    // (The host's own, dockless's ownership and modes among them, are not the guest's.)
-    case 5: case 6: case 8: case 9: case 11: case 12: case 14: case 15: {  // by path; the l ones not following
-      struct lstat ls;
-      int follow = nr == 5 || nr == 8 || nr == 11 || nr == 14;
-      const char *gp = c->args->path[0];
-      r = gp ? sys_stat_at(-100, gp, follow ? 0 : 0x100, &ls, NULL) : -14;
-      if (r == 0) r = nr <= 6 ? -95 : nr <= 9 ? -61 : nr <= 12 ? 0 : -61;  // set: EOPNOTSUPP; get: ENODATA; list: none
+    // extended attributes (sys/xattr.c): the image's, the store's, a bind mount's user.* ones the Mac file's.
+    // Elsewhere (dockless's /proc, the host's devices, a root without a store) none, as a filesystem without
+    // user ones answers (ls -l asks for security.selinux and the ACLs: ENODATA, not ENOSYS, which it prints);
+    // none set there (EOPNOTSUPP). (The host's own, dockless's ownership and modes among them, are not the guest's.)
+    case 5: case 6: case 8: case 9: case 11: case 12: case 14: case 15:  // by path; the l ones not following
+      r = c->args->path[0] ? sys_xattr_path(nr, c->args->path[0], x) : -14;
       break;
-    }
-    case 7: case 10: case 13: case 16:  // by fd
-      r = fcntl((int)A0, F_GETFD) < 0 ? -9 : nr == 7 ? -95 : nr == 13 ? 0 : -61;
+    case 7: case 10: case 13: case 16:  // by fd (the image's files: vfd.c's; an O_PATH one: EBADF, vm/syscall.c's)
+      r = fcntl((int)A0, F_GETFD) < 0 ? -9 : sys_xattr_fd(nr, (int)A0, x);
       break;
     case 293: r = -38; break;
     case 101: case 115: {  // nanosleep, clock_nanosleep

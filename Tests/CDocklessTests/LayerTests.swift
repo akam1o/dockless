@@ -112,7 +112,427 @@ extension Engine {
     }
 }
 
+// the layers the extended attribute tests read: "one", a layer whose f (and h, its hard link) has PAX
+// records of each kind, r, cap, cap2 and cap3 a security.capability, bsd bsdtar's pair of records for a
+// name; "two" on it, r replaced and g added
+private let securityDescriptor = Data([1, 0, 4, 0x80, 0, 0, 0, 0])
+private let acl = Data([2, 0, 0, 0, 1, 0, 6, 0, 0xff, 0xff, 0xff, 0xff])  // (a POSIX ACL's header and an ACL_USER_OBJ entry)
+private let fNames = ["user.bin", "user.empty", "user.sp ace", "user.dup"]
+private let capRecords = pax([("SCHILY.xattr.security.capability", Data([1, 2, 3])), ("SCHILY.xattr.user.k", Data("k".utf8))])
+private func xattrLayers(_ s: Store) throws {
+    let first = tarBytes(
+        [
+            (
+                "PaxHeader", "x",
+                pax([
+                    ("SCHILY.xattr.user.bin", Data([0x61, 0, 0x62, 0x0a, 0x63])), ("SCHILY.xattr.user.empty", Data()),
+                    ("LIBARCHIVE.xattr.user.sp%20ace", Data("aGk=".utf8)), ("SCHILY.xattr.user.dup", Data("old".utf8)),
+                    ("SCHILY.xattr.user.dup", Data("new".utf8)), ("SCHILY.xattr.com.apple.provenance", Data("mac".utf8)),
+                    ("SCHILY.xattr.user." + String(repeating: "n", count: 251), Data("long".utf8)),
+                    ("MSWINDOWS.fileattr", Data("32".utf8)), ("MSWINDOWS.rawsd", Data(securityDescriptor.base64EncodedString().utf8)),
+                    ("LIBARCHIVE.creationtime", Data("1.5".utf8)), ("SCHILY.xattr.system.posix_acl_access", acl),
+                    ("LIBARCHIVE.xattr.system.posix_acl_default", Data(acl.base64EncodedString().utf8)), ("SCHILY.xattr.system.other", Data("o".utf8)),
+                ])
+            ),
+            ("f", "0", Data("x".utf8)),
+            ("h", "1", Data()),
+            ("PaxHeader", "x", pax([("SCHILY.xattr.security.capability", Data([1, 2, 3]))])),
+            ("r", "0", Data("r".utf8)),
+            ("plain", "0", Data()),
+            ("PaxHeader", "x", pax([("SCHILY.xattr.user.root", Data("/".utf8))])), ("./", "5", Data()),
+            ("PaxHeader", "x", pax([("SCHILY.xattr.user.dir", Data("d".utf8))])), ("d/", "5", Data()),
+            ("PaxHeader", "x", pax([("SCHILY.xattr.trusted.t", Data("t".utf8)), ("SCHILY.xattr.user.u", Data("u".utf8))])), ("t", "0", Data()),
+            (
+                "PaxHeader", "x",
+                pax([("LIBARCHIVE.xattr.user.a%3Db", Data("aGk=".utf8)), ("SCHILY.xattr.user.100%", Data("p".utf8)), ("LIBARCHIVE.creationtime", Data("-0.25".utf8))])
+            ),
+            ("n", "0", Data()),
+            ("PaxHeader", "x", pax([("LIBARCHIVE.xattr.user.a%20b", Data("aGk=".utf8)), ("SCHILY.xattr.user.a%20b", Data("hi".utf8))])),
+            ("bsd", "0", Data()),
+            ("PaxHeader", "x", capRecords), ("cap", "0", Data("c".utf8)),
+            ("PaxHeader", "x", capRecords), ("cap2", "0", Data("c".utf8)),
+            ("PaxHeader", "x", capRecords), ("cap3", "0", Data("c".utf8)),
+        ], links: ["h": "f"], modes: ["t": "0000600"])
+    try first.write(to: URL(fileURLWithPath: s.base + "/first.tar"))
+    try #require(s.importLayer(nil, s.base + "/first.tar", as: "one") == nil)
+    try tarBytes([("r", "0", Data("again".utf8)), ("g", "0", Data())]).write(to: URL(fileURLWithPath: s.base + "/second.tar"))
+    try #require(s.importLayer(s.chain("one"), s.base + "/second.tar", as: "two") == nil)
+}
+// getxattr (or lgetxattr: nr 9) and listxattr (llistxattr: 12) by path, as the guest calls them, into b
+private func getx(_ box: Box, _ b: UnsafeMutableRawPointer, _ path: String, _ name: String, _ size: Int = 65536, nr: Int32 = 8) -> (Int64, [UInt8]) {
+    let r = sys(nr, box.c(path), box.c(name), addr(b), UInt64(size))
+    return (r, r > 0 && size > 0 ? Array(UnsafeRawBufferPointer(start: b, count: Int(r))) : [])
+}
+private func listx(_ box: Box, _ b: UnsafeMutableRawPointer, _ path: String, _ size: Int = 65536, nr: Int32 = 11) -> [String]? {
+    let r = sys(nr, box.c(path), addr(b), UInt64(size))
+    guard r >= 0 else { return nil }
+    return String(decoding: UnsafeRawBufferPointer(start: b, count: Int(r)), as: UTF8.self).split(separator: "\0").map(String.init)
+}
+// a box whose root is a name store (as a container's), over chain
+private func storeBox(_ chain: String) -> Box {
+    let box = Box()
+    _ = NS(dir: box.base)
+    dkl_test_reset(box.base + "/store", box.priv)
+    dkl_test_overlay_open(chain)
+    return box
+}
+
+extension Engine {
+    // a layer's extended attributes (PAX records) kept in the chain's table and read by the guest: getxattr,
+    // lgetxattr, listxattr and the f- ones on an image file, as Linux answers them; NTFS metadata under
+    // system.ntfs_*, asked for by name only; a hard link's the inode's; carried to the next layer's chain,
+    // gone with an entry a later layer replaces; copied up into the store with the file
+    @Test func imageExtendedAttributes() throws {
+        let s = Store()
+        try xattrLayers(s)
+        let box = storeBox(s.chain("two"))
+        defer {
+            dkl_test_overlay_close()
+            dkl_root_destroy(box.base + "/store")
+        }
+        let b = box.buf(65536)
+        func get(_ path: String, _ name: String, _ size: Int = 65536, nr: Int32 = 8) -> (Int64, [UInt8]) { getx(box, b, path, name, size, nr: nr) }
+        func list(_ path: String, _ size: Int = 65536) -> [String]? { listx(box, b, path, size) }
+        #expect(get("/f", "user.bin") == (5, [0x61, 0, 0x62, 0x0a, 0x63]))
+        #expect(get("/f", "user.bin", nr: 9).0 == 5)
+        #expect(get("/f", "user.bin", 0).0 == 5)  // (size 0: the size wanted)
+        #expect(get("/f", "user.bin", 2).0 == -34)  // ERANGE
+        #expect(get("/f", "user.empty").0 == 0)
+        #expect(get("/f", "user.sp ace") == (2, Array("hi".utf8)))
+        #expect(get("/f", "user.dup") == (3, Array("new".utf8)))
+        #expect(get("/f", "com.apple.provenance").0 == -61)  // (no Linux namespace: left out)
+        // (POSIX ACLs and other system.* names, which nothing enforces nor the guest can remove: left out too)
+        #expect(get("/f", "system.posix_acl_access").0 == -61 && get("/f", "system.posix_acl_default").0 == -61 && get("/f", "system.other").0 == -61)
+        #expect(get("/f", "user.nope").0 == -61)  // ENODATA
+        #expect(get("/f", "").0 == -34)
+        #expect(get("/f", "system.ntfs_attrib") == (4, [32, 0, 0, 0]))
+        #expect(get("/f", "system.ntfs_acl") == (Int64(securityDescriptor.count), Array(securityDescriptor)))
+        let crtime = UInt64(11_644_473_601) * 10_000_000 + 5_000_000
+        #expect(get("/f", "system.ntfs_crtime") == (8, withUnsafeBytes(of: crtime.littleEndian, Array.init)))
+        #expect(list("/f") == fNames)
+        #expect(list("/h") == fNames && get("/h", "user.dup").1 == Array("new".utf8))  // (a hard link: its inode's)
+        #expect(sys(11, box.c("/f"), addr(b), 0) == Int64(fNames.joined(separator: "\0").utf8.count + 1))
+        #expect(sys(11, box.c("/f"), addr(b), 4) == -34)
+        #expect(list("/plain") == [] && get("/plain", "user.bin").0 == -61)
+        #expect(list("/r") == [])  // (replaced by the second layer: its attributes went with it)
+        #expect(list("/nope") == nil && get("/nope", "user.bin").0 == -2)
+
+        let fd = box.open("/f")
+        try #require(fd >= 65536)  // the image's file, read in place
+        #expect(dkl_test_syscall_fds(10, 1, reg(fd), box.c("user.dup"), addr(b), 16, 0, 0) == 3)
+        #expect(dkl_test_syscall_fds(13, 1, reg(fd), addr(b), 4096, 0, 0, 0) == Int64(fNames.joined(separator: "\0").utf8.count + 1))
+        _ = sys_fd_close(fd)
+
+        // the root's (the image's, the store's root having none), by path and through a descriptor
+        #expect(get("/", "user.root") == (1, Array("/".utf8)) && list("/") == ["user.root"])
+        let rootfd = box.open("/", 0o200000)
+        try #require(rootfd >= 0)
+        #expect(dkl_test_syscall_fds(10, 1, reg(rootfd), box.c("user.root"), addr(b), 16, 0, 0) == 1)
+        _ = sys_fd_close(rootfd)
+        // trusted.* for CAP_SYS_ADMIN only; a user.* value for one who may read the file
+        #expect(list("/t") == ["trusted.t", "user.u"] && get("/t", "trusted.t").0 == 1 && get("/t", "user.u").0 == 1)
+        // an image's directory removed and made again: the new one's (none), by path and through a descriptor
+        #expect(list("/d") == ["user.dir"])
+        #expect(sys(35, atFdcwd, box.c("/d"), 0x200) == 0 && sys(34, atFdcwd, box.c("/d"), 0o755) == 0)
+        #expect(list("/d") == [])
+        let dfd = box.open("/d", 0o200000)
+        try #require(dfd >= 0)
+        #expect(dkl_test_syscall_fds(13, 1, reg(dfd), addr(b), 4096, 0, 0, 0) == 0)
+        _ = sys_fd_close(dfd)
+
+        // a copy up keeps them: the store's from then on
+        let held = box.open("/f")
+        try #require(held >= 65536)
+        defer { _ = sys_fd_close(held) }
+        #expect(sys(53, atFdcwd, box.c("/f"), 0o600) == 0)  // fchmodat
+        #expect(get("/f", "user.bin") == (5, [0x61, 0, 0x62, 0x0a, 0x63]))
+        #expect(get("/f", "system.ntfs_attrib") == (4, [32, 0, 0, 0]))
+        #expect(Set(list("/f") ?? []) == Set(fNames))
+        let up = box.open("/f")
+        try #require(up >= 0)
+        #expect(dkl_test_syscall_fds(10, 1, reg(up), box.c("user.sp ace"), addr(b), 16, 0, 0) == 2)
+        #expect(get("/dev/fd/\(held)", "user.dup") == (3, Array("new".utf8)))  // (the image's file opened before: its copy, by its host path)
+        #expect(get("/dev/fd/\(up)", "user.sp ace") == (2, Array("hi".utf8)))  // (a store's file's descriptor: that file)
+        _ = sys_fd_close(up)
+
+        // bsdtar's pair of records for a name: the one the LIBARCHIVE record decoded alone
+        #expect(list("/bsd") == ["user.a b"])
+        // an O_PATH descriptor: EBADF
+        let pfd = box.open("/plain", 0o10000000)
+        try #require(pfd >= 65536)
+        #expect(dkl_test_syscall_fds(13, 1, reg(pfd), addr(b), 4096, 0, 0, 0) == -9)
+        #expect(dkl_test_syscall_fds(10, 1, reg(pfd), box.c("user.bin"), addr(b), 16, 0, 0) == -9)
+        #expect(dkl_test_syscall_fds(7, 1, reg(pfd), box.c("user.bin"), addr(b), 1, 0, 0) == -9)
+        #expect(dkl_test_syscall_fds(16, 1, reg(pfd), box.c("user.bin"), 0, 0, 0, 0) == -9)
+        _ = sys_fd_close(pfd)
+
+        // file capabilities: kept by a copy-up, gone with a write, a truncation or a chown (Linux's killpriv)
+        let capHeld = box.open("/cap")  // (the image's file, opened before it is copied up and written)
+        try #require(capHeld >= 65536)
+        let w = box.open("/cap", 1)
+        try #require(w >= 0)
+        #expect(get("/cap", "security.capability").0 == 3)
+        #expect(sys(64, reg(w), box.c("x"), 1) == 1)
+        #expect(get("/cap", "security.capability").0 == -61 && get("/cap", "user.k").0 == 1)
+        _ = sys_fd_close(w)
+        // the image's file opened before: its copy's, the copy removed too
+        #expect(sys(35, atFdcwd, box.c("/cap"), 0) == 0)
+        #expect(dkl_test_syscall_fds(10, 1, reg(capHeld), box.c("security.capability"), addr(b), 16, 0, 0) == -61)
+        #expect(dkl_test_syscall_fds(10, 1, reg(capHeld), box.c("user.k"), addr(b), 16, 0, 0) == 1)
+        _ = sys_fd_close(capHeld)
+        #expect(sys(45, box.c("/cap2"), 0) == 0 && get("/cap2", "security.capability").0 == -61)  // truncate
+        #expect(sys(54, atFdcwd, box.c("/cap3"), 0, 0, 0) == 0 && get("/cap3", "security.capability").0 == -61)  // fchownat
+        #expect(get("/cap3", "user.k").0 == 1)
+
+        // another's ids, without CAP_SYS_ADMIN: no trusted.*, and t (0600, root's) not readable, by path nor
+        // through a descriptor opened before (the image's file, the store's)
+        let tfd = box.open("/t")
+        let ffd = box.open("/f")
+        try #require(tfd >= 65536 && ffd >= 0 && ffd < 65536)
+        #expect(sys(147, 1000, 1000, 1000) == 0)  // setresuid
+        #expect(list("/t") == ["user.u"] && get("/t", "trusted.t").0 == -61 && get("/t", "user.u").0 == -13)
+        #expect(dkl_test_syscall_fds(10, 1, reg(tfd), box.c("user.u"), addr(b), 16, 0, 0) == -13)
+        #expect(dkl_test_syscall_fds(10, 1, reg(ffd), box.c("user.bin"), addr(b), 16, 0, 0) == -13)
+        #expect(dkl_test_syscall_fds(13, 1, reg(tfd), addr(b), 4096, 0, 0, 0) == 7)  // ("user.u": a listing needs no permission)
+        _ = sys_fd_close(tfd)
+        _ = sys_fd_close(ffd)
+    }
+
+    // more names than listxattr's 64 KB: E2BIG for one who sees them all (the size alone asked for: given),
+    // only those seen counted (trusted.* not, without CAP_SYS_ADMIN); a commit writes them all
+    @Test func manyExtendedAttributes() throws {
+        let s = Store()
+        let names = (0..<270).map { String(format: "user.%03d", $0) + String(repeating: "n", count: 246) }
+        let hidden = (0..<270).map { String(format: "trusted.%03d", $0) + String(repeating: "n", count: 243) }
+        let size = names.reduce(0) { $0 + $1.utf8.count + 1 }
+        try tarBytes([
+            ("PaxHeader", "x", pax(names.map { ("SCHILY.xattr." + $0, Data("v".utf8)) })), ("many", "0", Data()),
+            ("PaxHeader", "x", pax(hidden.map { ("SCHILY.xattr." + $0, Data("v".utf8)) } + [("SCHILY.xattr.user.v", Data("v".utf8))])), ("hid", "0", Data()),
+        ]).write(to: URL(fileURLWithPath: s.base + "/many.tar"))
+        try #require(s.importLayer(nil, s.base + "/many.tar", as: "one") == nil)
+        var diff = [CChar](repeating: 0, count: 65)
+        var chain = [CChar](repeating: 0, count: 65)
+        var err = [CChar](repeating: 0, count: 512)
+        do {
+            let box = storeBox(s.chain("one"))
+            defer {
+                dkl_test_overlay_close()
+                dkl_root_destroy(box.base + "/store")
+            }
+            let b = box.buf(1 << 17)
+            #expect(sys(11, box.c("/many"), addr(b), 0) == Int64(size))
+            #expect(sys(11, box.c("/many"), addr(b), 65536) == -7 && sys(11, box.c("/many"), addr(b), 1 << 17) == -7)  // E2BIG
+            #expect(sys(11, box.c("/many"), addr(b), 4096) == -34)  // ERANGE
+            try #require(sys(53, atFdcwd, box.c("/many"), 0o600) == 0)  // (copied up)
+            #expect(sys(11, box.c("/many"), addr(b), 0) == Int64(size))
+            try #require(dkl_layer_commit(s.chain("one"), box.base + "/store", s.chains, &diff, &chain, &err, err.count) == 0, "\(text(err))")
+        }
+        let box = storeBox("\(s.chains)/\(text(chain))")
+        defer {
+            dkl_test_overlay_close()
+            dkl_root_destroy(box.base + "/store")
+        }
+        let b = box.buf(65536)
+        #expect(sys(11, box.c("/many"), addr(b), 0) == Int64(size))  // (the committed layer's: every name)
+        #expect(getx(box, b, "/many", names[269]) == (1, Array("v".utf8)))
+        #expect(sys(11, box.c("/hid"), addr(b), 65536) == -7)
+        #expect(sys(147, 1000, 1000, 1000) == 0)  // setresuid
+        #expect(listx(box, b, "/hid") == ["user.v"])
+    }
+
+    // an archive's "./" attributes extracted onto a container's root (docker cp to /): the root's own from then
+    // on, beside the image root's, copied in first
+    @Test func rootAttributesFromAnArchive() throws {
+        let s = Store()
+        try xattrLayers(s)
+        let box = storeBox(s.chain("two"))
+        defer {
+            dkl_test_overlay_close()
+            dkl_root_destroy(box.base + "/store")
+        }
+        let tar = s.base + "/root.tar"
+        try tarBytes([("PaxHeader", "x", pax([("SCHILY.xattr.user.copied", Data("c".utf8))])), ("./", "5", Data())]).write(to: URL(fileURLWithPath: tar))
+        var err = [CChar](repeating: 0, count: 512)
+        try #require(dkl_store_put(s.chain("two"), box.base + "/store", "/", tar, -1, -1, -1, 1, &err, err.count) == 0, "\(text(err))")
+        let b = box.buf(65536)
+        #expect(Set(listx(box, b, "/") ?? []) == ["user.copied", "user.root"])
+        #expect(getx(box, b, "/", "user.copied") == (1, Array("c".utf8)))
+        #expect(sys(14, box.c("/"), box.c("user.copied")) == 0 && sys(14, box.c("/"), box.c("user.root")) == 0 && listx(box, b, "/") == [])
+    }
+
+    // an open directory removed keeps its inode, as Linux's does till the last close: its stat (a directory, no
+    // link) and its extended attributes, read, set and removed through the descriptor. A store's directory; an
+    // image's copied up through the descriptor; an image's copied up by its path after it was opened
+    @Test func removedDirectoryExtendedAttributes() throws {
+        let s = Store()
+        try tarBytes([
+            ("PaxHeader", "x", pax([("SCHILY.xattr.user.img", Data("i".utf8))])), ("a/", "5", Data()),
+            ("PaxHeader", "x", pax([("SCHILY.xattr.user.img", Data("i".utf8))])), ("b/", "5", Data()),
+        ]).write(to: URL(fileURLWithPath: s.base + "/dirs.tar"))
+        try #require(s.importLayer(nil, s.base + "/dirs.tar", as: "one") == nil)
+        let box = storeBox(s.chain("one"))
+        defer {
+            dkl_test_overlay_close()
+            dkl_root_destroy(box.base + "/store")
+        }
+        let b = box.buf(65536)
+        let st = box.buf(128)
+        func fget(_ fd: Int32, _ name: String) -> Int64 { dkl_test_syscall_fds(10, 1, reg(fd), box.c(name), addr(b), 16, 0, 0) }
+        func flist(_ fd: Int32) -> Set<String>? {
+            let r = dkl_test_syscall_fds(13, 1, reg(fd), addr(b), 4096, 0, 0, 0)
+            guard r >= 0 else { return nil }
+            return Set(String(decoding: UnsafeRawBufferPointer(start: b, count: Int(r)), as: UTF8.self).split(separator: "\0").map(String.init))
+        }
+        func fset(_ fd: Int32, _ name: String) -> Int64 { dkl_test_syscall_fds(7, 1, reg(fd), box.c(name), box.c("v"), 1, 0, 0) }
+        func fremove(_ fd: Int32, _ name: String) -> Int64 { dkl_test_syscall_fds(16, 1, reg(fd), box.c(name), 0, 0, 0, 0) }
+        func fstat(_ fd: Int32) -> LinuxStat? { dkl_test_syscall_fds(80, 1, reg(fd), addr(st), 0, 0, 0, 0) == 0 ? LinuxStat(st) : nil }
+        func removed(_ fd: Int32, _ path: String, before: Set<String>) throws {
+            let was = try #require(fstat(fd))
+            #expect(sys(35, atFdcwd, box.c(path), 0x200) == 0)  // rmdir
+            let now = try #require(fstat(fd))
+            #expect(now.mode == was.mode && now.ino == was.ino && now.nlink == 0, "\(path): \(now.mode) \(now.ino) \(now.nlink)")
+            #expect(flist(fd) == before, "\(path)")
+            #expect(fget(fd, "user.set") == 1, "\(path)")
+            #expect(fset(fd, "user.after") == 0 && fget(fd, "user.after") == 1, "\(path)")
+            #expect(fremove(fd, "user.set") == 0 && fget(fd, "user.set") == -61, "\(path)")
+            #expect(flist(fd) == before.subtracting(["user.set"]).union(["user.after"]), "\(path)")
+            _ = sys_fd_close(fd)
+        }
+        // the store's directory
+        #expect(sys(34, atFdcwd, box.c("/sd"), 0o750) == 0)
+        let sd = box.open("/sd", 0o200000)
+        try #require(sd >= 65536)
+        #expect(fset(sd, "user.set") == 0)
+        try removed(sd, "/sd", before: ["user.set"])
+        // the image's, copied up by fsetxattr through the descriptor
+        let a = box.open("/a", 0o200000)
+        try #require(a >= 65536)
+        #expect(fset(a, "user.set") == 0)
+        try removed(a, "/a", before: ["user.img", "user.set"])
+        // the image's, opened before its path's setxattr copies it up
+        let bd = box.open("/b", 0o200000)
+        try #require(bd >= 65536)
+        #expect(sys(5, box.c("/b"), box.c("user.set"), box.c("v"), 1, 0) == 0)
+        try removed(bd, "/b", before: ["user.img", "user.set"])
+    }
+
+    // the guest's setxattr and removexattr in a store: an image's file copied up with its attributes, the new one
+    // beside them (EEXIST, ENODATA by the flags); a store's directory's through its descriptor; trusted.* root's
+    @Test func setExtendedAttributes() throws {
+        let s = Store()
+        try xattrLayers(s)
+        let box = storeBox(s.chain("two"))
+        defer {
+            dkl_test_overlay_close()
+            dkl_root_destroy(box.base + "/store")
+        }
+        let b = box.buf(65536)
+        #expect(sys(5, box.c("/f"), box.c("user.new"), box.c("v"), 1, 0) == 0)
+        #expect(Set(listx(box, b, "/f") ?? []) == Set(fNames + ["user.new"]))
+        #expect(getx(box, b, "/f", "user.bin") == (5, [0x61, 0, 0x62, 0x0a, 0x63]))
+        #expect(sys(5, box.c("/f"), box.c("user.new"), box.c("v"), 1, 1) == -17)  // XATTR_CREATE
+        #expect(sys(5, box.c("/f"), box.c("user.none"), box.c("v"), 1, 2) == -61)  // XATTR_REPLACE
+        #expect(sys(14, box.c("/f"), box.c("user.bin")) == 0 && sys(14, box.c("/f"), box.c("user.bin")) == -61)
+        #expect(sys(5, box.c("/f"), box.c("trusted.x"), box.c("v"), 1, 0) == 0)
+        #expect(sys(5, box.c("/f"), box.c("user."), box.c("v"), 1, 0) == -22)
+        #expect(sys(5, box.c("/f"), box.c("other.x"), box.c("v"), 1, 0) == -95)
+        #expect(sys(34, atFdcwd, box.c("/sd"), 0o755) == 0)
+        let fd = box.open("/sd", 0o200000)  // O_DIRECTORY: the store's directory, a vfd
+        defer { _ = sys_fd_close(fd) }
+        #expect(dkl_test_syscall_fds(7, 1, reg(fd), box.c("user.dir"), box.c("d"), 1, 0, 0) == 0)  // fsetxattr
+        #expect(getx(box, b, "/sd", "user.dir") == (1, Array("d".utf8)))
+        #expect(dkl_test_syscall_fds(16, 1, reg(fd), box.c("user.dir"), 0, 0, 0, 0) == 0)  // fremovexattr
+        #expect(listx(box, b, "/sd") == [])
+        // the image's directory, through its descriptor: copied up first
+        let dd = box.open("/d", 0o200000)
+        defer { _ = sys_fd_close(dd) }
+        #expect(dkl_test_syscall_fds(7, 1, reg(dd), box.c("user.more"), box.c("m"), 1, 0, 0) == 0)
+        #expect(Set(listx(box, b, "/d") ?? []) == ["user.dir", "user.more"])
+        // the root: the image's attributes copied in by the first change, its own after, none of them too; a
+        // first change that fails copies nothing, nor marks the root
+        func rootFlags() -> UInt32 {
+            var st: OpaquePointer?
+            var a = ns_attr()
+            guard ns_open(box.base + "/store", 0, &st) == 0 else { return 0xffff_ffff }
+            defer { ns_close(st) }
+            return ns_getattr(st, 1, &a) == 0 ? a.flags : 0xffff_ffff
+        }
+        #expect(sys(14, box.c("/"), box.c("user.missing")) == -61 && sys(5, box.c("/"), box.c("user.none"), box.c("v"), 1, 2) == -61)
+        #expect(sys(5, box.c("/"), box.c("user.root"), box.c("v"), 1, 1) == -17 && rootFlags() & UInt32(NS_XATTRS) == 0)
+        #expect(sys(14, box.c("/"), box.c("user.root")) == 0 && listx(box, b, "/") == [] && rootFlags() & UInt32(NS_XATTRS) != 0)
+        #expect(sys(14, box.c("/"), box.c("user.root")) == -61 && getx(box, b, "/", "user.root").0 == -61)
+        #expect(sys(5, box.c("/"), box.c("user.r2"), box.c("v"), 1, 0) == 0 && listx(box, b, "/") == ["user.r2"])
+    }
+
+    // a store's extended attributes made a layer (dkl_layer_commit: SCHILY.xattr records, the NTFS ones as
+    // the MSWINDOWS and LIBARCHIVE records they came from) and read back from its chain
+    @Test func committedExtendedAttributes() throws {
+        let s = Store()
+        try xattrLayers(s)
+        var diff = [CChar](repeating: 0, count: 65)
+        var chain = [CChar](repeating: 0, count: 65)
+        var err = [CChar](repeating: 0, count: 512)
+        do {
+            let box = storeBox(s.chain("two"))
+            defer {
+                dkl_test_overlay_close()
+                dkl_root_destroy(box.base + "/store")
+            }
+            try #require(sys(53, atFdcwd, box.c("/f"), 0o600) == 0 && sys(53, atFdcwd, box.c("/n"), 0o600) == 0)  // (copied up)
+            try #require(dkl_layer_commit(s.chain("two"), box.base + "/store", s.chains, &diff, &chain, &err, err.count) == 0, "\(text(err))")
+        }
+        let box = storeBox("\(s.chains)/\(text(chain))")
+        defer {
+            dkl_test_overlay_close()
+            dkl_root_destroy(box.base + "/store")
+        }
+        let b = box.buf(65536)
+        #expect(box.stat("/f").map { $0.mode & 0o7777 } == 0o600)  // (the committed layer's f)
+        #expect(Set(listx(box, b, "/f") ?? []) == Set(fNames))
+        #expect(getx(box, b, "/f", "user.bin") == (5, [0x61, 0, 0x62, 0x0a, 0x63]))
+        #expect(getx(box, b, "/f", "user.empty").0 == 0)
+        #expect(getx(box, b, "/f", "system.ntfs_attrib") == (4, [32, 0, 0, 0]))
+        #expect(getx(box, b, "/f", "system.ntfs_acl") == (Int64(securityDescriptor.count), Array(securityDescriptor)))
+        let crtime = UInt64(11_644_473_601) * 10_000_000 + 5_000_000
+        #expect(getx(box, b, "/f", "system.ntfs_crtime") == (8, withUnsafeBytes(of: crtime.littleEndian, Array.init)))
+        // a name with "=" (a LIBARCHIVE record, the name escaped) and a creation time before 1970, as they were
+        #expect(Set(listx(box, b, "/n") ?? []) == ["user.a=b", "user.100%"])
+        #expect(getx(box, b, "/n", "user.a=b") == (2, Array("hi".utf8)) && getx(box, b, "/n", "user.100%") == (1, Array("p".utf8)))
+        let before = UInt64(11_644_473_600) * 10_000_000 - 2_500_000
+        #expect(getx(box, b, "/n", "system.ntfs_crtime") == (8, withUnsafeBytes(of: before.littleEndian, Array.init)))
+    }
+}
+
 @Suite struct LayerTests {
+    // an archive extracted into a store (docker cp, ADD) sets the attributes its records carry (a POSIX ACL not), the
+    // directory itself's (".") too
+    @Test func extractedExtendedAttributes() throws {
+        let s = Store()
+        let tar = tarBytes([
+            ("PaxHeader", "x", pax([("SCHILY.xattr.user.top", Data("t".utf8))])), ("./", "5", Data()),
+            (
+                "PaxHeader", "x",
+                pax([("SCHILY.xattr.user.a", Data("1".utf8)), ("SCHILY.xattr.trusted.b", Data("2".utf8)), ("SCHILY.xattr.system.posix_acl_access", acl)])
+            ), ("f", "0", Data("x".utf8)),
+        ])
+        try tar.write(to: URL(fileURLWithPath: s.base + "/put.tar"))
+        let dir = s.dir("vol")
+        var st: OpaquePointer?
+        try #require(ns_open(dir, 1, &st) == 0)
+        ns_close(st)
+        var err = [CChar](repeating: 0, count: 512)
+        try #require(dkl_store_put(nil, dir, "/", s.base + "/put.tar", -1, -1, -1, 0, &err, err.count) == 0, "\(text(err))")
+        try #require(ns_open(dir, 0, &st) == 0)
+        defer { ns_close(st) }
+        var f: UInt64 = 0
+        try #require(ns_lookup(st, UInt64(NS_ROOT), "f", 1, &f) == 0)
+        var v = [UInt8](repeating: 0, count: 16)
+        #expect(ns_getxattr(st, UInt64(NS_ROOT), "user.top", &v, v.count) == 1 && v[0] == UInt8(ascii: "t"))
+        #expect(ns_getxattr(st, f, "user.a", &v, v.count) == 1 && v[0] == UInt8(ascii: "1"))
+        #expect(ns_getxattr(st, f, "trusted.b", &v, v.count) == 1 && v[0] == UInt8(ascii: "2"))
+        #expect(ns_getxattr(st, f, "system.posix_acl_access", &v, v.count) == -61)  // (a POSIX ACL: not kept)
+    }
+
     @Test func exportReconstructsDiffWithoutDuplicatingFileBodies() throws {
         let s = Store()
         var bytes = Data(count: (1 << 20) + 17)
@@ -305,14 +725,15 @@ extension Engine {
     }
 }
 
-// a tar of (name, type, data) entries as ustar has them, two zero blocks after
-private func tarBytes(_ entries: [(String, Character, Data)]) -> Data {
+// a tar of (name, type, data) entries as ustar has them, two zero blocks after (links: a link's target by its name)
+private func tarBytes(_ entries: [(String, Character, Data)], links: [String: String] = [:], modes: [String: String] = [:]) -> Data {
     var out = Data()
     for (name, type, data) in entries {
         var h = [UInt8](repeating: 0, count: 512)
         func put(_ s: String, _ at: Int) { for (i, b) in s.utf8.enumerated() { h[at + i] = b } }
         put(name, 0)
-        put("0000644", 100)
+        if let l = links[name] { put(l, 157) }
+        put(modes[name] ?? (type == "5" ? "0000755" : "0000644"), 100)
         put("0000000", 108)
         put("0000000", 116)
         put(String(format: "%011o", data.count), 124)
@@ -327,4 +748,16 @@ private func tarBytes(_ entries: [(String, Character, Data)]) -> Data {
         out += h + data + Data(count: (512 - data.count % 512) % 512)
     }
     return out + Data(count: 1024)
+}
+
+// a PAX extended header's data: "len key=value\n" records, the value's bytes as they are
+private func pax(_ records: [(String, Data)]) -> Data {
+    var out = Data()
+    for (k, v) in records {
+        let body = 1 + k.utf8.count + 1 + v.count + 1  // " key=value\n"
+        var len = body + 1
+        while String(len).count + body > len { len += 1 }
+        out += Data("\(len) \(k)=".utf8) + v + Data("\n".utf8)
+    }
+    return out
 }

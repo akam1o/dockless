@@ -853,11 +853,16 @@ int ov_ns_entry(int dirfd, const char *guest, int follow, uint64_t *ino, struct 
   struct ovr o;
   int r = ov_at(dirfd, guest, follow, &o);
   if (r) return r;
-  if (o.held == 3 || (o.held && !ov_still(&o))) return -2;
-  if (o.where == 0) return -2;
-  if (o.where == 2 && (r = ov_copy_up(o.canon, o.cl))) return r;
-  if ((r = ov_ns_walk(o.canon, o.cl, ino))) return -2;
+  if ((r = ov_ns_entry_of(&o, ino))) return r;
   return st ? ov_ns_getattr(*ino, st) : 0;
+}
+// the same for an entry of the layers' looked up already (ov_at's 0)
+int ov_ns_entry_of(const struct ovr *o, uint64_t *ino) {
+  int r;
+  if (o->held == 3 || (o->held && !ov_still(o))) return -2;
+  if (o->where == 0) return -2;
+  if (o->where == 2 && (r = ov_copy_up(o->canon, o->cl))) return r;
+  return ov_ns_walk(o->canon, o->cl, ino) ? -2 : 0;
 }
 // a guest's stat of an entry of root's (o where 1), as both layers have it
 void ov_upper_lstat(const struct ovr *o, struct lstat *l) {
@@ -919,7 +924,12 @@ static int ns_copy_up(const char *c, size_t n, const struct idx_ent *e) {
   }
   size_t tl = 0;
   const char *t = S_ISLNK(l.mode) ? idx_link(e, &tl) : NULL;
-  r = ns_make(s, parent, name, nl, l.mode, l.uid, l.gid, l.rdev, id, t, tl, &ino);
+  // the image's extended attributes, the store's from now on, made with the entry (none seen without the others)
+  struct ns_xattr *xs;
+  size_t nxa;
+  if ((r = idx_xattrs(e, &xs, &nxa))) { if (id) unlink(h); return r; }
+  r = ns_make_x(s, parent, name, nl, l.mode, l.uid, l.gid, l.rdev, id, t, tl, xs, nxa, &ino);
+  free(xs);
   if (r) { if (id) unlink(h); ov_bump(); return r == -17 ? 0 : r; }  // (EEXIST: copied up meanwhile, by another)
   if (id) ns_mark(h, ino);
   if (!S_ISREG(l.mode)) ns_utimes(s, ino, l.atime * 1000000000 + l.atime_ns, l.mtime * 1000000000 + l.mtime_ns);

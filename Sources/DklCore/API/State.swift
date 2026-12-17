@@ -237,10 +237,12 @@ final class Ctr: @unchecked Sendable {
     var short: String { String(id.prefix(12)) }
     var cdir: String { Store.containerDir(short) }
     var rootfs: String { Store.rootfs(short) }
-    // the persisted lower table (nil for an older plain root without layers)
+    // the persisted lower table (nil for an older plain root without layers). A root without layers has
+    // chains/empty, made again here when it is of a format before this dockless's (no pull remakes it)
     var lower: String? {
         let s = ((try? String(contentsOfFile: "\(cdir)/lower", encoding: .utf8)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return s.isEmpty ? nil : s
+        if s.isEmpty { return nil }
+        return s == "\(Store.home)/chains/empty" ? ((try? Store.effectiveLower(nil)) ?? s) : s
     }
     var log: String { "\(cdir)/api.log" }
     var tty: Bool { config["Tty"] as? Bool ?? false }

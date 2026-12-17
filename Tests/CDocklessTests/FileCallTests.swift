@@ -353,7 +353,7 @@ extension Engine {
             #expect(sys(9, b.c("/f"), b.c("system.posix_acl_access"), addr(buf), 256) == -61)
             #expect(sys(11, b.c("/f"), addr(buf), 256) == 0)  // listxattr: none
             #expect(sys(5, b.c("/f"), b.c("user.a"), addr(buf), 1, 0) == -95)  // setxattr: EOPNOTSUPP
-            #expect(sys(14, b.c("/f"), b.c("user.a")) == -61)  // removexattr
+            #expect(sys(14, b.c("/f"), b.c("user.a")) == -95)  // removexattr: EOPNOTSUPP too
             #expect(sys(8, b.c("/none"), b.c("user.a"), addr(buf), 256) == -2)  // the file first
             let fd = b.open("/f", 0)
             defer { sys_close(fd) }

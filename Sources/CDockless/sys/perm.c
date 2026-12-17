@@ -314,6 +314,10 @@ int64_t perm_gate(ctx_t *c) {
   int fd_only = nr == 52 || nr == 55 || (nr == 54 && !c->args->path[1][0] && (x[4] & 0x1000));
   switch (nr) {
     case 5: case 6: case 8: case 9: case 11: case 12: case 14: case 15: case 43:  // (the l- ones: the link's own)
+      if (nr == 5 || nr == 6 || nr == 14 || nr == 15) {  // (setxattr's and removexattr's arguments first, as Linux copies them)
+        char name[257];
+        if ((r = sys_xattr_args(nr <= 6, x[1], x[2], x[3], x[4], name, NULL))) break;
+      }
       r = x[0] ? search_ok(&w, -100, c->args->path[0], nr != 6 && nr != 9 && nr != 12 && nr != 15) : 0; break;
     case 78: r = x[1] ? search_ok(&w, (int)x[0], c->args->path[1], 0) : 0; break;
     case 79: r = x[1] ? search_ok(&w, (int)x[0], c->args->path[1], !(x[3] & 0x100)) : 0; break;
@@ -412,6 +416,28 @@ int perm_watch(const char *path, uint32_t mask) {
   if (r || (w.caps & 0x1b) == 0x1b) return r;
   struct lstat l;
   return sys_stat_at(-100, path, follow ? 0 : 0x100, &l, &sp) || sp ? 0 : may(&w, &l, 4);
+}
+// reading a file's user.* extended attribute: the caller's read permission on it (0 or -EACCES)
+int perm_read(const struct lstat *l) {
+  struct who w;
+  who_now(&w, 0);
+  return may(&w, l, 4);
+}
+// setting or removing a file's extended attribute name: Linux's xattr_permission for a write (trusted.* CAP_SYS_ADMIN's;
+// user.* only on a regular file or a directory, a sticky directory's its owner's or CAP_FOWNER's, and with write
+// permission, as a name of no namespace), then commoncap's (security.capability CAP_SETFCAP's, another security.*
+// CAP_SYS_ADMIN's) and ntfs-3g's (system.ntfs_* the owner's or CAP_FOWNER's): 0, -EPERM or -EACCES
+int perm_xattr_write(const struct lstat *l, const char *name) {
+  struct who w;
+  who_now(&w, 0);
+  if (!strncmp(name, "security.", 9)) return has(&w, strcmp(name, "security.capability") ? 21 : 31) ? 0 : -1;
+  if (!strncmp(name, "system.", 7)) return strncmp(name, "system.ntfs_", 12) || owner_or(&w, l) ? 0 : -1;
+  if (!strncmp(name, "trusted.", 8)) return has(&w, 21) ? 0 : -1;
+  if (!strncmp(name, "user.", 5)) {
+    if (!S_ISREG(l->mode) && !S_ISDIR(l->mode)) return -1;
+    if (S_ISDIR(l->mode) && (l->mode & S_ISVTX) && !owner_or(&w, l)) return -1;
+  }
+  return may(&w, l, 2);
 }
 // exec: the caller's x on the program (root's CAP_DAC_OVERRIDE only with some x bit), each directory on
 // the way searchable (path: none for a descriptor's file)

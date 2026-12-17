@@ -1216,6 +1216,8 @@ int vm_syscall(vtask_t *t) {
           if (g == -100 || g < 0) continue;
           int h = fd_host(p, g);
           if (h < 0) bad = 1;
+          // (an O_PATH descriptor's extended attributes: EBADF, as Linux's fdget; an image's file's, sys/vfd.c's)
+          else if ((nr == 7 || nr == 10 || nr == 13 || nr == 16) && h < HREF_MAX && hopath[h]) bad = 1;
           else if (npin < 6) { href_get(h); pinned[npin++] = h; }  // a close on another thread must not free the number mid-call
           a[k] = (uint64_t)(int64_t)h;
         }

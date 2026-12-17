@@ -5,7 +5,8 @@
 static int dk_xattrs(const struct stat *st, const char *path, int fd);
 static int dk_xattrs_list(const char *path, int fd);
 static uint32_t setid_kill(uint32_t m);
-static void setid_remember(const struct stat *st);
+static void watch_add(const struct stat *st, uint8_t why);
+#define setid_remember(st) watch_add(st, 1)
 static void host_ids_init(void);
 static void guest_owner_m(const struct stat *st, const char *path, int fd, uint32_t *u, uint32_t *g, int have);
 static int needs_record(mode_t m, int dir);
@@ -409,63 +410,93 @@ void ids_set_owner_path(const char *path, uint32_t u, uint32_t g) {
   guest_owner(&st, path, -1, &cu, &cg);
   if (cu != u || cg != g) record_owner(path, -1, u, g, &st);
 }
+// A file's capabilities (security.capability, which only a name store's file has: a layer's, copied up) go
+// when it is written to, truncated or given another owner, by any process, as Linux's killpriv takes them
+#define CAPS_XATTR "security.capability"
+static int caps_has(const char *path, int fd) {
+  uint64_t ino;
+  return ns_ino_of(path, fd, &ino) && ns_getxattr(ov_ns(), ino, CAPS_XATTR, NULL, 0) >= 0;
+}
+static void caps_take(const char *path, int fd) {
+  uint64_t ino;
+  if (ns_ino_of(path, fd, &ino)) ns_removexattr(ov_ns(), ino, CAPS_XATTR);
+}
 // chown: also takes a file's setuid bit away, and setgid with group execute, as Linux does for root
-// too and with both ids -1
+// too and with both ids -1; and its capabilities
 int set_owner(const char *path, int fd, int64_t u, int64_t g) {
   struct stat st;
   int r = record_owner(path, fd, u, g, &st);
   if (!r && !S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode)) r = setid_take(path, fd, &st);
+  if (!r && S_ISREG(st.st_mode) && caps_has(path, fd)) caps_take(path, fd);
   return r;
 }
 
 // A write or a truncation by a process without CAP_FSETID effective (one whose fs uid is not 0, or that capset dropped it) takes the set-ID
-// bits away too. The bits are only recorded (the Mac never sees them), so dockless does it: a file that has
-// them is remembered by identity when it is opened for writing or given them, and a write to it by such
-// a process takes them away. Nearly always none is remembered, and a write costs one load.
+// bits away too, and one by any process the capabilities. The bits are only recorded (the Mac never sees them), and the capabilities
+// are the store's, so dockless does it: a file that has them is remembered by identity when it is opened for writing or given them
+// (why: 1 the set-ID bits, 2 the capabilities), and a write to it takes them away. Nearly always none is remembered, and a write
+// costs one load.
 #define SW_SIZE 32
-static struct { dev_t dev; ino_t ino; } swatch[SW_SIZE];
+static struct { dev_t dev; ino_t ino; uint8_t why; } swatch[SW_SIZE];
 static int swatch_n, swatch_next;  // remembered; once full, the slot the next one takes (the oldest's)
 static os_unfair_lock sw_lock = OS_UNFAIR_LOCK_INIT;
-static void setid_remember(const struct stat *st) {
+static void watch_add(const struct stat *st, uint8_t why) {
   os_unfair_lock_lock(&sw_lock);
   int i = 0;
   while (i < swatch_n && !(swatch[i].dev == st->st_dev && swatch[i].ino == st->st_ino)) i++;
   if (i == swatch_n) {
     if (swatch_n < SW_SIZE) i = swatch_n;
     else { i = swatch_next; swatch_next = (swatch_next + 1) % SW_SIZE; }
-    swatch[i].dev = st->st_dev; swatch[i].ino = st->st_ino;
+    swatch[i].dev = st->st_dev; swatch[i].ino = st->st_ino; swatch[i].why = 0;
     if (i == swatch_n) __atomic_store_n(&swatch_n, swatch_n + 1, __ATOMIC_RELEASE);
   }
+  swatch[i].why |= why;
   os_unfair_lock_unlock(&sw_lock);
 }
-static int setid_forget(const struct stat *st) {  // whether it was remembered
+// what of mask was remembered of the file, forgotten now (the file too, once nothing is left)
+static uint8_t watch_take(const struct stat *st, uint8_t mask) {
   os_unfair_lock_lock(&sw_lock);
   int i = 0;
   while (i < swatch_n && !(swatch[i].dev == st->st_dev && swatch[i].ino == st->st_ino)) i++;
-  int had = i < swatch_n;
-  if (had) { swatch[i] = swatch[swatch_n - 1]; __atomic_store_n(&swatch_n, swatch_n - 1, __ATOMIC_RELEASE); }
+  uint8_t had = i < swatch_n ? swatch[i].why & mask : 0;
+  if (had && !(swatch[i].why &= (uint8_t)~mask)) { swatch[i] = swatch[swatch_n - 1]; __atomic_store_n(&swatch_n, swatch_n - 1, __ATOMIC_RELEASE); }
   os_unfair_lock_unlock(&sw_lock);
   return had;
 }
 // a file just opened for writing (truncated, when O_TRUNC)
 void setid_opened(int fd, int truncated) {
   struct stat st;
-  if (fstat(fd, &st) || !S_ISREG(st.st_mode) || !setid_kill(guest_mode(&st, NULL, fd))) return;
-  if (truncated && !dkl_cap(CAPS, CAP_FSETID)) setid_take(NULL, fd, &st);  // (kept by CAP_FSETID effective, as Linux's)
-  else setid_remember(&st);
+  if (fstat(fd, &st) || !S_ISREG(st.st_mode)) return;
+  int setid = setid_kill(guest_mode(&st, NULL, fd)) != 0, caps = caps_has(NULL, fd);
+  if (truncated && caps) { caps_take(NULL, fd); caps = 0; }
+  if (truncated && setid && !dkl_cap(CAPS, CAP_FSETID)) { setid_take(NULL, fd, &st); setid = 0; }  // (kept by CAP_FSETID effective, as Linux's)
+  if (setid || caps) watch_add(&st, (uint8_t)(setid | caps << 1));
 }
 // fd was just written to or truncated
 void setid_written(int fd) {
   struct stat st;
-  if (!__atomic_load_n(&swatch_n, __ATOMIC_ACQUIRE) || dkl_cap(CAPS, CAP_FSETID) || fstat(fd, &st) || !setid_forget(&st)) return;
-  setid_take(NULL, fd, &st);
+  if (!__atomic_load_n(&swatch_n, __ATOMIC_ACQUIRE) || fstat(fd, &st)) return;
+  uint8_t took = watch_take(&st, dkl_cap(CAPS, CAP_FSETID) ? 2 : 3);
+  if (took & 2) caps_take(NULL, fd);
+  if (took & 1) setid_take(NULL, fd, &st);
+}
+// the store's inode ino was just given capabilities: a write through a descriptor opened before takes them too
+void caps_given(uint64_t ino) {
+  struct ns_attr a;
+  struct stat st;
+  char hp[1200];
+  if (ns_getattr(ov_ns(), ino, &a) || !a.data) return;
+  ns_data_path(ns_tree(ov_ns(), ino), a.data, hp, sizeof hp);
+  if (!lstat(hp, &st) && S_ISREG(st.st_mode)) watch_add(&st, 2);
 }
 // path was just truncated
 void setid_truncated(const char *path) {
   struct stat st;
-  if (dkl_cap(CAPS, CAP_FSETID) || lstat(path, &st) || !S_ISREG(st.st_mode)) return;
-  setid_forget(&st);
-  setid_take(path, -1, &st);
+  if (lstat(path, &st) || !S_ISREG(st.st_mode)) return;
+  int fsetid = dkl_cap(CAPS, CAP_FSETID);
+  watch_take(&st, fsetid ? 2 : 3);
+  if (caps_has(path, -1)) caps_take(path, -1);
+  if (!fsetid) setid_take(path, -1, &st);
 }
 // a file just made with set-ID bits in its mode: the Mac's open leaves them out, Linux keeps them (the
 // rest of the mode is as the Mac's open made it, through the umask)
