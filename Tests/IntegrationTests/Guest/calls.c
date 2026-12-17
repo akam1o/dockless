@@ -326,17 +326,22 @@ int main(int argc, char **argv) {
     printf("other level %d %s %d %s %d %s\n", b1, strerror(f1), b2, strerror(f2), b3, strerror(errno));
     return 0;
   }
-  // timerfd: a 20 ms timer repeating every 10 ms, read after ~55 ms: several expirations
+  // timerfd: a 20 ms timer repeating every 10 ms, read after ~55 ms: several expirations (no more than the
+  // time that went by allows: a loaded machine sleeps longer)
   int t = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC);
   struct itimerspec its = {{0, 10000000}, {0, 20000000}}, cur;
+  struct timespec t0, t1;
+  clock_gettime(CLOCK_MONOTONIC, &t0);
   timerfd_settime(t, 0, &its, NULL);
   struct pollfd pf = {t, POLLIN, 0};
   int ready = poll(&pf, 1, 1000);
   usleep(35000);
   uint64_t n = 0;
   read(t, &n, 8);
+  clock_gettime(CLOCK_MONOTONIC, &t1);
+  long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
   timerfd_gettime(t, &cur);
-  printf("timer=%d,%d,%d ", ready, n >= 3 && n <= 6, cur.it_interval.tv_nsec == 10000000);
+  printf("timer=%d,%d,%d ", ready, n >= 3 && (long)n <= (ms - 20) / 10 + 2, cur.it_interval.tv_nsec == 10000000);
   struct itimerspec off = {{0, 0}, {0, 0}};
   timerfd_settime(t, 0, &off, NULL);
   int nb = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK);

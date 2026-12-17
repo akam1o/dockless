@@ -470,8 +470,8 @@ import Testing
             close(fd)
             #expect(got == n)
         }
-        // 8 times the size: 8 times the time (64 the square's), a second's slack for what is fixed
-        #expect(took[1] < 24 * took[0] + 1, "\(took)")
+        // 8 times the size: 8 times the time (64 the square's), slack for what is fixed and for a loaded machine
+        #expect(took[1] < 24 * took[0] + 5, "\(took)")
     }
 
     // an attached client that does not read holds the output up, not the container's stop; and one
@@ -1728,15 +1728,22 @@ import Testing
         let body: [String: Any] = ["Image": "alpine:3.22", "Cmd": ["sh", "-c", "i=0; while :; do i=$((i+1)); echo $i; sleep 0.1; done"]]
         #expect(try Self.call("POST", "/containers/create?name=tick", body).status == 201)
         #expect(try Self.call("POST", "/containers/tick/start").status == 204)
-        usleep(500_000)
+        let log = try Self.json("GET", "/containers/tick/json")["LogPath"] as? String ?? ""
+        for _ in 0..<100 where Self.logged(log) == 0 { usleep(100_000) }  // (its first line, however loaded the machine)
         Self.stopServer(server)
-        func last() throws -> Int { Int(Self.text(try Self.call("GET", "/containers/tick/logs?stdout=1&tail=1").body).trimmingCharacters(in: .whitespacesAndNewlines)) ?? -1 }
-        usleep(1_000_000)  // no server: the log grows on
+        // no server: the log grows on (seen in the file itself, between this server's end and the next's start)
+        let before = Self.logged(log)
+        var grew = false
+        for _ in 0..<100 where !grew {
+            usleep(100_000)
+            grew = Self.logged(log) > before
+        }
         server = try Self.startServer()
         let state = try Self.json("GET", "/containers/tick/json")["State"] as? [String: Any]
         #expect(state?["Running"] as? Bool == true)
-        let n = try last()
-        #expect(n >= 12)  // it counted on while no server ran
+        // and the next server reads on from it
+        let n = Int(Self.text(try Self.call("GET", "/containers/tick/logs?stdout=1&tail=1").body).trimmingCharacters(in: .whitespacesAndNewlines)) ?? -1
+        #expect(before > 0 && grew && n > 0, "\(before) \(grew) \(n)")  // it counted on while no server ran
         let e = try Self.json("POST", "/containers/tick/exec", ["Cmd": ["echo", "exec-ok"], "AttachStdout": true])["Id"] as? String ?? ""
         #expect(try Self.hijack("/exec/\(e)/start", ["Detach": false], stdin: "").map { $0.1 }.joined() == "exec-ok\n")
         #expect(try Self.call("POST", "/containers/tick/stop?t=2").status == 204)

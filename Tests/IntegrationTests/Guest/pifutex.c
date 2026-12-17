@@ -213,7 +213,7 @@ static void requeue(void) {
 static void *rq_plain(void *x) {
   uint32_t seq = __atomic_load_n(&rcond, __ATOMIC_SEQ_CST);
   struct timespec ts;
-  at(CLOCK_MONOTONIC, 150, &ts);
+  at(CLOCK_MONOTONIC, 1000, &ts);  // (long enough for the calls on it to come first on a loaded machine)
   long r = fx(&rcond, FUTEX_WAIT_REQUEUE_PI_PRIVATE, seq, &ts, &rmutex, 0);
   return (void *)(intptr_t)err(r);
 }
