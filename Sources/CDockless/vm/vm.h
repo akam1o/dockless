@@ -449,7 +449,8 @@ int setup_process(mm_t *m, const char *path, char **argv, char **envp, uint64_t 
 // the same for a process with identities ids, which a setuid or setgid program changes (on success only)
 int setup_exec(mm_t *m, const char *path, char **argv, char **envp, uint64_t *entry, uint64_t *sp_out, struct dkl_ids *ids, char *ran, size_t rn);
 int pdeath_live_locked(vtask_t *u);  // u's PR_SET_PDEATHSIG, none once its process's ids changed since (proc_lock held)
-int exec_took_setid(void);  // the last setup_exec on this thread took its program's set-ID bits
+int exec_took_setid(void);  // the last setup_exec on this thread took its program's set-ID bits (or its file capabilities raised it)
+const struct dkl_fcaps *exec_file_caps(void);  // the file capabilities the last setup_exec on this thread found
 void exec_first(int fd, int dir, int cloexec, int nofollow);  // the next setup_exec on this thread, as execveat asks: the file host fd fd has open, or a name below host fd dir (path /dev/fd/N/name); the guest fd close-on-exec; AT_SYMLINK_NOFOLLOW
 void park(vtask_t *t);
 void park_keep(vtask_t *t);

@@ -6,15 +6,24 @@
 //   setfattr mount DIR [RODIR]     a bind mount's file DIR/f: no attribute read, listed, set or removed; RODIR
 //                                  read only (EROFS)
 //   setfattr set PATH NAME VALUE   one set (VALUE "-": removed)
+//   setfattr caps PATH PRM EFF     PATH given file capabilities (security.capability, a v2): PRM permitted (hex), EFF
+//                                  the effective bit
+//   setfattr nnp PROG [ARGS...]    PROG run with no_new_privs set
+//   setfattr raw                   what this process may do with its capabilities: capget's sets, AT_SECURE, and
+//                                  a raw ICMP socket (CAP_NET_RAW's)
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/capability.h>
+#include <netinet/in.h>
 #include <poll.h>
+#include <sys/auxv.h>
+#include <sys/socket.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/inotify.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/xattr.h>
@@ -296,6 +305,29 @@ int main(int argc, char **argv) {
     if (r) { fprintf(stderr, "%s: %s: %s\n", argv[2], argv[3], strerror(errno)); return 1; }
     return 0;
   }
-  fprintf(stderr, "usage: setfattr calls DIR IMAGEFILE | mount DIR [RODIR] | set PATH NAME VALUE\n");
+  if (argc == 5 && !strcmp(argv[1], "caps")) {
+    unsigned long long prm = strtoull(argv[3], NULL, 16);
+    unsigned char v[20] = {atoi(argv[4]) ? 1 : 0, 0, 0, 2};
+    for (int k = 0; k < 2; k++)
+      for (int i = 0; i < 4; i++) v[4 + 8 * k + i] = (unsigned char)(prm >> (32 * k + 8 * i));
+    if (setxattr(argv[2], "security.capability", v, sizeof v, 0)) { perror(argv[2]); return 1; }
+    return 0;
+  }
+  if (argc >= 3 && !strcmp(argv[1], "nnp")) {
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) { perror("prctl"); return 1; }
+    execv(argv[2], argv + 2);
+    perror(argv[2]);
+    return 1;
+  }
+  if (argc == 2 && !strcmp(argv[1], "raw")) {
+    struct __user_cap_header_struct h = {_LINUX_CAPABILITY_VERSION_3, 0};
+    struct __user_cap_data_struct d[2];
+    syscall(SYS_capget, &h, d);
+    int fd = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+    printf("eff=%llx prm=%llx secure=%lu raw=%s\n", d[0].effective | (unsigned long long)d[1].effective << 32,
+           d[0].permitted | (unsigned long long)d[1].permitted << 32, getauxval(AT_SECURE), fd >= 0 ? "0" : en(errno));
+    return 0;
+  }
+  fprintf(stderr, "usage: setfattr calls DIR IMAGEFILE | mount DIR [RODIR] | set PATH NAME VALUE | caps PATH PRM EFF | nnp PROG [ARGS...] | raw\n");
   return 2;
 }

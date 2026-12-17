@@ -33,6 +33,11 @@ void dkl_test_path_reset(void);  // sys/path.c's part of dkl_test_reset
 void dkl_test_net_reset(void);  // sys/net.c's part
 void dkl_test_dc_unlink(void);  // the path cache's shared generation for the current root, removed
 void dkl_test_overlay_open(const char *lower);
+// an exec's capabilities (sys/identity.c's ids_exec_caps_f) for ids (--ids's form) and a thread's permitted,
+// inheritable, ambient and bounding sets, with no_new_privs nnp and the program's file capabilities (file:
+// {effective bit, permitted, inheritable}; NULL: none): its result, and the new effective, permitted and
+// ambient sets in out
+int dkl_test_exec_caps(const char *ids, uint64_t prm, uint64_t inh, uint64_t amb, uint64_t bnd, int nnp, const uint64_t *file, uint64_t out[3]);
 void dkl_test_overlay_close(void);
 void dkl_test_index_close(void);
 // a system call through sys_dispatch_fds, as vm/ passes one on: its result (a negative Linux errno)

@@ -776,6 +776,33 @@ int sys_exec_open(const char *guest, int *fd, uint32_t *mode, uint32_t *uid, uin
   guest_owner(&st, NULL, h, uid, gid);
   return 0;
 }
+// (a value: magic_etc, then the permitted and inheritable words of each half, little-endian; a v3's root uid
+// after, which in the one user namespace a container has must be root's, 0, for the capabilities to count)
+int sys_exec_fcaps(int fd, struct dkl_fcaps *f) {
+  uint8_t b[24];
+  int64_t n = -61;
+  memset(f, 0, sizeof *f);
+  struct vfile *v = vf_get(fd);
+  if (v) {
+    int u = sys_ns_on() ? vf_upfd(v) : -1;
+    uint64_t ino = u >= 0 ? ov_ns_object(u) : 0;
+    n = ino ? ns_getxattr(ov_ns(), ino, "security.capability", b, sizeof b) : v->e ? idx_getxattr(v->e, "security.capability", b, sizeof b) : -61;
+  } else if (sys_ns_on()) {
+    uint64_t ino = ov_ns_object(fd);
+    if (ino) n = ns_getxattr(ov_ns(), ino, "security.capability", b, sizeof b);
+  }
+  if (n == -61) return 0;
+  uint32_t w[6];
+  for (int k = 0; k < 6; k++) w[k] = n >= 4 * k + 4 ? (uint32_t)b[4 * k] | (uint32_t)b[4 * k + 1] << 8 | (uint32_t)b[4 * k + 2] << 16 | (uint32_t)b[4 * k + 3] << 24 : 0;
+  int rev = (int)(w[0] >> 24);
+  if (!((n == 20 && rev == 2) || (n == 24 && rev == 3))) return -22;
+  if (rev == 3 && w[5]) return 0;
+  f->has = 1;
+  f->eff = w[0] & 1;
+  f->prm = ((uint64_t)w[1] | (uint64_t)w[3] << 32) & CAP_ALL;
+  f->inh = ((uint64_t)w[2] | (uint64_t)w[4] << 32) & CAP_ALL;
+  return 0;
+}
 // whether a guest path (a link followed) names what h has open: one of the image's (a vfd, which is its
 // canonical path's), the same canonical path; a host file, the same device and inode on the Mac
 int sys_same_file(int h, const char *guest) {

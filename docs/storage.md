@@ -186,6 +186,29 @@ records above (the NTFS ones as the `MSWINDOWS` and `LIBARCHIVE` records they ca
 names there are. It never writes the root's, as Docker's diff never carries the root. An archive extracted
 into a store (`docker cp`, `ADD`) sets the attributes its records carry.
 
+#### File capabilities
+
+An exec reads the program's `security.capability`, as Linux's `get_vfs_caps_from_disk` and
+`cap_bprm_creds_from_file` do:
+
+- The new permitted set is the file's permitted capabilities that the bounding set has, plus its inheritable
+  ones that the thread's inheritable set has. With the file's effective bit, they are all effective.
+- If the effective bit is set and a file-permitted capability is not in the bounding set, the exec fails with
+  `EPERM`, for root too. Docker's default bounding set has no `CAP_SYS_ADMIN`, so `setcap cap_sys_admin+ep`
+  makes a program that does not run.
+- Root (real or effective uid 0, without `SECBIT_NOROOT`) still gets root's capabilities. The exception is a
+  set-user-ID-root program run by another user, which gets only the file's.
+- `no_new_privs` keeps the permitted set from growing.
+- File capabilities clear the ambient set.
+- An exec that raised the permitted set is secure: it gets `AT_SECURE`, its process is not dumpable, and
+  personality flags clear as for a set-ID program.
+- A v3 value for a root other than uid 0 belongs to another user namespace and gives nothing. An invalid value
+  fails the exec with `EINVAL`.
+- An x86 program's file capabilities are ignored, as its set-ID bits are: the translator in its address space
+  takes settings from its environment.
+
+`setcap cap_net_raw+ep` on a program lets another user open raw ICMP sockets with it, as on Linux.
+
 ## The container file system (the upper layer)
 
 Each root, volume or cache mount is a directory with a SQLite database (`names.db`) for Linux

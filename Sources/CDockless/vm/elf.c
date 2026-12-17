@@ -86,9 +86,12 @@ static int load_elf_fd(mm_t *m, int fd, uint64_t want_base, image_t *im, char *i
   return 0;
 }
 
-// whether the last setup_exec on this thread took its program's set-ID bits (exec runs on the task's thread)
+// whether the last setup_exec on this thread took its program's set-ID bits, or its file capabilities raised
+// the permitted set (exec runs on the task's thread); the file capabilities it found
 static __thread int exec_setid;
+static __thread struct dkl_fcaps exec_fc;
 int exec_took_setid(void) { return exec_setid; }
+const struct dkl_fcaps *exec_file_caps(void) { return &exec_fc; }
 // how execveat asked for the next exec on this thread (exec_first; exec runs on the task's own thread)
 static __thread int from_fd = -1, from_dir = -1, from_cloexec, from_nofollow;
 void exec_first(int fd, int dir, int cloexec, int nofollow) { from_fd = fd; from_dir = dir; from_cloexec = cloexec; from_nofollow = nofollow; }
@@ -168,9 +171,19 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
     if (sg) ids->e_gid = fg;
     exec_setid = 1;
   }
-  load_rie = self && (self->persona & 0x0400000) && !exec_setid;
   ids->s_uid = ids->e_uid; ids->s_gid = ids->e_gid;
   ids->fs_uid = ids->e_uid; ids->fs_gid = ids->e_gid;  // (the fs ones too, as Linux's)
+  // its file capabilities (an x86 program's not, as its set-ID bits: the translator in its address space
+  // takes settings from its environment); the capabilities the exec gives, its task's once it is done. A
+  // program that needs more than the bounding set gives (effective ones) is not run, EPERM; one whose
+  // capabilities raised its permitted set clears what a set-ID one clears
+  if (m->x86) memset(&exec_fc, 0, sizeof exec_fc);
+  else if ((r = sys_exec_fcaps(fd, &exec_fc))) { sys_fd_close(fd); return r; }
+  struct dkl_caps nc = self ? self->caps : *sys_caps();  // (the bounding set kept)
+  int how = ids_exec_caps_f(ids, &nc, &exec_fc);
+  if (how < 0) { sys_fd_close(fd); return -EPERM; }
+  if (how & 2) exec_setid = 1;
+  load_rie = self && (self->persona & 0x0400000) && !exec_setid;
   // the file loaded, as /proc/<pid>/exe names it: its own path, from the descriptor the loader has it by (as
   // Linux's d_path of it), not the name looked up again (a link changed meanwhile would lead elsewhere); the
   // name only where the descriptor tells none
@@ -195,8 +208,6 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
   // personality's MMAP_PAGE_ZERO (kept by an exec that took no set-ID bits): page 0 mapped, to read and run,
   // as Linux's loader maps it, for a program the new ids give CAP_SYS_RAWIO (an address below mmap_min_addr
   // asks for it); without, nothing mapped and the exec goes on, as Linux's does
-  struct dkl_caps nc = self ? self->caps : *sys_caps();  // (the bounding set kept)
-  ids_exec_caps(ids, &nc);  // (the ones the exec gives: its task's, once it is done)
   if (self && (self->persona & 0x0100000) && !exec_setid && dkl_cap(&nc, 17)) {
     pthread_mutex_lock(&m->lock);
     vma_add(m, 0, PG, PROT_READ | PROT_EXEC, MAP_PRIVATE, -1, 0, 0);
@@ -233,7 +244,7 @@ static int setup_depth(mm_t *m, const char *path, char **argv, char **envp, uint
   uint64_t aux[] = {3, exe.phdr, 4, compat ? sizeof(phdr32_t) : sizeof(phdr_t), 5, (uint64_t)exe.phnum, 6, PG, 7, interp[0] ? ld.bias : 0, 8, 0, 9, exe.entry,
                     11, ids->r_uid, 12, ids->e_uid, 13, ids->r_gid, 14, ids->e_gid, 15, platform,
                     16, compat ? 0x078bfbff : m->x86 ? 6 : (1 << 0) | (1 << 1) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8),
-                    17, 100, 23, ids->e_uid != ids->r_uid || ids->e_gid != ids->r_gid, 25, rndp, 26, 0, 31, execfn,
+                    17, 100, 23, ids->e_uid != ids->r_uid || ids->e_gid != ids->r_gid || (how & 1), 25, rndp, 26, 0, 31, execfn,
                     33, (uint64_t)vdso, compat ? 32 : 1, compat ? vdso_vsyscall(m) : 0,  // AT_SYSINFO_EHDR; i386's AT_SYSINFO (else AT_IGNORE)
                     0, 0};
   size_t words = 1 + (argc + 1) + (envc + 1) + sizeof aux / 8;

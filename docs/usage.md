@@ -170,6 +170,12 @@ needed so the Mac user can still access the files. Mac programs run outside thes
 guest permission checks. A directory mode change made on the Mac may take effect
 inside the container only after a chmod, chown, rename or removal there.
 
+Extended attributes behave as on Linux in the container's own files and volumes, and they are kept in
+image layers. File capabilities set with `setcap` apply when the program runs, so
+`setcap cap_net_raw+ep` lets a non-root user ping with a copy of busybox. A bind mount has none, as with
+Docker Desktop (`EOPNOTSUPP`), so a program that needs them uses a volume. See
+[Extended attributes](storage.md#extended-attributes).
+
 ### Shared files
 
 Inside a container, `read`, `write` and a new private mapping see changes made

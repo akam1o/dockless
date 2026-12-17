@@ -84,15 +84,45 @@ int64_t ids_setgroups(int n, const uint32_t *in) {
 // (SECBIT_NOROOT set: uid 0 gives none. SECBIT_KEEP_CAPS goes with the exec, as Linux's.)
 // Root's permitted are those the bounding set has, and the inheritable; anyone else's (root's too under
 // SECBIT_NOROOT), the ambient ones, effective too. The ambient set goes for root and for a set-ID program.
-void ids_exec_caps(const struct dkl_ids *id, struct dkl_caps *c) {
+// A program with file capabilities (f), as commoncap's cap_bprm_creds_from_file gives them: permitted those of
+// the file's the bounding set has, and its inheritable ones the thread's inheritable set has; all effective
+// with the file's effective bit, none else. Root (real or effective uid 0, without SECBIT_NOROOT) still gets
+// root's, but a set-user-ID-root program run by another (only its file's). no_new_privs keeps the permitted
+// set from growing. File capabilities clear the ambient set.
+void ids_exec_caps(const struct dkl_ids *id, struct dkl_caps *c) { ids_exec_caps_f(id, c, NULL); }
+int ids_exec_caps_f(const struct dkl_ids *id, struct dkl_caps *c, const struct dkl_fcaps *f) {
   int root = !((id->r_uid && id->e_uid) || (c->securebits & SECBIT_NOROOT));
-  int setid = id->e_uid != id->r_uid || id->e_gid != id->r_gid;
-  if (root || setid) c->amb = 0;
-  uint64_t prm = root ? ((CAP_ALL & ~c->nobnd) | c->inh) & CAP_ALL : c->amb & CAP_ALL;
-  uint64_t eff = root ? (id->e_uid ? 0 : prm) : c->amb & CAP_ALL;
+  int setid = id->e_uid != id->r_uid || id->e_gid != id->r_gid, fcap = f && f->has, eff = 0;
+  uint64_t bnd = CAP_ALL & ~c->nobnd, was = CAP_ALL & ~c->noprm, prm = 0;
+  if (fcap) {
+    prm = ((bnd & f->prm) | (c->inh & f->inh)) & CAP_ALL;
+    eff = f->eff;
+    if (eff && (f->prm & CAP_ALL & ~prm)) return -1;
+  }
+  if (root && !(fcap && !id->e_uid && id->r_uid)) {  // (handle_privileged_root)
+    prm = (bnd | c->inh) & CAP_ALL;
+    if (!id->e_uid) eff = 1;
+  }
+  if (id->no_new_privs) prm &= was;
+  int grew = (prm & ~was) != 0;
+  if (root || setid || fcap) c->amb = 0;
+  prm |= c->amb & CAP_ALL;
+  uint64_t e = eff ? prm : c->amb & CAP_ALL;
   c->noprm = CAP_ALL & ~prm;
-  c->noeff = CAP_ALL & ~eff;
+  c->noeff = CAP_ALL & ~e;
   c->securebits &= ~SECBIT_KEEP_CAPS;
+  return (id->r_uid && (eff || (prm & ~c->amb))) | (grew ? 2 : 0);
+}
+int dkl_test_exec_caps(const char *spec, uint64_t prm, uint64_t inh, uint64_t amb, uint64_t bnd, int nnp, const uint64_t *file, uint64_t out[3]) {
+  struct dkl_ids id = {0};
+  ids_set(&id, spec);
+  id.no_new_privs = (uint32_t)nnp;
+  struct dkl_caps c = {.noprm = CAP_ALL & ~prm, .noeff = CAP_ALL, .inh = inh, .amb = amb, .nobnd = CAP_ALL & ~bnd};
+  struct dkl_fcaps f = {0};
+  if (file) f = (struct dkl_fcaps){1, (int)file[0], file[1], file[2]};
+  int r = ids_exec_caps_f(&id, &c, file ? &f : NULL);
+  out[0] = CAP_ALL & ~c.noeff; out[1] = CAP_ALL & ~c.noprm; out[2] = c.amb;
+  return r;
 }
 // the bounding set, as Docker gives a container's first process: what an exec may give root
 void sys_set_caps(uint64_t bnd) {

@@ -614,7 +614,8 @@ int proc_launch(proc_t *p, const char *path, char **argv, char **envp) {
   t->tid = p->pid;
   t->ids = p->ids;
   t->caps = *sys_caps();  // (its bounding set)
-  ids_exec_caps(&p->ids, &t->caps);  // (as an exec gives them)
+  ids_exec_caps_f(&p->ids, &t->caps, exec_file_caps());  // (as the exec gives them, setup_exec's on this thread)
+  __atomic_store_n(&p->pflags.undumpable, exec_took_setid() != 0, __ATOMIC_RELAXED);  // (not dumpable, as do_execve_path's)
   sched_init(t);
   seccomp_start(t);  // (its profile, before it runs)
   pthread_mutex_unlock(&proc_lock);

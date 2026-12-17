@@ -156,6 +156,41 @@ extension Engine {
             #expect(caps() == [0, 0, 0])
         }
 
+        // an exec's capabilities with a program's file capabilities, as Linux's cap_bprm_creds_from_file gives them:
+        // permitted the file's the bounding set has and its inheritable ones the thread's has, effective with the
+        // file's bit; a file's effective ones the bounding set lacks no exec (EPERM); root keeps root's, but for a
+        // set-user-ID-root program run by another; no_new_privs no more than was permitted; the ambient set cleared
+        @Test func fileCapabilitiesAtExec() {
+            let all: UInt64 = 0x1ff_ffff_ffff
+            let docker: UInt64 = 0xa804_25fb
+            let raw: UInt64 = 1 << 13
+            let admin: UInt64 = 1 << 21
+            let chown: UInt64 = 1
+            func exec(_ ids: String, prm: UInt64 = 0, inh: UInt64 = 0, amb: UInt64 = 0, bnd: UInt64 = 0xa804_25fb, nnp: Bool = false, _ file: [UInt64]?) -> (Int32, [UInt64]) {
+                var out = [UInt64](repeating: 0, count: 3)
+                let r =
+                    file.map { f in f.withUnsafeBufferPointer { dkl_test_exec_caps(ids, prm, inh, amb, bnd, nnp ? 1 : 0, $0.baseAddress, &out) } }
+                    ?? dkl_test_exec_caps(ids, prm, inh, amb, bnd, nnp ? 1 : 0, nil, &out)
+                return (r, out)
+            }
+            let user = "1000:1000:1000:1000:1000:1000"
+            let root = "0:0:0:0:0:0"
+            #expect(exec(user, nil) == (0, [0, 0, 0]))
+            #expect(exec(user, [1, raw, 0]) == (3, [raw, raw, 0]))  // +ep: a secure exec, permitted grown
+            #expect(exec(user, [0, raw, 0]) == (3, [0, raw, 0]))  // +p
+            #expect(exec(user, [1, admin, 0]).0 == -1)  // +ep beyond the bounding set
+            #expect(exec(user, [0, admin, 0]) == (0, [0, 0, 0]))  // +p beyond it: none
+            #expect(exec(user, inh: raw, [1, 0, raw]) == (3, [raw, raw, 0]))  // +ei with the thread's inheritable
+            #expect(exec(user, inh: raw, amb: raw, nil) == (0, [raw, raw, raw]))  // ambient, no file capabilities
+            #expect(exec(user, inh: raw, amb: raw, [1, chown, 0]) == (3, [chown, chown, 0]))  // cleared by them
+            #expect(exec(user, nnp: true, [1, raw, 0]) == (1, [0, 0, 0]))  // no_new_privs
+            #expect(exec(root, prm: docker, bnd: docker, [1, raw, 0]) == (0, [docker, docker, 0]))  // root's own
+            #expect(exec(root, prm: docker, bnd: docker, [1, admin, 0]).0 == -1)  // (for root too)
+            #expect(exec("1000:0:0:1000:1000:1000", bnd: docker, [1, raw, 0]) == (3, [raw, raw, 0]))  // set-user-ID root: the file's alone
+            #expect(exec("1000:0:0:1000:1000:1000", bnd: docker, nil) == (3, [docker, docker, 0]))
+            #expect(exec("0:1000:1000:0:0:0", bnd: all, [1, raw, 0]) == (2, [all, all, 0]))  // real uid 0: root's, effective by the file's bit
+        }
+
         @Test func unameIsLinuxOnTheContainersHost() {
             let b = Box()
             let u = b.buf(6 * 65)

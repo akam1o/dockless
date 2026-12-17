@@ -429,7 +429,7 @@ int64_t do_execve_path(vtask_t *t, const char *gp, uint64_t gargv, uint64_t genv
   // ids changed by another thread while this exec read the program (setuid and its kin): their generation
   // never turned back (PR_SET_PDEATHSIG set since would count as set under the ids exec started with)
   if (t->ids.cred_gen != gen0) ids.cred_gen = (ids.cred_gen > t->ids.cred_gen ? ids.cred_gen : t->ids.cred_gen) + 1;
-  p->ids = ids; t->ids = ids; ids_exec_caps(&ids, &t->caps);  // (the exec's thread the first now: the process's too)
+  p->ids = ids; t->ids = ids; ids_exec_caps_f(&ids, &t->caps, exec_file_caps());  // (the exec's thread the first now: the process's too)
   pthread_mutex_unlock(&dkl_ids_mu);
   t->comm[0] = 0;
   mm_t *old_p = p->mm;

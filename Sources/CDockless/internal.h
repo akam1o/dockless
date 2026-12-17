@@ -216,6 +216,11 @@ int sys_mount_alias_any(void);  // two mounts with one host directory, or one in
 int sys_resolved_place(const char *host, char *out, size_t n);  // without the layers: the place the last lookup reached
 int sys_fd_dir_path(const char *guest, char *out, size_t n);  // /dev/fd/N/name as a path below the descriptor's directory: 1; 0: not one; -ENOTDIR, -EBADF
 int sys_exec_open(const char *guest, int *fd, uint32_t *mode, uint32_t *uid, uint32_t *gid, int flags);  // 1: executable; 2: no link last
+// a program's file capabilities (security.capability) as commoncap's get_vfs_caps_from_disk reads them, of what fd
+// (sys_exec_open's) has open: 0 (has: none, or another user namespace root's), or -EINVAL for a value no
+// capabilities read from
+struct dkl_fcaps { int has, eff; uint64_t prm, inh; };
+int sys_exec_fcaps(int fd, struct dkl_fcaps *f);
 int sys_exec_open_fd(int h, int *fd, uint32_t *mode, uint32_t *uid, uint32_t *gid);  // execveat's AT_EMPTY_PATH
 int sys_exec_open_below(int dirh, const char *name, int nofollow, int *fd, uint32_t *mode, uint32_t *uid, uint32_t *gid);  // execveat below a directory's descriptor, from the directory itself; 1: not so (look up by path)
 int sys_same_file(int h, const char *guest);  // a guest path names what host fd h has open
@@ -252,6 +257,10 @@ static inline int dkl_cap(const struct dkl_caps *c, int cap) { return (int)(((CA
 // calling thread's: 0, or -EPERM); setuid and its kin, the calling thread's (moved: the uids before and after, r,
 // e, s and fs)
 void ids_exec_caps(const struct dkl_ids *id, struct dkl_caps *c);
+// the same with a program's file capabilities (f: none for NULL): -EPERM for a program whose file permitted ones,
+// effective, are not all permitted (Linux's legacy check); else 1 for a secure exec (AT_SECURE: one that raised
+// what its real uid has) and 2 for one whose permitted ones grew
+int ids_exec_caps_f(const struct dkl_ids *id, struct dkl_caps *c, const struct dkl_fcaps *f);
 void ids_set(struct dkl_ids *id, const char *spec);         // --ids's form ("ruid:euid:suid:rgid:egid:sgid") into id
 void ids_set_groups(struct dkl_ids *id, const char *list);  // --groups's ("g1,g2,...")
 struct dkl_caps *sys_caps(void);  // the container's first process's (its bounding set: sys_set_caps)

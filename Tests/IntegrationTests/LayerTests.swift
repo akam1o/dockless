@@ -336,6 +336,37 @@ import Testing
         #expect(p.status == 0 && p.stdout == mounted, "\(p.stdout) \(p.stderr.prefix(300))")
     }
 
+    // file capabilities at exec, as Linux's commoncap gives them: cap_net_raw+ep lets another user open a raw
+    // socket (ping's), effective and AT_SECURE; +p permitted only; one the bounding set lacks, effective, is no
+    // exec (EPERM) for root too; no_new_privs keeps them from being raised. A write takes them
+    @Test func fileCapabilitiesAtExec() throws {
+        let up = upper("fcaps", store: true)
+        let script = """
+            s=/tmp/dockless-tests/setfattr; cp $s /tmp/r && cp /bin/busybox /tmp/ping
+            $s caps /tmp/r 2000 1 && $s caps /tmp/ping 2000 1
+            su nobody -s /bin/sh -c "$s raw; /tmp/r raw; /tmp/ping -c1 -W2 127.0.0.1 >/dev/null && echo ping-ok"
+            $s caps /tmp/r 2000 0; su nobody -s /bin/sh -c "/tmp/r raw"
+            $s caps /tmp/r 200000 1; su nobody -s /bin/sh -c "/tmp/r raw" 2>&1 | sed 's/.*: //'; /tmp/r raw 2>&1 | sed 's/.*: //'
+            $s caps /tmp/r 200000 0; su nobody -s /bin/sh -c "/tmp/r raw"
+            $s caps /tmp/r 2000 1; su nobody -s /bin/sh -c "$s nnp /tmp/r raw"
+            echo >> /tmp/r; su nobody -s /bin/sh -c "/tmp/r raw"
+            """
+        let r = try layered(up, ["/bin/sh", "-c", script], options: ["--caps", "a80425fb"])
+        let want = """
+            eff=0 prm=0 secure=0 raw=EPERM
+            eff=2000 prm=2000 secure=1 raw=0
+            ping-ok
+            eff=0 prm=2000 secure=1 raw=EPERM
+            Operation not permitted
+            Operation not permitted
+            eff=0 prm=0 secure=0 raw=EPERM
+            eff=0 prm=0 secure=1 raw=EPERM
+            eff=0 prm=0 secure=0 raw=EPERM
+
+            """
+        #expect(r.status == 0 && r.stdout == want, "\(r.stdout) \(r.stderr.prefix(300))")
+    }
+
     // reading: what the unpacked root shows, from the image alone; nothing copied into the root for it
     // (a link's own mode and a directory's size left out: Linux's are 0777 and 4096, the unpacked root's the Mac's)
     @Test(arguments: [false, true]) func readsAsUnpacked(store: Bool) throws {
