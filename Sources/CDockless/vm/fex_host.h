@@ -40,10 +40,16 @@ FEX_API void fex_destroy(fex_context *c);
 FEX_API fex_thread *fex_start(fex_context *c, regs_t *r, fex_thread *parent, uint64_t flags, uint64_t sp, uint64_t tls);
 FEX_API void fex_stop(fex_thread *t);
 FEX_API void fex_invalidate(fex_context *c, uint64_t begin, uint64_t end);
+// Frames under [begin, end) replaced or released with the translations still valid:
+// only a compilation running without the mm lock that read them is discarded.
+FEX_API void fex_moved(fex_context *c, uint64_t begin, uint64_t end);
+// Tests: called by a miss while it compiles with the mm lock released
+FEX_API extern void (*fex_test_compiling)(mm_t *m);
 FEX_API void fex_poll(fex_thread *t);
 FEX_API uint64_t fex_site(fex_context *c, uint64_t from, uint64_t to);
 FEX_API uint64_t fex_target(fex_thread *t, uint64_t pc);
-FEX_API int fex_svc(fex_thread *t, int op, regs_t *r, uint64_t *addr);
+// Called with *lock (the mm lock) held, and returns with it held. A miss compiles with it released.
+FEX_API int fex_svc(fex_thread *t, int op, regs_t *r, uint64_t *addr, pthread_mutex_t *lock);
 FEX_API void fex_spill(fex_thread *t, regs_t *r);
 FEX_API uint64_t fex_call(fex_thread *t, uint64_t *args, uint64_t *sp);
 FEX_API void fex_result(fex_thread *t, uint64_t value);

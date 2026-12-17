@@ -407,7 +407,7 @@ static void task_run(vtask_t *t) {
         regs_t r;
         if (!dispatch) vcpu_get_regs(&t->vcpu, &r);
         pthread_mutex_lock(&t->mm->lock);
-        kill_sig = fex_svc(t->fex, op, &r, &far);
+        kill_sig = fex_svc(t->fex, op, &r, &far, &t->mm->lock);
         pthread_mutex_unlock(&t->mm->lock);
         if (dispatch) {
           vcpu_set_x(&t->vcpu, 0, r.x[0]);

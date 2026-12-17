@@ -114,8 +114,17 @@ void fex_print_stats() {
   fprintf(stderr, "[dockless] FEX distinct %llu retired %llu\n", distinct, retired);
 }
 
-// The mm lock keeps a fetched page mapped for the duration of one compile.
-// Cache its host alias for the decoder's individual byte reads.
+// The guest pages a compilation running without the mm lock has read. A
+// mapping change or invalidation overlapping one of them discards its result.
+struct Pending {
+  std::vector<U> pages;
+  bool stale = false;
+};
+
+// Cache the host alias of the page being decoded for the decoder's individual
+// byte reads. RAM stays mapped in the host, so reading it without the mm lock
+// is safe; a change to the guest mapping meanwhile marks the compile stale.
+// Another page is looked up under the mm lock (lock is set while unlocked).
 struct DecodePage {
   mm *space;
   U base{};
@@ -123,15 +132,21 @@ struct DecodePage {
   int writable{};
   bool crossed{}, watched{};
   U low{page}, high{};
+  pthread_mutex_t *lock{};
+  Pending *pending{};
   bool load(U pc) {
     if (bytes && pc - base < page) return true;
     if (bytes) crossed = true;
     base = pc & ~(page - 1);
+    if (lock) pthread_mutex_lock(lock);
     bytes = fex_fetch(space, base, &writable);
+    if (pending) pending->pages.push_back(base);
+    if (lock) pthread_mutex_unlock(lock);
     return bytes != nullptr;
   }
 };
 static thread_local DecodePage decoding;
+void (*fex_test_compiling)(mm *);
 bool fex_watched_code() { return decoding.watched && !decoding.crossed; }
 static uint8_t fetch(U va, U) {
   if (!decoding.load(va)) return 0;
@@ -172,6 +187,8 @@ struct fex_context {
   std::unordered_map<U, std::vector<U>> incoming; // target RIP -> branch sites, including unresolved ones
   std::vector<FaultPC> fault_pc; // appended in Arm PC order
   std::vector<CacheRange> patches;
+  std::vector<Pending *> pending;  // compilations running without the mm lock
+  std::mutex compiling;            // FEX's compiler state and staging buffer
   pthread_cond_t ready = PTHREAD_COND_INITIALIZER;
   size_t active = 0;
   bool draining = false;
@@ -558,9 +575,19 @@ void fex_stop(fex_thread *t) {
   delete t;
 }
 
+// The decoder reads a page through its frame's host alias. A frame replaced
+// or released under it may change before the compilation ends.
+void fex_moved(fex_context *c, U begin, U end) {
+  if (!c) return;
+  for (auto p : c->pending)
+    for (U addr : p->pages)
+      if (addr < end && addr + page > begin) p->stale = true;
+}
+
 void fex_invalidate(fex_context *c, U begin, U end) {
   if (!c || begin >= end) return;
   U start = start_time();
+  fex_moved(c, begin, end);
   // Most mapping changes touch only data and find no indexed page.
   std::vector<U> hit;
   for (auto at = c->page_blocks.lower_bound(begin & ~(page - 1)); at != c->page_blocks.end() && at->first < end; ++at)
@@ -668,7 +695,34 @@ static void translation_stats() {
   fprintf(stderr, "[dockless] FEX cache %llu blocks %llu bytes\n", count, bytes);
 }
 
-static int lookup(fex_thread *t, regs_t *r) {
+// Compile pc into a private copy, without the mm lock if one is given.
+struct Compiled {
+  int error = 0;
+  U end = 0, offset = 0;
+  std::vector<uint8_t> arm;
+  fextl::unique_ptr<FEXCore::Core::DebugData> debug;
+};
+static Compiled compile(fex_context *c, fex_thread *t, U pc) {
+  std::lock_guard guard(c->compiling);
+  FEXCore::Allocator::InitializeThread();
+  t->jit->CurrentFrame->State.rip = pc;
+  t->jit->FrontendDecoder->ResetExecutableRangeCache();
+  t->jit->FrontendDecoder->SetupDecodeInstructionsAtEntry(t->jit, pc, 0);
+  // CompileCode appends to FEX's shared host buffer. Nothing executes
+  // there or retains its pointers after we copy a block. Reuse it under
+  // the compile lock instead of entering FEX's native cache and shadow stack reset.
+  c->core()->GetLatest()->Reset();
+  auto result = c->core()->CompileCode(t->jit, pc);
+  t->jit->CPUBackend->ClearRelocations();
+  auto &b = result.CompiledCode;
+  auto entry = b.EntryPoints.find(pc);
+  // FEX's staging code buffer itself fits within imm26 reach.
+  if (!b.BlockBegin || entry == b.EntryPoints.end() || !result.DebugData || b.Size > arena) return {4};
+  return {0, std::max(pc + 1, result.StartAddr + result.Length), U(entry->second - b.BlockBegin),
+          {b.BlockBegin, b.BlockBegin + b.Size}, std::move(result.DebugData)};
+}
+
+static int lookup(fex_thread *t, regs_t *r, pthread_mutex_t *lock) {
   auto c = t->owner;
   if (c->draining) return 0;
   U start = start_time();
@@ -727,35 +781,46 @@ static int lookup(fex_thread *t, regs_t *r) {
       std::vector<uint8_t> arm(hit.arm.begin(), hit.arm.end()); // private copy for branch patching
       publish(hit.end, hit.entry, arm.data(), arm.size(), hit.exits, hit.ops);
     } else {
-      FEXCore::Allocator::InitializeThread();
-      t->jit->CurrentFrame->State.rip = pc;
-      t->jit->FrontendDecoder->ResetExecutableRangeCache();
-      t->jit->FrontendDecoder->SetupDecodeInstructionsAtEntry(t->jit, pc, 0);
-      // CompileCode appends to FEX's shared host buffer. Nothing executes
-      // there or retains its pointers after we copy a block. Reuse it under
-      // mm.lock instead of entering FEX's native cache and shadow stack reset.
-      c->core()->GetLatest()->Reset();
-      auto result = c->core()->CompileCode(t->jit, pc);
+      // Other tasks keep running, faulting and changing mappings meanwhile.
+      // Anything that overlaps the pages read discards this result.
+      Pending pending{{decoding.base}};
+      c->pending.push_back(&pending);
+      decoding.pending = &pending;
+      decoding.lock = lock;
+      if (lock) pthread_mutex_unlock(lock);
+      if (fex_test_compiling) fex_test_compiling(c->space);
+      auto out = compile(c, t, pc);
+      if (lock) pthread_mutex_lock(lock);
+      decoding.lock = nullptr;
+      decoding.pending = nullptr;
+      std::erase(c->pending, &pending);
       compiles.add(start);
-      t->jit->CPUBackend->ClearRelocations();
-      auto &b = result.CompiledCode;
-      auto entry = b.EntryPoints.find(pc);
-      // FEX's staging code buffer itself fits within imm26 reach.
-      if (!b.BlockBegin || entry == b.EntryPoints.end() || !result.DebugData || b.Size > arena) return 4;
-      if (vm_stats && c->compiled.insert(pc).second) __atomic_fetch_add(&distinct, 1, __ATOMIC_RELAXED);
-      U end = std::max(pc + 1, result.StartAddr + result.Length);
-      U offset = entry->second - b.BlockBegin;
-      auto &debug = *result.DebugData;
-      if (stable_source(end)) {
-        auto &d = decoding;
-        disk::Entry made{pc, end, offset, d.low, c->compat, {d.bytes + d.low, d.high - d.low}, {b.BlockBegin, b.Size},
-                         {debug.DirectExits.data(), debug.DirectExits.size()},
-                         {debug.GuestOpcodes.data(), debug.GuestOpcodes.size()}};
-        if (!saved) slot.save(made);
-        if (on_disk) verify(hit, made);
-        else disk::save(made);
+      if (out.error) {
+        decoding = {};
+        return out.error;
       }
-      publish(end, offset, b.BlockBegin, b.Size, debug.DirectExits, debug.GuestOpcodes);
+      if (pending.stale || c->draining) {
+        decoding = {};
+        return 0; // retry from RIP, through the dispatcher
+      }
+      // Another task may have published the same RIP meanwhile.
+      if (auto again = c->blocks.find(pc); again != c->blocks.end()) {
+        it = again;
+      } else {
+        if (vm_stats && c->compiled.insert(pc).second) __atomic_fetch_add(&distinct, 1, __ATOMIC_RELAXED);
+        auto &debug = *out.debug;
+        // Not stale, so a non-writable page still holds the bytes decoded.
+        if (stable_source(out.end)) {
+          auto &d = decoding;
+          disk::Entry made{pc, out.end, out.offset, d.low, c->compat, {d.bytes + d.low, d.high - d.low},
+                           {out.arm.data(), out.arm.size()}, {debug.DirectExits.data(), debug.DirectExits.size()},
+                           {debug.GuestOpcodes.data(), debug.GuestOpcodes.size()}};
+          if (!saved) slot.save(made);
+          if (on_disk) verify(hit, made);
+          else disk::save(made);
+        }
+        publish(out.end, out.offset, out.arm.data(), out.arm.size(), debug.DirectExits, debug.GuestOpcodes);
+      }
     }
     decoding = {};
     if (c->draining) return 0;
@@ -788,7 +853,7 @@ static int fallback(fex_thread *t, regs_t *r) {
   return 0;
 }
 
-int fex_svc(fex_thread *t, int op, regs_t *r, U *addr) {
+int fex_svc(fex_thread *t, int op, regs_t *r, U *addr, pthread_mutex_t *lock) {
   auto &s = t->cpu();
   *addr = s.rip;
   switch (op) {
@@ -799,7 +864,7 @@ int fex_svc(fex_thread *t, int op, regs_t *r, U *addr) {
         polls.add(start);
         return 0;
       }
-      int sig = lookup(t, r);
+      int sig = lookup(t, r, lock);
       misses.add(start);
       return sig;
     }

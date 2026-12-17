@@ -568,6 +568,30 @@ extension Engine {
             for pc in callers { #expect(dkl_test_x86_branch(m, pc, dst) == replacement) }
         }
 
+        // After a fork, a write to a data page beside the code copies their whole chunk. The child
+        // may then write the old frame, which the compiler running unlocked still reads.
+        @Test func x86CompileDropsAMovedFrame() throws {
+            let m = mm_new()!
+            defer { mm_put(m) }
+            let page: UInt64 = 0x2200_0000
+            try #require(vm_mmap(m, page, 16384, rw, anonPrivate | 0x10, -1, 0) == Int64(page))
+            let bytes: [UInt8] = [0xb8, 0xde, 0xc0, 0x17, 0x5a, 0xc3, 0xb8, 0x11, 0x22, 0x33, 0x44, 0xc3]
+            for (i, byte) in bytes.enumerated() { poke(m, page + UInt64(i), byte) }
+            poke(m, page + 4096, 1)
+            try #require(vm_mprotect(m, page, 4096, 5) == 0)
+            let child = mm_fork(m)!
+            defer { mm_put(child) }
+            var entry: UInt64 = 0
+            var frame: UInt64 = 0
+            try #require(dkl_test_x86_compile_writing(m, page, page + 4096, &entry, &frame) == 0)
+            #expect(entry == 0)  // dropped: retried from RIP
+            try #require(dkl_test_x86_compile(m, page, &entry, &frame) == 0)
+            #expect(entry != 0)
+            // The chunk is this mm's alone now: a write keeps its frame and the result.
+            try #require(dkl_test_x86_compile_writing(m, page + 6, page + 4096, &entry, &frame) == 0)
+            #expect(entry != 0)
+        }
+
         @Test func x86SecondPageInvalidatesEntry() throws {
             let m = mm_new()!
             defer { mm_put(m) }

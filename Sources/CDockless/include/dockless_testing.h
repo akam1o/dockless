@@ -200,6 +200,8 @@ int setup_process(struct mm *m, const char *path, char **argv, char **envp, uint
 int user_write(struct mm *m, uint64_t va, const void *in, size_t n);
 int user_read(struct mm *m, uint64_t va, void *out, size_t n);
 int user_ok(struct mm *m, uint64_t va, uint64_t len);
+// dkl_test_x86_compile with a write fault at write_va (taking the mm lock) while the compiler runs unlocked.
+int dkl_test_x86_compile_writing(struct mm *m, uint64_t pc, uint64_t write_va, uint64_t *entry, uint64_t *frame);
 int dkl_test_x86_compile(struct mm *m, uint64_t pc, uint64_t *entry, uint64_t *frame);
 // The translated branch's destination, zero for the local miss stub, UINT64_MAX for no such exit.
 uint64_t dkl_test_x86_branch(struct mm *m, uint64_t from, uint64_t to);

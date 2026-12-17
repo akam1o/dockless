@@ -433,6 +433,8 @@ static void cow_break(mm_t *m, uint64_t va16) {
   if (chunk_owners(old) > 1) {
     pa = chunk_alloc();
     memcpy(pa_host(pa), pa_host(old), CH);
+    // A compilation may be reading a page of the old frame, which another mm can now write.
+    fex_moved(m->fex, va16, va16 + CH);
   }
   for (int k = 0; k < 4; k++) {
     if (!has_frame(e[k]) || (e[k] & PTE_SINGLE)) continue;  // (another chunk's page)

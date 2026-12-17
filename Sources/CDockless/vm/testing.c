@@ -239,6 +239,23 @@ int dkl_test_deliver_dropped(vtask_t *t) {
 }
 void dkl_test_set_control_fd(int fd) { dkl_control_fd = fd; }
 
+static mm_t *_Atomic compiling_mm;  // (other tests compile in parallel, in their own mms)
+static uint64_t compiling_write;
+static void write_while_compiling(mm_t *m) {
+  if (m != compiling_mm) return;
+  pthread_mutex_lock(&m->lock);
+  fault_in_locked(m, compiling_write, 1);
+  pthread_mutex_unlock(&m->lock);
+}
+int dkl_test_x86_compile_writing(mm_t *m, uint64_t pc, uint64_t write_va, uint64_t *entry, uint64_t *frame) {
+  compiling_write = write_va;
+  compiling_mm = m;
+  fex_test_compiling = write_while_compiling;
+  int sig = dkl_test_x86_compile(m, pc, entry, frame);
+  compiling_mm = NULL;
+  return sig;
+}
+
 // Run the compiler half of a dispatch miss without creating a VM. Expose
 // only the guest entry and frame addresses so tests can inspect their PTEs.
 int dkl_test_x86_compile(mm_t *m, uint64_t pc, uint64_t *entry, uint64_t *frame) {
@@ -246,7 +263,7 @@ int dkl_test_x86_compile(mm_t *m, uint64_t pc, uint64_t *entry, uint64_t *frame)
   vtask_t t = {.mm = m};
   x86_start(&t, &r, NULL, 0, 0, 0);
   uint64_t addr;
-  int sig = fex_svc(t.fex, 0x501, &r, &addr);
+  int sig = fex_svc(t.fex, 0x501, &r, &addr, NULL);
   *frame = r.x[28];
   *entry = fex_target(t.fex, pc);
   x86_stop(&t);
