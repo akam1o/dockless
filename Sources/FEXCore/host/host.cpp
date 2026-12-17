@@ -65,7 +65,7 @@ void fex_thread::map_table(mm *space, size_t n) {
 // Only refill while this task is stopped. Other tasks can invalidate
 // entries while it runs, but only by clearing the aligned target word.
 CacheSet &fex_thread::bucket(U pc) {
-  U index = (pc ^ (pc >> 12)) & (chunks * per_chunk - 1);
+  U index = ((pc * 0x9e3779b1ULL) >> 32) & (chunks * per_chunk - 1); // as EmitGuestLookup
   return table[index / per_chunk][index % per_chunk];
 }
 

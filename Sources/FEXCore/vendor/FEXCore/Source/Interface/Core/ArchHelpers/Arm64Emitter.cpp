@@ -685,9 +685,12 @@ void Arm64Emitter::EmitGuestLookup(ARMEmitter::Register RipReg) {
   ldr(TMP1, STATE, Core::GuestPollOffset);
   (void)cbnz(ARMEmitter::Size::i64Bit, TMP1, &Miss);
   ldp<ARMEmitter::IndexType::OFFSET>(TMP1, TMP2, STATE, offsetof(Core::CpuStateFrame, State.L1Pointer));
-  // Fold the page number into the offset to select a 64-byte set.
-  eor(ARMEmitter::Size::i64Bit, TMP4, RipReg, RipReg, ARMEmitter::ShiftType::LSR, 12);
-  and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP4, ARMEmitter::ShiftType::LSL, 6);
+  // Bits 32 and up of RIP * 0x9e3779b1 select a 64-byte set. Every bit of the
+  // RIP below them feeds them, so code at a fixed stride does not pile into a few
+  // sets as it does when the page number and the offset overlap. (host.cpp, bucket)
+  LoadConstant(ARMEmitter::Size::i64Bit, TMP4, 0x9e3779b1);
+  mul(ARMEmitter::Size::i64Bit, TMP4, RipReg.X(), TMP4);
+  and_(ARMEmitter::Size::i64Bit, TMP2, TMP2, TMP4, ARMEmitter::ShiftType::LSR, 26);
   add(TMP1, TMP1, TMP2);
   for (int Way = 0; Way < 4; ++Way) {
     ARMEmitter::ForwardLabel Next;
