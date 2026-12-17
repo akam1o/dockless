@@ -312,7 +312,7 @@ int64_t do_clone(vtask_t *t, uint64_t flags, uint64_t newsp, uint64_t ptid, uint
   if (np == p) { nt->alt_sp = 0; nt->alt_size = 0; } else { nt->alt_sp = t->alt_sp; nt->alt_size = t->alt_size; }
   if (flags & 0x200000) nt->clear_tid = ctid;       // CLONE_CHILD_CLEARTID
   int vfork = (flags & 0x4000) && np != p;
-  if (vfork) np->vfork_waiting = 1;
+  if (vfork) { np->vfork_parent = t; t->vfork_held = 1; }
   pthread_mutex_unlock(&proc_lock);
   if ((flags & 0x100000) && ptid) user_write(t->mm, ptid, &tid, 4);  // PARENT_SETTID
   if ((flags & 0x1000000) && ctid) user_write(m, ctid, &tid, 4);     // CHILD_SETTID
@@ -320,7 +320,10 @@ int64_t do_clone(vtask_t *t, uint64_t flags, uint64_t newsp, uint64_t ptid, uint
   if (vfork) {
     park(t);
     pthread_mutex_lock(&proc_lock);
-    while (np->vfork_waiting) pthread_cond_wait(&proc_cond, &proc_lock);
+    // Killable, as Linux's wait for a vfork. The state is the waiting task's own: np may be reaped meanwhile
+    // (another thread's waitpid), but not before it let go of t, so while t is held np is there.
+    while (t->vfork_held && !t->dead && !((t->pending | p->pending) & SIGBIT(9))) pthread_cond_wait(&proc_cond, &proc_lock);
+    if (t->vfork_held) { t->vfork_held = 0; np->vfork_parent = NULL; }
     pthread_mutex_unlock(&proc_lock);
     unpark(t);
   }
@@ -416,7 +419,7 @@ int64_t do_execve_path(vtask_t *t, const char *gp, uint64_t gargv, uint64_t genv
   t->mm = m;
   p->mm = m;
   files_exec(p);
-  if (p->vfork_waiting) { p->vfork_waiting = 0; pthread_cond_broadcast(&proc_cond); }
+  vfork_release(p);
   for (int k = 1; k <= 64; k++) if (p->act[k].handler != 1) memset(&p->act[k], 0, sizeof p->act[k]);
   p->x86 = m->x86;
   t->alt_sp = t->alt_size = 0;

@@ -111,8 +111,8 @@ int x86_call(uint64_t *a, int *post) {
       a[3] = 0; r = 74; break;
     case 284:  // eventfd (count)
       a[1] = 0; r = 19; break;
-    case 57: case 58:  // fork, vfork: clone with SIGCHLD
-      a[0] = 17; a[1] = a[2] = a[3] = a[4] = 0; r = 220; break;
+    case 57: case 58:  // fork: clone with SIGCHLD; vfork: CLONE_VM | CLONE_VFORK as well (no copy of the address space)
+      a[0] = n == 58 ? 0x4111 : 17; a[1] = a[2] = a[3] = a[4] = 0; r = 220; break;
     case 4: case 6:  // stat, lstat (path, buf): newfstatat, x86-64's struct stat made of arm64's
       a[3] = n == 6 ? 0x100 : 0; a[2] = a[1]; a[1] = a[0]; a[0] = (uint64_t)-100; *post = X86_STAT1; r = 79; break;
     case 5:  // fstat (fd, buf)

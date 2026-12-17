@@ -161,6 +161,7 @@ typedef struct vtask {
   ctx_t ctx;           // what sys/ sees of a system call
   uint64_t clear_tid;  // CLONE_CHILD_CLEARTID / set_tid_address
   int dead;            // its process exited: stop at the next exit
+  int vfork_held;      // in vfork, until the child execs or exits (or this task is killed)
   regs_t *start;       // the EL0 state a new task begins with
   int tso;             // PR_SET_MEM_MODEL: x86's memory order, for FEX
   uint32_t persona;    // personality(2): the task's, inherited on clone
@@ -249,7 +250,7 @@ struct proc {
   int zombie, reaped;
   int status;           // wait status
   int exiting;
-  int vfork_waiting;    // the parent waits for this child's exec or exit
+  vtask_t *vfork_parent;  // the task held by its vfork until this child execs or exits (vfork_release)
   vtask_t *tasks;
   int ntasks;
   struct { uint64_t handler, flags, restorer, mask; } act[65];
@@ -287,6 +288,8 @@ struct proc {
 typedef struct fwaiter { uint64_t key1, key2; uint32_t bits; int woken; pthread_cond_t cond; struct fwaiter *next; } fwaiter_t;
 #define FBUCKETS 256
 #define SIGBIT(n) (1ull << ((n) - 1))
+// a vforked child's exec or exit: its parent's task let go (proc_lock held)
+#define vfork_release(p) do { if ((p)->vfork_parent) { (p)->vfork_parent->vfork_held = 0; (p)->vfork_parent = NULL; pthread_cond_broadcast(&proc_cond); } } while (0)
 #define UNBLOCKABLE (SIGBIT(9) | SIGBIT(19))
 
 struct fpsimd_rec { uint32_t magic, size, fpsr, fpcr; uint8_t v[32][16]; };

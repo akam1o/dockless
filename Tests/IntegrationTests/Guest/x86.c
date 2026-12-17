@@ -639,6 +639,39 @@ static int splitfault(void) {
   return 0;
 }
 
+// vfork (musl's: the syscall itself): the child runs in its parent's address space until it execs or exits,
+// the parent held until then, so what the child stored late, before _exit, is there as vfork returns. A
+// parent held so dies by SIGKILL all the same (Linux's wait is killable), its child left as it was.
+static volatile int vforked;
+static int vfork_check(char *self) {
+  pid_t me = getpid(), c = vfork();
+  if (c == 0) { usleep(100000); vforked = getpid() != me; _exit(3); }
+  int held = vforked, st = 0;
+  waitpid(c, &st, 0);
+  printf("vfork held %d status %d\n", held, WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+  fflush(stdout);
+  c = vfork();
+  if (c == 0) { execl(self, self, "child", (char *)NULL); _exit(127); }
+  waitpid(c, &st, 0);
+  printf("vfork exec %d\n", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+  fflush(stdout);
+  int pp[2];
+  if (pipe(pp)) return 1;
+  pid_t mid = fork();
+  if (mid == 0) {  // held by a child that waits on the pipe
+    if (vfork() == 0) { char b; read(pp[0], &b, 1); _exit(0); }
+    _exit(9);
+  }
+  usleep(200000);
+  kill(mid, SIGKILL);
+  int gone = 0;
+  for (int i = 0; i < 50 && !gone; i++) { if (waitpid(mid, &st, WNOHANG) == mid) gone = 1; else usleep(20000); }
+  write(pp[1], "x", 1);
+  if (!gone) waitpid(mid, &st, 0);
+  printf("vfork killed %d %d\n", gone, WIFSIGNALED(st) ? WTERMSIG(st) : -1);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   if (argc > 1 && !strcmp(argv[1], "splitfault")) return splitfault();
   if (argc > 1 && !strcmp(argv[1], "splitlock")) return splitlock();
@@ -648,6 +681,7 @@ int main(int argc, char **argv) {
   if (argc > 1 && !strcmp(argv[1], "stream")) return reset_stream();
   if (argc > 1 && !strcmp(argv[1], "child")) { printf("child %s\n", argv[0]); return 0; }
   if (argc > 1 && !strcmp(argv[1], "storm")) return storm();
+  if (argc > 1 && !strcmp(argv[1], "vfork")) return vfork_check(argv[0]);
   if (argc > 1 && !strcmp(argv[1], "ymm")) return ymm_check();
   if (argc > 1 && !strcmp(argv[1], "legacy")) return legacy();
   if (argc > 1 && !strcmp(argv[1], "clock")) return clock_check();

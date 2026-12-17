@@ -668,6 +668,12 @@ import Testing
         #expect(mixed.status == 0 && mixed.stdout.split(separator: "\n") == ["i686 /tmp/dockless-tests/i386", "child /tmp/dockless-tests/x86", "aarch64"])
     }
 
+    // vfork shares the parent's address space and holds it until exec or exit, killably (x86-64's own call)
+    @Test func x86VforkSharesTheAddressSpace() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/x86", "vfork"])
+        #expect(r.status == 0 && r.stdout == "vfork held 1 status 3\nchild /tmp/dockless-tests/x86\nvfork exec 0\nvfork killed 1 9\n", "\(r.stdout) \(r.stderr.suffix(300))")
+    }
+
     @Test func x86FaultAfterDecommit() throws {
         let r = try F.dockless(["/tmp/dockless-tests/x86", "decommit"])
         #expect(r.status == 0, "\(r.stderr.suffix(300))")
