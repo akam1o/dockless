@@ -140,10 +140,10 @@ public:
    *
    * Use ReownOrClaimBuffer if you want to attempt reusing a buffer being held on to.
    */
-  void DisownBuffer(ContainerType::iterator Buffer) {
+  void DisownBuffer(ContainerType::iterator Buffer, std::chrono::time_point<ClockType> Now = ClockType::now()) {
     // Client still owns the buffer but isn't using it
     // Allows us to claim it back if necessary
-    (*Buffer)->LastUsed.store(ClockType::now(), std::memory_order_relaxed);
+    (*Buffer)->LastUsed.store(Now, std::memory_order_relaxed);
     (*Buffer)->CurrentClientOwnedFlag->store(ClientFlags::FLAG_DISOWNED);
   }
 
@@ -168,9 +168,8 @@ public:
       return std::nullopt;
     }
 
-    // If we managed to change the flag from DISOWNED to OWNED then we have successfully reclaimed
-    // Finish setting up state
-    (*Buffer)->LastUsed.store(ClockType::now(), std::memory_order_relaxed);
+    // If we managed to change the flag from DISOWNED to OWNED then we have successfully reclaimed.
+    // (dockless: no timestamp here. Only a disowned buffer's age matters, and disowning records it.)
     return Buffer;
   }
 
@@ -572,9 +571,10 @@ public:
 
     // Always disown but not always unclaim
     // Disowning = cheap, unclaiming = expensive
-    ThreadAllocator.DisownBuffer(Info);
-
+    // (dockless: one clock read for both, not one each.)
     auto Now = std::chrono::steady_clock::now();
+    ThreadAllocator.DisownBuffer(Info, Now);
+
     if ((Now - Previous) >= std::chrono::duration(std::chrono::milliseconds(PeriodMS))) {
       if (CountPer < PeriodFrequency) {
         // Only unclaim the buffer if our buffer usage isn't excessive in the last period

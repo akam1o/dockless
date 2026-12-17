@@ -1049,7 +1049,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
   PlaceNamedSymbolLiteral(InsertNamedSymbolLiteral(RelocNamedSymbolLiteral::NamedSymbol::SYMBOL_LITERAL_EXITFUNCTION_LINKER));
 
   // CodeSize not including the header or tail data.
-  const uint64_t CodeOnlySize = GetCursorAddress<uint8_t*>() - CodeBegin;
+  [[maybe_unused]] const uint64_t CodeOnlySize = GetCursorAddress<uint8_t*>() - CodeBegin;
 
   // Add the JitCodeTail (written later)
   Align(alignof(JITCodeTail));
@@ -1144,7 +1144,8 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
 
   TempCodeBufferAllocator.DelayedDisownBuffer();
 
-  ClearICache(CodeBegin, CodeOnlySize);
+  // dockless never runs code in this buffer: the engine copies a block into guest RAM and
+  // maintains the caches there. Skip the host-side invalidation of the staging copy.
 
 #ifdef VIXL_DISASSEMBLER
   if (Disassemble() & FEXCore::Config::Disassemble::STATS) {
