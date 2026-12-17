@@ -20,6 +20,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <sys/mman.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -188,7 +189,7 @@ struct fex_context {
   std::vector<FaultPC> fault_pc; // appended in Arm PC order
   std::vector<CacheRange> patches;
   std::vector<Pending *> pending;  // compilations running without the mm lock
-  std::mutex compiling;            // FEX's compiler state and staging buffer
+  std::shared_mutex compiling;     // shared to compile, exclusive to rewind FEX's staging buffer
   pthread_cond_t ready = PTHREAD_COND_INITIALIZER;
   size_t active = 0;
   bool draining = false;
@@ -703,15 +704,27 @@ struct Compiled {
   fextl::unique_ptr<FEXCore::Core::DebugData> debug;
 };
 static Compiled compile(fex_context *c, fex_thread *t, U pc) {
-  std::lock_guard guard(c->compiling);
+  // Tasks compile in parallel, each on its own FEX thread, appending to FEX's
+  // shared staging buffer. Nothing executes there or retains its pointers once
+  // a block is copied out, so rewinding it replaces FEX's native cache and
+  // shadow stack reset. Rewind it only while no compilation is using it: at
+  // half full, so concurrent compilations never reach FEX's own reset.
+  std::shared_lock shared(c->compiling);
+  for (;;) {
+    auto buffer = c->core()->GetLatest();
+    if (buffer->AllocatedSpaceUsed() <= buffer->UsableSize() / 2) break;
+    shared.unlock();
+    {
+      std::unique_lock only(c->compiling);
+      buffer = c->core()->GetLatest();
+      if (buffer->AllocatedSpaceUsed() > buffer->UsableSize() / 2) buffer->Reset();
+    }
+    shared.lock();
+  }
   FEXCore::Allocator::InitializeThread();
   t->jit->CurrentFrame->State.rip = pc;
   t->jit->FrontendDecoder->ResetExecutableRangeCache();
   t->jit->FrontendDecoder->SetupDecodeInstructionsAtEntry(t->jit, pc, 0);
-  // CompileCode appends to FEX's shared host buffer. Nothing executes
-  // there or retains its pointers after we copy a block. Reuse it under
-  // the compile lock instead of entering FEX's native cache and shadow stack reset.
-  c->core()->GetLatest()->Reset();
   auto result = c->core()->CompileCode(t->jit, pc);
   t->jit->CPUBackend->ClearRelocations();
   auto &b = result.CompiledCode;
