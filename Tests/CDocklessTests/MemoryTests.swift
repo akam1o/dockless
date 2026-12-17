@@ -545,9 +545,12 @@ extension Engine {
             }
             _ = try compile(src)
             #expect(pte(m, frame + 12288)?.writable == 0)
-            #expect(pte(m, frame + 16384)?.writable == 0)
-            #expect(pte(m, frame + 16384)?.executable == 0)
-            #expect(pte(m, frame + 32768) == nil)  // the rest of the table is allocated on growth
+            #expect(pte(m, frame + 16384) == nil)  // the guard below the spill stack
+            // The address space's lookup table, after the translation arena, shared by its tasks
+            let table = frame - (1 << 30) + 0x6_0000 + (1 << 27)
+            #expect(pte(m, table)?.writable == 0)
+            #expect(pte(m, table)?.executable == 0)
+            #expect(pte(m, table + 16384) == nil)  // the rest of the table is allocated on growth
             #expect(dkl_test_x86_branch(m, src, dst) == 0)
             let call = try compile(src + 6)
             #expect(dkl_test_x86_branch(m, src, src + 6) == call)

@@ -11,6 +11,7 @@
 #include <Hypervisor/hv_vcpu_config.h>
 #include <algorithm>
 #include <bit>
+#include <span>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -41,10 +42,11 @@ constexpr U page = 4096;
 using Impl = FEXCore::Context::ContextImpl;
 constexpr U chunk = FEX_CHUNK, dispatcher = FEX_BASE, vectors = dispatcher + 0x40000;
 constexpr U segments = vectors + 0x10000, code = segments + 0x10000, tasks = dispatcher + (1ULL << 30);
-// Frame, lookup table, guard and five chunks of spill stack.
-constexpr U stack_chunk = 2 + table_chunks, stride = (stack_chunk + 5) * chunk;
+// Frame, guard and five chunks of spill stack.
+constexpr U stack_chunk = 2, stride = (stack_chunk + 5) * chunk;
 constexpr U arena = 1ULL << 27; // B imm26 reaches every instruction in this span.
-static_assert(code + arena <= tasks);
+constexpr U lookup_table = code + arena; // one per address space, shared by its tasks
+static_assert(lookup_table + table_chunks * chunk <= tasks);
 static_assert(sizeof(Frame) <= FEXCore::Core::GuestPollOffset);
 static_assert(FEXCore::Core::GuestPollOffset == chunk - page);
 struct Link { U target, rip; };
@@ -53,36 +55,47 @@ static_assert(sizeof(CacheSet) == 64);
 constexpr U per_chunk = chunk / sizeof(CacheSet);
 static_assert(std::has_single_bit(per_chunk * table_chunks));
 
-void fex_thread::map_table(mm *space, size_t n) {
-  chunks = n;
-  for (size_t i = 0; i < n; ++i)
-    table[i] = static_cast<CacheSet *>(fex_map(space, base + (1 + i) * chunk, PROT_READ));
-  clear();
-  cpu().L1Pointer = base + chunk;
-  cpu().L1Mask = (chunks * per_chunk - 1) * sizeof(CacheSet);
+// Every task of an address space looks up in the same table while the engine
+// changes it, always under the mm lock. A task reads a way with one 16-byte
+// aligned LDP, single-copy atomic with FEAT_LSE2 (as is the STP here), so it
+// sees a link whole: its target and RIP from the same store. An invalidation
+// clears just the aligned target word.
+static void store(Link &way, Link value) {
+  __asm__ volatile("stp %x0, %x1, [%2]" ::"r"(value.target), "r"(value.rip), "r"(&way) : "memory");
 }
 
-// Only refill while this task is stopped. Other tasks can invalidate
-// entries while it runs, but only by clearing the aligned target word.
-CacheSet &fex_thread::bucket(U pc) {
-  U index = ((pc * 0x9e3779b1ULL) >> 32) & (chunks * per_chunk - 1); // as EmitGuestLookup
-  return table[index / per_chunk][index % per_chunk];
-}
-
-void fex_thread::insert(U pc, U entry) {
-  auto &ways = bucket(pc).ways;
-  size_t i = 0;
-  while (i + 1 < std::size(ways) && ways[i].target && ways[i].rip != pc) ++i;
-  while (i) {
-    ways[i] = ways[i - 1];
-    --i;
+struct LookupTable {
+  CacheSet *sets[table_chunks]{};
+  size_t chunks = 0, fills = 0;
+  U mask() const { return (chunks * per_chunk - 1) * sizeof(CacheSet); }
+  void map(mm *space, size_t n) {
+    for (size_t i = chunks; i < n; ++i)
+      sets[i] = static_cast<CacheSet *>(fex_map(space, lookup_table + i * chunk, PROT_READ));
+    chunks = n;
+    clear();
   }
-  ways[0] = {entry, pc};
-}
-
-void fex_thread::clear() {
-  for (size_t i = 0; i < chunks; ++i) memset(table[i], 0, chunk);
-}
+  CacheSet &bucket(U pc) {
+    U index = ((pc * 0x9e3779b1ULL) >> 32) & (chunks * per_chunk - 1); // as EmitGuestLookup
+    return sets[index / per_chunk][index % per_chunk];
+  }
+  // Insert at the front. A way being shifted is briefly in two places, and a
+  // task may miss on the one dropped: both are harmless.
+  void insert(U pc, U entry) {
+    auto &ways = bucket(pc).ways;
+    size_t i = 0;
+    while (i + 1 < std::size(ways) && ways[i].target && ways[i].rip != pc) ++i;
+    while (i) {
+      store(ways[i], ways[i - 1]);
+      --i;
+    }
+    store(ways[0], {entry, pc});
+  }
+  void clear() {
+    for (size_t i = 0; i < chunks; ++i)
+      for (auto &set : std::span(sets[i], per_chunk))
+        for (auto &way : set.ways) store(way, {});
+  }
+};
 
 // Nested timings under the mm lock, summed over address spaces. Keep
 // distinct RIPs per mm even across invalidation and arena reuse.
@@ -183,6 +196,7 @@ struct fex_context {
   CPU::gdt_segment gdt[8192]{};
   decltype(Context::CreateNewContext(FEXCore::HostFeatures{})) ctx;
   std::vector<fex_thread *> live;
+  LookupTable table;
   std::vector<U> free_slots;
   std::unordered_map<U, Block> blocks;
   std::unordered_map<U, std::vector<U>> incoming; // target RIP -> branch sites, including unresolved ones
@@ -230,7 +244,7 @@ struct fex_context {
       for (auto t : live) if (t->active) fex_poll(t);
       return;
     }
-    for (auto t : live) t->clear();
+    table.clear();
     incoming.clear();
     blocks.clear();
     page_blocks.clear();
@@ -451,6 +465,7 @@ fex_context *fex_create(mm *m, int compat) {
     c->gdt[5].Type = 3;
   }
   c->publish(segments, c->gdt, sizeof c->gdt, PROT_READ);
+  c->table.map(m, 1);
   return c;
 }
 
@@ -500,7 +515,7 @@ fex_thread *fex_start(fex_context *c, regs_t *r, fex_thread *parent, U flags, U 
     c->free_slots.pop_back();
   }
   auto frame = static_cast<Frame *>(fex_map_frame(c->space, base));
-  auto t = new fex_thread{c, jit, frame, {}, base, 0};
+  auto t = new fex_thread{c, jit, frame, base, 0};
   // Leave a guard below the spill stack.
   for (U i = stack_chunk; i < stride / chunk; i++)
     memset(fex_map(c->space, base + i * chunk, PROT_READ | PROT_WRITE), 0, chunk);
@@ -516,7 +531,8 @@ fex_thread *fex_start(fex_context *c, regs_t *r, fex_thread *parent, U flags, U 
     s.rip = r->pc;
     s.gregs[REG_RSP] = r->sp;
   }
-  t->map_table(c->space, 1);
+  s.L1Pointer = lookup_table;
+  s.L1Mask = c->table.mask();
   s.callret_sp = 0;
   s.segment_arrays[0] = s.segment_arrays[1] = reinterpret_cast<CPU::gdt_segment *>(segments);
   if (c->compat) {
@@ -614,10 +630,8 @@ void fex_invalidate(fex_context *c, U begin, U end) {
       if (in->second.empty()) c->incoming.erase(in);
       c->patch(site, site + 4);
     }
-    for (auto t : c->live) {
-      for (auto &link : t->bucket(rip).ways)
-        if (link.rip == rip) __atomic_store_n(&link.target, 0, __ATOMIC_RELEASE);
-    }
+    for (auto &link : c->table.bucket(rip).ways)
+      if (link.rip == rip) __atomic_store_n(&link.target, 0, __ATOMIC_RELEASE);
     c->index(rip, i->second.end, false);
     c->blocks.erase(i);
     removed++;
@@ -840,10 +854,15 @@ static int lookup(fex_thread *t, regs_t *r, pthread_mutex_t *lock) {
   } else {
     hits.add(start);
   }
-  // Keep short-lived tasks at one chunk. Changing the index mask
-  // discards the old contents, so refill the requested RIP last.
-  if (t->chunks == 1 && ++t->fills > chunk / sizeof(Link)) t->map_table(c->space, table_chunks);
-  t->insert(pc, it->second.entry);
+  // Keep short-lived processes at one chunk. Changing the index mask discards
+  // the old contents, so refill the requested RIP last. A task still using the
+  // old mask indexes the first chunk, which stays mapped, and finds it cleared.
+  auto &table = c->table;
+  if (table.chunks == 1 && ++table.fills > chunk / sizeof(Link)) {
+    table.map(c->space, table_chunks);
+    for (auto u : c->live) u->cpu().L1Mask = table.mask();
+  }
+  table.insert(pc, it->second.entry);
   return 0;
 }
 
@@ -959,7 +978,7 @@ U fex_site(fex_context *c, U from, U to) {
 }
 
 U fex_target(fex_thread *t, U pc) {
-  for (auto link : t->bucket(pc).ways)
+  for (auto link : t->owner->table.bucket(pc).ways)
     if (link.rip == pc && link.target) return link.target;
   return 0;
 }
