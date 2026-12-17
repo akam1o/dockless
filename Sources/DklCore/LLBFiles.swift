@@ -111,13 +111,19 @@ extension Build.Builder {
 
     // Expand one component at a time using the image index. A literal source
     // that is missing is an error even if an empty wildcard is permitted.
-    static func copyPaths(_ path: String, chain: String, first: Bool, allowEmpty: Bool) throws -> [String] {
+    // With the stage's upper, a directory on the way that is a link is listed
+    // where it leads (its matches named there, each path once), as BuildKit
+    // resolves them.
+    static func copyPaths(_ path: String, chain: String, upper: String? = nil, first: Bool, allowEmpty: Bool) throws -> [String] {
         func wildcard(_ s: String) -> Bool { s.contains { "*?[".contains($0) } }
         guard wildcard(path) else { return [path] }
         var paths = ["/"]
         for component in path.split(separator: "/").map(String.init) {
             var next: [String] = []
-            for dir in paths {
+            var seen = Set<[UInt8]>()  // (by bytes: Linux names that Unicode calls equal are two)
+            for var dir in paths {
+                if let upper { dir = try Layers.resolve(lower: chain, upper: upper, dir, last: true) }
+                guard seen.insert(Array(dir.utf8)).inserted else { continue }
                 let names = try Layers.copyNames(chain, dir, matching: component, firstLayer: first)
                 for name in names.sorted(by: { $0.utf8.lexicographicallyPrecedes($1.utf8) }) {
                     next.append(dir == "/" ? "/" + name : dir + "/" + name)
@@ -144,18 +150,19 @@ extension Build.Builder {
         let mode = item.int(4)
         let symbolic = try item.all(15).isEmpty ? "" : item.text(15)
         let change = try symbolic.isEmpty ? nil : CopyMode(symbolic)
-        let paths = try item.int(9) == 0 ? [path] : Self.copyPaths(path, chain: src.lower, first: first, allowEmpty: item.int(10) != 0)
-        for match in paths {
+        let paths = try item.int(9) == 0 ? [path] : Self.copyPaths(path, chain: src.lower, upper: src.root, first: first, allowEmpty: item.int(10) != 0)
+        // BuildKit's paths: links on the way followed inside the root (the source's last one when it
+        // follows links; the destination's always), the source then named by what was asked for
+        func resolved(_ st: Stage, _ p: String, last: Bool) throws -> String { try Layers.resolve(lower: st.lower, upper: st.root, p, last: last) }
+        let follow = item.int(5) != 0
+        for asked in paths {
             // Excluded entries must exist, but need not be representable in a
             // scratch layer. Keep walking directories for pattern exceptions.
-            let base = (match as NSString).lastPathComponent
+            let base = (asked as NSString).lastPathComponent
+            let match = try resolved(src, Self.cleanPath(asked), last: follow)
             let excluded = Self.matches(exclude, base)
             let source = try Layers.copySource(src.lower, match, firstLayer: first && !excluded, dry: false)
             guard !source.directory || item.int(6) != 0 else { throw Failure("LLB: directory copy needs dirCopyContents") }
-            if item.int(5) != 0 {
-                let type = try Self.stageStore(src).mode(match) & UInt32(S_IFMT)
-                guard type != UInt32(S_IFLNK) else { throw Failure("LLB: following a source symlink is unsupported") }
-            }
             if excluded && !source.directory { continue }
             if item.int(7) != 0 && !source.directory {
                 let tar = scratch("archive")
@@ -163,13 +170,14 @@ extension Build.Builder {
                 guard Layers.export(lower: src.lower, upper: nil, match, to: tar) else { throw Failure("LLB: cannot export copy source") }
                 var info = stat()
                 if lstat(tar, &info) == 0, info.st_mode & S_IFMT == S_IFREG, try Self.archiveHeader(tar) {
-                    guard try Self.layerDir(st, dest) != nil else { throw Failure("LLB: invalid archive destination") }
-                    try Layers.put(lower: st.lower, upper: st.root, dest, tar: tar, owner: owner ?? (first ? (0, 0) : nil))
+                    let into = try resolved(st, Self.cleanPath(dest), last: true)
+                    guard try Self.layerDir(st, into) != nil else { throw Failure("LLB: invalid archive destination") }
+                    try Layers.put(lower: st.lower, upper: st.root, into, tar: tar, owner: owner ?? (first ? (0, 0) : nil))
                     continue
                 }
             }
             let store = try Self.stageStore(st)
-            var target = Self.cleanPath(dest)
+            var target = try resolved(st, Self.cleanPath(dest), last: true)
             if !source.directory && (dest.hasSuffix("/") || store.mode(target) & UInt32(S_IFMT) == UInt32(S_IFDIR)) {
                 target = Self.cleanPath(base, base: target)
             }

@@ -32,6 +32,9 @@ file secrets, extra hosts and `--ulimit`.
 `COPY` supports wildcards, `--chown`, `--chmod`, `--exclude` and `--parents`. Named owners
 are resolved from the build stage's user and group files.
 `COPY --from` reads selected entries from the [source layer index](storage.md#containers-and-build-stages).
+`COPY` resolves symbolic links as BuildKit does. It follows links in the source and destination
+paths within each root, so an absolute target starts at that root. It also follows a source path
+that is itself a link, while links inside a copied directory stay links.
 
 Predefined proxy arguments such as `HTTP_PROXY` and `NO_PROXY` are passed to `RUN` in
 both upper and lower case. Changing these arguments alone preserves the build cache.
@@ -96,8 +99,7 @@ rebuild served entirely from the cache produces the same image with the same tim
 `--no-cache` or a changed step gives the steps it reruns new times. A layer restored from
 a registry, local or inline cache keeps the time the cache records for it, and an exported
 cache records each layer's time, as BuildKit's does.
-A step that changes no files adds no layer, where BuildKit adds an empty one, so its
-history entry is marked as empty. A build that only changes metadata,
+A step that changes no files adds an empty layer, as BuildKit does. A build that only changes metadata,
 such as `ENV` or `LABEL`, takes the base image's last history time, as BuildKit does.
 A raw LLB build, with no frontend, gets BuildKit's default image config with a history
 entry for each layer.

@@ -412,7 +412,7 @@ public enum Registry {
     @discardableResult
     public static func pull(_ refstr: String, arch want: String? = nil) throws -> String {
         let resolved = try resolveImage(refstr, arch: want)
-        Store.setRef(refstr, resolved.id, arch: Store.arch(ofImage: resolved.dir))
+        Store.setRef(refstr, resolved.id, arch: Store.arch(ofImage: resolved.dir), digest: resolved.digest)
         return resolved.id
     }
 

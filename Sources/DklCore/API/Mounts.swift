@@ -78,10 +78,12 @@ struct ContainerMount {
         case .unsupported(let name): type = name
         case .malformed: return nil
         }
-        return [
+        var info: [String: Any] = [
             "Type": type, "Name": volumeName ?? "", "Source": path, "Destination": target,
             "Mode": mode, "RW": !readOnly, "Propagation": propagation,
         ]
+        if volumeName != nil { info["Driver"] = "local" }  // (Docker's; the CLI counts a container's local volumes by it)
+        return info
     }
 }
 

@@ -39,7 +39,8 @@ enum Wire {
         return out
     }
     static func request(_ method: String, _ path: String, body: Data = Data(), headers: [String: String] = [:]) -> Data {
-        var h = "\(method) /v1.52\(path) HTTP/1.1\r\nHost: d\r\nContent-Length: \(body.count)\r\n"
+        let versioned = path.hasPrefix("/v1.") ? path : "/v1.52" + path  // (a path with its own version kept)
+        var h = "\(method) \(versioned) HTTP/1.1\r\nHost: d\r\nContent-Length: \(body.count)\r\n"
         for (k, v) in headers { h += "\(k): \(v)\r\n" }
         return Data((h + "\r\n").utf8) + body
     }
@@ -489,6 +490,89 @@ enum Wire {
         #expect(Wire.call("GET", "/images/unit/times-bare:1/json").json["Created"] == nil)
         let bareID = "sha256:" + (bare as NSString).lastPathComponent
         #expect(Wire.call("GET", "/images/json").list.first { $0["Id"] as? String == bareID }?["Created"] as? Int == 0)
+    }
+
+    // Size as Docker's classic store gives it (the layers' file bytes), RepoDigests from the digest a
+    // pull or a push recorded (a tag carries it), and docker system df (issue #12)
+    @Test func imageSizesDigestsAndDiskUsage() throws {
+        let id = TestEnv.image("unit/size:1", files: ["data": String(repeating: "x", count: 5000)])
+        defer {
+            _ = Wire.call("DELETE", "/images/unit/size:1?force=1")
+            _ = Wire.call("DELETE", "/images/unit/size2:1?force=1")
+        }
+        let passwd = "root:x:0:0:root:/root:/bin/sh\napp:x:1000:1000:app:/home/app:/bin/sh\n".utf8.count
+        let group = "root:x:0:\napp:x:1000:\n".utf8.count
+        let size = Wire.call("GET", "/images/unit/size:1/json").json["Size"] as? Int
+        #expect(size == 5000 + passwd + group)
+        let diff = try #require(Store.diffIDs(ofImage: "\(Store.home)/i/\(id)").first)
+        #expect(API.layerSize(diff) == size)
+        #expect(Wire.call("GET", "/images/unit/size:1/history").list.isEmpty)
+        #expect(Wire.call("GET", "/images/unit/size:1/json").json["RepoDigests"] as? [String] == [])
+        let digest = "sha256:" + String(repeating: "ab", count: 32)
+        Store.setRef("unit/size:1", id, arch: "arm64", digest: digest)
+        #expect(Store.refDigests(Store.refPath("unit/size:1")) == ["arm64": digest])
+        #expect(Wire.call("GET", "/images/unit/size:1/json").json["RepoDigests"] as? [String] == ["unit/size@\(digest)"])
+        // the reference by that digest names the image; another platform's pull keeps each its own digest
+        #expect(Wire.call("GET", "/images/unit/size@\(digest)/json").json["Id"] as? String == "sha256:\(id)")
+        let other = TestEnv.image("unit/size-other:1")
+        defer { _ = Wire.call("DELETE", "/images/unit/size-other:1?force=1") }
+        let moved = "sha256:" + String(repeating: "cd", count: 32)
+        Store.setRef("unit/size:1", other, arch: "amd64", digest: moved)
+        #expect(API.imageDigests()[id] == ["unit/size@\(digest)"] && API.imageDigests()[other] == ["unit/size@\(moved)"])
+        #expect(Store.imageDir("unit/size@\(moved)", arch: "amd64") == "\(Store.home)/i/\(other)")
+        #expect(Store.imageDir("unit/size@\(moved)", arch: "arm64") == nil)
+        // a tag of a recorded digest takes its platforms and digest; removing it unnames, the images stay
+        #expect(Wire.call("POST", "/images/unit/size@\(moved)/tag?repo=unit/size-moved&tag=1").status == 201)
+        #expect(Store.namedImages("unit/size-moved:1").digests == ["amd64": moved])
+        #expect(Wire.call("DELETE", "/images/unit/size-moved:1").status == 200)
+        let untagged = Wire.call("DELETE", "/images/unit/size@\(moved)")
+        #expect(untagged.status == 200 && untagged.list.allSatisfy { $0["Deleted"] == nil })
+        #expect(Store.recordedImages("unit/size@\(moved)") == nil && Store.imageDir("unit/size:1", arch: "amd64") != nil)
+        Store.untag("unit/size:1", ["amd64": other])
+        #expect(Wire.call("POST", "/images/unit/size:1/tag?repo=unit/size2&tag=1").status == 201)
+        let listed = Wire.call("GET", "/images/json").list.first { $0["Id"] as? String == "sha256:\(id)" }
+        #expect(listed?["RepoDigests"] as? [String] == ["unit/size2@\(digest)", "unit/size@\(digest)"])
+        #expect(listed?["Size"] as? Int == size)
+        #expect(API.repoNames(["a:1", "a@\(digest)"], digests: ["a@\(digest)", "b@\(digest)"]) == (["a:1"], ["a@\(digest)", "b@\(digest)"]))
+        // a digest with its own reference (amd64, pulled by it) and a platform recorded under a tag
+        // (arm64): the default is among both; removing it takes the image only it names, the tag's stays
+        let byDigest = TestEnv.image("unit/size-third:1")
+        Store.setRef("unit/size@\(digest)", byDigest, arch: "amd64", digest: digest)
+        _ = Wire.call("DELETE", "/images/unit/size-third:1")
+        #expect(Store.imageDir("unit/size@\(digest)") == "\(Store.home)/i/\(id)")
+        let mixed = Wire.call("DELETE", "/images/unit/size@\(digest)").list
+        #expect(mixed.contains { $0["Deleted"] as? String == "sha256:\(byDigest)" } && !mixed.contains { $0["Deleted"] as? String == "sha256:\(id)" })
+        #expect(Store.imageDir("unit/size:1") == "\(Store.home)/i/\(id)")
+
+        // df: the legacy form up to 1.52 without verbose, the usage form from 1.52 (its items with verbose)
+        let v = Wire.call("POST", "/volumes/create", ["Name": "unit-df"])
+        #expect(v.status == 201)
+        defer { _ = Wire.call("DELETE", "/volumes/unit-df") }
+        _ = create("unit-dfc", ["Image": "unit/size:1", "Cmd": ["true"], "HostConfig": ["Binds": ["unit-df:/data"]]])
+        defer { remove("unit-dfc") }
+        let legacy = Wire.call("GET", "/v1.51/system/df").json
+        #expect(legacy["ImageUsage"] == nil && (legacy["LayersSize"] as? Int ?? 0) >= size ?? 0)
+        let image = (legacy["Images"] as? [[String: Any]])?.first { $0["Id"] as? String == "sha256:\(id)" }
+        #expect(image?["Containers"] as? Int == 1 && image?["Size"] as? Int == size)
+        let ctr = (legacy["Containers"] as? [[String: Any]])?.first { ($0["Names"] as? [String])?.contains("/unit-dfc") == true }
+        #expect(ctr?["SizeRw"] as? Int == 0 && ctr?["SizeRootFs"] as? Int == size)
+        #expect((ctr?["Mounts"] as? [[String: Any]])?.first?["Driver"] as? String == "local")
+        let vol = (legacy["Volumes"] as? [[String: Any]])?.first { $0["Name"] as? String == "unit-df" }
+        #expect((vol?["UsageData"] as? [String: Any])?["RefCount"] as? Int == 1)
+        #expect(legacy["BuildCache"] is [Any])
+        #expect(Wire.call("GET", "/v1.51/system/df?verbose=1").json["Images"] is [Any])  // (before 1.52 the legacy form, verbose or not)
+        let both = Wire.call("GET", "/v1.52/system/df").json
+        #expect(both["Images"] != nil && (both["ImageUsage"] as? [String: Any])?["Items"] == nil)
+        let usage = Wire.call("GET", "/v1.52/system/df?verbose=1").json
+        #expect(usage["Images"] == nil && usage["LayersSize"] == nil)
+        let images = try #require(usage["ImageUsage"] as? [String: Any])
+        #expect((images["TotalCount"] as? Int ?? 0) >= 1 && (images["ActiveCount"] as? Int ?? 0) >= 1)
+        #expect((images["Items"] as? [[String: Any]])?.contains { $0["Id"] as? String == "sha256:\(id)" } == true)
+        let volumes = try #require(usage["VolumeUsage"] as? [String: Any])
+        #expect((volumes["Items"] as? [[String: Any]])?.contains { $0["Name"] as? String == "unit-df" } == true)
+        #expect(usage["ContainerUsage"] != nil && usage["BuildCacheUsage"] != nil)
+        let only = Wire.call("GET", "/v1.52/system/df?type=volume").json
+        #expect(only["VolumeUsage"] != nil && only["ImageUsage"] == nil && only["ContainerUsage"] == nil && only["Images"] == nil)
     }
 
     @Test func createMergesTheImageAndChecksTheRequest() {

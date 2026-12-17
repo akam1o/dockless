@@ -320,7 +320,7 @@ import Testing
     private func fileCopy(
         _ b: Build.Builder, _ stage: Build.Stage, _ path: String, _ destination: String,
         mode: Int = -1, owner: (Int, Int)? = nil, unpack: Bool = false, wildcard: Bool = false,
-        exclude: [String] = [], include: [String] = [], required: [String] = []
+        exclude: [String] = [], include: [String] = [], required: [String] = [], follow: Bool = false
     ) throws {
         func varint(_ value: Int) -> Data {
             var n = UInt64(bitPattern: Int64(value))
@@ -338,6 +338,7 @@ import Testing
         var op = bytes(1, Data(path.utf8)) + bytes(2, Data(destination.utf8))
         if let (uid, gid) = owner { op += bytes(3, bytes(1, number(2, uid)) + bytes(2, number(2, gid))) }
         op += number(4, mode)
+        if follow { op += number(5, 1) }  // followSymlink
         op += number(6, 1)  // dirCopyContents
         if unpack { op += number(7, 1) }
         op += number(8, 1)  // createDestPath
@@ -417,14 +418,18 @@ import Testing
         st.key = UUID().uuidString
         defer { Store.unpin("build") }
         try Build.Builder.cacheStore(&st)
-        #expect(read(Build.Builder.cachePath(st.key)) == "-\n")
+        // a step that changed nothing: BuildKit's empty layer
+        let empty = "sha256:5f70bf18a086007016e948b04aed3b82103a36bea41755b6cddfaf10ace3c6ef"
+        #expect(read(Build.Builder.cachePath(st.key))?.hasSuffix("\n\(empty)\n") == true)
+        #expect(st.diffs == [empty])
+        let chain = st.chain
         try fileCopy(b, st, "/", "/out")
         #expect(try Build.Builder.stageStore(st).mode("/out") & 0o777 == 0o755)
         let hit = try Build.Builder.cacheHit(&st)
         try #require(hit)
-        #expect(st.chain == nil && st.diffs.isEmpty)
+        #expect(st.chain == chain && st.diffs == [empty])
         #expect(try Build.Builder.stageStore(st).isEmpty)
-        #expect(st.lower == (try Store.effectiveLower(nil)))
+        #expect(st.lower == (try Store.effectiveLower(chain)))
     }
 
     @Test func ownerRanges() throws {
@@ -583,6 +588,66 @@ import Testing
         #expect(dst.mode("/app/sub") & 0o777 == 0o755)
         #expect(dst.mode("/new") & 0o777 == 0o700)
         #expect(dst.mode("/new/sub") & 0o777 == 0o710)
+    }
+
+    // BuildKit's paths: links on the way followed inside the root (an absolute one from the root), the
+    // source's last one when the copy follows links, the destination's always
+    @Test func copyThroughLinks() throws {
+        let b = Build.Builder()
+        b.dir = TestEnv.dir("copy")
+        b.sdir = b.dir
+        defer { Store.unpin("build") }
+        var src = try b.fromStage("scratch")
+        let store = try Build.Builder.stageStore(src)
+        try #require(store.mkdir("/real", mode: 0o755) == 0)
+        try #require(store.mkdir("/real/sub", mode: 0o755) == 0)
+        let tmp = TestEnv.dir("copy-input") + "/f"
+        try "hello".write(toFile: tmp, atomically: false, encoding: .utf8)
+        let fd = open(tmp, O_RDONLY)
+        defer { close(fd) }
+        try #require(store.file("/real/sub/f", from: fd, mode: 0o644, uid: 0, gid: 0) == 0)
+        try #require(store.symlink("/link", "real", uid: 0, gid: 0) == 0)
+        try #require(store.symlink("/abs", "/real/sub", uid: 0, gid: 0) == 0)
+        try #require(store.symlink("/real/flink", "sub/f", uid: 0, gid: 0) == 0)
+        try #require(store.symlink("/up", "../../real", uid: 0, gid: 0) == 0)
+        try #require(store.symlink("/loop", "loop", uid: 0, gid: 0) == 0)
+        try #require(store.symlink("/alias", "missing/../link", uid: 0, gid: 0) == 0)
+        for name in ["/r1", "/r2"] { try #require(store.symlink(name, "/", uid: 0, gid: 0) == 0) }
+        try Build.Builder.commit(&src)
+        b.stages = [src]
+        #expect(try Layers.resolve(lower: src.lower, upper: src.root, "/link/sub/f", last: true) == "/real/sub/f")
+        #expect(try Layers.resolve(lower: src.lower, upper: src.root, "/abs/f", last: true) == "/real/sub/f")
+        #expect(try Layers.resolve(lower: src.lower, upper: src.root, "/up/sub", last: true) == "/real/sub")
+        #expect(try Layers.resolve(lower: src.lower, upper: src.root, "/real/flink", last: true) == "/real/sub/f")
+        #expect(try Layers.resolve(lower: src.lower, upper: src.root, "/real/flink", last: false) == "/real/flink")
+        #expect(try Layers.resolve(lower: src.lower, upper: src.root, "/link/missing/x", last: true) == "/real/missing/x")
+        #expect(try Layers.resolve(lower: src.lower, upper: src.root, "/alias/sub/f", last: true) == "/real/sub/f")
+
+        let st = try b.fromStage("scratch")
+        let dst = try Build.Builder.stageStore(st)
+        try #require(dst.mkdir("/target", mode: 0o755) == 0)
+        try #require(dst.symlink("/to", "target", uid: 0, gid: 0) == 0)
+        try fileCopy(b, st, "/link/sub/f", "/a", follow: true)
+        try fileCopy(b, st, "/abs/f", "/to/", follow: true)
+        try fileCopy(b, st, "/real/flink", "/b", follow: true)
+        try fileCopy(b, st, "/real/flink", "/c")
+        try fileCopy(b, st, "/link", "/d", follow: true)
+        try fileCopy(b, st, "/lin*/sub/f", "/to/w", wildcard: true, follow: true)
+        let lower = st.lower
+        for path in ["/a", "/target/f", "/b", "/d/sub/f", "/target/w"] {
+            #expect(Layers.read(lower: lower, upper: st.root, path) == "hello", "\(path)")
+        }
+        #expect(Layers.stat(lower: lower, upper: st.root, "/c")?.link == "sub/f")
+        #expect(Layers.stat(lower: lower, upper: st.root, "/d/flink")?.link == "sub/f")
+        #expect(Layers.stat(lower: lower, upper: st.root, "/to")?.link == "target")
+        #expect(throws: Failure.self) { try fileCopy(b, st, "/link/missing", "/e", follow: true) }
+        // a loop of links is an error, not the link copied; aliases of one directory are listed once
+        #expect(throws: Failure.self) { try Layers.resolve(lower: src.lower, upper: src.root, "/loop", last: true) }
+        #expect(throws: Failure.self) { try fileCopy(b, st, "/loop", "/e", follow: true) }
+        #expect(!Store.exists(st.root + "/e") && Layers.stat(lower: lower, upper: st.root, "/e") == nil)
+        let aliases = try Build.Builder.copyPaths("/r[12]/r[12]/r[12]/real/sub/f", chain: src.lower, upper: src.root, first: false, allowEmpty: false)
+        #expect(aliases == ["/real/sub/f"])
+        #expect(throws: Failure.self) { try Build.Builder.copyPaths("/loop/*", chain: src.lower, upper: src.root, first: false, allowEmpty: true) }
     }
 
     @Test func scratchArchive() throws {

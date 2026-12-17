@@ -85,6 +85,8 @@ typedef struct dkl_export_entry {
   uint64_t ino;
 } dkl_export_entry;
 int dkl_export_gzip(const char *metadata, const char *layer, const char *diff, const char *dest);
+// the size of a layer's contents: its regular files' bytes, as tar-metadata references them (-1: none)
+__attribute__((visibility("default"))) int64_t dkl_layer_content_size(const char *metadata);
 void *dkl_export_open(const char *chain, uint32_t *count);
 void dkl_export_close(void *view);
 int dkl_export_stat(void *view, uint32_t index, dkl_export_entry *entry);
@@ -102,6 +104,7 @@ __attribute__((visibility("default"))) int dkl_first_copy_tar(const char *lower,
 typedef int (*dkl_copy_filter)(void *, const char *, uint32_t);
 __attribute__((visibility("default"))) int dkl_copy_tar(const char *lower, const char *g, const char *top, int fd, int first_copy, dkl_copy_filter filter, void *ctx);
 // the entry at G (no link followed): Linux's mode, its size, mtime (s) and a link's target; -1: none
+__attribute__((visibility("default"))) int dkl_store_resolve(const char *lower, const char *upper, const char *g, int last, char *out, size_t ln);
 __attribute__((visibility("default"))) int dkl_store_stat(const char *lower, const char *upper, const char *g, uint32_t *mode, int64_t *size, int64_t *mtime, char *link, size_t ln);
 // a build stage's name store UPPER over LOWER, opened for the builder's writes (NULL: not readable)
 __attribute__((visibility("default"))) void *dkl_stage_open(const char *lower, const char *upper);

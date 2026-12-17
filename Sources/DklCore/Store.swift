@@ -229,10 +229,59 @@ public enum Store {
     // names the API reports; files from before that hold the id alone), then, as containerd's image
     // store keeps a tag, the image of each platform pulled under it, a line each ("amd64 <id>"; a file
     // without such lines names one image, of its own platform). The default is this Mac's platform's
-    // (arm64) when the reference has one.
+    // (arm64) when the reference has one. A line "digest amd64 sha256:..." gives the manifest (or index)
+    // the pull or push of that platform's image named, for its RepoDigests (as containerd's image
+    // record's target); the reference by that digest names the image too.
     static func refPath(_ ref: String) -> String { "\(home)/refs/\(Ref(ref).key)" }
     static func refID(_ path: String) -> String {
         String(((try? String(contentsOfFile: path, encoding: .utf8)) ?? "").split(separator: "\n").first ?? "").trimmingCharacters(in: .whitespaces)
+    }
+    // a ref file read once: its reference, images by architecture (those still here) and digests
+    struct RefFile {
+        var name: String?
+        var images: [String: String] = [:]
+        var digests: [String: String] = [:]
+    }
+    static func readRef(_ path: String) -> RefFile {
+        let l = ((try? String(contentsOfFile: path, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+        var f = RefFile(name: l.count > 1 ? l[1] : nil)
+        for line in l.dropFirst(2) {
+            let p = line.split(separator: " ").map(String.init)
+            if p.count == 2, isID(p[1]), isImage("\(home)/i/\(p[1])") { f.images[p[0]] = p[1] }
+            if p.count == 3, p[0] == "digest", validDigest(p[2]) { f.digests[p[1]] = p[2] }
+        }
+        if f.images.isEmpty, let id = l.first, isID(id), isImage("\(home)/i/\(id)") { f.images[arch(ofImage: "\(home)/i/\(id)")] = id }
+        return f
+    }
+    static func refDigests(_ path: String) -> [String: String] { readRef(path).digests }
+    // the images a reference by digest names (repo@sha256:...) that a pull or push recorded under
+    // another reference of the repository, by architecture (nil: none)
+    static func recordedImages(_ ref: String) -> [String: String]? {
+        guard ref.contains("@") else { return nil }
+        let want = Ref(ref)
+        guard validDigest(want.tag) else { return nil }
+        var out: [String: String] = [:]
+        let d = "\(home)/refs"
+        for f in (try? FileManager.default.contentsOfDirectory(atPath: d)) ?? [] where !f.hasPrefix(".") {
+            let file = readRef("\(d)/\(f)")
+            guard file.digests.values.contains(want.tag), let n = file.name else { continue }
+            let r = Ref(n)
+            guard r.registry == want.registry, r.repo == want.repo else { continue }
+            for (arch, id) in file.images where file.digests[arch] == want.tag { out[arch] = id }
+        }
+        return out.isEmpty ? nil : out
+    }
+    // the images a reference names and their digests: its file's, and for a reference by digest the
+    // platforms recorded under the repository's other references too
+    static func namedImages(_ ref: String) -> (images: [String: String], digests: [String: String]) {
+        let file = readRef(refPath(ref))
+        var images = file.images
+        var digests = file.digests
+        for (arch, id) in recordedImages(ref) ?? [:] where images[arch] == nil {
+            images[arch] = id
+            digests[arch] = Ref(ref).tag
+        }
+        return (images, digests)
     }
     static func refName(_ path: String) -> String? {
         let l = ((try? String(contentsOfFile: path, encoding: .utf8)) ?? "").split(separator: "\n")
@@ -242,6 +291,8 @@ public enum Store {
     // an image's directory, by reference or by id (a prefix of at least 6 hex digits naming one)
     static func imageDir(_ ref: String) -> String? {
         var id = refID("\(home)/refs/\(Ref(ref).key)")
+        // a reference by digest: the default among every platform it names, its own file's and those recorded
+        if ref.contains("@"), let def = Registry.preferredImage(namedImages(ref).images) { id = def }
         if !isID(id) {
             let p = ref.utf8
             guard p.count >= 6, p.count <= 64, p.allSatisfy({ ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }) else { return nil }
@@ -261,24 +312,20 @@ public enum Store {
 
     // the images a ref file names, by architecture (those still here)
     static func refImages(_ path: String) -> [String: String] {
-        let l = ((try? String(contentsOfFile: path, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
-        var out: [String: String] = [:]
-        for line in l.dropFirst(2) {
-            let p = line.split(separator: " ").map(String.init)
-            if p.count == 2, isID(p[1]), isImage("\(home)/i/\(p[1])") { out[p[0]] = p[1] }
-        }
-        if out.isEmpty, let id = l.first, isID(id), isImage("\(home)/i/\(id)") { out[arch(ofImage: "\(home)/i/\(id)")] = id }
-        return out
+        readRef(path).images
     }
     // a reference naming these images (none: the reference goes)
-    static func writeRef(_ ref: String, _ images: [String: String]) {
+    // (digests: the manifest each platform's image was pulled or pushed as)
+    static func writeRef(_ ref: String, _ images: [String: String], digests: [String: String] = [:]) {
         let path = refPath(ref)
         guard let def = Registry.preferredImage(images) else {
             unlink(path)
             return
         }
         mkdirs("\(home)/refs")
-        let lines = images.keys.sorted().map { "\($0) \(images[$0]!)\n" }.joined()
+        let lines =
+            images.keys.sorted().map { "\($0) \(images[$0]!)\n" }.joined()
+            + digests.keys.sorted().filter { images[$0] != nil }.map { "digest \($0) \(digests[$0]!)\n" }.joined()
         try? "\(def)\n\(ref)\n\(lines)".write(toFile: path, atomically: true, encoding: .utf8)
     }
     // (references are read, changed and written in one hold of locks/refs, never taken twice: a build's
@@ -288,19 +335,22 @@ public enum Store {
         withLock("refs") { writeRef(ref, [arch(ofImage: "\(home)/i/\(id)"): id]) }
     }
     // a pull's: the platform's image under the reference, the other platforms' pulled under it kept
-    static func setRef(_ ref: String, _ id: String, arch: String) {
+    // (digest: the manifest or index pulled)
+    static func setRef(_ ref: String, _ id: String, arch: String, digest: String? = nil) {
         withLock("refs") {
             var images = refImages(refPath(ref))
+            var digests = refDigests(refPath(ref))
             images[arch] = id
-            writeRef(ref, images)
+            digests[arch] = digest
+            writeRef(ref, images, digests: digests)
         }
     }
     // docker tag of a reference: its every platform's image under the new one too; false: no such one
     static func copyRef(_ from: String, to: String) -> Bool {
         withLock("refs") {
-            let images = refImages(refPath(from))
-            guard !images.isEmpty else { return false }
-            writeRef(to, images)
+            let named = namedImages(from)
+            guard !named.images.isEmpty else { return false }
+            writeRef(to, named.images, digests: named.digests)
             return true
         }
     }
@@ -310,14 +360,25 @@ public enum Store {
     static func untag(_ ref: String, _ gone: [String: String]) {
         withLock("refs") {
             let path = refPath(ref)
-            let images = refImages(path).filter { gone[$0.key] != $0.value }
-            writeRef(refName(path) ?? ref, images)
+            let file = readRef(path)
+            writeRef(file.name ?? ref, file.images.filter { gone[$0.key] != $0.value }, digests: file.digests)
+            // a reference by digest recorded under others: the digest no more theirs for those platforms
+            guard ref.contains("@") else { return }
+            let want = Ref(ref)
+            let d = "\(home)/refs"
+            for f in (try? FileManager.default.contentsOfDirectory(atPath: d)) ?? [] where !f.hasPrefix(".") {
+                let other = readRef("\(d)/\(f)")
+                guard let n = other.name, Ref(n).registry == want.registry, Ref(n).repo == want.repo else { continue }
+                let kept = other.digests.filter { !($0.value == want.tag && gone[$0.key] != nil && gone[$0.key] == other.images[$0.key]) }
+                if kept.count != other.digests.count { writeRef(n, other.images, digests: kept) }
+            }
         }
     }
     // the image a reference (or an id) names for an architecture, if it has one
     static func imageDir(_ ref: String, arch: String) -> String? {
-        if let id = refImages(refPath(ref))[arch] { return "\(home)/i/\(id)" }
-        if exists(refPath(ref)) { return nil }  // (a reference without that platform)
+        let named = namedImages(ref)
+        if let id = named.images[arch] { return "\(home)/i/\(id)" }
+        if exists(refPath(ref)) || !named.images.isEmpty { return nil }  // (a reference without that platform)
         guard let d = imageDir(ref), self.arch(ofImage: d) == arch else { return nil }  // an id
         return d
     }
@@ -350,7 +411,7 @@ public enum Store {
             }
             let images = refImages(path)
             let kept = images.filter { !ids.contains($0.value) }
-            if kept.count != images.count || (images.isEmpty && ids.contains(refID(path))) { writeRef(name, kept) }
+            if kept.count != images.count || (images.isEmpty && ids.contains(refID(path))) { writeRef(name, kept, digests: refDigests(path)) }
         }
     }
 
@@ -423,6 +484,17 @@ public enum Store {
         try? h.write(contentsOf: Data(text.utf8))
     }
     static func unpin(_ op: String) { unlink("\(home)/pins/\(getpid())-\(op)") }
+    // the layers (diff hex) the operations under way hold
+    static func pinnedLayers() -> Set<String> {
+        var out = Set<String>()
+        for f in (try? FileManager.default.contentsOfDirectory(atPath: "\(home)/pins")) ?? [] {
+            guard let pid = pid_t(f.prefix { $0 != "-" }), kill(pid, 0) == 0 || errno != ESRCH else { continue }
+            for l in ((try? String(contentsOfFile: "\(home)/pins/\(f)", encoding: .utf8)) ?? "").split(separator: "\n") where l.hasPrefix("layers/") {
+                out.insert(String(l.dropFirst(7)))
+            }
+        }
+        return out
+    }
 
     // chains and layers no image or container reads any more. 0.2's images and containers, not read,
     // still keep theirs, not lost to a sweep that removing another image began: they go when the same

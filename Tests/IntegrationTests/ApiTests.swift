@@ -1445,6 +1445,51 @@ import Testing
         #expect(w3.count == 3 && w3[2] > w2[2], "\(w2) \(w3)")
     }
 
+    // a step that changes nothing still makes a layer (BuildKit's empty one); COPY follows links on the
+    // way, and the source's own link, inside the root of each side, as BuildKit's copy does
+    @Test func buildKitEmptyLayersAndLinks() throws {
+        let server = try Self.startServer()
+        let tag = "emptylinks-\(getpid()):test"
+        defer {
+            _ = try? Self.call("DELETE", "/images/" + tag)
+            Self.stopServer(server)
+        }
+        typealias JSON = [String: Any]
+        let pulled = try Self.alpine()
+        // a pull records what it pulled: the name's digest (only when this test pulled it)
+        let digests = try Self.json("GET", "/images/alpine:3.22/json")["RepoDigests"] as? [String]
+        if pulled != nil { #expect(digests?.count == 1 && digests?.first?.hasPrefix("alpine@sha256:") == true, "\(digests ?? [])") }
+        let recipe = """
+            FROM alpine:3.22 AS src
+            RUN mkdir -p /real/sub && echo from > /real/sub/f && ln -s real /link && ln -s sub/f /real/flink && ln -s /real/sub /abs
+            FROM alpine:3.22
+            RUN mkdir /tdir && ln -s /tdir /dl
+            COPY --from=src /link/sub/f /a
+            COPY --from=src /real/flink /abs/f /dl/
+            COPY --from=src /lin*/sub/f /w
+            COPY ctxlink/g /b
+            RUN true
+            """
+        try Self.build(tag, recipe, options: ["--no-cache"]) { dir in
+            try FileManager.default.createDirectory(at: dir.appendingPathComponent("real"), withIntermediateDirectories: false)
+            try Data("ctx".utf8).write(to: dir.appendingPathComponent("real/g"))
+            try FileManager.default.createSymbolicLink(atPath: dir.appendingPathComponent("ctxlink").path, withDestinationPath: "real")
+        }
+        let image = try Self.json("GET", "/images/" + tag + "/json")
+        let layers = (image["RootFS"] as? JSON)?["Layers"] as? [String] ?? []
+        let base = (try Self.json("GET", "/images/alpine:3.22/json")["RootFS"] as? JSON)?["Layers"] as? [String] ?? []
+        #expect(layers.count == base.count + 6, "\(layers)")
+        #expect(layers.last == "sha256:5f70bf18a086007016e948b04aed3b82103a36bea41755b6cddfaf10ace3c6ef")
+        let history = try JSONSerialization.jsonObject(with: Self.call("GET", "/images/" + tag + "/history").body) as? [JSON] ?? []
+        #expect(history.first?["Size"] as? Int == 0 && (history.first?["CreatedBy"] as? String ?? "").contains("-c true"))
+        let tools = "\(Fixture.data)/tools"
+        let run = Fixture.run(
+            "\(tools)/docker", ["--host", "unix://" + Self.sock, "run", "--rm", "--pull=never", tag, "sh", "-c", "cat /a /tdir/flink /tdir/f /w /b; test -L /dl"],
+            env: ["DOCKER_CONFIG": "\(tools)/config"])
+        try Fixture.check(run, "running \(tag)")
+        #expect(run.stdout == "from\nfrom\nfrom\nfrom\nctx")
+    }
+
     @Test func buildKitOCIArchive() throws {
         let server = try Self.startServer()
         defer { Self.stopServer(server) }

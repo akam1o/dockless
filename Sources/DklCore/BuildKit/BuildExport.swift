@@ -37,6 +37,7 @@ extension BuildCoordinator {
         }
         var digest = "sha256:" + id
         var configDigest = digest
+        var pushed: [String: (digest: String, images: [String: String])] = [:]  // each name pushed: the digest the registry has, of these images
         for (index, exporter) in exporters.enumerated() {
             let output = outputs[index]
             let finish = start(job, "exporting to " + exporter.kind)
@@ -58,7 +59,10 @@ extension BuildCoordinator {
                     let names = (exporter.attrs["name"] ?? "").split(separator: ",")
                     guard !names.isEmpty else { throw Failure("registry push requires a name") }
                     let mux = try waitForSession(request.session, channel)
-                    for name in names { try RegistryPush(String(name)).push(image, using: mux) }
+                    for name in names {
+                        try RegistryPush(String(name)).push(image, using: mux)
+                        pushed[String(name)] = (image.root.digest, output.images)
+                    }
                 }
             }
             if archive || exporter.kind == "local" || exporter.kind == "tar" {
@@ -81,7 +85,13 @@ extension BuildCoordinator {
             for name in (exporter.attrs["name"] ?? "").split(separator: ",").map(String.init) where refs[name] != nil { refs[name] = out.images }
         }
         Store.withLock("refs") {
-            for name in output.names { Store.writeRef(name, refs[name] ?? output.images) }
+            for name in output.names {
+                let images = refs[name] ?? output.images
+                // (the digest for the platforms whose image is the one pushed: not another output's of the name)
+                let p = pushed[name]
+                let digests = p.map { p in images.filter { p.images[$0.key] == $0.value }.mapValues { _ in p.digest } } ?? [:]
+                Store.writeRef(name, images, digests: digests)
+            }
         }
         response["containerimage.digest"] = digest
         response["containerimage.config.digest"] = configDigest

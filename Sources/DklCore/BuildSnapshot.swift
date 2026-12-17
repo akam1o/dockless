@@ -60,10 +60,11 @@ extension Build.Builder {
             return true
         }
     }
-    // a new snapshot for the key: the image times kept for the old one go with it
+    // a new snapshot for the key: the image times kept for the old one go with it; a step that
+    // changed nothing still makes a layer, an empty one, as BuildKit's snapshot of it does
     static func cacheStore(_ st: inout Stage) throws {
         Store.rmrf(createdDir(st.key))
-        try commit(&st)
+        try commit(&st, empty: true)
         Store.mkdirs("\(Store.home)/b/lcache")
         let top = st.chain.map { ($0 as NSString).lastPathComponent } ?? "-"
         let key = st.key
@@ -85,9 +86,11 @@ extension Build.Builder {
         guard !st.lower.isEmpty else { throw Failure("missing lower table for stage at \(st.root)") }
         return try Layers.Stage(lower: st.lower, upper: st.root)
     }
-    // what a stage changed (its root) made a layer on its chain, the root then empty
-    static func commit(_ st: inout Stage) throws {
-        if try stageStore(st).isEmpty { return }
+    // what a stage changed (its root) made a layer on its chain, the root then empty (empty: a layer
+    // even for no change, the empty archive's)
+    static func commit(_ st: inout Stage, empty: Bool = false) throws {
+        let unchanged = try stageStore(st).isEmpty  // (a store that cannot be opened refused either way)
+        if unchanged && !empty { return }
         let chains = "\(Store.home)/chains"
         Store.mkdirs(chains)
         Store.mkdirs("\(Store.home)/layers")

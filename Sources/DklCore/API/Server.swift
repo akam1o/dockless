@@ -187,7 +187,7 @@ extension API {
             defer { lock.unlock() }
             return ok(info())
         case ("GET", "events", 1): return events(r, conn)
-        case ("GET", "system", 2) where p[1] == "df": return ok(["LayersSize": 0, "Images": [Any](), "Containers": [Any](), "Volumes": [Any](), "BuildCache": [Any]()])
+        case ("GET", "system", 2) where p[1] == "df": return ok(diskUsage(r))
         case (_, "containers", _): return try containerRoute(r, conn, p)
         case (_, "exec", _): return try execRoute(r, conn, p)
         case (_, "images", _): return try imageRoute(r, conn, p)

@@ -202,7 +202,7 @@ extension Build.Builder {
                 }
                 if let normalized { cacheDigests[vertex.digest] = "sha256:" + Store.sha256(normalized) }
                 st.key = cacheDigests[vertex.digest] ?? vertex.digest
-                Self.keyNext(&st.key, "llb-v3|\(arch)|" + (try contentKeys(vertex.kind == 2 ? nil : payload, inputs)).joined(separator: "|"))
+                Self.keyNext(&st.key, "llb-v4|\(arch)|" + (try contentKeys(vertex.kind == 2 ? nil : payload, inputs)).joined(separator: "|"))
                 try Self.resetRoot(&st)
                 let skip = noCache || graph.uncached.contains(vertex.digest)
                 if try skip || !(Self.cacheHit(&st) || externalCache?.restore(&st) == true) {
@@ -246,7 +246,7 @@ extension Build.Builder {
                 } else {
                     cached = true
                 }
-                // (a step that changed nothing makes no layer); its layer's time: when the snapshot was
+                // (a step from a cache entry of an older dockless may have no layer); its layer's time: when the snapshot was
                 // first made, as the cache entry for its key was written (or the external cache's record)
                 st.steps.append(st.diffs.count > layersBefore ? st.madeAt ?? st.cachedAt ?? ImageTimes.now() : nil)
                 externalCache?.collect(st)
@@ -304,17 +304,9 @@ extension Build.Builder {
                     if action.all(4).isEmpty { onlyCopied = false } else { copies.append(try action.message(4)) }
                 }
             }
-            guard onlyCopied, !copies.isEmpty, let store = try? Self.stageStore(stages[index]) else { continue }
+            guard onlyCopied, !copies.isEmpty, (try? Self.stageStore(stages[index])) != nil else { continue }
             let lower = stages[index].lower
-            // no symbolic link on the way to a path, nor at it
-            func plain(_ path: String) -> Bool {
-                var at = ""
-                for part in Self.cleanPath(path).split(separator: "/") {
-                    at += "/" + part
-                    if store.mode(at) & UInt32(S_IFMT) == UInt32(S_IFLNK) { return false }
-                }
-                return true
-            }
+            let upper = stages[index].root
             var digests: [String] = []
             var keyed = true
             for copy in copies {
@@ -325,17 +317,21 @@ extension Build.Builder {
                 }
                 let source = Self.cleanPath(try copy.text(1))
                 // what the copy takes: a wildcard's matches, as it expands them
-                guard let paths = try? (copy.int(9) == 0 ? [source] : Self.copyPaths(source, chain: lower, first: false, allowEmpty: true)) else {
+                guard let paths = try? (copy.int(9) == 0 ? [source] : Self.copyPaths(source, chain: lower, upper: upper, first: false, allowEmpty: true))
+                else {
                     keyed = false
                     break
                 }
                 digests.append(source + ":")
                 for path in paths {
-                    guard plain(path), let d = try? Layers.copySource(lower, path, firstLayer: false, dry: true).digest else {
+                    // (where its links lead, as the copy follows them)
+                    guard let real = try? Layers.resolve(lower: lower, upper: upper, path, last: copy.int(5) != 0),
+                        let d = try? Layers.copySource(lower, real, firstLayer: false, dry: true).digest
+                    else {
                         keyed = false
                         break
                     }
-                    digests.append(path + "=" + Store.hex(d))
+                    digests.append(path + (real == path ? "" : ">" + real) + "=" + Store.hex(d))
                 }
                 if !keyed { break }
             }

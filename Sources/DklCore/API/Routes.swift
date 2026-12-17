@@ -141,7 +141,8 @@ extension API {
             }
             let seconds = configs.mapValues(imageCreated)
             ids.sort { seconds[$0]! != seconds[$1]! ? seconds[$0]! > seconds[$1]! : $0 < $1 }  // newest first, as Docker's
-            conn.json(200, ids.map { imageSummary($0, refs[$0] ?? [], config: configs[$0]) })
+            let digests = imageDigests()
+            conn.json(200, ids.map { imageSummary($0, refs[$0] ?? [], digests: digests[$0] ?? [], config: configs[$0]) })
             return true
         }
         if m == "POST" && p.count == 2 && p[1] == "create" {
@@ -186,7 +187,10 @@ extension API {
                 guard let d = Store.imageDir(ref, arch: a) else { throw APIError(404, "No such image: \(name) (for linux/\(a))") }
                 id = (d as NSString).lastPathComponent
             }
-            conn.json(200, action == "json" ? imageInspect(id, imageRefs()[id] ?? []) : imageHistory(id, imageRefs()[id] ?? []))
+            conn.json(
+                200,
+                action == "json"
+                    ? imageInspect(id, imageRefs()[id] ?? [], digests: imageDigests()[id] ?? []) : imageHistory(id, (imageRefs()[id] ?? []).filter { !$0.contains("@") }))
         case ("POST", "tag"):
             guard let id = imageID(name) else { throw APIError(404, "No such image: \(name)") }
             guard let repo = r.q("repo"), !repo.isEmpty else { throw APIError(400, "repository name required") }
@@ -198,7 +202,10 @@ extension API {
             // by a name: its images, every platform's (or those platforms= selects: docker image rm
             // --platform), which go once nothing else names them; by an id, that one
             let byName = !name.hasPrefix("sha256:") && !id.hasPrefix(name)
-            let images = Store.refImages(Store.refPath(name))
+            let images = Store.namedImages(name).images
+            // (a platform a digest names only as recorded under a tag: the digest goes from it, the image
+            // stays with the tag; one its own reference file names goes once nothing else names it)
+            let explicit = Set(Store.refImages(Store.refPath(name)).values)
             var archs: [String]? = nil
             if let ps = r.query["platforms"], !ps.isEmpty {
                 archs = try ps.map(platformArch)
@@ -213,7 +220,7 @@ extension API {
                 ids = byName ? Array(Set(images.values)).sorted() : [id]
             }
             let refs = imageRefs()
-            let named = byName ? ids.filter { (refs[$0] ?? []).count <= 1 } : ids  // (those it is the only name of)
+            let named = byName ? ids.filter { explicit.contains($0) && (refs[$0] ?? []).count <= 1 } : ids  // (those it is the only name of)
             lock.lock()
             let users = containers.values.filter { c in named.contains { c.imageID == "sha256:\($0)" } }
             lock.unlock()

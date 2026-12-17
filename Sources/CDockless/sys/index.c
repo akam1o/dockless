@@ -1318,6 +1318,21 @@ out:
 }
 // Reconstruct the tar without expanding it on disk. Offset zero records
 // carry literal bytes, other records refer to the mapped layer's data file.
+int64_t dkl_layer_content_size(const char *metadata) {
+  gzFile recipe = gzopen(metadata, "rb");
+  if (!recipe) return -1;
+  int64_t total = 0;
+  for (;;) {
+    uint64_t record[2];
+    int n = gzread(recipe, record, sizeof record);
+    if (!n && gzeof(recipe)) break;
+    if (n != sizeof record || !record[1] || record[1] > INT64_MAX - (uint64_t)total) { total = -1; break; }
+    if (record[0]) total += (int64_t)record[1];
+    else if (record[1] > INT32_MAX || gzseek(recipe, (z_off_t)record[1], SEEK_CUR) < 0) { total = -1; break; }  // (literal bytes: headers, padding)
+  }
+  gzclose(recipe);
+  return total;
+}
 int dkl_export_gzip(const char *metadata, const char *layer, const char *diff, const char *dest) {
   int result = -1;
   int in = open(layer, O_RDONLY | O_CLOEXEC);
@@ -1466,6 +1481,61 @@ static int sx_follow(nstore *s, const struct ix *x, const char *g, struct sxw *w
     if (!again) return 0;
   }
   return -40;
+}
+// g resolved in the root as BuildKit's copy resolves its paths (RootPath): each link on the way followed
+// inside the root (an absolute target from the root, ".." stopping at it), the last one too when last;
+// below a component that is missing what follows kept as written (until a ".." comes back above it).
+// 0: the canonical path in out
+int dkl_store_resolve(const char *lower, const char *upper, const char *g, int last, char *out, size_t ln) {
+  struct ix x;
+  if (ix_open(&x, lower)) return -1;
+  nstore *s;
+  if (ns_open(upper, 0, &s)) { ix_close(&x); return -1; }
+  char rest[8400], done[4096] = "";  // what is still to walk; the canonical prefix walked
+  size_t dl = 0;
+  int r = 0, links = 0, gone = 0;  // (gone: components below a missing one)
+  if (tar_path(g, rest, sizeof rest)) r = -2;
+  char *at = rest;
+  while (!r && *at) {
+    while (*at == '/') at++;
+    if (!*at) break;
+    size_t nl = strcspn(at, "/");
+    int final = !at[nl] || !at[nl + strspn(at + nl, "/")];
+    if (nl == 1 && at[0] == '.') { at += nl; continue; }
+    if (nl == 2 && at[0] == '.' && at[1] == '.') {
+      while (dl && done[dl - 1] != '/') dl--;
+      if (dl) dl--;
+      done[dl] = 0;
+      if (gone) gone--;
+      at += nl;
+      continue;
+    }
+    if (dl + 1 + nl >= sizeof done) { r = -36; break; }
+    done[dl] = '/'; memcpy(done + dl + 1, at, nl); done[dl + 1 + nl] = 0;
+    struct sxw w;
+    if (gone || sx_walk(s, &x, done, &w) || !w.where) {  // missing (or below a file): as written
+      gone++;
+      dl += 1 + nl; at += nl;
+      continue;
+    }
+    int lnk = w.where == 1 ? S_ISLNK(w.a.mode) : S_ISLNK(w.e->st.mode);
+    if (!lnk || (final && !last)) { dl += 1 + nl; at += nl; continue; }
+    if (++links > 255) { r = -40; break; }
+    char t[4096];
+    if (w.where == 1) { int64_t k = ns_readlink(s, w.ino, t, sizeof t - 1); if (k < 0) { r = (int)k; break; } t[k] = 0; }
+    else snprintf(t, sizeof t, "%.*s", (int)w.e->link_len, x.strs + w.e->link_off);
+    char np[sizeof rest];
+    int k = snprintf(np, sizeof np, "%s/%s", t, at + nl);
+    if (k < 0 || (size_t)k >= sizeof np) { r = -36; break; }
+    memcpy(rest, np, (size_t)k + 1);
+    at = rest;
+    done[dl] = 0;
+    if (t[0] == '/') { dl = 0; done[0] = 0; }
+  }
+  if (!r) snprintf(out, ln, "%s", dl ? done : "/");
+  ns_close(s);
+  ix_close(&x);
+  return r;
 }
 static char *sx_read(const struct ix *x, const char *upper, const char *g, size_t *len) {
   nstore *s;

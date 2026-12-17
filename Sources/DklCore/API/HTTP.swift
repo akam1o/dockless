@@ -6,6 +6,13 @@ import Foundation
 
 struct Request {
     var method = "", path = "", rawPath = ""
+    var version: String?  // the API version the path asked for (/v1.52/...)
+    // a listing of every container, as `docker ps -a` asks
+    static var listing: Request {
+        var r = Request()
+        r.query["all"] = ["1"]
+        return r
+    }
     var query: [String: [String]] = [:]
     var headers: [String: String] = [:]  // names lowercased
     var body = Data()
@@ -165,6 +172,7 @@ final class Conn: @unchecked Sendable {
         var path = String(first).removingPercentEncoding ?? String(first)
         // /v1.52/containers/json: the version the client speaks; one API serves them all
         if path.hasPrefix("/v"), let slash = path.dropFirst().firstIndex(of: "/"), path[path.index(path.startIndex, offsetBy: 2)..<slash].allSatisfy({ $0.isNumber || $0 == "." }) {
+            r.version = String(path[path.index(path.startIndex, offsetBy: 2)..<slash])
             path = String(path[slash...])
         }
         r.path = path

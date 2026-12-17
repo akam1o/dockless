@@ -107,6 +107,17 @@ extension Layers {
         func removeEmpty(_ p: String) -> Bool { dkl_stage_remove_empty(h, p) == 1 }
         var isEmpty: Bool { dkl_stage_empty(h) == 1 }
     }
+    // path with the links on the way followed inside the root, the last one too when last (BuildKit's
+    // RootPath: what is missing kept as written); an error when it cannot be walked (a loop of links)
+    static func resolve(lower: String, upper: String, _ path: String, last: Bool) throws -> String {
+        var out = [CChar](repeating: 0, count: 4096)
+        let r = dkl_store_resolve(lower, upper, path, last ? 1 : 0, &out, out.count)
+        guard r == 0 else { throw Failure("\(path): \(r < -1 ? String(cString: strerror(-r)) : "cannot be resolved")") }
+        guard let resolved = String(validating: out.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self) else {
+            throw Failure("\(path): a link on the way names an invalid UTF-8 filename")
+        }
+        return Build.Builder.cleanPath(resolved)
+    }
     // the entry at path (no link followed): Linux's mode, size, mtime and a link's target
     static func stat(lower: String, upper: String, _ path: String) -> (mode: UInt32, size: Int64, mtime: Int64, link: String)? {
         var mode: UInt32 = 0
