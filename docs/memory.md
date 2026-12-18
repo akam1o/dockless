@@ -95,6 +95,22 @@ Shared mappings name a `sobj_t`. Each view reaches the same object offset, inclu
 also use an independent frame. This lets an old read finish on its original storage without
 overwriting the replacement or losing writes to neighbors that stayed mapped.
 
+A non-fixed shared `mmap` rounds its area up to whole chunks. The area records that padding, and
+an `munmap` or `mremap` of the program's own length takes the padding along. Otherwise the
+padding would keep the object alive after the program let it go.
+
+`mremap` follows Linux's rules for every kind of mapping. A shared mapping that moves maps the same
+object at the same offsets, so no page is copied and every other mapping keeps seeing the same
+memory. The new area lines up with the object's chunks when it can and is a skew area otherwise.
+A private mapping's pages are copied into the new range. A shared mapping that grows reaches its
+object's next pages. Past the end of its file, or past the size of an anonymous object, a touch
+raises SIGBUS with `BUS_ADRERR`, as Linux's page cache and shmem do. An anonymous object's size is
+that of the `MAP_SHARED | MAP_ANONYMOUS` mapping or SysV segment that made it. The file's size is
+looked up again only for a page past the size seen last, and a truncation through the engine lowers
+that size. `MREMAP_DONTUNMAP` leaves the old range mapped without its pages: private anonymous pages
+read zero, and other pages come from the file or object again. A device's memory and the vDSO's
+areas neither grow nor take `MREMAP_DONTUNMAP`, as with Linux's `VM_DONTEXPAND`.
+
 A file's object holds what its shared mappings wrote until `munmap` or `msync` writes it back.
 A private mapping of the same file reads its first contents from the file, then overlays the
 bytes any shared object of the file holds (`sobj_overlay`, keyed by the device and inode

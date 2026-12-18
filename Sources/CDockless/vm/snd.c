@@ -152,6 +152,7 @@ static sobj_t *storage(unsigned bytes) {
   size_t n = (bytes + CH - 1) / CH;
   sobj_t *o = sobj_try_anon();
   if (!o) return NULL;
+  o->fixed = 1;  // (a device's pages: mremap does not grow them)
   o->chunks = calloc(n, sizeof *o->chunks);
   if (o->chunks) {
     for (; o->nchunks < n; o->nchunks++)

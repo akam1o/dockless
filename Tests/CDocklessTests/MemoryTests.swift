@@ -442,13 +442,110 @@ extension Engine {
             #expect(vm_mremap(m, 0x3000_0001, 4096, 4096, 0, 0) == -22)
             #expect(vm_mremap(m, 0x5000_0000, 4096, 8192, 1, 0) == -14)  // nothing there
             let s = UInt64(bitPattern: vm_mmap(m, 0, 16384, rw, anonShared, -1, 0))
-            #expect(vm_mremap(m, s, 16384, 32768, 1, 0) == -12)  // shared: not moved
+            #expect(vm_mremap(m, s, 16384, 32768, 1, 0) > 0)  // shared: grown or moved too
             // a protected mapping moves with its protection
             let ro = UInt64(bitPattern: vm_mmap(m, 0x4000_0000, 4096, 1, anonPrivate, -1, 0))
             _ = vm_mmap(m, ro + 4096, 4096, rw, anonPrivate | 0x10, -1, 0)
             #expect(fault_in(m, ro, 0) == 0)
             let rmoved = UInt64(bitPattern: vm_mremap(m, ro, 4096, 8192, 1, 0))
             #expect(area(m, rmoved)?.prot == 1)
+        }
+
+        @Test func mremapOfSharedMemory() throws {
+            let m = mm_new()!
+            defer { mm_put(m) }
+            // shared anonymous memory: grown in place (the pages past its object's size SIGBUS), moved with its object
+            // (a fork's mapping of it the same memory still)
+            let s: UInt64 = 0x2000_0000
+            try #require(vm_mmap(m, s, 0x10000, rw, anonShared | 0x10, -1, 0) == Int64(s))
+            poke(m, s, 0x31)
+            let c = mm_fork(m)!
+            defer { mm_put(c) }
+            #expect(vm_mremap(m, s, 0x10000, 0x20000, 0, 0) == Int64(s))
+            #expect(area(m, s)?.end == s + 0x20000)
+            #expect(fault_in(m, s + 0xF000, 1) == 0)
+            #expect(fault_in(m, s + 0x10000, 0) == -5)  // FAULT_SIGBUS
+            _ = vm_mmap(m, s + 0x20000, 4096, rw, anonPrivate | 0x10, -1, 0)  // no room after it
+            let moved = UInt64(bitPattern: vm_mremap(m, s, 0x20000, 0x24000, 1, 0))
+            #expect(moved != s && moved % 16384 == 0)
+            #expect(area(m, s) == nil)
+            #expect(peek(m, moved) == 0x31)
+            poke(c, s + 8, 0x32)
+            #expect(peek(m, moved + 8) == 0x32)
+            poke(m, moved + 16, 0x33)
+            #expect(peek(c, s + 16) == 0x33)
+            #expect(fault_in(m, moved + 0x10000, 0) == -5)
+            // MREMAP_FIXED to an address off the object's chunks: each page the object's own (skew), the same memory
+            let fixed = UInt64(0x3000_1000)
+            #expect(vm_mremap(m, moved, 0x8000, 0x8000, 3, fixed) == Int64(fixed))
+            #expect(peek(m, fixed + 8) == 0x32)
+            poke(c, s + 0x5000, 0x34)
+            #expect(peek(m, fixed + 0x5000) == 0x34)
+            #expect(area(m, moved + 0x8000) != nil)  // (the rest stays where it was)
+            // an old length of 0: the object mapped again
+            let again = UInt64(bitPattern: vm_mremap(m, fixed, 0, 0x4000, 1, 0))
+            #expect(again != fixed && peek(m, again + 8) == 0x32 && area(m, fixed) != nil)
+            // the chunk's rest an mmap added to a shared mapping goes with the program's part
+            let p = UInt64(bitPattern: vm_mmap(m, 0, 4096, rw, anonShared, -1, 0))
+            #expect(area(m, p)?.end == p + 16384)
+            #expect(vm_mremap(m, p, 4096, 8192, 0, 0) == Int64(p))
+            #expect(area(m, p)?.end == p + 8192)
+            poke(m, p + 4096, 0x35)
+            let pm = UInt64(bitPattern: vm_mremap(m, p, 8192, 0x40000, 1, 0))
+            #expect(peek(m, pm + 4096) == 0x35)
+            #expect(pm == p || area(m, p) == nil)
+            #expect(dkl_test_vma_check(m) == 0)
+        }
+
+        @Test func mremapDontUnmap() throws {
+            let m = mm_new()!
+            defer { mm_put(m) }
+            // private anonymous memory: the pages moved, the old range still mapped, zero
+            let a = UInt64(bitPattern: vm_mmap(m, 0, 0x8000, rw, anonPrivate, -1, 0))
+            poke(m, a + 0x4000, 7)
+            #expect(vm_mremap(m, a, 0x8000, 0x8000, 4, 0) == -22)  // without MREMAP_MAYMOVE
+            #expect(vm_mremap(m, a, 0x4000, 0x8000, 5, 0) == -22)  // another length
+            #expect(vm_mremap(m, a, 0x8000, 0x8000, 5, a + 0x4000) == -22)  // the hint overlapping it
+            #expect(vm_mremap(m, a, 0, 0x4000, 1, 0) == -22)  // an old length of 0, a private mapping
+            let d = UInt64(bitPattern: vm_mremap(m, a, 0x8000, 0x8000, 5, 0))
+            #expect(d != a && peek(m, d + 0x4000) == 7)
+            #expect(area(m, a)?.end == a + 0x8000)
+            #expect(peek(m, a + 0x4000) == 0)
+            // a hint that is free is taken
+            let hint = UInt64(0x4400_0000)
+            #expect(vm_mremap(m, d, 0x8000, 0x8000, 5, hint) == Int64(hint))
+            #expect(peek(m, hint + 0x4000) == 7)
+            // shared memory: the old range the object's again, the same memory as the new one
+            let s = UInt64(bitPattern: vm_mmap(m, 0, 0x8000, rw, anonShared, -1, 0))
+            poke(m, s + 0x10, 9)
+            let n = UInt64(bitPattern: vm_mremap(m, s, 0x8000, 0x8000, 5, 0))
+            #expect(n != s && peek(m, n + 0x10) == 9 && peek(m, s + 0x10) == 9)
+            poke(m, s + 0x20, 10)
+            #expect(peek(m, n + 0x20) == 10)
+            #expect(dkl_test_vma_check(m) == 0)
+        }
+
+        @Test func sharedFileGrownPastItsEnd() throws {
+            let b = Box()
+            let path = b.host("/grown")
+            FileManager.default.createFile(atPath: path, contents: Data(repeating: 0x44, count: 0x6000))
+            let fd = open(path, O_RDWR)
+            defer { close(fd) }
+            let m = mm_new()!
+            defer { mm_put(m) }
+            let f: UInt64 = 0x3000_0000
+            try #require(vm_mmap(m, f, 0x4000, rw, 1 | 0x10, fd, 0) == Int64(f))
+            #expect(vm_mremap(m, f, 0x4000, 0x10000, 0, 0) == Int64(f))  // in place
+            #expect(peek(m, f + 0x5000) == 0x44)
+            #expect(fault_in(m, f + 0x6000, 0) == -5)  // past the file's end: SIGBUS
+            #expect(ftruncate(fd, 0x8000) == 0)
+            #expect(fault_in(m, f + 0x7000, 1) == 0 && peek(m, f + 0x7000) == 0)
+            #expect(fault_in(m, f + 0x8000, 0) == -5)
+            // a private mapping grown takes the file's bytes past what its mmap had
+            let p: UInt64 = 0x3100_0000
+            try #require(vm_mmap(m, p, 0x2000, 1, 2 | 0x10, fd, 0) == Int64(p))
+            #expect(vm_mremap(m, p, 0x2000, 0x8000, 0, 0) == Int64(p))
+            #expect(peek(m, p + 0x5000) == 0x44)
         }
 
         @Test func forkCopiesOnWrite() {
@@ -580,7 +677,7 @@ extension Engine {
         @Test func sharedViewsAtPageOffsets() throws {
             let b = Box()
             let path = b.host("/memfd")
-            FileManager.default.createFile(atPath: path, contents: Data(count: 1 << 20))
+            FileManager.default.createFile(atPath: path, contents: Data(count: 2 << 20))  // (past its end: SIGBUS, as Linux's)
             let fd = open(path, O_RDWR)
             defer { close(fd) }
             let m = mm_new()!

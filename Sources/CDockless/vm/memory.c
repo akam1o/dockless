@@ -333,6 +333,7 @@ void sobj_truncate_st(const struct stat *stp, uint64_t size) {
   pthread_mutex_lock(&sobj_lock);
   for (sobj_t *o = sobjs; o; o = o->next) {
     if (!o->ino || o->dev != (uint64_t)st.st_dev || o->ino != st.st_ino) continue;
+    if (__atomic_load_n(&o->size_seen, __ATOMIC_RELAXED) > PG_ROUND(size)) __atomic_store_n(&o->size_seen, PG_ROUND(size), __ATOMIC_RELAXED);  // (smaller: a page past it SIGBUS again)
     uint64_t rel = size - (uint64_t)sobj_base(o);  // (the object's own offsets)
     for (size_t i = rel / CH; i < o->nchunks; i++) {
       if (!o->chunks[i]) continue;

@@ -30,7 +30,7 @@ int64_t do_shmget(int key, uint64_t size, int flags) {
     if (i == MAXSEGS) r = -28;
     else {
       segs[i].used = 1; segs[i].key = key; segs[i].removed = 0; segs[i].mode = flags & 0777;
-      segs[i].size = size; segs[i].obj = sobj_anon(); segs[i].cpid = self ? self->proc->pid : 0; segs[i].ctime = time(NULL);
+      segs[i].size = size; segs[i].obj = sobj_anon(); segs[i].obj->size = (size + CH - 1) & ~(CH - 1); segs[i].cpid = self ? self->proc->pid : 0; segs[i].ctime = time(NULL);
       r = i;
     }
   }

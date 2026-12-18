@@ -48,8 +48,9 @@ below the program and its interpreter, in the highest free range:
   filled from the image on first touch, and again after `MADV_DONTNEED`. The code finds the data page 16 KiB below its own header.
 
 `mm_t.vdso` holds the object's address. Fork keeps both areas. Exec maps them again. Moving the
-vDSO with `mremap` is not followed. A handler without `SA_RESTORER` would then return to the old
-address.
+vDSO with `mremap` moves `mm_t.vdso` with it, as Linux's `vdso_mremap` does, so a handler without
+`SA_RESTORER` returns to the new address. Neither area grows (`EFAULT`), and `MREMAP_DONTUNMAP`
+refuses both (`EINVAL`), as for Linux's `VM_DONTEXPAND` special mappings.
 
 An arm64 handler without `SA_RESTORER` returns to `__kernel_rt_sigreturn`, which runs
 `mov x8, #139; svc #0`. An i386 one returns to `__kernel_rt_sigreturn` (`movl $173, %eax; int $0x80`).

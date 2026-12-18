@@ -193,8 +193,12 @@ int64_t vm_mmap(mm_t *m, uint64_t addr, uint64_t len, int prot, int lflags, int 
     if (o) len = requested;  // a device mapping: only placement needs whole chunks
   }
   if (anon && (lflags & 3) == MAP_SHARED) {
-    // First touch after a fork must still share the page, even at a fixed 4 KB offset.
-    vma_add_obj(m, addr, addr + len, prot & 7, sobj_anon(), 0, (addr | len) & (CH - 1) ? 1 : 0);
+    // First touch after a fork must still share the page, even at a fixed 4 KB offset. Its size the area's (Linux's
+    // shmem object the mapping's): pages an mremap adds past it are SIGBUS
+    sobj_t *ao = sobj_anon();
+    ao->size = len;
+    vma_add_obj(m, addr, addr + len, prot & 7, ao, 0, (addr | len) & (CH - 1) ? 1 : 0);
+    vma_find(m, addr)->pad = len - PG_ROUND(requested);
     return addr;
   }
   if (!anon && (lflags & 3) == MAP_SHARED) {
@@ -208,6 +212,7 @@ int64_t vm_mmap(mm_t *m, uint64_t addr, uint64_t len, int prot, int lflags, int 
       int lined = phase == o->phase && ((!(addr & (CH - 1)) && !(len & (CH - 1))) || (lead && (addr & (CH - 1)) == lead));
       // (the object's offset of start: its chunk of va16, obj_off + va16 - start, when lined up)
       vma_add_obj(m, addr, addr + len, prot & 7, o, (uint64_t)((int64_t)off - sobj_base(o)), !lined);
+      vma_find(m, addr)->pad = len - PG_ROUND(requested);
       return addr;
     }
   }
@@ -461,11 +466,16 @@ static void task_run(vtask_t *t) {
       int write = ec == 0x24 && (esr & (1 << 6)) && !(esr & (1 << 8));
       // Decide si_code while the mapping that denied the access is still current.
       pthread_mutex_lock(&t->mm->lock);
-      int faulted = (t->fex && ec == 0x20) || far >= VA_SIZE || fault_in_locked(t->mm, far, write);
+      int faulted = (t->fex && ec == 0x20) || far >= VA_SIZE ? -EFAULT : fault_in_locked(t->mm, far, write);
       if (faulted) t->fault_code = far < VA_SIZE && vma_find(t->mm, far) ? 2 : 1;  // SEGV_ACCERR, SEGV_MAPERR
       pthread_mutex_unlock(&t->mm->lock);
       ST_ADD(st_nfault, 1); ST_ADD(st_fault, now_ns() - g1);
-      if (faulted) {
+      if (faulted == FAULT_SIGBUS) {  // past a shared file's end or its object's size: SIGBUS, BUS_ADRERR, as Linux
+        kill_sig = 7;
+        t->fault_sig = 7; t->fault_code = 2; t->fault_addr = far;
+        if (vm_log || (t->proc->act[7].handler <= 1))
+          fprintf(stderr, "dockless: pid %d: bus error at %#llx past the end of a shared mapping's object (pc %#llx)\n", t->proc->pid, far, pc);
+      } else if (faulted) {
         kill_sig = 11;
         t->fault_sig = 11; t->fault_addr = far;
         if (vm_log || (t->proc->act[11].handler <= 1))

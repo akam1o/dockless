@@ -90,10 +90,12 @@ typedef struct vma {
   int skew;         // the object's area at an address its 16 KB chunks do not line up with (another 4 KB phase in a
                     // chunk: CoreCLR's W^X views of its memfd): its pages are each the object's 4 KB page (PTE_SINGLE),
                     // the same physical page as in all the other views
+  uint64_t pad;     // bytes at its end mmap added for whole chunks (a shared mapping's): not the program's, so an munmap
+                    // or mremap of the program's range takes them too
   struct vma *next;
 } vma_t;
 
-// mremap and its locked-memory check agree on which adjacent anonymous ranges form one mapping.
+// adjacent anonymous ranges that form one mapping (vma_merge joins them, mremap takes a run of them)
 static inline int vma_continues(const vma_t *v) {
   const vma_t *n = v->next;
   return n && n->start == v->end && !v->file && !n->file && !v->obj && !n->obj &&
@@ -111,6 +113,10 @@ typedef struct sobj {
                             // file: a mapping at another phase is a skew area of it (vma_t), its pages the same memory
   uint64_t *chunks; size_t nchunks;
   void (*release)(struct sobj *o);  // a device's memory (vm/gpu.c): its chunks given back by it, not chunk_put
+  int fixed;                // a device's memory (Linux's VM_DONTEXPAND | VM_PFNMAP): mremap neither grows a mapping of it nor
+                            // leaves one behind (MREMAP_DONTUNMAP)
+  uint64_t size;            // an anonymous object's size (shmem's i_size): a page from there on is SIGBUS (0: no end)
+  uint64_t size_seen;       // a file's size, page-rounded, as last looked at: a page below it needs no new look
   struct sobj *next;
 } sobj_t;
 // the file offset chunk 0 starts at: the phase's 16 KB before it (0 for phase 0), so every offset of the file, those
@@ -444,7 +450,8 @@ void vdso_page(int special, uint64_t rel, void *page);
 uint64_t vdso_sigreturn(mm_t *m, int siginfo);
 uint64_t vdso_vsyscall(mm_t *m);
 int fault_in(mm_t *m, uint64_t va, int write);
-int fault_in_locked(mm_t *m, uint64_t va, int write);
+int fault_in_locked(mm_t *m, uint64_t va, int write);  // 0, -EFAULT, or FAULT_SIGBUS
+#define FAULT_SIGBUS (-EIO)  // a shared page past its file's end or its object's size (Linux's VM_FAULT_SIGBUS)
 mm_t *mm_fork(mm_t *p);
 void mm_put(mm_t *m);
 int call_dup_locked(int h);
@@ -475,6 +482,10 @@ void gpu_dma_adopt(int h);  // identify a received pipe before publishing the de
 void gpu_drain(void);  // no engine locks held
 void gpu_closed(int h);  // a host fd's last reference gone
 int64_t vm_mremap(mm_t *m, uint64_t old, uint64_t olen, uint64_t nlen, int flags, uint64_t naddr);
+// the same with lim the bytes the caller may lock (lock_limit's: a locked mapping grows within it, else EAGAIN)
+int64_t vm_mremap_lim(mm_t *m, uint64_t old, uint64_t olen, uint64_t nlen, int flags, uint64_t naddr, uint64_t lim);
+// the end of an munmap of [.., end): past an area's pad when end is where the program's part of it ends
+uint64_t vma_pad_end(mm_t *m, uint64_t end);
 int64_t vm_mprotect(mm_t *m, uint64_t addr, uint64_t len, int prot);
 int64_t vm_brk(mm_t *m, uint64_t want);
 int64_t vm_brk_prot(mm_t *m, uint64_t want, int prot);

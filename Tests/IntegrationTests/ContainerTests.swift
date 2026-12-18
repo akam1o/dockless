@@ -1014,6 +1014,16 @@ import Testing
         #expect(try F.dockless(["/tmp/dockless-tests/mremap"]).stdout == "move=1 inplace=1,1 across=1 shrink=1 none=1 realloc=1 empty=1\n")
     }
 
+    // mremap of shared mappings, as Linux's, on each ISA: a memfd's grown and moved while another mapping of it
+    // sees the writes, shared anonymous memory across fork (SIGBUS past its size), a shrink, a file grown past its
+    // end (SIGBUS there), MREMAP_DONTUNMAP on private and shared memory, an old length of 0, the error cases
+    @Test(arguments: ["mremap", "mremap-x86", "mremap-i386"]) func mremapOfSharedMappings(program: String) throws {
+        #expect(
+            try F.dockless(["/tmp/dockless-tests/\(program)", "shared"]).stdout
+                == "memfd=1,1 dup=1 shrink=1 dontunmap-shared=1 anon=1,1 file=1,1,1 dontunmap-private=1 "
+                + "errors=-22,-22,-22,-22,-22,-22,-22,-22,-22,-14 vdso=-22,-14\n")
+    }
+
     // an exec (--exec: docker exec's client, into an engine run with --accept-execs, the server's for a container) is a
     // process of the container's engine: in its pid namespace (numbered after it, its processes in ps, a signal to them
     // delivered: nginx -s reload, pg_ctl reload), its parent none, what it leaves behind running on as init's, its exit

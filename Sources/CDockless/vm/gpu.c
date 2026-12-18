@@ -270,6 +270,7 @@ static sobj_t *blob_obj(int r) {
   o->chunks = calloc(n, sizeof *o->chunks);
   if (!o->chunks) goto fail;
   o->release = blob_restore_chunks;  // rollback via sobj_put must not take gpu_lock again
+  o->fixed = 1;  // (a device's pages: mremap does not grow them)
   for (size_t k = 0; k < n; k++) {
     uint64_t pa = gpu_chunk();
     if (!pa) goto fail;

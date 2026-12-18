@@ -237,6 +237,20 @@ void writeback(mm_t *m, uint64_t start, uint64_t end) {
   }
 }
 
+// an area's pad when its end moves down to at, or its start up: no more of it than the program's part left it
+static void pad_cut(vma_t *v, uint64_t at) {
+  uint64_t view = v->end - v->pad;  // (where the program's part ends)
+  v->pad = at > view ? at - view : 0;
+}
+static void pad_fit(vma_t *v) {
+  if (v->pad > v->end - v->start) v->pad = v->end - v->start;
+}
+
+uint64_t vma_pad_end(mm_t *m, uint64_t end) {
+  vma_t *v = end ? vma_find(m, end - 1) : NULL;
+  return v && v->pad && v->end - v->pad == end ? v->end : end;
+}
+
 // cut [start, end) out of the area list
 void vma_cut(mm_t *m, uint64_t start, uint64_t end) {
   fex_invalidate(m->fex, start, end);
@@ -255,11 +269,14 @@ void vma_cut(mm_t *m, uint64_t start, uint64_t end) {
       tail->off = v->off + cut;
       tail->obj_off = v->obj_off + cut;
       tail->filesz = v->filesz > cut ? v->filesz - cut : 0;
+      pad_fit(tail);
+      pad_cut(v, start);
       v->end = start;
       if (v->filesz > start - v->start) v->filesz = start - v->start;
       vidx_link(m, i + 1, tail);
       return;
     }
+    pad_cut(v, start);
     v->end = start;
     if (v->filesz > start - v->start) v->filesz = start - v->start;
     i++;
@@ -274,6 +291,7 @@ void vma_cut(mm_t *m, uint64_t start, uint64_t end) {
     v->obj_off += cut;
     v->filesz = v->filesz > cut ? v->filesz - cut : 0;
     v->start = end;
+    pad_fit(v);
   }
 }
 
@@ -291,6 +309,8 @@ static vma_t *vma_split(mm_t *m, vma_t *v, uint64_t at) {
   t->off = v->off + cut;
   t->obj_off = v->obj_off + cut;
   t->filesz = v->filesz > cut ? v->filesz - cut : 0;
+  pad_fit(t);
+  pad_cut(v, at);
   v->end = at;
   if (v->filesz > cut) v->filesz = cut;
   vidx_link(m, vidx_at(m, v->start) + 1, t);  // (v's index: the first area ending after its start)
@@ -375,60 +395,193 @@ void vma_add_obj(mm_t *m, uint64_t start, uint64_t end, int prot, sobj_t *o, uin
   vma_add_x(m, start, end, prot, MAP_SHARED, NULL, 0, 0, o, obj_off, skew);
 }
 
-// mremap: shrink in place; grow in place where the pages after the mapping are free; else, with
-// MREMAP_MAYMOVE (or MREMAP_FIXED), a new mapping of the same kind (anonymous, or the same file at the
-// same offset) with the old pages' contents copied over, the pages never touched left to fault in.
-// One private mapping at a time; a shared one is not moved or grown (ENOMEM: callers fall back).
-int64_t vm_mremap(mm_t *m, uint64_t old, uint64_t olen, uint64_t nlen, int flags, uint64_t naddr) {
-  enum { MAYMOVE = 1, FIXED = 2 };
-  if ((old & (PG - 1)) || !olen || !nlen || (flags & ~(MAYMOVE | FIXED)) || ((flags & FIXED) && !(flags & MAYMOVE))) return -EINVAL;
-  if (!mm_range_ok(m, old, olen) || olen > mm_limit(m) - PG || nlen > mm_limit(m) - PG) return -EINVAL;
-  olen = PG_ROUND(olen); nlen = PG_ROUND(nlen);
-  if ((flags & FIXED) && ((naddr & (PG - 1)) || !mm_range_ok(m, naddr, nlen) || (naddr < old + olen && old < naddr + nlen))) return -EINVAL;
-  vma_t *v = vma_find(m, old);
-  if (!v) return -EFAULT;
-  if (v->obj || (v->flags & 3) == MAP_SHARED) return -ENOMEM;
-  // the range may run on through areas a growth in place added: anonymous ones alike, end to end
-  for (vma_t *w = v; old + olen > w->end; w = w->next)
-    if (!vma_continues(w)) return -EFAULT;  // (locked and not: two areas, as Linux's)
-  if (!(flags & FIXED) && nlen <= olen) {
-    if (nlen < olen) { unmap_range(m, old + nlen, old + olen); vma_cut(m, old + nlen, old + olen); }
-    return old;
+// mremap, as Linux's (m->lock held). One mapping: one area, or a run of pieces of one (remap_continues).
+// - Shrinking unmaps the end, whatever it crosses; only the part kept has to be of one mapping.
+// - Growing extends the mapping where the range after it is free; else, with MREMAP_MAYMOVE, it moves.
+// - MREMAP_FIXED moves it to naddr, whatever was there unmapped first; MREMAP_DONTUNMAP moves it (naddr a hint)
+//   and leaves the old range mapped, its pages gone: a private anonymous one's read zero again, a file's or an
+//   object's come from it again. Neither for a device's memory or the vDSO's pages (Linux's VM_DONTEXPAND), nor do
+//   those grow.
+// A move of a shared object's mapping maps the same object at the same offsets, so every other mapping of it still
+// sees the same memory; a private mapping's pages are copied into a new one of the same kind (anonymous, or the
+// same file at the same offset), the pages never touched left to fault in. A shared object's mapping grows into its
+// object's next pages: past a file's end or an anonymous object's size they are SIGBUS (fault_in_locked), as
+// Linux's shmem and file pages. An old length of 0 maps the object again (Linux's "duplicate").
+
+// v and the area after it one mapping: anonymous areas a growth in place added (vma_continues), or an object's
+// areas at consecutive offsets of it, alike but perhaps in their skew (chunk_unline splits one so)
+static int remap_continues(const vma_t *v) {
+  const vma_t *n = v->next;
+  if (!n || n->start != v->end || v->special || n->special) return 0;
+  if (vma_continues(v)) return 1;
+  return v->obj && n->obj == v->obj && n->obj_off == v->obj_off + (v->end - v->start) && n->prot == v->prot &&
+         n->flags == v->flags && n->locked == v->locked;
+}
+
+// the bytes of f from off, at most len; guess when its size cannot be had
+static uint64_t file_bytes(mapped_file_t *f, uint64_t off, uint64_t len, uint64_t guess) {
+  int fd = mapped_file_open(f);
+  if (fd < 0) return guess;
+  struct stat st;
+  uint64_t r = guess;
+  if (!(f->vfd >= 0 ? sys_fd_fstat(fd, &st) : fstat(fd, &st))) {
+    uint64_t size = (uint64_t)st.st_size;
+    r = size > off ? (size - off < len ? size - off : len) : 0;
   }
-  int prot = v->prot, vflags = v->flags, locked = v->locked;  // (locked or not: the new pages as the area, as Linux's VM_LOCKED goes with it, MCL_FUTURE's or not)
-  uint64_t off = v->off + (old - v->start), filesz = v->filesz > old - v->start ? v->filesz - (old - v->start) : 0;
-  uint64_t r;
-  int clash = vma_overlaps(m, old + olen, old + nlen);
-  if (!(flags & FIXED) && !clash && old + nlen <= m->mmap_top) {  // in place: the new pages after the old
-    uint64_t end = old + olen;
-    vma_add_x(m, end, old + nlen, prot, vflags, mapped_file_get(v->file), off + olen, filesz > olen ? filesz - olen : 0, NULL, 0, 0);
-    vm_mlock(m, end, old + nlen, locked);
-    r = old;
-  } else if (!(flags & MAYMOVE)) {
-    r = (uint64_t)-ENOMEM;
+  mapped_file_close(f, fd);
+  return r;
+}
+
+// munmap's work on [start, end)
+static void remap_unmap(mm_t *m, uint64_t start, uint64_t end) {
+  writeback(m, start, end);
+  unmap_range(m, start, end);
+  vma_cut(m, start, end);
+}
+
+// an object's area at [start, start + len), the object's offset ooff at start, lined up with its chunks (not skew):
+// its addresses at the object's 16 KB phase, and nothing else in the chunks at its edges
+static int obj_lines_up(mm_t *m, uint64_t start, uint64_t len, uint64_t ooff) {
+  uint64_t end = start + len;
+  if ((start - ooff) & (CH - 1)) return 0;
+  if ((start & (CH - 1)) && vma_overlaps(m, CH_TRUNC(start), start)) return 0;
+  return !(end & (CH - 1)) || !vma_overlaps(m, end, CH_TRUNC(end + CH - 1));
+}
+
+// [end, nend) free: the mapping whose last piece is last (ending at end) grown into it
+static void remap_grow(mm_t *m, vma_t *last, uint64_t end, uint64_t nend) {
+  int prot = last->prot, vflags = last->flags, locked = last->locked;
+  uint64_t rel = end - last->start;
+  if (last->obj) {
+    // the area itself made longer, unless it lines up with the object's chunks and its new last chunk has another
+    // area in it: then the new pages an area of their own, each the object's page (skew), as chunk_unline makes them
+    if (last->skew || !(nend & (CH - 1)) || !vma_overlaps(m, nend, CH_TRUNC(nend + CH - 1))) {
+      last->end = nend;
+      last->pad = 0;
+      m->last_vma = NULL;
+      return;
+    }
+    sobj_get(last->obj);
+    vma_add_obj(m, end, nend, prot, last->obj, last->obj_off + rel, 1);
+    vma_find(m, end)->locked = locked;
+    return;
+  }
+  // a file's: its bytes there now (an mmap's area holds no more of them than its own length)
+  uint64_t off = last->off + rel, guess = last->filesz > rel ? last->filesz - rel : 0;
+  if (guess > nend - end) guess = nend - end;
+  uint64_t filesz = last->file ? file_bytes(last->file, off, nend - end, guess) : 0;
+  vma_add_x(m, end, nend, prot, vflags, mapped_file_get(last->file), off, filesz, NULL, 0, 0);
+  vm_mlock(m, end, nend, locked);  // (locked or not as the area, as Linux's VM_LOCKED goes with it)
+}
+
+// [old, old + olen) (one mapping, olen <= nlen) moved to a new range of nlen: naddr with MREMAP_FIXED (free now),
+// else free room (naddr a hint for MREMAP_DONTUNMAP). The new address, or -ENOMEM
+static int64_t remap_move(mm_t *m, uint64_t old, uint64_t olen, uint64_t nlen, int flags, uint64_t naddr) {
+  enum { FIXED = 2, DONTUNMAP = 4 };
+  vma_t *v = vma_find(m, old);
+  int prot = v->prot, vflags = v->flags, locked = v->locked, special = v->special, obj = v->obj != NULL;
+  int hint = (flags & DONTUNMAP) && naddr && naddr + nlen <= m->mmap_top && !vma_overlaps(m, naddr, naddr + nlen);
+  uint64_t dst;
+  if (obj) {
+    sobj_t *o = v->obj;
+    uint64_t ooff = v->obj_off + (old - v->start);
+    int skew = 0;
+    if (flags & FIXED) { dst = naddr; skew = !obj_lines_up(m, dst, nlen, ooff); }
+    else if (hint && obj_lines_up(m, naddr, nlen, ooff)) dst = naddr;
+    else {  // at the object's phase, with whole chunks of room (as mmap places a shared mapping)
+      uint64_t lead = ooff & (CH - 1), span = (lead + nlen + CH - 1) & ~(CH - 1), g = vma_gap(m, span + CH);
+      if (!g) return -ENOMEM;
+      dst = ((g + CH - 1) & ~(CH - 1)) + lead;
+    }
+    sobj_get(o);
+    vma_add_obj(m, dst, dst + nlen, prot, o, ooff, skew);  // (no page copied: the object's own, wherever mapped)
+    vma_t *n = vma_find(m, dst);
+    n->locked = locked;
+    n->special = special;
   } else {
-    uint64_t dst = (flags & FIXED) ? naddr : vma_gap(m, nlen);
-    if (!dst) { r = (uint64_t)-ENOMEM; goto out; }
+    dst = (flags & FIXED) ? naddr : hint ? naddr : vma_gap(m, nlen);
+    if (!dst) return -ENOMEM;
+    uint64_t rel = old - v->start, off = v->off + rel, guess = v->filesz > rel ? v->filesz - rel : 0;
+    if (guess > nlen) guess = nlen;
+    uint64_t filesz = v->file ? file_bytes(v->file, off, nlen, guess) : 0;
     // readable and writable while the pages come over (the old ones may be PROT_NONE and still hold
     // data), then the mapping's own protection
-    vma_add_x(m, dst, dst + nlen, prot | PROT_READ | PROT_WRITE, vflags, mapped_file_get(v->file), off, filesz < nlen ? filesz : nlen, NULL, 0, 0);
-    vm_mlock(m, dst, dst + nlen, locked);
-    uint64_t n = olen < nlen ? olen : nlen;
-    for (uint64_t k = 0; k < n; k += PG) {
+    vma_add_x(m, dst, dst + nlen, prot | PROT_READ | PROT_WRITE, vflags, mapped_file_get(v->file), off, filesz, NULL, 0, 0);
+    vma_find(m, dst)->special = special;
+    for (uint64_t k = 0; k < olen; k += PG) {
       uint64_t *e = pte_walk(m, m->root, old + k, 0);
       if (!e) { k = pte_skip(m, old + k) - old - PG; continue; }
       if (!has_frame(*e)) continue;
       void *to = guest_ptr_locked(m, dst + k, 1);
-      if (!to) { r = (uint64_t)-ENOMEM; unmap_range(m, dst, dst + nlen); vma_cut(m, dst, dst + nlen); goto out; }
+      if (!to) { unmap_range(m, dst, dst + nlen); vma_cut(m, dst, dst + nlen); return -ENOMEM; }
       memcpy(to, pa_host(*e & PTE_ADDR), PG);  // including a retained PROT_NONE source
     }
     if (prot != (prot | PROT_READ | PROT_WRITE)) vm_mprotect(m, dst, nlen, prot);
+    vm_mlock(m, dst, dst + nlen, locked);  // (locked or not as the area, as Linux's VM_LOCKED goes with it)
+  }
+  if (flags & DONTUNMAP) {
+    // still mapped, without its pages, and no longer locked (Linux's dontunmap_complete); a shared file's
+    // pages no object holds written back first, to come from the file again
+    if (!obj) writeback(m, old, old + olen);
+    fex_invalidate(m->fex, old, old + olen);
+    bt_mm_invalidate(m, old, old + olen);
+    unmap_range(m, old, old + olen);
+    if (locked) vm_mlock(m, old, old + olen, 0);
+  } else if (olen) {
     unmap_range(m, old, old + olen);
     vma_cut(m, old, old + olen);
-    r = dst;
+    if ((special == VMA_VDSO || special == VMA_VDSO_X86 || special == VMA_VDSO_I386) && m->vdso >= old && m->vdso < old + olen)
+      m->vdso += dst - old;  // (the signal return code is in it: Linux's vdso_mremap)
   }
-out:
-  return (int64_t)r;
+  return (int64_t)dst;
+}
+
+int64_t vm_mremap(mm_t *m, uint64_t old, uint64_t olen, uint64_t nlen, int flags, uint64_t naddr) {
+  return vm_mremap_lim(m, old, olen, nlen, flags, naddr, ~0ull);
+}
+int64_t vm_mremap_lim(mm_t *m, uint64_t old, uint64_t olen, uint64_t nlen, int flags, uint64_t naddr, uint64_t lim) {
+  enum { MAYMOVE = 1, FIXED = 2, DONTUNMAP = 4 };
+  if ((flags & ~(MAYMOVE | FIXED | DONTUNMAP)) || (old & (PG - 1))) return -EINVAL;
+  if (!mm_range_ok(m, old, olen) || olen > mm_limit(m) - PG || nlen > mm_limit(m) - PG) return -EINVAL;
+  olen = PG_ROUND(olen); nlen = PG_ROUND(nlen);
+  if (!nlen) return -EINVAL;
+  int to = flags & (FIXED | DONTUNMAP);  // a new address: given, or hinted (Linux's checks of it either way)
+  if (to && (!mm_range_ok(m, naddr, nlen) || (naddr & (PG - 1)) || !(flags & MAYMOVE) || ((flags & DONTUNMAP) && olen != nlen)))
+    return -EINVAL;
+  // the program's part of a shared mapping, where mmap added the rest of a chunk to it: that rest goes along
+  if (!(flags & DONTUNMAP) && olen) olen = vma_pad_end(m, old + olen) - old;
+  if (to && naddr < old + olen && old < naddr + nlen) return -EINVAL;
+  vma_t *v = vma_find(m, old);
+  if (!v) return -EFAULT;
+  int fixedmap = v->special || (v->obj && v->obj->fixed);  // (Linux's VM_DONTEXPAND | VM_PFNMAP)
+  if (to || nlen > olen) {  // a new range mapped: moved, or grown
+    if (!olen && !v->obj) return -EINVAL;  // (duplicating a private mapping: new memory, not the old)
+    if ((flags & DONTUNMAP) && fixedmap) return -EINVAL;
+  }
+  // what stays of the old mapping in one mapping, else EFAULT (locked and not: two, as Linux's)
+  uint64_t keep = olen < nlen ? olen : nlen;
+  vma_t *last = v;
+  for (; old + keep > last->end; last = last->next)
+    if (!remap_continues(last)) return -EFAULT;
+  if (nlen > olen) {
+    if (fixedmap) return -EFAULT;
+    if (v->locked && !lock_room(m, lim, nlen - olen)) return -11;  // (Linux's EAGAIN: within RLIMIT_MEMLOCK, its mlock_future_ok)
+  }
+  if (!to) {
+    if (nlen <= olen) {
+      if (nlen < olen) remap_unmap(m, old + nlen, old + olen);
+      return (int64_t)old;
+    }
+    if (olen && last->end == old + olen && old + nlen <= m->mmap_top && !vma_overlaps(m, old + olen, old + nlen)) {
+      remap_grow(m, last, old + olen, old + nlen);
+      return (int64_t)old;
+    }
+    if (!(flags & MAYMOVE)) return -ENOMEM;
+    return remap_move(m, old, olen, nlen, flags, 0);
+  }
+  if (flags & FIXED) remap_unmap(m, naddr, naddr + nlen);
+  if (olen > nlen) { remap_unmap(m, old + nlen, old + olen); olen = nlen; }
+  return remap_move(m, old, olen, nlen, flags, naddr);
 }
 
 // The highest free range of len below mmap_top: the gaps from the top down, the first that fits. Neighbouring
@@ -549,6 +702,23 @@ static void fault_around(mm_t *m, vma_t *v, uint64_t va16) {
   }
 }
 
+// The object offset o's pages are SIGBUS from, Linux's i_size for shmem and files: an anonymous object's size; a
+// file's size, rounded to a page, looked up again only for a page at or past the size seen last (at, an object
+// offset); none for a device's memory or an object without a size
+static uint64_t sobj_limit(sobj_t *o, uint64_t at) {
+  if (o->size) return o->size;
+  int fd = __atomic_load_n(&o->fd, __ATOMIC_ACQUIRE);
+  if (fd < 0 || o->release) return UINT64_MAX;
+  int64_t base = sobj_base(o);  // (file offset = object offset + base)
+  uint64_t seen = __atomic_load_n(&o->size_seen, __ATOMIC_RELAXED);
+  if ((int64_t)at + base < (int64_t)seen) return (uint64_t)((int64_t)seen - base);
+  struct stat st;
+  if (sys_fd_fstat(fd, &st) || !S_ISREG(st.st_mode)) return UINT64_MAX;
+  seen = PG_ROUND((uint64_t)st.st_size);
+  __atomic_store_n(&o->size_seen, seen, __ATOMIC_RELAXED);
+  return (int64_t)seen - base > 0 ? (uint64_t)((int64_t)seen - base) : 0;
+}
+
 // Make va present and, for a write, writable. Keep m->lock until the caller finishes with the frame.
 int fault_in_locked(mm_t *m, uint64_t va, int write) {
   if (va >= mm_limit(m)) return -EFAULT;
@@ -561,7 +731,9 @@ int fault_in_locked(mm_t *m, uint64_t va, int write) {
     // A private replacement already has its own exclusive frame. A skew shared view
     // takes a reference to the object's actual 4 KB page on first touch.
     if (!has_frame(*e)) {
-      uint64_t o = v->obj_off + (PG_TRUNC(va) - v->start), pa16 = sobj_chunk(v->obj, o / CH);
+      uint64_t o = v->obj_off + (PG_TRUNC(va) - v->start);
+      if (o >= sobj_limit(v->obj, o)) { r = FAULT_SIGBUS; goto out; }
+      uint64_t pa16 = sobj_chunk(v->obj, o / CH);
       __atomic_add_fetch(refs(pa16), 1, __ATOMIC_SEQ_CST);  // (a reference a page: unmap_range puts it)
       *e = (pa16 + (o & (CH - 1))) | PTE_SINGLE | PTE_SWF;
     }
@@ -571,10 +743,13 @@ int fault_in_locked(mm_t *m, uint64_t va, int write) {
   }
   if (v->obj) {  // a shared object's page: the object's chunk, never copied
     if (!has_frame(*e)) {
-      uint64_t pa16 = sobj_chunk(v->obj, (v->obj_off + (va16 - v->start)) / CH);
+      uint64_t o16 = v->obj_off + (va16 - v->start), lim = sobj_limit(v->obj, v->obj_off + (PG_TRUNC(va) - v->start));
+      if (v->obj_off + (PG_TRUNC(va) - v->start) >= lim) { r = FAULT_SIGBUS; goto out; }
+      uint64_t pa16 = sobj_chunk(v->obj, o16 / CH);
       if (!chunk_of(m, va16, NULL)) __atomic_add_fetch(refs(pa16), 1, __ATOMIC_SEQ_CST);
       uint64_t *ce = pte_walk(m, m->root, va16, 1);
-      for (int k = 0; k < 4; k++) if (!has_frame(ce[k]) && vma_find(m, va16 + k * PG) == v) ce[k] = (pa16 + k * PG) | PTE_SWF;
+      for (int k = 0; k < 4; k++)  // (the chunk's pages of this area, those before the object's end)
+        if (!has_frame(ce[k]) && vma_find(m, va16 + k * PG) == v && o16 + k * PG < lim) ce[k] = (pa16 + k * PG) | PTE_SWF;
     }
     if (!(*e & PTE_VALID)) *e = (*e & PTE_ADDR) | program_pte(m, v->prot, 0);
     chunk_validate(m, va16);
@@ -708,6 +883,7 @@ static void vma_merge(mm_t *m, uint64_t start, uint64_t end) {
     if (n->start > end) break;
     if (v->end >= start && vma_continues(v) && !v->special && !n->special) {
       v->end = n->end;
+      v->pad = n->pad;
       v->next = n->next;
       free(n);  // (no file, no object: vma_continues)
       continue;
