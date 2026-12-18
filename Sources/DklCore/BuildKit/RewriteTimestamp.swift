@@ -8,8 +8,9 @@ import Foundation
 enum RewriteTimestamp {
     // the image's id after the rewrite (the same one when it has no layers of its own, or no record of
     // which are its own: the base image's are never rewritten); its config's times clamped to the
-    // epoch too (an output's own epoch may be earlier than the one the build made it with)
-    static func image(_ id: String, epoch: Int64) throws -> String {
+    // epoch too (an output's own epoch may be earlier than the one the build made it with); hold: the
+    // build a new image is held by
+    static func image(_ id: String, epoch: Int64, hold: String? = nil) throws -> String {
         let dir = Store.home + "/i/" + id
         let data = try Data(contentsOf: URL(fileURLWithPath: dir + "/config.json"))
         guard var config = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw Failure("invalid image config") }
@@ -64,7 +65,7 @@ enum RewriteTimestamp {
         let base = ImageTimes.baseHistory(config, dir) ?? (keep > 0 ? ["history": Array(baseItems)] : nil)
         ImageTimes.patch(&config, layers: out.count, layerTime: nil, epoch: epoch, base: base)
         let new = try Store.registerLayers(
-            chain: parent, config: JSONSerialization.data(withJSONObject: config, options: [.sortedKeys, .withoutEscapingSlashes]), tag: nil)
+            chain: parent, config: JSONSerialization.data(withJSONObject: config, options: [.sortedKeys, .withoutEscapingSlashes]), tag: nil, hold: hold)
         ImageTimes.copyRecords(from: dir, to: Store.home + "/i/" + new)
         ImageTimes.writeNumber(Int64(keep), ImageTimes.baseFile, to: Store.home + "/i/" + new)
         return new

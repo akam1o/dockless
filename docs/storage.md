@@ -21,6 +21,7 @@ paths, and macOS caps those at 104 bytes.
 | `refs/<ref>` | the image (config digest) a reference names, one per platform pulled under it, and the manifest or index digest a pull or push recorded (its `RepoDigests`; a tag copies it) |
 | `i/<id>/config.json`, `i/<id>/chain` | an image's config, and its top chain's ID (empty: no layers) |
 | `i/<id>/content-size` | the image's `Size`, cached: the bytes of its layers' regular files |
+| `i/<id>/held-<pid>-<op>` | a build under way that holds the image: one made only on the way to its outputs, removed once they are made unless something keeps it; without a live one, an image like any other |
 | `i/<id>/steps`, `i/<id>/base`, `i/<id>/base-history` | a built image's layer time for each step, and how many of its layers and history items are its base image's (kept for `rewrite-timestamp` and an output's own epoch) |
 | `tar-metadata/<diffID>` | compressed tar framing and references to regular file contents for OCI export |
 | `layers/<diffID>` | the contents of the files one layer added (the lower layer, below) |

@@ -178,6 +178,12 @@ example on the first build, Buildx shows a warning and the build continues.
 It excludes cache mounts and does not track last use.
 `docker buildx prune -f` keeps snapshots shared with stored images. Add `--all`
 to remove the remaining build cache entries. Prune filters are unsupported.
+A build stores only the image it exports, through nested frontends too: the frontend's
+intermediate results are not kept as untagged images, so removing the image and pruning
+the cache frees its layers. An output that changes the build's image, with
+`rewrite-timestamp=true` or an epoch of its own, stores only its image too: the build's image
+and the ones made on the way are held until the outputs are made, then removed, unless one
+was already stored, another build under way holds it or a reference names it.
 
 ## History and logs
 

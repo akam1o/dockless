@@ -48,6 +48,9 @@ extension BuildCoordinator {
         }
         let exporters = try Self.exporters(req)
         let (epoch, unclamped) = try ImageTimes.sharedEpoch(exporters, options: opts)
+        // the solve's image held by the build when an output may replace it with one of other times
+        let rewrites = try exporters.contains { try ImageTimes.bool($0.attrs["rewrite-timestamp"], key: "rewrite-timestamp") }
+        let hold = unclamped || rewrites ? job.hold : nil
         var epochs: [String: Int64] = [:]  // (each platform's image's, and the frontend's own)
         var frontendEpochs: [String: Int64] = [:]
         var names: [String] = []
@@ -96,6 +99,7 @@ extension BuildCoordinator {
                 let fe = DockerfileFrontend(context: context, dockerfile: df, options: options, arch: arch, session: mux)
                 fe.capture = maximum
                 fe.epoch = epoch
+                fe.hold = hold
                 fe.deferResult = lazy && inputs["context"] == nil && !(opts["platform"] ?? "").contains(",") && opts["requestid"] == nil
                 fe.cache = job.cache
                 fe.policy = policy
@@ -143,6 +147,7 @@ extension BuildCoordinator {
                 builder.secretProvider = { try SessionCall.secret(mux, $0) }
                 builder.sourceRoot = { try job.sources.resolve($0, session: mux) }
                 builder.targetArch = arch
+                builder.holdImage = hold
                 let graph = try LLBGraph(definition)
                 builder.checkedImages = try policy?.check(graph, arch: arch) ?? [:]
                 // a client's own LLB with no frontend (buildctl): the image BuildKit's exporter makes of it

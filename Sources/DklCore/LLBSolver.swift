@@ -261,7 +261,12 @@ extension Build.Builder {
         self.result = result
         let inline = try externalCache?.inlineCache(for: result.diffs, arch: result.arch)
         let config = try resultConfig?(result, inline) ?? Self.config(result, created: Self.created(result, noCache: noCache), inlineCache: inline)
-        let id = try Store.registerLayers(chain: result.chain, config: config, tag: nil)
+        if let hold = holdResult {
+            Store.withLayersLock(exclusive: false) { Store.pin(hold, result.chain.map { [$0] } ?? [], layers: result.diffs) }
+            held = Build.Held(config: config, chain: result.chain, steps: result.steps)
+            return (result.arch, Store.sha256(config))
+        }
+        let id = try Store.registerLayers(chain: result.chain, config: config, tag: nil, hold: holdImage)
         // which steps made layers, for the history of a frontend's image of this result (ImageTimes)
         ImageTimes.writeSteps(result.steps, to: "\(Store.home)/i/\(id)")
         return (result.arch, id)

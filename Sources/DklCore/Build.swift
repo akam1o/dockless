@@ -55,6 +55,13 @@ enum Build {
         return arch
     }
 
+    // a solve's result image, not registered: its config, chain and steps' layer times (ImageTimes)
+    struct Held {
+        var config: Data
+        var chain: String?
+        var steps: [String?]
+    }
+
     final class Builder {
         typealias Stage = Build.Stage
         var progress: ((String) -> BuildStep)?
@@ -70,6 +77,13 @@ enum Build {
         // the config a solve's result is registered with (its stage, the inline cache records), when
         // not the solver's own (a raw LLB build's: BuildKit's exporter's, so no second image)
         var resultConfig: ((Stage, String?) throws -> Data)?
+        // a frontend's solve: its result kept from a sweep under this pin instead of registered, only a
+        // ref until the frontend's image is made of it (held), so no second image
+        var holdResult: String?
+        var held: Build.Held?
+        // the build an image the solve registers is held by (Store.registerLayers): one its outputs may
+        // replace (an exporter's times), let go once they are made
+        var holdImage: String?
         var links: [String: BuildEvaluation] = [:]
         var externalCache: ExternalCache?
         var ctx = ""

@@ -259,6 +259,33 @@ import Testing
         #expect(throws: Failure.self) { try Build.Builder().solve(invalid, noCache: true) }
     }
 
+    // a frontend's solve: its result held under the frontend's pin, not an image; the frontend's image
+    // of it the only one registered
+    @Test func frontendSolveRegistersOnlyTheFrontendImage() throws {
+        let dir = try #require(Store.imageDir("unit/build-base:1"))
+        let arch = Store.arch(ofImage: dir)
+        let definition = try BuildSources.snapshotDefinition((dir as NSString).lastPathComponent, arch: arch)
+        let pin = "frontend-" + UUID().uuidString
+        defer { Store.unpin(pin) }
+        let images = { Set((try? FileManager.default.contentsOfDirectory(atPath: Store.home + "/i")) ?? []) }
+        let before = images()
+        let b = Build.Builder()
+        b.holdResult = pin
+        let (_, ref) = try b.solve(LLBGraph(definition), noCache: true)
+        let held = try #require(b.held)
+        #expect(!images().subtracting(before).contains(ref))  // (other suites' images may come meanwhile)
+        #expect(Store.sha256(held.config) == ref)
+        #expect(held.chain.map { ($0 as NSString).lastPathComponent } == Store.lower(ofImage: dir).map { ($0 as NSString).lastPathComponent })
+        let pins = (try? String(contentsOfFile: "\(Store.home)/pins/\(getpid())-\(pin)", encoding: .utf8)) ?? ""
+        #expect(held.chain.map { pins.contains("chains/" + ($0 as NSString).lastPathComponent + "\n") } == true)
+        let config = try JSONSerialization.data(withJSONObject: ["architecture": arch, "os": "linux", "config": ["Cmd": ["sh"]]])
+        let id = try DockerfileFrontend.register(ref, ["containerimage.config": config], held: held)
+        defer { _ = Store.removeImage(id) }
+        #expect(images().contains(id) && !images().subtracting(before).contains(ref))
+        #expect(Store.diffIDs(ofImage: Store.home + "/i/" + id) == Store.diffIDs(ofImage: dir))
+        #expect(Store.lower(ofImage: Store.home + "/i/" + id) == Store.lower(ofImage: dir))
+    }
+
     @Test func gatewayReadsOnlyRegularFilesInSource() throws {
         let dir = context(["sub/marker": "0123456789"])
         var req = Bk_Read.with { $0.path = "/sub/marker" }
@@ -398,6 +425,84 @@ import Testing
         #expect(history.map { $0["created"] as? String } == ["2025-01-01T00:00:00Z", "2025-01-01T00:00:01Z", "2020-09-13T12:26:40Z"])
         #expect(API.imageConfigJSON(clamped)["created"] as? String == "2020-09-13T12:26:40Z")
         #expect(ImageTimes.readNumber(ImageTimes.baseHistoryFile, "\(Store.home)/i/\(clamped)") == 2)
+    }
+
+    // an image a build makes only on the way to its outputs (an exporter's times) is held: it goes when
+    // the build lets it go, unless it was there before, another build holds it too, something else
+    // registered it since or a reference names it
+    @Test func heldImagesGoUnlessKept() throws {
+        let base = TestEnv.image("unit/held-base:1")
+        defer { _ = Store.removeImage("unit/held-base:1") }
+        let dir = "\(Store.home)/i/\(base)"
+        let chain = Store.lower(ofImage: dir)
+        func config(_ label: String) throws -> Data {
+            let c: [String: Any] = [
+                "architecture": "arm64", "os": "linux", "config": ["Labels": ["held": label]],
+                "rootfs": ["type": "layers", "diff_ids": Store.diffIDs(ofImage: dir)],
+            ]
+            return try JSONSerialization.data(withJSONObject: c, options: [.sortedKeys])
+        }
+        let label = UUID().uuidString
+        func register(_ name: String, hold: String?) throws -> String {
+            try Store.registerLayers(chain: chain, config: config(label + name), tag: nil, hold: hold)
+        }
+        func exists(_ id: String) -> Bool { Store.isImage("\(Store.home)/i/\(id)") }
+        // made and let go: gone
+        let made = try register("made", hold: "one")
+        #expect(exists(made))
+        Store.releaseImage(made, hold: "one")
+        #expect(!exists(made) && exists(base))
+        // there before: kept
+        let before = try register("before", hold: nil)
+        defer { _ = Store.removeImage(before) }
+        #expect(try register("before", hold: "one") == before)
+        Store.releaseImage(before, hold: "one")
+        #expect(exists(before))
+        // registered by something else since, or kept as an output: kept
+        let claimed = try register("claimed", hold: "one")
+        defer { _ = Store.removeImage(claimed) }
+        _ = try register("claimed", hold: nil)
+        Store.releaseImage(claimed, hold: "one")
+        #expect(exists(claimed))
+        let output = try register("output", hold: "one")
+        defer { _ = Store.removeImage(output) }
+        Store.keepImage(output)
+        Store.releaseImage(output, hold: "one")
+        #expect(exists(output))
+        // held by two builds: gone with the second
+        let shared = try register("shared", hold: "one")
+        _ = try register("shared", hold: "two")
+        Store.releaseImage(shared, hold: "one")
+        #expect(exists(shared))
+        Store.releaseImage(shared, hold: "two")
+        #expect(!exists(shared))
+        // a reference names it: kept
+        let named = try register("named", hold: "one")
+        Store.setRef("unit/held-named:1", named)
+        defer { _ = Store.removeImage("unit/held-named:1") }
+        Store.releaseImage(named, hold: "one")
+        #expect(exists(named))
+        // another output's epoch: the clamped image held, the image it was made of left as it is
+        let clamped = try ImageTimes.clamped(before, epoch: 1_600_000_000, hold: "one")
+        #expect(clamped != before && exists(clamped))
+        Store.releaseImage(clamped, hold: "one")
+        #expect(!exists(clamped) && exists(before))
+        // a metadata-only image an unclamped solve made with a null time: clamped, the epoch's time,
+        // the image that epoch alone makes
+        var meta: [String: Any] = [
+            "architecture": "arm64", "os": "linux", "config": ["Labels": ["held": label + "meta"]], "rootfs": ["type": "layers", "diff_ids": [String]()],
+            "history": [["created_by": "LABEL held", "empty_layer": true]],
+        ]
+        var unclamped = meta
+        ImageTimes.patch(&unclamped, layers: 0, layerTime: nil, epoch: nil, base: nil)
+        #expect(unclamped["created"] is NSNull)
+        let null = try Store.registerLayers(chain: nil, config: JSONSerialization.data(withJSONObject: unclamped, options: [.sortedKeys, .withoutEscapingSlashes]), tag: nil)
+        defer { _ = Store.removeImage(null) }
+        let late = try ImageTimes.clamped(null, epoch: 1_600_000_000)
+        defer { _ = Store.removeImage(late) }
+        ImageTimes.patch(&meta, layers: 0, layerTime: nil, epoch: 1_600_000_000, base: nil)
+        #expect(API.imageConfigJSON(late)["created"] as? String == "2020-09-13T12:26:40Z")
+        #expect(late == Store.sha256(try JSONSerialization.data(withJSONObject: meta, options: [.sortedKeys, .withoutEscapingSlashes])))
     }
 
     @Test func scratchCache() throws {

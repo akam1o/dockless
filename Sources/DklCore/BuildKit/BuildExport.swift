@@ -10,6 +10,15 @@ extension BuildCoordinator {
         // (the cache below is the solve's, as BuildKit's)
         var rewritten: [String: String] = [:]
         var clamped: [String: String] = [:]
+        // the images made on the way, held by this build (Store.registerLayers): those of its image
+        // outputs kept, the others let go once every output is made (with no image output, or should the
+        // export fail, the solve's kept, as without other times)
+        var kept: Set<String>?
+        defer {
+            let keep = kept ?? Set(output.images.values)
+            for id in keep { Store.keepImage(id) }
+            for id in Set(output.images.values).union(clamped.values).union(rewritten.values).subtracting(keep) { Store.releaseImage(id, hold: job.hold) }
+        }
         let outputs = try exporters.map {
             try rewriteTimestamps(clampTimes(output, exporter: $0, job: job, done: &clamped), exporter: $0, job: job, done: &rewritten)
         }
@@ -104,6 +113,8 @@ extension BuildCoordinator {
                 response["cache.manifest"] = descriptor
             }
         }
+        let images = zip(exporters, outputs).filter { ["image", "moby"].contains($0.0.kind) }.map(\.1)
+        kept = images.isEmpty ? Set(output.images.values) : Set(images.flatMap { $0.images.values })
     }
 
     // a solve whose outputs ask for different epochs made its images with none: this output's own
@@ -123,7 +134,7 @@ extension BuildCoordinator {
                 images[arch] = made
                 continue
             }
-            let made = try ImageTimes.clamped(image, epoch: epoch)
+            let made = try ImageTimes.clamped(image, epoch: epoch, hold: job.hold)
             done[key] = made
             images[arch] = made
         }
@@ -156,7 +167,7 @@ extension BuildCoordinator {
             }
             let step = start(job, "rewriting layers with source-date-epoch \(epoch)")
             defer { step() }
-            let made = try RewriteTimestamp.image(image, epoch: epoch)
+            let made = try RewriteTimestamp.image(image, epoch: epoch, hold: job.hold)
             done[key] = made
             images[arch] = made
         }

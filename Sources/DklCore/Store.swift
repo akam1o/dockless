@@ -545,21 +545,77 @@ public enum Store {
     // an image: its config (naming its diff IDs) and its chain (nil: none, no layers), stored as a pulled
     // one is and named by tag. One there already (a build all from the cache) is the same image and
     // stays as it is; a new one is made aside and renamed into place whole, never over one there
-    static func registerLayers(chain: String?, config: Data, tag: String?) throws -> String {
+    // hold: a build's, for an image it may only make on the way to its outputs (releaseImage)
+    static func registerLayers(chain: String?, config: Data, tag: String?, hold: String? = nil) throws -> String {
         let id = sha256(config)
         let dir = "\(home)/i/\(id)"
-        if !isImage(dir) {
-            if exists(dir) { rmrf(dir) }  // (0.1's, an unpacked tree: not read, replaced)
-            let tmp = "\(dir).tmp.\(UUID().uuidString)"
-            defer { rmrf(tmp) }
-            rmrf(tmp)
-            mkdirs(tmp)
-            try "\(chain.map { ($0 as NSString).lastPathComponent } ?? "")\n".write(toFile: "\(tmp)/chain", atomically: true, encoding: .utf8)
-            try config.write(to: URL(fileURLWithPath: "\(tmp)/config.json"))
-            if renamex_np(tmp, dir, UInt32(RENAME_EXCL)) != 0 && !isImage(dir) { throw Failure("\(dir): \(String(cString: strerror(errno)))") }
+        try withLock("held") {
+            if !isImage(dir) {
+                if exists(dir) { rmrf(dir) }  // (0.1's, an unpacked tree: not read, replaced)
+                let tmp = "\(dir).tmp.\(UUID().uuidString)"
+                defer { rmrf(tmp) }
+                rmrf(tmp)
+                mkdirs(tmp)
+                try "\(chain.map { ($0 as NSString).lastPathComponent } ?? "")\n".write(toFile: "\(tmp)/chain", atomically: true, encoding: .utf8)
+                try config.write(to: URL(fileURLWithPath: "\(tmp)/config.json"))
+                if let hold { FileManager.default.createFile(atPath: "\(tmp)/\(heldMark(hold))", contents: nil) }
+                if renamex_np(tmp, dir, UInt32(RENAME_EXCL)) == 0 { return }
+                if !isImage(dir) { throw Failure("\(dir): \(String(cString: strerror(errno)))") }
+            }
+            // there already: held by another build under way, held by this one too; else (or registered
+            // by anything else) kept
+            if let hold {
+                if !heldMarks(dir).isEmpty { FileManager.default.createFile(atPath: "\(dir)/\(heldMark(hold))", contents: nil) }
+            } else {
+                for mark in heldMarks(dir, live: false) { unlink("\(dir)/\(mark)") }
+            }
         }
         if let tag, !tag.isEmpty { setRef(tag, id) }
         return id
+    }
+
+    // An image a build registered held (an exporter's on the way to another, or a solve's an output
+    // replaced): i/<id>/held-<pid>-<op>, one for each build under way that made it or found it held.
+    // One without a mark (there before, or registered by anything else since), or whose marks are all
+    // of processes gone, is kept as any image is.
+    static func heldMark(_ hold: String) -> String { "held-\(getpid())-\(hold)" }
+    // the marks of processes still running (live: false, every mark; those of gone processes go)
+    static func heldMarks(_ dir: String, live: Bool = true) -> [String] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []).filter { name in
+            guard name.hasPrefix("held-"), let pid = pid_t(name.dropFirst(5).prefix { $0 != "-" }) else { return false }
+            if kill(pid, 0) != 0 && errno == ESRCH {
+                unlink("\(dir)/\(name)")
+                return !live
+            }
+            return true
+        }
+    }
+    // an output's image: kept, held by no build any more
+    static func keepImage(_ id: String) {
+        let dir = "\(home)/i/\(id)"
+        withLock("held") { for mark in heldMarks(dir, live: false) { unlink("\(dir)/\(mark)") } }
+    }
+    // a build done with an image it held: it goes, with the chains and layers only it kept, once no other
+    // build under way holds it and no reference names it (an image not held by this build stays)
+    static func releaseImage(_ id: String, hold: String) {
+        let dir = "\(home)/i/\(id)"
+        withLock("held") {
+            let mine = "\(dir)/\(heldMark(hold))"
+            guard exists(mine) else { return }
+            unlink(mine)
+            guard heldMarks(dir).isEmpty else { return }
+            // (layers.lock before the refs lock, the order an image is made and named in)
+            withLayersLock(exclusive: true) {
+                withLock("refs") {
+                    for f in (try? FileManager.default.contentsOfDirectory(atPath: "\(home)/refs")) ?? [] where !f.hasPrefix(".") {
+                        let path = "\(home)/refs/\(f)"
+                        if refImages(path).values.contains(id) || refID(path) == id { return }
+                    }
+                    rmrf(dir)
+                    sweepLayersLocked()
+                }
+            }
+        }
     }
 
     // docker builder prune: every build's cache (its chains, and the image times kept with them) goes,

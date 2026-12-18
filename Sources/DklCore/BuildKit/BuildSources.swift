@@ -76,10 +76,12 @@ final class BuildSources: @unchecked Sendable {
         for path in retained { Store.rmrf(path) }
     }
 
-    func snapshot(_ id: String) throws -> String {
+    func snapshot(_ id: String) throws -> String { try snapshot(lower: Store.lower(ofImage: Store.home + "/i/" + id)) }
+    // (a chain's: a frontend's solve's result, not an image)
+    func snapshot(lower: String?) throws -> String {
         try lock.withLock {
             try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            guard let lower = Store.lower(ofImage: Store.home + "/i/" + id) else { return try Build.Builder.emptyRoot(in: dir) }
+            guard let lower else { return try Build.Builder.emptyRoot(in: dir) }
             return try Build.Builder.chainRoot(lower, in: dir)
         }
     }

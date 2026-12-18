@@ -40,6 +40,8 @@ final class BuildCoordinator: @unchecked Sendable {
         var scanner: SBOMScanner?
         var provenance = [String: BuildProvenance]()
         var history: Bk_HistoryRecord
+        // what holds the images it makes only on the way to its outputs (Store.registerLayers)
+        let hold = "build-" + UUID().uuidString
         init(_ request: Bk_Solve) {
             self.request = request
             cache = ExternalCache(exports: request.cache.exports)

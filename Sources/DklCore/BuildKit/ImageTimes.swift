@@ -207,8 +207,8 @@ enum ImageTimes {
         return ["history": Array((config["history"] as? [JSON] ?? []).prefix(Int(n)))]
     }
     // an image with its config's times clamped to epoch (the base image's history kept): another
-    // output's of an unclamped solve; the same image for none
-    static func clamped(_ id: String, epoch: Int64?) throws -> String {
+    // output's of an unclamped solve; the same image for none (hold: the build a new one is held by)
+    static func clamped(_ id: String, epoch: Int64?, hold: String? = nil) throws -> String {
         guard let epoch else { return id }
         let dir = Store.home + "/i/" + id
         guard var config = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: dir + "/config.json"))) as? JSON else {
@@ -217,7 +217,8 @@ enum ImageTimes {
         let diffs = Store.diffIDs(ofImage: dir)
         patch(&config, layers: diffs.count, layerTime: nil, epoch: epoch, base: baseHistory(config, dir))
         let new = try Store.registerLayers(
-            chain: Store.lower(ofImage: dir), config: JSONSerialization.data(withJSONObject: config, options: [.sortedKeys, .withoutEscapingSlashes]), tag: nil)
+            chain: Store.lower(ofImage: dir), config: JSONSerialization.data(withJSONObject: config, options: [.sortedKeys, .withoutEscapingSlashes]), tag: nil,
+            hold: hold)
         copyRecords(from: dir, to: Store.home + "/i/" + new)
         return new
     }

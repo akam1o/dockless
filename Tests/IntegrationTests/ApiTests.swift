@@ -1293,6 +1293,59 @@ import Testing
 
     // A built image keeps one time, its first build's, as Docker's does (issue #12): not the time of the
     // question, and the same again from the cache; SOURCE_DATE_EPOCH sets it.
+    // a Dockerfile build, through a nested frontend too, registers its image and nothing else: the
+    // solver's snapshot is no second, untagged image keeping the layers once the image is removed
+    @Test func buildKitRegistersOneImage() throws {
+        let server = try Self.startServer()
+        let tag = "one-\(getpid())"
+        defer {
+            for t in ["plain", "nested"] { _ = try? Self.call("DELETE", "/images/\(tag):\(t)") }
+            Self.stopServer(server)
+        }
+        try Self.alpine()
+        let images = { Set((try? FileManager.default.contentsOfDirectory(atPath: Self.home + "/i")) ?? []).filter { !$0.contains(".") } }
+        try Self.build("", "FROM alpine:3.22\nRUN true")  // (the frontend's own image, pulled once)
+        for (name, syntax) in [("plain", ""), ("nested", "# syntax=docker/dockerfile:1\n")] {
+            let before = images()
+            try Self.build("\(tag):\(name)", syntax + "FROM alpine:3.22\nRUN echo \(UUID().uuidString) > /made")
+            let id = try #require((try Self.json("GET", "/images/\(tag):\(name)/json")["Id"] as? String)?.dropFirst(7))
+            #expect(images().subtracting(before) == [String(id)], "\(name)")
+        }
+    }
+
+    // an output that changes the solve's image (rewrite-timestamp) registers its image and nothing
+    // else: not the solve's own beside it, unless that was there before (outputs with epochs of their
+    // own need several outputs, which Buildx does not send the docker driver: unit tests)
+    @Test func buildKitOutputTimesRegisterTheirImagesOnly() throws {
+        let server = try Self.startServer()
+        let tag = "outtimes-\(getpid())"
+        let names = ["rt", "pre", "pre-rt"]
+        defer {
+            for t in names { _ = try? Self.call("DELETE", "/images/\(tag):\(t)") }
+            Self.stopServer(server)
+        }
+        try Self.alpine()
+        let images = { Set((try? FileManager.default.contentsOfDirectory(atPath: Self.home + "/i")) ?? []).filter { !$0.contains(".") } }
+        func id(_ name: String) throws -> String {
+            String(try #require((try Self.json("GET", "/images/\(tag):\(name)/json")["Id"] as? String)?.dropFirst(7)))
+        }
+        let epoch = ["--build-arg", "SOURCE_DATE_EPOCH=1600000000"]
+        let rewrite = { (name: String) in ["--output", "type=image,name=\(tag):\(name),rewrite-timestamp=true"] }
+        try Self.build("", "FROM alpine:3.22\nRUN true")  // (the frontend's own image, pulled once)
+        // rewrite-timestamp: the rewritten image alone
+        var before = images()
+        try Self.build("", "FROM alpine:3.22\nRUN echo \(UUID().uuidString) > /made", options: epoch + rewrite("rt"))
+        #expect(images().subtracting(before) == [try id("rt")])
+        // the solve's image there before (tagged): left as it is
+        let recipe = "FROM alpine:3.22\nRUN echo \(UUID().uuidString) > /made"
+        try Self.build("\(tag):pre", recipe, options: epoch)
+        let pre = try id("pre")
+        before = images()
+        try Self.build("", recipe, options: epoch + rewrite("pre-rt"))
+        #expect(images().subtracting(before) == [try id("pre-rt")] && images().contains(pre))
+        #expect(try id("pre") == pre && pre != (try id("pre-rt")))
+    }
+
     @Test func buildKitImageTimes() throws {
         let server = try Self.startServer()
         let tag = "times-\(getpid()):test"

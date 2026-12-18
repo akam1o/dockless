@@ -2,6 +2,26 @@ import Darwin
 import Foundation
 import SwiftProtobuf
 
+// A frontend's solves' results, held (not images) under a pin of their own until its image is made of
+// the one it returns. Owned apart from the frontend, by the evaluations that may still need them: one
+// left unrun (a gateway client that cancels a lazy solve, or returns another ref) lets them go with it,
+// and keeps nothing else of the frontend's.
+final class FrontendResults: @unchecked Sendable {
+    let pin = "frontend-" + UUID().uuidString
+    private let lock = NSLock()
+    private var held: [String: Build.Held] = [:]
+    deinit { Store.unpin(pin) }
+    func release() { Store.unpin(pin) }
+    func held(_ id: String) -> Build.Held? { lock.withLock { held[id] } }
+    // a solve of the frontend's: its result held, not registered (the frontend's image is made of it)
+    func solve(_ builder: Build.Builder, _ graph: LLBGraph, noCache: Bool) throws -> String {
+        builder.holdResult = pin
+        let (_, id) = try builder.solve(graph, noCache: noCache)
+        if let result = builder.held { lock.withLock { held[id] = result } }
+        return id
+    }
+}
+
 // The frontend runs as an arm64 guest. Its stdin and stdout form the two
 // directions of a private gRPC connection. No daemon socket enters the guest.
 final class DockerfileFrontend: @unchecked Sendable {
@@ -38,6 +58,9 @@ final class DockerfileFrontend: @unchecked Sendable {
     private var returned: Bk_Return?
     private var results: [String: Data] = [:]
     private(set) var definition = Data()
+    private let solved = FrontendResults()
+    // the build its image is held by (Store.registerLayers), when an output may replace it
+    var hold: String?
     init(context: String, dockerfile: String, options: [String: String], arch: String, session: BuildStream) {
         self.context = context
         self.dockerfile = dockerfile
@@ -47,6 +70,8 @@ final class DockerfileFrontend: @unchecked Sendable {
     }
 
     func run() throws -> String {
+        var later = false  // (its image made later: the results held until then, or until they go)
+        defer { if !later { solved.release() } }
         let host = Build.Builder()
         host.beginSolve()
         defer { host.endSolve() }
@@ -86,20 +111,26 @@ final class DockerfileFrontend: @unchecked Sendable {
             definition = graph
         }
         if let pending = lock.withLock({ deferred[ref] }) {
-            let info = metadata
-            let epoch = epoch
-            evaluation = BuildEvaluation { try Self.register(pending.value(), info, epoch: epoch) }
+            let (info, epoch, hold, solved) = (metadata, epoch, hold, solved)
+            later = true
+            evaluation = BuildEvaluation {
+                defer { solved.release() }
+                let id = try pending.value()
+                return try Self.register(id, info, epoch: epoch, held: solved.held(id), hold: hold)
+            }
             return ref
         }
-        return try Self.register(ref, metadata, epoch: epoch)
+        return try Self.register(ref, metadata, epoch: epoch, held: solved.held(ref), hold: hold)
     }
 
     // the image of the frontend's result: its config, with the snapshot's layers and the times
-    // BuildKit's exporter adds (ImageTimes); epoch: the exporters' SOURCE_DATE_EPOCH, else (not given)
-    // the frontend's
-    static func register(_ ref: String, _ metadata: [String: Data], epoch: Int64?? = nil) throws -> String {
+    // BuildKit's exporter adds (ImageTimes), the only image registered; epoch: the exporters'
+    // SOURCE_DATE_EPOCH, else (not given) the frontend's. The snapshot: its solve's held result, else
+    // (a nested frontend's result) the image ref names
+    static func register(_ ref: String, _ metadata: [String: Data], epoch: Int64?? = nil, held: Build.Held? = nil, hold: String? = nil) throws -> String {
         let dir = Store.home + "/i/" + ref
-        let snapshot = ref.isEmpty ? [:] : API.imageConfigJSON(ref)
+        let snapshot =
+            held.map { (try? JSONSerialization.jsonObject(with: $0.config)) as? [String: Any] ?? [:] } ?? (ref.isEmpty ? [:] : API.imageConfigJSON(ref))
         guard let data = metadata["containerimage.config"], var config = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw Failure("Dockerfile frontend: missing image config")
         }
@@ -110,10 +141,11 @@ final class DockerfileFrontend: @unchecked Sendable {
         let base = metadata[ImageTimes.baseConfigKey].flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
         let resolved = try metadata[ImageTimes.epochKey].flatMap { try ImageTimes.parseEpoch(String(decoding: $0, as: UTF8.self), key: "SOURCE_DATE_EPOCH") }
         let sde: Int64? = epoch ?? resolved
-        let steps = ref.isEmpty ? nil : ImageTimes.readSteps(dir)
+        let steps = held.map(\.steps) ?? (ref.isEmpty ? nil : ImageTimes.readSteps(dir))
         ImageTimes.patch(&config, layers: layers, layerTime: layers == 0 ? nil : snapshot["created"] as? String, epoch: sde, base: base, steps: steps)
         let out = try JSONSerialization.data(withJSONObject: config, options: [.sortedKeys, .withoutEscapingSlashes])
-        let id = try Store.registerLayers(chain: ref.isEmpty ? nil : Store.lower(ofImage: dir), config: out, tag: nil)
+        let chain = held.map(\.chain) ?? (ref.isEmpty ? nil : Store.lower(ofImage: dir))
+        let id = try Store.registerLayers(chain: chain, config: out, tag: nil, hold: hold)
         // (kept with this image too: a parent frontend of a nested one registers its result again)
         if let steps { ImageTimes.writeSteps(steps, to: Store.home + "/i/" + id) }
         // (for rewrite-timestamp and another output's epoch: the base image's layers and history items,
@@ -154,7 +186,8 @@ final class DockerfileFrontend: @unchecked Sendable {
                 root = source
             } else if lock.withLock({ results[request.ref] != nil }) {
                 let pending = lock.withLock { deferred[request.ref] }
-                root = try sources.snapshot(pending?.value() ?? request.ref)
+                let id = try pending?.value() ?? request.ref
+                if let result = solved.held(id) { root = try sources.snapshot(lower: result.chain) } else { root = try sources.snapshot(id) }
             } else {
                 throw Failure("unknown frontend input")
             }
@@ -196,6 +229,7 @@ final class DockerfileFrontend: @unchecked Sendable {
                 child.inputs = request.inputs.isEmpty ? inputs : request.inputs
                 child.capture = capture
                 child.epoch = epoch
+                child.hold = hold
                 child.cache = cache
                 child.policy = policy
                 child.links = links
@@ -256,9 +290,9 @@ final class DockerfileFrontend: @unchecked Sendable {
                     let noCache = options["no-cache"] != nil
                     if deferResult && !request.evaluate && (!links.isEmpty || graph.vertices.contains(where: { $0.kind == 2 || $0.kind == 4 })) {
                         id = UUID().uuidString
-                        lock.withLock { deferred[id] = BuildEvaluation { try builder.solve(graph, noCache: noCache).1 } }
+                        lock.withLock { deferred[id] = BuildEvaluation { [solved] in try solved.solve(builder, graph, noCache: noCache) } }
                     } else {
-                        (_, id) = try builder.solve(graph, noCache: noCache)
+                        id = try solved.solve(builder, graph, noCache: noCache)
                     }
                     lock.withLock { results[id] = request.definition }
                 }
