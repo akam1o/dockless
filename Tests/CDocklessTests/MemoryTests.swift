@@ -660,9 +660,11 @@ extension Engine {
             #expect(dkl_test_x86_branch(m, src, src) == entry)
         }
 
-        @Test func x86DirectLinks() throws {
+        // Within B's reach, and through each exit's literal as for a target beyond it.
+        @Test(arguments: [false, true]) func x86DirectLinks(far: Bool) throws {
             let m = mm_new()!
             defer { mm_put(m) }
+            if far { dkl_test_x86_far(m) }
             let src: UInt64 = 0x2000_0000
             let dst = src + 4096
             try #require(vm_mmap(m, src, 8192, rw, anonPrivate | 0x10, -1, 0) == Int64(src))
@@ -682,7 +684,7 @@ extension Engine {
             #expect(pte(m, frame + 12288)?.writable == 0)
             #expect(pte(m, frame + 16384) == nil)  // the guard below the spill stack
             // The address space's lookup table, after the translation arena, shared by its tasks
-            let table = frame - (1 << 30) + 0x6_0000 + (1 << 27)
+            let table = frame - (2 << 30) + 0x6_0000 + (1 << 30)
             #expect(pte(m, table)?.writable == 0)
             #expect(pte(m, table)?.executable == 0)
             #expect(pte(m, table + 16384) == nil)  // the rest of the table is allocated on growth

@@ -41,12 +41,16 @@ using namespace FEXCore::X86State;
 constexpr U page = 4096;
 using Impl = FEXCore::Context::ContextImpl;
 constexpr U chunk = FEX_CHUNK, dispatcher = FEX_BASE, vectors = dispatcher + 0x40000;
-constexpr U segments = vectors + 0x10000, code = segments + 0x10000, tasks = dispatcher + (1ULL << 30);
+constexpr U segments = vectors + 0x10000, code = segments + 0x10000, tasks = dispatcher + (2ULL << 30);
 // Frame, guard and five chunks of spill stack.
 constexpr U stack_chunk = 2, stride = (stack_chunk + 5) * chunk;
-constexpr U arena = 1ULL << 27; // B imm26 reaches every instruction in this span.
+// JIT compilers that rewrite their code keep translating; a bigger arena
+// resets less often. B imm26 reaches 128 MiB, so farther exits link through
+// a literal holding the low half of the target (BranchOps.cpp, ExitFunction).
+constexpr U arena = 1ULL << 30, reach = 1ULL << 27;
 constexpr U lookup_table = code + arena; // one per address space, shared by its tasks
 static_assert(lookup_table + table_chunks * chunk <= tasks);
+static_assert(dispatcher == FEXCore::Core::GuestRuntimeBase && (code + arena - 1) >> 32 == dispatcher >> 32);
 static_assert(sizeof(Frame) <= FEXCore::Core::GuestPollOffset);
 static_assert(FEXCore::Core::GuestPollOffset == chunk - page);
 struct Link { U target, rip; };
@@ -180,7 +184,27 @@ struct Calls final : FEXCore::HLE::SyscallHandler {
   }
 };
 
-struct Exit { U rip, site; };
+// A direct exit's B and the literal its far link goes through.
+struct Site {
+  U site, literal;
+  bool operator==(const Site &) const = default;
+};
+struct Exit { U rip; Site at; };
+
+// The literal named by the LDR w1 after an exit's B, as an offset into the
+// block, or 0 if the code is not laid out as ExitFunction emits it.
+static U exit_literal(std::span<const uint8_t> arm, U site) {
+  uint32_t insn;
+  if (site + 8 > arm.size()) return 0;
+  memcpy(&insn, arm.data() + site + 4, 4);
+  if ((insn & 0xff00001f) != 0x18000001) return 0;
+  int64_t offset = int64_t(insn << 8) >> 11; // imm19 * 4
+  U literal = site + 4 + offset;
+  return offset > 0 && literal + 4 <= arm.size() ? literal : 0;
+}
+static bool exits_valid(std::span<const uint8_t> arm, std::span<const FEXCore::Core::DebugData::DirectExit> exits) {
+  return std::all_of(exits.begin(), exits.end(), [&](auto &e) { return exit_literal(arm, e.HostOffset) != 0; });
+}
 struct Block {
   U entry, end;
   std::vector<Exit> exits;
@@ -199,7 +223,7 @@ struct fex_context {
   LookupTable table;
   std::vector<U> free_slots;
   std::unordered_map<U, Block> blocks;
-  std::unordered_map<U, std::vector<U>> incoming; // target RIP -> branch sites, including unresolved ones
+  std::unordered_map<U, std::vector<Site>> incoming; // target RIP -> exits, including unresolved ones
   std::vector<FaultPC> fault_pc; // appended in Arm PC order
   std::vector<CacheRange> patches;
   std::vector<Pending *> pending;  // compilations running without the mm lock
@@ -208,6 +232,8 @@ struct fex_context {
   size_t active = 0;
   bool draining = false;
   bool stress = getenv("DKL_TEST_FEX_RESET") != nullptr;
+  bool far = getenv("DKL_TEST_FEX_FAR") != nullptr; // link every exit through its literal
+  uint32_t loop_top = 0;                             // low half of the dispatcher's DispatcherLoopTop
   std::unordered_set<U> compiled; // stats only, across resets
   // Guest page -> RIPs of the blocks whose source bytes touch it. An
   // invalidation visits only the blocks on its pages, not the whole map.
@@ -270,11 +296,27 @@ struct fex_context {
   static uint32_t branch(U site, U target) {
     return 0x14000000u | (((target - site) >> 2) & 0x03ffffffu);
   }
+  bool near(U site, U target) const { return !far && target - site + reach < 2 * reach; }
+  // An exit's B and literal: B to a target within reach, or B .+4 and the
+  // literal naming a farther target or (target 0) the dispatcher.
+  std::pair<uint32_t, uint32_t> encode(U site, U target) const {
+    if (target && near(site, target)) return {branch(site, target), loop_top};
+    return {branch(site, site + 4), target ? uint32_t(target) : loop_top};
+  }
+  uint32_t *word(U va) {
+    U off = va % chunk;
+    return static_cast<uint32_t *>(fex_map(space, va - off, PROT_READ | PROT_EXEC)) + off / 4;
+  }
 
-  void patch(U site, U target) {
-    U off = site % chunk;
-    auto dest = static_cast<uint32_t *>(fex_map(space, site - off, PROT_READ | PROT_EXEC)) + off / 4;
-    __atomic_store_n(dest, branch(site, target), __ATOMIC_RELEASE);
+  // Link an exit to target, or unlink it (target 0). Either way the old
+  // destination stays valid for a task that has already read it.
+  void link(Site at, U target) {
+    auto [insn, literal] = encode(at.site, target);
+    __atomic_store_n(word(at.literal), literal, __ATOMIC_RELEASE);
+    auto dest = word(at.site);
+    if (__atomic_load_n(dest, __ATOMIC_RELAXED) == insn) return;
+    __atomic_store_n(dest, insn, __ATOMIC_RELEASE);
+    U site = at.site;
     sys_icache_invalidate(dest, sizeof *dest);
     bt_mm_invalidate(space, site, site + 4);
     // Also synchronize the guest alias on the next dispatcher entry. Bound
@@ -564,6 +606,7 @@ fex_thread *fex_start(fex_context *c, regs_t *r, fex_thread *parent, U flags, U 
   RELOC(F64FPREMHandler);
   RELOC(F64FPREM1Handler);
 #undef RELOC
+  c->loop_top = uint32_t(p.DispatcherLoopTop);
   for (size_t i = 0; i < std::size(p.FallbackHandlerPointers); i++) {
     auto &f = hp.FallbackHandlerPointers[i];
     p.FallbackHandlerPointers[i] = {relocate(f.ABIHandler), i};
@@ -623,12 +666,12 @@ void fex_invalidate(fex_context *c, U begin, U end) {
     // A retired source may still be running. Disconnect its exits too, so
     // it cannot keep looping through a retired target or be linked again.
     if (auto in = c->incoming.find(rip); in != c->incoming.end())
-      for (U site : in->second) c->patch(site, site + 4);
-    for (auto [to, site] : i->second.exits) {
+      for (Site at : in->second) c->link(at, 0);
+    for (auto [to, at] : i->second.exits) {
       auto in = c->incoming.find(to);
-      std::erase(in->second, site);
+      std::erase(in->second, at);
       if (in->second.empty()) c->incoming.erase(in);
-      c->patch(site, site + 4);
+      c->link(at, 0);
     }
     for (auto &link : c->table.bucket(rip).ways)
       if (link.rip == rip) __atomic_store_n(&link.target, 0, __ATOMIC_RELEASE);
@@ -743,8 +786,9 @@ static Compiled compile(fex_context *c, fex_thread *t, U pc) {
   t->jit->CPUBackend->ClearRelocations();
   auto &b = result.CompiledCode;
   auto entry = b.EntryPoints.find(pc);
-  // FEX's staging code buffer itself fits within imm26 reach.
-  if (!b.BlockBegin || entry == b.EntryPoints.end() || !result.DebugData || b.Size > arena) return {4};
+  if (!b.BlockBegin || entry == b.EntryPoints.end() || !result.DebugData || b.Size > arena ||
+      !exits_valid({b.BlockBegin, b.Size}, result.DebugData->DirectExits))
+    return {4};
   return {0, std::max(pc + 1, result.StartAddr + result.Length), U(entry->second - b.BlockBegin),
           {b.BlockBegin, b.BlockBegin + b.Size}, std::move(result.DebugData)};
 }
@@ -777,12 +821,12 @@ static int lookup(fex_thread *t, regs_t *r, pthread_mutex_t *lock) {
       // Resolve backward and self links in the private copy. No other vCPU
       // can enter this block until publication and cache maintenance finish.
       for (auto [rip, off] : exits) {
-        U site = dest + off;
-        it->second.exits.push_back({rip, site});
-        if (auto to = c->blocks.find(rip); to != c->blocks.end()) {
-          uint32_t insn = fex_context::branch(site, to->second.entry);
-          memcpy(arm + off, &insn, sizeof insn);
-        }
+        U literal = exit_literal({arm, size}, off);
+        it->second.exits.push_back({rip, {dest + off, dest + literal}});
+        auto to = c->blocks.find(rip);
+        auto [insn, low] = c->encode(dest + off, to != c->blocks.end() ? to->second.entry : 0);
+        memcpy(arm + off, &insn, sizeof insn);
+        memcpy(arm + literal, &low, sizeof low);
       }
       c->publish(dest, arm, size, PROT_READ | PROT_EXEC);
       c->next_code += size;
@@ -792,8 +836,8 @@ static int lookup(fex_thread *t, regs_t *r, pthread_mutex_t *lock) {
       for (auto &op : ops)
         c->fault_pc.push_back({dest + op.HostEntryOffset, pc + op.GuestEntryOffset});
       if (auto in = c->incoming.find(pc); in != c->incoming.end())
-        for (U site : in->second) c->patch(site, target);
-      for (auto [rip, site] : it->second.exits) c->incoming[rip].push_back(site);
+        for (Site at : in->second) c->link(at, target);
+      for (auto [rip, at] : it->second.exits) c->incoming[rip].push_back(at);
     };
     auto &slot = TranslationSlot::at(c->compat ? pc ^ 0x2000 : pc);
     const Translation *saved = slot.get();
@@ -801,7 +845,8 @@ static int lookup(fex_thread *t, regs_t *r, pthread_mutex_t *lock) {
     bool reuse = !decoding.writable && saved && saved->compat == c->compat && saved->pc == pc &&
                  !memcmp(saved->input.data(), decoding.bytes + saved->low, saved->input.size());
     if (reuse) hit = saved->view();
-    bool on_disk = !reuse && !decoding.writable && disk::find(c->compat, pc, decoding.bytes, hit);
+    bool on_disk = !reuse && !decoding.writable && disk::find(c->compat, pc, decoding.bytes, hit) &&
+                   exits_valid(hit.arm, hit.exits);
     if (reuse || (on_disk && disk::mode() != disk::verify)) {
       (reuse ? reused : loaded).add(start);
       if (on_disk && !saved) slot.save(hit);
@@ -973,7 +1018,7 @@ void fex_spill(fex_thread *t, regs_t *r) {
 U fex_site(fex_context *c, U from, U to) {
   auto it = c->blocks.find(from);
   if (it != c->blocks.end())
-    for (auto [rip, site] : it->second.exits) if (rip == to) return site;
+    for (auto [rip, at] : it->second.exits) if (rip == to) return at.site;
   return 0;
 }
 
@@ -982,3 +1027,5 @@ U fex_target(fex_thread *t, U pc) {
     if (link.rip == pc && link.target) return link.target;
   return 0;
 }
+
+void fex_test_far(fex_context *c) { c->far = true; }

@@ -48,6 +48,7 @@ FEX_API extern void (*fex_test_compiling)(mm_t *m);
 FEX_API void fex_poll(fex_thread *t);
 FEX_API uint64_t fex_site(fex_context *c, uint64_t from, uint64_t to);
 FEX_API uint64_t fex_target(fex_thread *t, uint64_t pc);
+FEX_API void fex_test_far(fex_context *c);  // every later link through the exit's literal
 // Called with *lock (the mm lock) held, and returns with it held. A miss compiles with it released.
 FEX_API int fex_svc(fex_thread *t, int op, regs_t *r, uint64_t *addr, pthread_mutex_t *lock);
 FEX_API void fex_spill(fex_thread *t, regs_t *r);

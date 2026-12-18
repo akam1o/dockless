@@ -300,13 +300,29 @@ int dkl_test_x86_compile(mm_t *m, uint64_t pc, uint64_t *entry, uint64_t *frame)
   return sig;
 }
 
-// Inspect the instruction published in RAM, independently of the host target map.
+void dkl_test_x86_far(mm_t *m) {
+  pthread_mutex_lock(&m->lock);
+  if (!m->fex) m->fex = fex_create(m, m->x86 == X86_32);
+  fex_test_far(m->fex);
+  pthread_mutex_unlock(&m->lock);
+}
+
+static uint32_t published(mm_t *m, uint64_t va) {
+  uint64_t *e = pte_walk(m, m->root, va, 0);
+  return *(uint32_t *)((char *)pa_host(*e & PTE_ADDR) + (va % PG));
+}
+
+// Inspect the instructions published in RAM, independently of the host target map.
 uint64_t dkl_test_x86_branch(mm_t *m, uint64_t from, uint64_t to) {
   uint64_t site = m->fex ? fex_site(m->fex, from, to) : 0;
   if (!site) return UINT64_MAX;
-  uint64_t *e = pte_walk(m, m->root, site, 0);
-  uint32_t insn = *(uint32_t *)((char *)pa_host(*e & PTE_ADDR) + (site % PG));
+  uint32_t insn = published(m, site);
   if (insn >> 26 != 5) return UINT64_MAX;
   int32_t offset = (int32_t)(insn << 6) >> 4;
-  return offset == 4 ? 0 : site + offset;
+  if (offset != 4) return site + offset;
+  // B .+4: the LDR w1 after it names the literal, the dispatcher's or a far target's low half.
+  uint32_t ldr = published(m, site + 4);
+  if ((ldr & 0xff00001f) != 0x18000001) return UINT64_MAX;
+  uint64_t target = FEX_BASE | published(m, site + 4 + (uint64_t)((int64_t)((int32_t)(ldr << 8) >> 11)));
+  return target < FEX_BASE + 0x40000 ? 0 : target;
 }

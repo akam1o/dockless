@@ -439,6 +439,10 @@ struct JITPointers {
 // Last 4 KiB of the 16 KiB guest frame mapping are read-only at EL0.
 constexpr size_t GuestPollOffset = 12 * 1024;
 
+// The engine's runtime pages, translated code included, lie in one 4 GiB span
+// from here: generated code supplies the upper half of a code address itself.
+constexpr uint64_t GuestRuntimeBase = 0xb00000000000ULL;
+
 // Each guest JIT frame has one of these
 struct CpuStateFrame {
   CPUState State;

@@ -1233,15 +1233,15 @@ diff --git a/FEXCore/Source/Interface/Core/Interpreter/Fallbacks/F80Fallbacks.h 
 diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
 --- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
-@@ -10,6 +10,7 @@
+@@ -11,6 +11,7 @@
  #include "Interface/Core/LookupCache.h"
-
+ 
  #include "Interface/Core/JIT/JITClass.h"
 +#include "Interface/Core/JIT/DebugData.h"
-
+ 
  #include <FEXCore/Core/Thunks.h>
  #include <FEXCore/Core/X86Enums.h>
-@@ -55,17 +56,26 @@
+@@ -56,26 +57,46 @@
  
    uint64_t NewRIP;
  
@@ -1254,6 +1254,14 @@ diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/In
      if (IsInlineRIP) {
 -      ldr(TMP1, &l_ExitLink);
 -      str(TMP1, STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
+-    } else {
+-      auto RipReg = GetReg(Op->NewRIP);
+-      str(RipReg.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
+-    }
+-    ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
+-    br(TMP2);
+-
+-    if (IsInlineRIP) {
 +      ARMEmitter::ForwardLabel Slow;
 +      // A cycle of direct exits must include a non-increasing RIP.
 +      // Keep NZCV live and take the ordinary miss path for a pending poll.
@@ -1261,21 +1269,40 @@ diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/In
 +        ldr(TMP1, STATE, Core::GuestPollOffset);
 +        cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, &Slow);
 +      }
++      // B .+4 until linked. A target within B imm26 reach replaces it; a
++      // farther one goes in l_ExitHost instead, which otherwise holds the
++      // low half of the dispatcher's loop top. The engine fills it and
++      // finds it through the LDR that follows the B.
++      ARMEmitter::ForwardLabel l_ExitHost;
 +      DebugData->DirectExits.push_back({NewRIP, GetCursorOffset()});
-+      dc32(0x14000001); // B .+4 until linked, always patched as one B imm26
-+      BindOrRestart(&Slow);
++      dc32(0x14000001);
++      ldr(TMP2.W(), &l_ExitHost);
++      movk(TMP2, Core::GuestRuntimeBase >> 32, 32);
 +      ldr(TMP3, &l_ExitLink);
-     } else {
--      auto RipReg = GetReg(Op->NewRIP);
--      str(RipReg.X(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.rip));
-+      // Give each indirect exit its own predictable branch sites.
-+      auto RipReg = GetReg(Op->NewRIP);
-+      EmitGuestLookup(RipReg);
-+      mov(ARMEmitter::Size::i64Bit, TMP3, RipReg);
++      br(TMP2);
++      if (NewRIP <= Entry) {
++        BindOrRestart(&Slow);
++        ldr(TMP3, &l_ExitLink);
++        ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
++        br(TMP2);
++      }
+       BindOrRestart(&l_ExitLink);
+       dc64(NewRIP);
++      BindOrRestart(&l_ExitHost);
++      dc32(0);
++      return;
      }
-     ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
-     br(TMP2);
-@@ -332,52 +342,30 @@
+-
++    // Give each indirect exit its own predictable branch sites.
++    auto RipReg = GetReg(Op->NewRIP);
++    EmitGuestLookup(RipReg);
++    mov(ARMEmitter::Size::i64Bit, TMP3, RipReg);
++    ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
++    br(TMP2);
+     return;
+   }
+ 
+@@ -333,52 +354,30 @@
  DEF_OP(ValidateCode) {
    auto Op = IROp->C<IR::IROp_ValidateCode>();
    auto Base = GetReg(Op->Address).X();
@@ -1295,7 +1322,28 @@ diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/In
 -    crc32x(TMP1, WorkingReg, TmpDataReg);
 -    len -= 8;
 -    WorkingReg = TMP1;
--  }
++  // The crc operand carries up to eight literal bytes. Load exactly
++  // that range, even for the last instruction on an executable page.
++  const auto Size = Op->CodeLength;
++  if (Size == 8) {
++    ldr(TMP1, Base, 0);
++  } else {
++    if (Size & 4) {
++      ldr(TMP1.W(), Base, 0);
++    }
++    if (Size & 2) {
++      ldrh(Size & 4 ? TMP2 : TMP1, Base, Size & 4);
++      if (Size & 4) {
++        orr(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2, ARMEmitter::ShiftType::LSL, 32);
++      }
++    }
++    if (Size & 1) {
++      ldrb(Size > 1 ? TMP2 : TMP1, Base, Size - 1);
++      if (Size > 1) {
++        orr(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2, ARMEmitter::ShiftType::LSL, (Size - 1) * 8);
++      }
++    }
+   }
 -
 -  while (len >= 4) {
 -    ldr<ARMEmitter::IndexType::POST>(TmpDataReg.W(), BaseReg, 4);
@@ -1325,34 +1373,12 @@ diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/In
 -
 -  LoadConstant(ARMEmitter::Size::i32Bit, Dst, 1);
 -  BindOrRestart(&End);
-+  // The crc operand carries up to eight literal bytes. Load exactly
-+  // that range, even for the last instruction on an executable page.
-+  const auto Size = Op->CodeLength;
-+  if (Size == 8) {
-+    ldr(TMP1, Base, 0);
-+  } else {
-+    if (Size & 4) {
-+      ldr(TMP1.W(), Base, 0);
-+    }
-+    if (Size & 2) {
-+      ldrh(Size & 4 ? TMP2 : TMP1, Base, Size & 4);
-+      if (Size & 4) {
-+        orr(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2, ARMEmitter::ShiftType::LSL, 32);
-+      }
-+    }
-+    if (Size & 1) {
-+      ldrb(Size > 1 ? TMP2 : TMP1, Base, Size - 1);
-+      if (Size > 1) {
-+        orr(ARMEmitter::Size::i64Bit, TMP1, TMP1, TMP2, ARMEmitter::ShiftType::LSL, (Size - 1) * 8);
-+      }
-+    }
-+  }
 +  // CondJump tests for nonzero. Keep the guest flags intact.
 +  eor(ARMEmitter::Size::i64Bit, GetReg(Node), TMP1, GetReg(Op->crc));
  }
-
+ 
  DEF_OP(ThreadRemoveCodeEntry) {
-@@ -433,7 +421,7 @@
+@@ -434,7 +433,7 @@
    if (!CTX->Config.DisableVixlIndirectCalls) [[unlikely]] {
      GenerateIndirectRuntimeCall<uint64_t, void*, uint32_t>(ARMEmitter::Reg::r2);
    } else {
@@ -2059,12 +2085,16 @@ diff --git a/FEXCore/Source/Interface/Core/JIT/DebugData.h b/FEXCore/Source/Inte
 diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
 --- a/FEXCore/include/FEXCore/Core/CoreState.h
 +++ b/FEXCore/include/FEXCore/Core/CoreState.h
-@@ -436,6 +436,9 @@
+@@ -436,6 +436,13 @@
    alignas(16) uint64_t NamedVectorConstants[FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_CONST_POOL_MAX][2];
  };
-
+ 
 +// Last 4 KiB of the 16 KiB guest frame mapping are read-only at EL0.
 +constexpr size_t GuestPollOffset = 12 * 1024;
++
++// The engine's runtime pages, translated code included, lie in one 4 GiB span
++// from here: generated code supplies the upper half of a code address itself.
++constexpr uint64_t GuestRuntimeBase = 0xb00000000000ULL;
 +
  // Each guest JIT frame has one of these
  struct CpuStateFrame {

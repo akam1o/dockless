@@ -203,7 +203,10 @@ int user_ok(struct mm *m, uint64_t va, uint64_t len);
 // dkl_test_x86_compile with a write fault at write_va (taking the mm lock) while the compiler runs unlocked.
 int dkl_test_x86_compile_writing(struct mm *m, uint64_t pc, uint64_t write_va, uint64_t *entry, uint64_t *frame);
 int dkl_test_x86_compile(struct mm *m, uint64_t pc, uint64_t *entry, uint64_t *frame);
-// The translated branch's destination, zero for the local miss stub, UINT64_MAX for no such exit.
+// Link every later exit of m's translations through its literal, as if beyond B's reach.
+void dkl_test_x86_far(struct mm *m);
+// The translated exit's destination, through its B or its literal; zero for the dispatcher,
+// UINT64_MAX for no such exit.
 uint64_t dkl_test_x86_branch(struct mm *m, uint64_t from, uint64_t to);
 int user_str(struct mm *m, uint64_t va, char *buf, size_t n);
 // the area holding va: 1 and its range, protection (PROT_*), flags (MAP_*) and file offset; 0 if none

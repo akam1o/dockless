@@ -68,24 +68,35 @@ DEF_OP(ExitFunction) {
         ldr(TMP1, STATE, Core::GuestPollOffset);
         cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, &Slow);
       }
+      // B .+4 until linked. A target within B imm26 reach replaces it; a
+      // farther one goes in l_ExitHost instead, which otherwise holds the
+      // low half of the dispatcher's loop top. The engine fills it and
+      // finds it through the LDR that follows the B.
+      ARMEmitter::ForwardLabel l_ExitHost;
       DebugData->DirectExits.push_back({NewRIP, GetCursorOffset()});
-      dc32(0x14000001); // B .+4 until linked, always patched as one B imm26
-      BindOrRestart(&Slow);
+      dc32(0x14000001);
+      ldr(TMP2.W(), &l_ExitHost);
+      movk(TMP2, Core::GuestRuntimeBase >> 32, 32);
       ldr(TMP3, &l_ExitLink);
-    } else {
-      // Give each indirect exit its own predictable branch sites.
-      auto RipReg = GetReg(Op->NewRIP);
-      EmitGuestLookup(RipReg);
-      mov(ARMEmitter::Size::i64Bit, TMP3, RipReg);
-    }
-    ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
-    br(TMP2);
-
-    if (IsInlineRIP) {
+      br(TMP2);
+      if (NewRIP <= Entry) {
+        BindOrRestart(&Slow);
+        ldr(TMP3, &l_ExitLink);
+        ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
+        br(TMP2);
+      }
       BindOrRestart(&l_ExitLink);
       dc64(NewRIP);
+      BindOrRestart(&l_ExitHost);
+      dc32(0);
+      return;
     }
-
+    // Give each indirect exit its own predictable branch sites.
+    auto RipReg = GetReg(Op->NewRIP);
+    EmitGuestLookup(RipReg);
+    mov(ARMEmitter::Size::i64Bit, TMP3, RipReg);
+    ldr(TMP2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatcherLoopTop));
+    br(TMP2);
     return;
   }
 
