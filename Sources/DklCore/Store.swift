@@ -71,28 +71,28 @@ public enum Store {
     static let rebuildable = ["blobs", "refs", "i", "layers", "chains", "b", "tmp"]
 
     // the store's re-creatable parts out of backups (they and the containers' roots, which may hold a
-    // name store each: names.db and data/ backed up together or not at all)
+    // name store each: names.db and data/ backed up together or not at all), each excluded when made here
+    // and not looked at again (so no call to Time Machine at a start once they are there)
     static func keepOut(_ home: String) {
-        for d in rebuildable {
-            mkdir("\(home)/\(d)", 0o700)
-            excludeFromBackup("\(home)/\(d)")
-        }
+        for d in rebuildable { makeExcluded("\(home)/\(d)") }
         mkdir("\(home)/store.noindex", 0o700)  // (name stores: Spotlight leaves a .noindex directory alone, wherever the home is)
-        mkdir("\(home)/store.noindex/c", 0o700)
-        excludeFromBackup("\(home)/store.noindex/c")
-        mkdir("\(home)/store.noindex/b", 0o700)  // (builds' stage roots)
-        excludeFromBackup("\(home)/store.noindex/b")
-        mkdir("\(home)/store.noindex/m", 0o700)  // (build cache mounts)
-        excludeFromBackup("\(home)/store.noindex/m")
-        for id in (try? FileManager.default.contentsOfDirectory(atPath: "\(home)/c")) ?? [] where isDir("\(home)/c/\(id)/rootfs") {
-            excludeFromBackup("\(home)/c/\(id)/rootfs")
-        }
+        makeExcluded("\(home)/store.noindex/c")
+        makeExcluded("\(home)/store.noindex/b")  // (builds' stage roots)
+        makeExcluded("\(home)/store.noindex/m")  // (build cache mounts)
+    }
+    // (made under another name and put in place excluded: a start cut short before the exclusion leaves no
+    // directory at path, so the next start makes it again)
+    private static func makeExcluded(_ path: String) {
+        if access(path, F_OK) == 0 { return }
+        let making = "\(path).making"
+        guard mkdir(making, 0o700) == 0 || errno == EEXIST else { return }
+        excludeFromBackup(making)
+        if rename(making, path) != 0 { rmdir(making) }  // (another process's in place first)
     }
 
     // Time Machine's sticky exclusion on path (tmutil addexclusion's: no admin, follows the item); never cleared
     static func excludeFromBackup(_ path: String) {
         var url = URL(fileURLWithPath: path)
-        if (try? url.resourceValues(forKeys: [.isExcludedFromBackupKey]))?.isExcludedFromBackup == true { return }
         var v = URLResourceValues()
         v.isExcludedFromBackup = true
         do { try url.setResourceValues(v) } catch { warn("dockless: \(path): not excluded from backups: \(error.localizedDescription)") }

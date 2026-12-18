@@ -198,13 +198,27 @@ import Testing
     }
 }
 
-// what Time Machine leaves out (re-creatable, whole) and what it keeps (volumes, records)
+// what Time Machine leaves out (re-creatable, whole) and what it keeps (volumes, records), as Time Machine
+// itself answers
 @Suite(.serialized) struct BackupExclusionTests {
     init() { _ = TestEnv.home }
 
+    // Time Machine's answer for path, or none after 30 s: the call goes to backupd, which a test's time limit
+    // cannot cut short, so it waits on a thread of its own (left there if backupd never answers)
+    static func excluded(_ path: String) -> Bool? {
+        final class Box: @unchecked Sendable { var excluded = false }
+        let box = Box()
+        let done = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            box.excluded = Store.isExcludedFromBackup(path)
+            done.signal()
+        }
+        return done.wait(timeout: .now() + 30) == .success ? box.excluded : nil
+    }
+
     @Test func rebuildablePartsAreExcluded() {
-        for d in Store.rebuildable { #expect(Store.isExcludedFromBackup("\(Store.home)/\(d)"), "\(d)") }
-        #expect(!Store.isExcludedFromBackup(Store.home))  // the store's top, records and logs: backed up
+        for d in Store.rebuildable { #expect(Self.excluded("\(Store.home)/\(d)") == true, "\(d)") }
+        #expect(Self.excluded(Store.home) == false)  // the store's top, records and logs: backed up
     }
 
     // a container's root, whole, from when it is made; its record beside it is backed up
@@ -213,24 +227,22 @@ import Testing
         for image in [layered, try TestEnv.layerless("unit/backup:bare")] {
             let (id, root) = try Store.createContainer(image: image, id: nil)
             defer { Store.removeContainer(id) }
-            #expect(Store.isExcludedFromBackup(root))
-            #expect(!Store.isExcludedFromBackup(Store.containerDir(id)))
+            #expect(Self.excluded(root) == true)
+            #expect(Self.excluded(Store.containerDir(id)) == false)
         }
     }
 
-    // the containers' stores (or one older root) whose exclusion went: excluded again at the next start
-    @Test func anExistingRootIsExcludedAtStart() throws {
-        let image = "\(Store.home)/i/\(TestEnv.image("unit/backup:2"))"
-        let (id, made) = try Store.createContainer(image: image, id: nil)
-        defer { Store.removeContainer(id) }
-        let root = (made as NSString).deletingLastPathComponent  // (store.noindex/c, all the stores)
+    // excluded once, when made: at a later start the parts already there are left as they are (an exclusion
+    // taken away stays away; nothing asked of Time Machine)
+    @Test func aStartLeavesWhatIsThere() throws {
+        let root = "\(Store.home)/store.noindex/c"
         var url = URL(fileURLWithPath: root)
         var v = URLResourceValues()
         v.isExcludedFromBackup = false
         try url.setResourceValues(v)
-        #expect(!Store.isExcludedFromBackup(root))
+        defer { Store.excludeFromBackup(root) }
         Store.keepOut(Store.home)
-        #expect(Store.isExcludedFromBackup(root))
+        #expect(Self.excluded(root) == false)
     }
 
     // volumes are user data: backed up unless the user excludes them (and dockless leaves that be)
@@ -239,11 +251,11 @@ import Testing
         try #require(Layers.createStore(root))
         let host = try Run.volumeSource("unit-backup-vol", guest: "/data", rootfs: root, startwd: "/")
         defer { Store.rmrf(host) }
-        #expect(!Store.isExcludedFromBackup(host))
-        #expect(!Store.isExcludedFromBackup("\(Store.home)/store.noindex/v"))
+        #expect(Self.excluded(host) == false)
+        #expect(Self.excluded("\(Store.home)/store.noindex/v") == false)
         Store.excludeFromBackup(host)  // (as `tmutil addexclusion` does)
         Store.keepOut(Store.home)
-        #expect(Store.isExcludedFromBackup(host))
+        #expect(Self.excluded(host) == true)
     }
 }
 

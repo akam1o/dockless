@@ -37,9 +37,9 @@ dockless refuses to start unless its home is on APFS. Everything in it is on one
 without falling back to a copy.
 
 **Time Machine** leaves out what can be fetched or built again (`blobs`, `refs`, `i`, `layers`,
-`chains`, `b`, `tmp`), container and stage roots (`store.noindex/c`, `store.noindex/b` and each
-`c/<id>/rootfs`) and build cache mounts (`store.noindex/m`). Each exclusion covers the whole
-directory so that `names.db`, its WAL and `data/` stay together.
+`chains`, `b`, `tmp`), container and stage roots (`store.noindex/c`, `store.noindex/b`) and build
+cache mounts (`store.noindex/m`). Each exclusion covers the whole directory so that `names.db`, its
+WAL and `data/` stay together. dockless excludes each directory once, when it creates it.
 
 Volumes, container records and logs, and settings stay backed up. A backup of `store.noindex/v`
 while a container writes to a volume can capture `names.db` and its WAL at slightly different
