@@ -1309,6 +1309,25 @@ import Testing
             "\(r.stderr.prefix(300))")
     }
 
+    // /etc/resolv.conf and /etc/hosts are the engine's (the Mac's name servers, the network's names), but a
+    // file mounted on one of them is what the container reads there instead, as Docker leaves its own out
+    @Test func mountedResolvConfAndHosts() throws {
+        let dir = NSTemporaryDirectory() + "dockless-etc-\(getpid())"
+        try? FileManager.default.removeItem(atPath: dir)
+        try FileManager.default.createDirectory(atPath: "\(dir)/net", withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        try "nameserver 10.9.9.9\n".write(toFile: "\(dir)/resolv.conf", atomically: false, encoding: .utf8)
+        try "10.1.2.3 mine\n".write(toFile: "\(dir)/hosts", atomically: false, encoding: .utf8)
+        try "10.89.0.5 engine\n".write(toFile: "\(dir)/net/hosts.x", atomically: false, encoding: .utf8)
+        let net = ["--net", "\(dir)/net", "--ip", "10.89.0.5", "--hosts", "hosts.x"]
+        let own = try F.dockless(["/bin/cat", "/etc/hosts"], options: net)
+        #expect(own.stdout == "10.89.0.5 engine\n", "\(own.stderr.prefix(300))")
+        let r = try F.dockless(
+            ["/bin/cat", "/etc/resolv.conf", "/etc/hosts"],
+            options: net + ["-v", "\(dir)/resolv.conf:/etc/resolv.conf", "-v", "\(dir)/hosts:/etc/hosts"])
+        #expect(r.stdout == "nameserver 10.9.9.9\n10.1.2.3 mine\n", "\(r.stderr.prefix(300))")
+    }
+
     // the Mac user's own files in a bind mount (:caller, the server's binds): owned by whoever asks, as Docker
     // Desktop's are to a devcontainer's vscode (uid 1000): a 0600 file read (config/master.key), a 0644 one
     // written (Gemfile.lock); root sees them as its own; a chown recorded, root's too, and then judged by

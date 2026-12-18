@@ -132,7 +132,8 @@ epoll, are omitted. Builds print warnings after the affected `RUN` step.
 - Docker networks control which names and aliases appear in each container's
   `/etc/hosts`. All containers share the `10.89.0.0/16` network and can reach
   each other by address. The resolver uses the Mac's IPv4 name servers or public
-  fallbacks. Published ports listen on loopback.
+  fallbacks. A file bind-mounted on `/etc/resolv.conf` or `/etc/hosts` replaces
+  the generated one, as in Docker. Published ports listen on loopback.
 - Stats omit network and block I/O. Events cover only the lifetime of the API server.
   [Image builds](builds.md) require the default `docker` driver.
 

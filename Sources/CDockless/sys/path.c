@@ -194,8 +194,9 @@ int resolve_at(const char *base_host, const char *guest, char *out, int follow, 
   if (guest[0] == '/') { memcpy(cur, root, rootlen + 1); }
   else strlcpy(cur, base_host, sizeof cur);
   // special host passthroughs
-  if (net_dir[0] && !strcmp(guest, "/etc/hosts")) { snprintf(out, 4096, "%s/%s", net_dir, net_hosts); return 0; }
-  if (!strcmp(guest, "/etc/resolv.conf")) return resolv_path(out);  // as Docker provides it
+  // (as Docker provides them, unless a mount is put on the file itself: then the mount's, as Docker leaves it)
+  if (net_dir[0] && !strcmp(guest, "/etc/hosts") && !sys_mount_point(guest)) { snprintf(out, 4096, "%s/%s", net_dir, net_hosts); return 0; }
+  if (!strcmp(guest, "/etc/resolv.conf") && !sys_mount_point(guest)) return resolv_path(out);
   if (snd_path(guest, out)) return 0;
   if (guest[0] == '/' && (!strncmp(guest, "/proc/", 6) || !strcmp(guest, "/proc"))) return proc_path(guest, out, follow);
   if (!strncmp(guest, "/sys/devices/system/cpu/", 24)) return sys_cpu_path(guest + 24, out);
@@ -587,7 +588,7 @@ int sys_fd_guest(int h, char *out, size_t n) {
 // /sys, the network's files): root's file there, or a mount's, is what the guest sees
 int sys_path_plain(const char *g) {
   return strcmp(g, "/proc") && strncmp(g, "/proc/", 6) && strcmp(g, "/dev") && strncmp(g, "/dev/", 5) && strcmp(g, "/sys") &&
-         strncmp(g, "/sys/", 5) && strcmp(g, "/etc/hosts") && strcmp(g, "/etc/resolv.conf");
+         strncmp(g, "/sys/", 5) && ((strcmp(g, "/etc/hosts") && strcmp(g, "/etc/resolv.conf")) || sys_mount_point(g));
 }
 
 // whether a host path is the container's: under its root or in a mount (not dockless's /proc, a host device)

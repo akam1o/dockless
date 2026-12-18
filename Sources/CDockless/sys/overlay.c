@@ -377,7 +377,7 @@ static int ov_dev(const char *d) {  // the devices the engine gives itself (sys/
 }
 static int ov_special(const char *g) {  // (as sys/path.c's resolve_at sees them)
   return !strcmp(g, "/proc") || !strncmp(g, "/proc/", 6) || (!strncmp(g, "/dev/", 5) && ov_dev(g + 5)) || !strncmp(g, "/sys/devices/system/cpu/", 24) || snd_path(g, NULL) || gpu_path(g, NULL) ||
-         (net_dir[0] && !strcmp(g, "/etc/hosts")) || !strcmp(g, "/etc/resolv.conf");
+         (((net_dir[0] && !strcmp(g, "/etc/hosts")) || !strcmp(g, "/etc/resolv.conf")) && !sys_mount_point(g));
 }
 // "." components and repeated slashes out (a trailing slash kept: it asks for a directory)
 static void ov_tidy(char *p) {
