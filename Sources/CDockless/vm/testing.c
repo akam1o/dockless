@@ -91,6 +91,36 @@ int dkl_test_vma(mm_t *m, uint64_t va, uint64_t *start, uint64_t *end, int *prot
   return 1;
 }
 int dkl_test_vma_count(mm_t *m) { int n = 0; for (vma_t *v = m->vmas; v; v = v->next) n++; return n; }
+// the area list and its index agree (mm.c): 0, or the first broken rule
+int dkl_test_vma_check(mm_t *m) {
+  size_t n = 0;
+  int last_ok = !m->last_vma;
+  for (vma_t *v = m->vmas; v; v = v->next, n++) {
+    if (v->start >= v->end || (v->start | v->end) & (PG - 1)) return 1;  // empty or unaligned
+    if (v->next && v->next->start < v->end) return 2;                  // out of order or overlapping
+    if (n >= m->nvidx || m->vidx[n] != v) return 3;                     // the index differs from the list
+    if (v == m->last_vma) last_ok = 1;
+  }
+  if (n != m->nvidx || m->nvidx > m->cap_vidx) return 4;
+  return last_ok ? 0 : 5;  // (the last hit freed)
+}
+// vma_gap as it was, one pass up the list keeping the highest gap: what the search from the top must agree with
+uint64_t dkl_test_vma_gap_ref(mm_t *m, uint64_t len) {
+  const uint64_t top = m->mmap_top, low = 0x10000;
+  if (top < len + low) return 0;
+  uint64_t best = 0, prev_end = low;
+  for (vma_t *v = m->vmas; v; v = v->next) {
+    uint64_t hi = v->start < top ? (v->obj ? CH_TRUNC(v->start) : v->start) : top;
+    if (hi >= prev_end + len) best = PG_TRUNC(hi - len);
+    if (v->start >= top) return best;
+    uint64_t end = v->obj ? CH_TRUNC(v->end + CH - 1) : v->end;
+    if (end > prev_end) prev_end = end;
+  }
+  if (top >= prev_end + len) best = PG_TRUNC(top - len);
+  return best;
+}
+void dkl_test_mm_set_top(mm_t *m, uint64_t top) { m->mmap_top = top; }
+int64_t dkl_test_vm_mlock(mm_t *m, uint64_t addr, uint64_t end, int lock) { return vm_mlock(m, addr, end, lock); }
 void dkl_test_mm_brk(mm_t *m, uint64_t *base, uint64_t *cur) { *base = m->brk_base; *cur = m->brk_cur; }
 int dkl_test_pinned(mm_t *m, uint64_t va) {
   pthread_mutex_lock(&m->lock);

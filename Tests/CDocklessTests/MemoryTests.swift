@@ -57,6 +57,17 @@ private final class SharedCounter: @unchecked Sendable {
     var value: Int { lock.withLock { n } }
 }
 
+/// xorshift: the same areas every run, so a broken rule found once repeats
+private struct Rng {
+    var s: UInt64
+    mutating func next(_ n: Int) -> Int {
+        s ^= s << 13
+        s ^= s >> 7
+        s ^= s << 17
+        return Int(s % UInt64(n))
+    }
+}
+
 /// a minimal ELF: one PT_LOAD of the whole file (and some bss), maybe a PT_INTERP
 private func elf(type: UInt16, vaddr: UInt64, entry: UInt64, interp: String? = nil, machine: UInt16 = 183) -> Data {
     var d = Data(count: 0x200)
@@ -269,6 +280,130 @@ extension Engine {
             #expect(dkl_test_vma_count(m) == n + 1)
             #expect(fault_in(m, a + 4096, 0) == -14)
             #expect(peek(m, a + 8192) == 3)
+        }
+
+        // The area list and its sorted index change together, one area at a time (mm.c): after every mmap,
+        // mprotect, munmap and mlock they hold the same areas in order, and each page's protection is the one
+        // last given it.
+        @Test func areaIndexStaysInStepWithTheList() {
+            let m = mm_new()!
+            defer { mm_put(m) }
+            let pages = 512
+            let base = UInt64(bitPattern: vm_mmap(m, 0, UInt64(pages) * 4096, rw, anonPrivate, -1, 0))
+            var model = [Int32?](repeating: rw, count: pages)
+            var rng = Rng(s: 0x9E37_79B9_7F4A_7C15)
+            for step in 0..<4000 {
+                let at = rng.next(pages)
+                let n = 1 + rng.next(min(16, pages - at))
+                let a = base + UInt64(at) * 4096
+                let len = UInt64(n) * 4096
+                let mapped = model[at..<at + n].allSatisfy { $0 != nil }
+                switch rng.next(6) {
+                case 0, 1:
+                    let prot = [0, 1, 3, 5][rng.next(4)] as Int32
+                    #expect(vm_mprotect(m, a, len, prot) == (mapped ? 0 : -12))
+                    if mapped { for k in at..<at + n { model[k] = prot } }
+                case 2:
+                    munmap(m, a, len)
+                    for k in at..<at + n { model[k] = nil }
+                case 3:
+                    #expect(vm_mmap(m, a, len, rw, anonPrivate | 0x10, -1, 0) == Int64(a))
+                    for k in at..<at + n { model[k] = rw }
+                case 4:
+                    #expect(dkl_test_vm_mlock(m, a, a + len, Int32(rng.next(2))) == (mapped ? 0 : -12))
+                default:
+                    _ = area(m, a)  // (a last hit for the next change to clear)
+                }
+                let broken = dkl_test_vma_check(m)
+                let gap = vma_gap(m, len)  // (the floor it keeps, raised by every cut)
+                if gap != dkl_test_vma_gap_ref(m, len) {
+                    Issue.record("step \(step): gap \(String(gap, radix: 16)) for \(n) pages, one pass \(String(dkl_test_vma_gap_ref(m, len), radix: 16))")
+                    return
+                }
+                if broken != 0 {
+                    Issue.record("step \(step): rule \(broken) broken")
+                    return
+                }
+            }
+            for k in 0..<pages { #expect(area(m, base + UInt64(k) * 4096)?.prot == model[k], "page \(k)") }
+            // one protection over the whole window: what is left of it merges into one area a hole
+            for k in 0..<pages where model[k] == nil { #expect(vm_mmap(m, base + UInt64(k) * 4096, 4096, rw, anonPrivate | 0x10, -1, 0) > 0) }
+            #expect(dkl_test_vm_mlock(m, base, base + UInt64(pages) * 4096, 0) == 0)
+            #expect(vm_mprotect(m, base, UInt64(pages) * 4096, 1) == 0)
+            #expect(area(m, base) == Area(start: base, end: base + UInt64(pages) * 4096, prot: 1, flags: MAP_PRIVATE))
+            #expect(dkl_test_vma_check(m) == 0)
+            let child = mm_fork(m)!  // (a fork's index: its own copy of the list's order)
+            defer { mm_put(child) }
+            #expect(dkl_test_vma_check(child) == 0)
+            #expect(dkl_test_vma_count(child) == dkl_test_vma_count(m))
+            #expect(area(child, base + 4096) == area(m, base + 4096))
+        }
+
+        // A W^X JIT's address space: tens of thousands of areas, each page its own after a protection flip,
+        // and one area again once they all have the same protection. The gap search passes them once.
+        @Test func manyAreasSplitAndMergeBack() {
+            let m = mm_new()!
+            defer { mm_put(m) }
+            let pages: UInt64 = 20000
+            let base = UInt64(bitPattern: vm_mmap(m, 0, pages * 4096, rw, anonPrivate, -1, 0))
+            let n = dkl_test_vma_count(m)
+            for k in stride(from: 1, to: pages, by: 2) { #expect(vm_mprotect(m, base + k * 4096, 4096, 5) == 0) }
+            #expect(dkl_test_vma_count(m) == n - 1 + Int32(pages))
+            #expect(dkl_test_vma_check(m) == 0)
+            #expect(area(m, base + 12345 * 4096) == Area(start: base + 12345 * 4096, end: base + 12346 * 4096, prot: 5, flags: MAP_PRIVATE))
+            #expect(vma_gap(m, 4096) == dkl_test_vma_gap_ref(m, 4096))
+            munmap(m, base + 100 * 4096, 4096)  // (a page freed above the floor the last search kept)
+            #expect(vma_gap(m, 4096) == dkl_test_vma_gap_ref(m, 4096))
+            #expect(vma_gap(m, 4096) >= base + 100 * 4096)
+            munmap(m, base + 4096, (pages - 2) * 4096)  // (thousands of areas gone in one cut)
+            #expect(dkl_test_vma_count(m) == n + 1)
+            #expect(dkl_test_vma_check(m) == 0)
+            #expect(vm_mmap(m, base + 4096, (pages - 2) * 4096, 5, anonPrivate | 0x10, -1, 0) > 0)
+            #expect(vm_mprotect(m, base, pages * 4096, rw) == 0)
+            #expect(dkl_test_vma_count(m) == n)
+            #expect(dkl_test_vma_check(m) == 0)
+        }
+
+        // vma_gap searches from the top and stops at the first fit; it has to find what one pass up the list
+        // keeping the highest gap found, with a shared object's areas rounded out to whole chunks.
+        @Test func gapSearchFromTheTopAgreesWithOnePass() {
+            do {  // an object's rounded end reaching past the private area after it, to the gap above that
+                let m = mm_new()!
+                defer { mm_put(m) }
+                let top: UInt64 = 0x40_0000_0000
+                dkl_test_mm_set_top(m, top)
+                #expect(vm_mmap(m, top - 0x10000, 0x1000, rw, anonShared | 0x10, -1, 0) == Int64(top - 0x10000))  // rounds up to top - 0xC000
+                #expect(vm_mmap(m, top - 0xF000, 0x1000, rw, anonPrivate | 0x10, -1, 0) == Int64(top - 0xF000))
+                #expect(vm_mmap(m, top - 0x8000, 0x8000, rw, anonPrivate | 0x10, -1, 0) == Int64(top - 0x8000))
+                #expect(vma_gap(m, 0x4000) == top - 0xC000)
+                #expect(vma_gap(m, 0x5000) == top - 0x15000)  // (not the 0x6000 after the private area)
+                #expect(vma_gap(m, 0x5000) == dkl_test_vma_gap_ref(m, 0x5000))
+            }
+            var rng = Rng(s: 0x2545_F491_4F6C_DD1D)
+            for layout in 0..<200 {
+                let m = mm_new()!
+                defer { mm_put(m) }
+                let top: UInt64 = 0x40_0000_0000
+                dkl_test_mm_set_top(m, top)
+                var a = top - UInt64(1 + rng.next(256)) * 4096 * 4  // (some layouts reach past the top)
+                if layout % 4 == 0 { a = top - 4096 * 3 }
+                for _ in 0..<(1 + rng.next(40)) {
+                    let len = UInt64(1 + rng.next(12)) * 4096
+                    let flags = rng.next(3) == 0 ? anonShared : anonPrivate
+                    #expect(vm_mmap(m, a, len, rw, flags | 0x10, -1, 0) == Int64(a))
+                    let hole = UInt64(rng.next(3) == 0 ? 0 : rng.next(10)) * 4096
+                    if a < len + hole + 0x10_0000 { break }
+                    a -= len + hole
+                }
+                for len in [1, 2, 3, 4, 5, 7, 8, 12, 16, 33, 1 << 20].map({ UInt64($0) * 4096 }) {
+                    let got = vma_gap(m, len)
+                    let want = dkl_test_vma_gap_ref(m, len)
+                    if got != want {
+                        Issue.record("layout \(layout), \(len / 4096) pages: \(String(got, radix: 16)), one pass \(String(want, radix: 16))")
+                        return
+                    }
+                }
+            }
         }
 
         @Test func madviseDontneedZeroes() {

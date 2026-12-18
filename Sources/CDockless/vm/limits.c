@@ -133,8 +133,8 @@ static uint64_t span_start(mm_t *m, vma_t *v) {
 // bytes of m's areas (locked ones only: VmLck) in [start, end), as Linux counts them
 static uint64_t vm_in(mm_t *m, uint64_t start, uint64_t end, int locked) {
   uint64_t n = 0;
-  for (vma_t *v = m ? m->vmas : NULL; v; v = v->next) {
-    if ((locked && !v->locked) || v->end <= start || v->start >= end) continue;
+  for (vma_t *v = m ? vma_from(m, start) : NULL; v && v->start < end; v = v->next) {
+    if (locked && !v->locked) continue;
     uint64_t s = span_start(m, v);
     s = s > start ? s : start;
     uint64_t e = v->end < end ? v->end : end;

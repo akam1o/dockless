@@ -54,35 +54,71 @@ mm_t *mm_new(void) {
   return m;
 }
 
-// The areas in an array, in list order. Bounds that move in place keep the order; only a link or unlink
-// marks it stale.
-static void vma_reindex(mm_t *m) {
-  size_t n = 0;
-  for (vma_t *v = m->vmas; v; v = v->next) {
-    if (n == m->cap_vidx) {
-      m->cap_vidx = m->cap_vidx ? m->cap_vidx * 2 : 64;
-      m->vidx = realloc(m->vidx, m->cap_vidx * sizeof *m->vidx);
-      if (!m->vidx) DIE("out of memory for the area index");
-    }
-    m->vidx[n++] = v;
+// The areas twice: a list (next) and the same areas in an array, sorted, for binary searches. Every link
+// and unlink changes both, one area at a time (a run of them in one move), so neither a lookup nor a
+// range operation walks the list from its head: a W^X JIT's process can have tens of thousands of areas.
+// Bounds that move in place keep the order.
+
+// the index of the first area ending after va (nvidx: none)
+static size_t vidx_at(const mm_t *m, uint64_t va) {
+  size_t lo = 0, hi = m->nvidx;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    if (m->vidx[mid]->end <= va) lo = mid + 1;
+    else hi = mid;
   }
-  m->nvidx = n;
-  m->vidx_stale = 0;
+  return lo;
+}
+
+static void vidx_reserve(mm_t *m, size_t n) {
+  if (n <= m->cap_vidx) return;
+  size_t cap = m->cap_vidx ? m->cap_vidx : 64;
+  while (cap < n) cap *= 2;
+  m->vidx = realloc(m->vidx, cap * sizeof *m->vidx);
+  if (!m->vidx) DIE("out of memory for the area index");
+  m->cap_vidx = cap;
+}
+
+// v linked in as the area at index i (the areas before it end at or below its start, those from i start at
+// or above its end)
+static void vidx_link(mm_t *m, size_t i, vma_t *v) {
+  vidx_reserve(m, m->nvidx + 1);
+  memmove(&m->vidx[i + 1], &m->vidx[i], (m->nvidx - i) * sizeof *m->vidx);
+  m->vidx[i] = v;
+  m->nvidx++;
+  vma_t *prev = i ? m->vidx[i - 1] : NULL;
+  v->next = i + 1 < m->nvidx ? m->vidx[i + 1] : NULL;
+  if (prev) prev->next = v;
+  else m->vmas = v;
+}
+
+// the areas at indices [i, j) unlinked (not freed)
+static void vidx_unlink(mm_t *m, size_t i, size_t j) {
+  if (i >= j) return;
+  vma_t *next = j < m->nvidx ? m->vidx[j] : NULL;
+  if (i) m->vidx[i - 1]->next = next;
+  else m->vmas = next;
+  memmove(&m->vidx[i], &m->vidx[j], (m->nvidx - j) * sizeof *m->vidx);
+  m->nvidx -= j - i;
+}
+
+vma_t *vma_from(mm_t *m, uint64_t va) {
+  size_t i = vidx_at(m, va);
+  return i < m->nvidx ? m->vidx[i] : NULL;
+}
+
+int vma_overlaps(mm_t *m, uint64_t start, uint64_t end) {
+  vma_t *v = vma_from(m, start);
+  return v && v->start < end;
 }
 
 vma_t *vma_find(mm_t *m, uint64_t va) {
   // Fault-around and sequential copies usually stay in one area. Others take a binary search.
   vma_t *v = m->last_vma;
   if (v && v->start <= va && va < v->end) return v;
-  if (m->vidx_stale) vma_reindex(m);
-  size_t lo = 0, hi = m->nvidx;
-  while (lo < hi) {  // the first area ending after va
-    size_t mid = lo + (hi - lo) / 2;
-    if (m->vidx[mid]->end <= va) lo = mid + 1;
-    else hi = mid;
-  }
-  if (lo == m->nvidx || m->vidx[lo]->start > va) return NULL;
-  return m->last_vma = m->vidx[lo];
+  v = vma_from(m, va);
+  if (!v || v->start > va) return NULL;
+  return m->last_vma = v;
 }
 
 // The common chunk behind va16, if any. A page with its own reference is independent of
@@ -170,7 +206,7 @@ void unmap_range(mm_t *m, uint64_t start, uint64_t end) {
 // MAP_SHARED file areas: their pages go back to the file when unmapped, synced or dropped (before that,
 // read(2) and a private mapping's newly filled pages see an object's chunks: sobj_sync, sobj_overlay)
 void writeback(mm_t *m, uint64_t start, uint64_t end) {
-  for (vma_t *v = m->vmas; v; v = v->next) {
+  for (vma_t *v = vma_from(m, start); v && v->start < end; v = v->next) {
     if (v->obj && v->obj->fd >= 0 && v->end > start && v->start < end) {  // a shared file: its chunks, to its size
       struct stat st;
       if (sys_fd_fstat(v->obj->fd, &st)) continue;
@@ -206,11 +242,11 @@ void vma_cut(mm_t *m, uint64_t start, uint64_t end) {
   fex_invalidate(m->fex, start, end);
   bt_mm_invalidate(m, start, end);
   m->last_vma = NULL;
-  vma_t **pp = &m->vmas;
-  while (*pp) {
-    vma_t *v = *pp;
-    if (v->end <= start || v->start >= end) { pp = &v->next; continue; }
-    if (v->start < start && v->end > end) {
+  if (m->gap_floor && start < m->gap_top && end > m->gap_floor) m->gap_floor = end < m->gap_top ? end : m->gap_top;  // (pages freed)
+  size_t i = vidx_at(m, start);
+  if (i < m->nvidx && m->vidx[i]->start < start) {
+    vma_t *v = m->vidx[i];
+    if (v->end > end) {  // a hole in the middle: the part after it an area of its own
       vma_t *tail = malloc(sizeof *tail);
       *tail = *v;
       uint64_t cut = end - v->start;
@@ -221,38 +257,28 @@ void vma_cut(mm_t *m, uint64_t start, uint64_t end) {
       tail->filesz = v->filesz > cut ? v->filesz - cut : 0;
       v->end = start;
       if (v->filesz > start - v->start) v->filesz = start - v->start;
-      tail->next = v->next;
-      v->next = tail;
-      m->vidx_stale = 1;
-      break;
+      vidx_link(m, i + 1, tail);
+      return;
     }
-    if (v->start >= start && v->end <= end) {
-      *pp = v->next;
-      vma_release(v);
-      free(v);
-      m->vidx_stale = 1;
-      continue;
-    }
-    if (v->start < start) {
-      v->end = start;
-      if (v->filesz > start - v->start) v->filesz = start - v->start;
-    } else {
-      uint64_t cut = end - v->start;
-      v->off += cut;
-      v->obj_off += cut;
-      v->filesz = v->filesz > cut ? v->filesz - cut : 0;
-      v->start = end;
-    }
-    pp = &v->next;
+    v->end = start;
+    if (v->filesz > start - v->start) v->filesz = start - v->start;
+    i++;
+  }
+  size_t j = i;  // the areas wholly inside go, in one move
+  for (; j < m->nvidx && m->vidx[j]->end <= end; j++) { vma_release(m->vidx[j]); free(m->vidx[j]); }
+  vidx_unlink(m, i, j);
+  if (i < m->nvidx && m->vidx[i]->start < end) {
+    vma_t *v = m->vidx[i];
+    uint64_t cut = end - v->start;
+    v->off += cut;
+    v->obj_off += cut;
+    v->filesz = v->filesz > cut ? v->filesz - cut : 0;
+    v->start = end;
   }
 }
 
 static void vma_insert(mm_t *m, vma_t *v) {
-  vma_t **pp = &m->vmas;
-  while (*pp && (*pp)->start < v->start) pp = &(*pp)->next;
-  v->next = *pp;
-  *pp = v;
-  m->vidx_stale = 1;
+  vidx_link(m, vidx_at(m, v->start), v);  // (v's range is free: the first area ending after its start starts at or after its end)
 }
 
 // v cut in two at at (v's start < at < its end): the part from at an area of its own, after v, returned
@@ -267,9 +293,7 @@ static vma_t *vma_split(mm_t *m, vma_t *v, uint64_t at) {
   t->filesz = v->filesz > cut ? v->filesz - cut : 0;
   v->end = at;
   if (v->filesz > cut) v->filesz = cut;
-  t->next = v->next;
-  v->next = t;
-  m->vidx_stale = 1;
+  vidx_link(m, vidx_at(m, v->start) + 1, t);  // (v's index: the first area ending after its start)
   return t;
 }
 
@@ -279,8 +303,8 @@ static vma_t *vma_split(mm_t *m, vma_t *v, uint64_t at) {
 // its pages here no longer the other views' (a MAP_FIXED private page in what an area placed at its lead left)
 static void chunk_unline(mm_t *m, uint64_t va16) {
   int any = 0;
-  for (vma_t *v = m->vmas; v && v->start < va16 + CH; v = v->next) {
-    if (v->end <= va16 || !v->obj || v->skew) continue;
+  for (vma_t *v = vma_from(m, va16); v && v->start < va16 + CH; v = v->next) {
+    if (!v->obj || v->skew) continue;
     if (v->start < va16) v = vma_split(m, v, va16);
     if (v->end > va16 + CH) vma_split(m, v, va16 + CH);
     v->skew = 1;
@@ -303,7 +327,9 @@ static void vma_add_x(mm_t *m, uint64_t start, uint64_t end, int prot, int flags
                       sobj_t *o, uint64_t obj_off, int skew) {
   writeback(m, start, end);
   unmap_range(m, start, end);  // clear the PTEs before dropping a device object's last VMA reference
+  uint64_t floor = m->gap_floor;
   vma_cut(m, start, end);
+  m->gap_floor = floor;  // (the range taken again at once: no page above the floor freed)
   vma_t *v = calloc(1, sizeof *v);
   v->start = start; v->end = end; v->prot = prot; v->flags = flags;
   v->file = file; v->off = off; v->filesz = filesz;
@@ -372,8 +398,7 @@ int64_t vm_mremap(mm_t *m, uint64_t old, uint64_t olen, uint64_t nlen, int flags
   int prot = v->prot, vflags = v->flags, locked = v->locked;  // (locked or not: the new pages as the area, as Linux's VM_LOCKED goes with it, MCL_FUTURE's or not)
   uint64_t off = v->off + (old - v->start), filesz = v->filesz > old - v->start ? v->filesz - (old - v->start) : 0;
   uint64_t r;
-  int clash = 0;
-  for (vma_t *o = m->vmas; o && !clash; o = o->next) if (o->start < old + nlen && o->end > old + olen) clash = 1;
+  int clash = vma_overlaps(m, old + olen, old + nlen);
   if (!(flags & FIXED) && !clash && old + nlen <= m->mmap_top) {  // in place: the new pages after the old
     uint64_t end = old + olen;
     vma_add_x(m, end, old + nlen, prot, vflags, mapped_file_get(v->file), off + olen, filesz > olen ? filesz - olen : 0, NULL, 0, 0);
@@ -406,21 +431,39 @@ out:
   return (int64_t)r;
 }
 
-// The highest free range of len below mmap_top in one pass over the sorted areas.
+// The highest free range of len below mmap_top: the gaps from the top down, the first that fits. Neighbouring
+// private allocations stay out of a shared object's partially used chunks: its area's start rounds down and
+// its end up to whole chunks. Where the areas below the top abut one another, the search starts below them:
+// the floor it reached through them is kept (gap_floor) until a cut frees a page above it.
+static uint64_t vma_gap_end(const vma_t *v) { return v->obj ? CH_TRUNC(v->end + CH - 1) : v->end; }
 uint64_t vma_gap(mm_t *m, uint64_t len) {
   const uint64_t top = m->mmap_top, low = 0x10000;
   if (top < len + low) return 0;
-  uint64_t best = 0, prev_end = low;
-  // Keep neighbouring private allocations out of a shared object's partially used chunks.
-  for (vma_t *v = m->vmas; v; v = v->next) {
-    uint64_t hi = v->start < top ? (v->obj ? CH_TRUNC(v->start) : v->start) : top;
-    if (hi >= prev_end + len) best = PG_TRUNC(hi - len);  // (a later gap is a higher one)
-    if (v->start >= top) return best;
-    uint64_t end = v->obj ? CH_TRUNC(v->end + CH - 1) : v->end;
-    if (end > prev_end) prev_end = end;
+  uint64_t covered = m->gap_floor && m->gap_top == top ? m->gap_floor : top;  // no page of [covered, top) free
+  size_t i = vidx_at(m, covered);  // the gap below area i (or below top for the last ones): [lo, hi)
+  if (i < m->nvidx && m->vidx[i]->start < covered) covered = m->vidx[i]->start;
+  uint64_t r = 0;
+  for (;; i--) {
+    uint64_t hi = top;
+    if (i < m->nvidx && m->vidx[i]->start < top) hi = m->vidx[i]->start;
+    if (covered == hi && i && m->vidx[i - 1]->end >= hi) covered = m->vidx[i - 1]->start;  // (no page free between them)
+    if (hi < top && m->vidx[i]->obj) hi = CH_TRUNC(hi);
+    // the highest rounded end below it: an object's rounding reaches less than a chunk past its end, so only
+    // the areas ending within a chunk of the one before the gap can pass that one's
+    uint64_t lo = low;
+    if (i) {
+      uint64_t near = m->vidx[i - 1]->end;
+      for (size_t k = i; k-- && m->vidx[k]->end + CH > near;) {
+        uint64_t e = vma_gap_end(m->vidx[k]);
+        if (e > lo) lo = e;
+      }
+    }
+    if (hi >= lo && hi - lo >= len) { r = PG_TRUNC(hi - len); break; }
+    if (!i || m->vidx[i - 1]->end <= low + len) break;  // (nothing lower can fit)
   }
-  if (top >= prev_end + len) best = PG_TRUNC(top - len);
-  return best;
+  m->gap_floor = covered;
+  m->gap_top = top;
+  return r;
 }
 
 // write access to a chunk this mm shares: copy it (or take it back when nobody else holds it)
@@ -575,6 +618,7 @@ mm_t *mm_fork(mm_t *p) {
   c->x86 = p->x86;
   c->blobs = p->blobs;
   vma_t **tail = &c->vmas;
+  vidx_reserve(c, p->nvidx);
   for (vma_t *v = p->vmas; v; v = v->next) {
     vma_t *n = malloc(sizeof *n);
     *n = *v;
@@ -583,8 +627,8 @@ mm_t *mm_fork(mm_t *p) {
     n->locked = 0;  // (a fork's memory is not locked: Linux's)
     *tail = n;
     tail = &n->next;
+    c->vidx[c->nvidx++] = n;
   }
-  c->vidx_stale = 1;
   for (vma_t *v = p->vmas; v; v = v->next) {
     for (uint64_t va16 = CH_TRUNC(v->start); va16 < v->end; va16 += CH) {
       uint64_t *e;
@@ -651,21 +695,49 @@ void mm_put(mm_t *m) {
 }
 
 // neighbours alike in every respect but their range become one area again: a JIT flipping the
-// protection of its code page by page would otherwise grow the list without end
+// protection of its code page by page would otherwise grow the list without end. The areas from the one
+// before start to the last starting at or before end, compacted in one pass.
 static void vma_merge(mm_t *m, uint64_t start, uint64_t end) {
   m->last_vma = NULL;
-  for (vma_t *v = m->vmas; v && v->next;) {
-    vma_t *n = v->next;
+  size_t w = vidx_at(m, start);  // the area kept so far
+  if (w) w--;
+  if (w >= m->nvidx) return;
+  size_t r = w + 1;
+  for (; r < m->nvidx; r++) {
+    vma_t *v = m->vidx[w], *n = m->vidx[r];
     if (n->start > end) break;
     if (v->end >= start && vma_continues(v) && !v->special && !n->special) {
       v->end = n->end;
       v->next = n->next;
-      free(n);
-      m->vidx_stale = 1;
+      free(n);  // (no file, no object: vma_continues)
       continue;
     }
-    v = n;
+    m->vidx[++w] = n;
   }
+  memmove(&m->vidx[w + 1], &m->vidx[r], (m->nvidx - r) * sizeof *m->vidx);
+  m->nvidx -= r - (w + 1);
+}
+
+// every page of [addr, end) in some area, else ENOMEM
+static int64_t vma_covered(mm_t *m, uint64_t addr, uint64_t end, int prot) {
+  uint64_t covered = addr;
+  for (vma_t *v = vma_from(m, addr); v && covered < end; v = v->next) {
+    if (v->start > covered) return -ENOMEM;
+    if (v->special == VMA_VVAR && (prot & PROT_WRITE)) return -EACCES;  // (the engine's page: Linux's VM_MAYWRITE unset)
+    covered = v->end;
+  }
+  return covered < end ? -ENOMEM : 0;
+}
+
+// the areas of [addr, end) (every page in one), split at its edges: the index of the first; the last is the
+// last starting before end
+static size_t vma_isolate(mm_t *m, uint64_t addr, uint64_t end) {
+  size_t i = vidx_at(m, addr);
+  vma_t *v = m->vidx[i];
+  if (v->start < addr) { vma_split(m, v, addr); i++; }
+  vma_t *last = m->vidx[vidx_at(m, end - 1)];
+  if (last->end > end) vma_split(m, last, end);
+  return i;
 }
 
 int64_t vm_mprotect(mm_t *m, uint64_t addr, uint64_t len, int prot) {
@@ -673,32 +745,13 @@ int64_t vm_mprotect(mm_t *m, uint64_t addr, uint64_t len, int prot) {
   if (!mm_range_ok(m, addr, len)) return -ENOMEM;
   if (!len) return 0;
   uint64_t end = PG_ROUND(addr + len);
-  // every page of the range must be in some area: one walk of the sorted list
-  uint64_t covered = addr;
-  for (vma_t *v = m->vmas; v && covered < end; v = v->next) {
-    if (v->end <= covered) continue;
-    if (v->start > covered) return -ENOMEM;
-    if (v->special == VMA_VVAR && (prot & PROT_WRITE)) return -EACCES;  // (the engine's page: Linux's VM_MAYWRITE unset)
-    covered = v->end;
-  }
-  if (covered < end) return -ENOMEM;
+  int64_t err = vma_covered(m, addr, end, prot);
+  if (err) return err;
   prot &= 7;
-  // split at the edges: cut the range out and put the pieces back with their pages untouched
-  vma_t *pieces = NULL;
-  for (vma_t *v = m->vmas; v; v = v->next) {
-    if (v->start >= end) break;
-    if (v->end <= addr) continue;
-    vma_t *n = malloc(sizeof *n);
-    *n = *v;
-    uint64_t s = v->start > addr ? v->start : addr, e = v->end < end ? v->end : end, rel = s - v->start;
-    n->start = s; n->end = e; n->off = v->off + rel; n->filesz = v->filesz > rel ? v->filesz - rel : 0;
-    n->obj_off = v->obj_off + rel;
-    vma_hold(n);
-    n->prot = prot;
-    n->next = pieces; pieces = n;
-  }
-  vma_cut(m, addr, end);
-  while (pieces) { vma_t *n = pieces; pieces = n->next; vma_insert(m, n); }
+  // the areas split at the edges, their protection changed in place, and translations of the range dropped
+  fex_invalidate(m->fex, addr, end);
+  bt_mm_invalidate(m, addr, end);
+  for (size_t i = vma_isolate(m, addr, end); i < m->nvidx && m->vidx[i]->start < end; i++) m->vidx[i]->prot = prot;
   vma_merge(m, addr, end);
   // the entries: no cache maintenance here (as on Linux, code writers clean caches themselves)
   for (uint64_t va = addr; va < end; va += PG) {
@@ -715,28 +768,9 @@ int64_t vm_mprotect(mm_t *m, uint64_t addr, uint64_t len, int prot) {
 // mlock's, munlock's: the areas of [addr, end) (page-aligned) marked locked or not, split at its edges as
 // mprotect splits them; every page of it in some area, else ENOMEM (and nothing changed)
 int64_t vm_mlock(mm_t *m, uint64_t addr, uint64_t end, int lock) {
-  uint64_t covered = addr;
-  for (vma_t *v = m->vmas; v && covered < end; v = v->next) {
-    if (v->end <= covered) continue;
-    if (v->start > covered) return -ENOMEM;
-    covered = v->end;
-  }
-  if (covered < end) return -ENOMEM;
-  vma_t *pieces = NULL;
-  for (vma_t *v = m->vmas; v; v = v->next) {
-    if (v->start >= end) break;
-    if (v->end <= addr) continue;
-    vma_t *n = malloc(sizeof *n);
-    *n = *v;
-    uint64_t s = v->start > addr ? v->start : addr, e = v->end < end ? v->end : end, rel = s - v->start;
-    n->start = s; n->end = e; n->off = v->off + rel; n->filesz = v->filesz > rel ? v->filesz - rel : 0;
-    n->obj_off = v->obj_off + rel;
-    vma_hold(n);
-    n->locked = lock;
-    n->next = pieces; pieces = n;
-  }
-  vma_cut(m, addr, end);
-  while (pieces) { vma_t *n = pieces; pieces = n->next; vma_insert(m, n); }
+  if (addr >= end) return 0;
+  if (vma_covered(m, addr, end, 0)) return -ENOMEM;
+  for (size_t i = vma_isolate(m, addr, end); i < m->nvidx && m->vidx[i]->start < end; i++) m->vidx[i]->locked = lock;
   vma_merge(m, addr, end);
   return 0;
 }
@@ -751,7 +785,7 @@ int64_t vm_brk_prot(mm_t *m, uint64_t want, int prot) {
   if (want < m->brk_base || want > mm_limit(m)) return m->brk_cur;
   uint64_t old_end = PG_ROUND(m->brk_cur), new_end = PG_ROUND(want);
   if (new_end > old_end) {
-    for (vma_t *v = m->vmas; v; v = v->next) if (v->start < new_end && v->end > old_end) return m->brk_cur;
+    if (vma_overlaps(m, old_end, new_end)) return m->brk_cur;
     vma_add(m, old_end, new_end, prot, MAP_PRIVATE, -1, 0, 0);
   } else if (new_end < old_end) {
     unmap_range(m, new_end, old_end);
@@ -791,7 +825,7 @@ int64_t vm_mincore(mm_t *m, uint64_t start, uint64_t len, uint64_t vec) {
 int64_t vm_madvise(mm_t *m, uint64_t addr, uint64_t len, int advice) {
   if (!mm_range_ok(m, addr, len)) return -EINVAL;
   if (advice != 4 || (addr & (PG - 1))) return 0;
-  for (vma_t *w = m->vmas; w && w->start < PG_ROUND(addr + len); w = w->next)
+  for (vma_t *w = vma_from(m, addr); w && w->start < PG_ROUND(addr + len); w = w->next)
     if (w->special == VMA_VVAR && w->end > addr) return -EINVAL;
   fex_invalidate(m->fex, addr, PG_ROUND(addr + len));
   bt_mm_invalidate(m, addr, PG_ROUND(addr + len));

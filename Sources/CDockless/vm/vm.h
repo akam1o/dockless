@@ -130,9 +130,9 @@ struct mm {
   int asid_stale;        // a recycled ASID no flush has cleared since its last mm went: the first to run flushes
   uint64_t serial;       // unique for the lifetime of any cached leaf table
   vma_t *vmas, *last_vma;  // the last hit, cleared before cutting or merging areas
-  vma_t **vidx;          // vmas in order, for vma_find's binary search; rebuilt after an area is linked or unlinked
+  vma_t **vidx;          // vmas in order, for binary searches: each link and unlink changes both (mm.c)
   size_t nvidx, cap_vidx;
-  int vidx_stale;
+  uint64_t gap_floor, gap_top;  // no page of [gap_floor, gap_top) free, for vma_gap to start below (0: not known)
   uint64_t brk_base, brk_cur, mmap_top;
   uint64_t *tables;      // chunks holding page tables, freed with the mm
   size_t ntables, cap_tables;
@@ -426,6 +426,10 @@ uint64_t pte_bits(int prot, int cow);
 int host_remap(void *dst, const void *src, uint64_t len);
 mm_t *mm_new(void);
 vma_t *vma_find(mm_t *m, uint64_t va);
+// the first area ending after va (NULL: none), to walk a range from with next
+vma_t *vma_from(mm_t *m, uint64_t va);
+// whether some area has a page in [start, end)
+int vma_overlaps(mm_t *m, uint64_t start, uint64_t end);
 uint64_t chunk_of(mm_t *m, uint64_t va16, uint64_t **ptes);
 void unmap_range(mm_t *m, uint64_t start, uint64_t end);
 void writeback(mm_t *m, uint64_t start, uint64_t end);

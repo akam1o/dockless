@@ -151,7 +151,7 @@ int64_t vm_mmap(mm_t *m, uint64_t addr, uint64_t len, int prot, int lflags, int 
   int fixed = (lflags & 0x10) || noreplace, anon = lflags & 0x20;
   if (fixed && ((addr & (PG - 1)) || !mm_range_ok(m, addr, len))) return -EINVAL;
   if (noreplace) {
-    for (vma_t *v = m->vmas; v && v->start < addr + len; v = v->next) if (v->end > addr) return -EEXIST;
+    if (vma_overlaps(m, addr, addr + len)) return -EEXIST;
   }
   // a shared file's: the phase of its object, if it has one (any offset's mapping at an address its chunks line up
   // with: its pages in 16 KB chunks the other mappings of the object share), else the offset's own
@@ -164,7 +164,7 @@ int64_t vm_mmap(mm_t *m, uint64_t addr, uint64_t len, int prot, int lflags, int 
   if (!fixed) {
     addr = PG_TRUNC(addr);
     int clash = !addr || !mm_range_ok(m, addr, len);
-    for (vma_t *v = m->vmas; v && !clash; v = v->next) if (v->start < addr + len && v->end > addr) clash = 1;
+    if (!clash && vma_overlaps(m, addr, addr + len)) clash = 1;
     if (clash && !(addr = vma_gap(m, len))) return -ENOMEM;
     if (lead) {  // (whole chunks for the object, including both ends, plus room to align the base)
       uint64_t span = (lead + len + CH - 1) & ~(CH - 1);

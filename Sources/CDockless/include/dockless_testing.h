@@ -209,6 +209,10 @@ int user_str(struct mm *m, uint64_t va, char *buf, size_t n);
 // the area holding va: 1 and its range, protection (PROT_*), flags (MAP_*) and file offset; 0 if none
 int dkl_test_vma(struct mm *m, uint64_t va, uint64_t *start, uint64_t *end, int *prot, int *flags, uint64_t *off);
 int dkl_test_vma_count(struct mm *m);
+int dkl_test_vma_check(struct mm *m);
+uint64_t dkl_test_vma_gap_ref(struct mm *m, uint64_t len);
+void dkl_test_mm_set_top(struct mm *m, uint64_t top);
+int64_t dkl_test_vm_mlock(struct mm *m, uint64_t addr, uint64_t end, int lock);
 void dkl_test_mm_brk(struct mm *m, uint64_t *base, uint64_t *cur);
 int dkl_test_pinned(struct mm *m, uint64_t va);  // a host call holds this frame's chunk
 // the page entry of va: 0 without one; else 1, with its frame's reference count and whether the entry
