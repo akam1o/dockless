@@ -1,5 +1,6 @@
 // What the integration tests run on: a built dockless (bin/dockless, or $DOCKLESS), an Alpine root filesystem in
 // .test-data (fetched once), and the guest programs in Guest/ built for arm64, amd64 and i386 with zig.
+import CryptoKit
 import Foundation
 
 enum Fixture {
@@ -21,7 +22,10 @@ enum Fixture {
             try FileManager.default.createDirectory(atPath: out, withIntermediateDirectories: true)
             let guest = "\(repo)/Tests/IntegrationTests/Guest"
             let pie = ["cc", "-O2", "-fPIE", "-static-pie", "-target", "aarch64-linux-musl"]
-            try check(run(zig, pie + ["-nostdlib", "-o", "\(out)/hello", "\(guest)/hello.c"]), "building hello")
+            func x(_ target: String, _ name: String, _ source: String) -> (String, [String], String) {
+                (name, ["cc", "-O2", "-target", target, "-static"], source)
+            }
+            var jobs: [(name: String, args: [String], source: String)] = [("hello", pie + ["-nostdlib"], "hello")]
             for p in [
                 "signals", "boundary", "waitid", "calls", "vcpus", "wakeups", "mremap", "unixconnect", "sunpath", "truncro", "setuid", "pollfile", "seqpacket", "relpaths",
                 "trailslash", "execat", "nonblock", "dirplace", "eaccess", "sigstatus", "peercred", "ifioctl", "dumpio", "renamedir", "replaced", "procat", "crossfds", "peertids",
@@ -29,14 +33,19 @@ enum Fixture {
                 "pidcalls", "pidperms",
                 "eintr", "nocontrol", "pdeath", "opts", "sockmsg", "rightsdrop", "waitmask", "bigio2", "bigread", "siginfo", "longsun", "fdreopen", "owners", "leader", "xkill",
                 "xefd", "threaduid", "abstract", "seccomp", "secprof", "procowner", "rlimits", "v6only", "devpoll", "polldup", "stdflags",
-                "reaped", "orphan", "watches", "inoclose", "storefd", "memfd", "gpudiscovery", "splice", "unaligned", "reclock", "sharedpriv",
+                "reaped", "orphan", "watches", "inoclose", "storefd", "memfd", "gpudiscovery", "splice", "unaligned", "reclock", "sharedpriv", "stackperm",
             ] {
-                try check(run(zig, pie + ["-o", "\(out)/\(p)", "\(guest)/\(p).c"]), "building \(p)")
+                jobs.append((p, pie, p))
             }
-            try check(run(zig, ["cc", "-O1", "-target", "aarch64-linux-musl", "-static", "-no-pie", "-o", "\(out)/nopie", "\(guest)/nopie.c"]), "building nopie")
+            jobs.append(("nopie", ["cc", "-O1", "-target", "aarch64-linux-musl", "-static", "-no-pie"], "nopie"))
+            jobs += [
+                x("x86_64-linux-musl", "x86", "x86"), x("x86-linux-musl", "i386", "i386"),
+                // record locks the same on each ISA, i386's two struct flocks too (FEX)
+                x("x86_64-linux-musl", "reclock-amd64", "reclock"), x("x86-linux-musl", "reclock-i386", "reclock"),
+            ]
+            try buildGuests(jobs.map { ($0.name, $0.args + ["-o", "\(out)/\($0.name)", "\(guest)/\($0.source).c"]) }, into: out)
             // stackperm three ways: PT_GNU_STACK without X (as built), with X, none (its program header edited:
             // zig's linker takes neither -z execstack nor -z nognustack)
-            try check(run(zig, pie + ["-o", "\(out)/stackperm", "\(guest)/stackperm.c"]), "building stackperm")
             for (name, x) in [("stackperm-x", true), ("stackperm-none", false)] {
                 var elf = try Data(contentsOf: URL(fileURLWithPath: "\(out)/stackperm"))
                 let phoff = Int(elf.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0x20, as: UInt64.self) })
@@ -55,12 +64,6 @@ enum Fixture {
                 try elf.write(to: URL(fileURLWithPath: "\(out)/\(name)"))
                 chmod("\(out)/\(name)", 0o755)
             }
-            try check(run(zig, ["cc", "-O2", "-target", "x86_64-linux-musl", "-static", "-o", "\(out)/x86", "\(guest)/x86.c"]), "building x86")
-            try check(run(zig, ["cc", "-O2", "-target", "x86-linux-musl", "-static", "-o", "\(out)/i386", "\(guest)/i386.c"]), "building i386")
-            // record locks the same on each ISA, i386's two struct flocks too (FEX)
-            for (target, name) in [("x86_64-linux-musl", "reclock-amd64"), ("x86-linux-musl", "reclock-i386")] {
-                try check(run(zig, ["cc", "-O2", "-target", target, "-static", "-o", "\(out)/\(name)", "\(guest)/reclock.c"]), "building \(name)")
-            }
             try? FileManager.default.removeItem(atPath: pristine)
             try check(run("/bin/cp", ["-c", "-R", root, pristine]), "cloning the root")
             return .success(())
@@ -73,6 +76,75 @@ enum Fixture {
     static var zig: String {
         let dirs = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init) + ["/opt/homebrew/bin", "/usr/local/bin"]
         return dirs.map { "\($0)/zig" }.first { FileManager.default.isExecutableFile(atPath: $0) } ?? "zig"
+    }
+
+    // zig run with each of jobs' arguments, several at once; a job whose output is there and whose
+    // arguments, source and zig are as when it was last built is left alone (its stamp, in data/guest-stamps,
+    // says so: the key and the output's status change time)
+    static func buildGuests(_ jobs: [(name: String, args: [String])], into out: String) throws {
+        let stamps = "\(data)/guest-stamps"
+        try FileManager.default.createDirectory(atPath: stamps, withIntermediateDirectories: true)
+        final class Queue: @unchecked Sendable {
+            let lock = NSLock()
+            let jobs: [(name: String, args: [String])]
+            var next = 0
+            var failures: [String] = []
+            init(_ jobs: [(name: String, args: [String])]) { self.jobs = jobs }
+            func take() -> (name: String, args: [String])? {
+                lock.lock()
+                defer { lock.unlock() }
+                guard next < jobs.count else { return nil }
+                next += 1
+                return jobs[next - 1]
+            }
+            func fail(_ e: Error) {
+                lock.lock()
+                failures.append("\(e)")
+                lock.unlock()
+            }
+        }
+        let queue = Queue(jobs)
+        let version = run(zig, ["version"]).stdout
+        let done = DispatchGroup()
+        for _ in 0..<max(1, ProcessInfo.processInfo.activeProcessorCount) {
+            done.enter()
+            Thread.detachNewThread {
+                defer { done.leave() }
+                while let job = queue.take() {
+                    let file = "\(stamps)/\(job.name)"
+                    do {
+                        let key = try guestKey(job.args, zig: version)
+                        if let c = ctime("\(out)/\(job.name)"), (try? String(contentsOfFile: file, encoding: .utf8)) == "\(key) \(c)" { continue }
+                        try? FileManager.default.removeItem(atPath: file)
+                        // (a long wait: with an empty cache each target builds musl first, several at once here)
+                        try check(run(zig, job.args, timeout: 900), "building \(job.name)")
+                        chmod("\(out)/\(job.name)", 0o755)  // (any user's to run, whatever the umask zig ran with)
+                        // (stamped only if the source zig read is the one hashed: not changed meanwhile)
+                        if try guestKey(job.args, zig: version) == key, let c = ctime("\(out)/\(job.name)") {
+                            try "\(key) \(c)".write(toFile: file, atomically: true, encoding: .utf8)
+                        }
+                    } catch {
+                        queue.fail(error)
+                    }
+                }
+            }
+        }
+        done.wait()
+        if !queue.failures.isEmpty { throw Failure(queue.failures.joined(separator: "\n")) }
+    }
+
+    // a guest build's arguments (its source last), the source's contents and zig's version, hashed
+    static func guestKey(_ args: [String], zig version: String) throws -> String {
+        var h = SHA256()
+        h.update(data: Data((version + args.joined(separator: "\0")).utf8))
+        h.update(data: try Data(contentsOf: URL(fileURLWithPath: args.last!)))
+        return h.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    // a file's status change time: moved on by a write and by a chmod alike
+    static func ctime(_ path: String) -> String? {
+        var st = stat()
+        return stat(path, &st) == 0 ? "\(st.st_ctimespec.tv_sec).\(st.st_ctimespec.tv_nsec)" : nil
     }
 
     struct Failure: Error, CustomStringConvertible {
