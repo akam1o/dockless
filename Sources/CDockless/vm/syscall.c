@@ -1006,7 +1006,18 @@ int vm_syscall(vtask_t *t) {
       if ((r = vm_tty_read_check(t, (int)a[0]))) break;
       pthread_mutex_lock(&proc_lock);
       int ino = vino_of(fd_host(p, (int)a[0]));
-      if (ino >= 0) { pthread_mutex_unlock(&proc_lock); r = ino_read(t, ino, a[1], a[2]); break; }
+      if (ino >= 0) {
+        // the instance held while the read waits, as Linux's fdget holds the file: a close by another thread
+        // meanwhile drops the descriptor, not the instance under the read (its pipe, its slot)
+        int h = fd_host(p, (int)a[0]);
+        href_get(h);
+        pthread_mutex_unlock(&proc_lock);
+        r = ino_read(t, ino, a[1], a[2]);
+        pthread_mutex_lock(&proc_lock);
+        href_put(h);
+        pthread_mutex_unlock(&proc_lock);
+        break;
+      }
       int i = vsfd_of(fd_host(p, (int)a[0]));
       if (i < 0) { pthread_mutex_unlock(&proc_lock); goto dumpio; }
       if (a[2] < 128) { pthread_mutex_unlock(&proc_lock); r = -EINVAL; break; }

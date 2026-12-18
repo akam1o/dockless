@@ -959,6 +959,8 @@ import Testing
     // O_NONBLOCK set with fcntl on inotify and signalfd fds (Java's WatchService sets it so): an empty
     // read is EAGAIN, F_GETFL says so, and clearing it takes; O_APPEND kept, O_DIRECT refused, O_ASYNC not kept, Linux's access modes; FIONBIO the same
     @Test func nonblockingByFcntl() throws {
+        // an inotify descriptor closed while another thread reads it: the read keeps the instance (Guest/inoclose.c)
+        #expect(try F.dockless(["/tmp/dockless-tests/inoclose"], timeout: 30).stdout == "inoclose made made\n")
         #expect(try F.dockless(["/tmp/dockless-tests/nonblock"]).stdout == "inotify=0,1,EAGAIN,0,1,0,1,0,0,1,1,EAGAIN,0,1 init1=1,EAGAIN signalfd=0,1,1,EAGAIN,128,10,0\n")
     }
 
