@@ -1,6 +1,8 @@
 // dockless running Linux programs in a VM: processes, signals, the virtual network, mounts, the guest
-// boundary and the system calls with tests of their own (Guest/*.c). Serialized: the network tests
-// share addresses and ports.
+// boundary and the system calls with tests of their own (Guest/*.c). Three suites, cut where their times come
+// out about even, so they run beside each other (and beside ApiTests and LayerTests); each serialized within
+// (the network tests share addresses and ports), and each on a root of its own (an exec goes to the engine
+// running on its root).
 import Foundation
 import Testing
 
@@ -679,6 +681,11 @@ import Testing
         #expect(r.status == 0, "\(r.stderr.suffix(300))")
     }
 
+}
+
+@Suite(.serialized, .root("rootfs-2")) struct ContainerTests2 {
+    typealias F = Fixture
+
     @Test func x86ProgramsRunWithFEX() throws {
         let r = try F.dockless(["/tmp/dockless-tests/x86"])
         let lines = r.stdout.split(separator: "\n")
@@ -1208,6 +1215,11 @@ import Testing
         let want = try String(contentsOfFile: "\(F.repo)/Tests/IntegrationTests/Guest/bigio2.expected", encoding: .utf8)
         #expect(r.stdout == want, "\(r.stderr.prefix(300))")
     }
+
+}
+
+@Suite(.serialized, .root("rootfs-3")) struct ContainerTests3 {
+    typealias F = Fixture
 
     // a misaligned exclusive load: SIGBUS, BUS_ADRALN (1), at that address
     @Test func misalignedExclusiveIsSIGBUS() throws {

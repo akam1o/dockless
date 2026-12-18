@@ -135,7 +135,7 @@ import Testing
     @Test(arguments: [false, true]) func writesAsUnpacked(store: Bool) throws {
         _ = try Self.chain.get()  // (first: making the chain makes its store anew)
         let clone = "\(F.data)/layers-store/clone-\(UUID().uuidString.prefix(8))"
-        try F.check(F.run("/bin/cp", ["-c", "-R", F.pristine, clone]), "cloning the root")
+        try F.check(F.run("/bin/cp", ["-c", "-R", "-p", F.pristine, clone]), "cloning the root")
         defer { try? FileManager.default.removeItem(atPath: clone) }
         let unpacked = F.run(F.binary, ["run", clone, "/bin/sh", "-c", Self.writes])
         let up = upper("writes", store: store)
@@ -160,7 +160,7 @@ import Testing
     @Test(arguments: [false, true]) func readsBelowItsOwnDirectories(store: Bool) throws {
         _ = try Self.chain.get()  // (first: making the chain makes its store anew)
         let clone = "\(F.data)/layers-store/clone-\(UUID().uuidString.prefix(8))"
-        try F.check(F.run("/bin/cp", ["-c", "-R", F.pristine, clone]), "cloning the root")
+        try F.check(F.run("/bin/cp", ["-c", "-R", "-p", F.pristine, clone]), "cloning the root")
         defer { try? FileManager.default.removeItem(atPath: clone) }
         let up = upper("own", store: store)
         #expect(F.run(F.binary, ["run", clone, "/bin/sh", "-c", Self.ownDirs]).status == 0)
@@ -258,7 +258,7 @@ import Testing
         // without the layers too (the place the lookup reached, not the layers' walk), on a copy of the root: a
         // mount's place made in the shared one would go into the layers later tests make of it
         let clone = "\(F.data)/layers-store/clone-\(UUID().uuidString.prefix(8))"
-        try F.check(F.run("/bin/cp", ["-c", "-R", F.root, clone]), "cloning the root")
+        try F.check(F.run("/bin/cp", ["-c", "-R", "-p", F.root, clone]), "cloning the root")
         defer { try? FileManager.default.removeItem(atPath: clone) }
         let plain = upper("vol3")
         let u = F.run(F.binary, ["run", "-v", "\(plain):/m", "-v", "\(plain):/tmp/n", clone, "/bin/sh", "-c", Self.execTwice])
@@ -270,7 +270,7 @@ import Testing
     @Test func mountedTwiceUnpacked() throws {
         _ = try Self.chain.get()  // (first: making the chain makes its store anew)
         let clone = "\(F.data)/layers-store/clone-\(UUID().uuidString.prefix(8))"
-        try F.check(F.run("/bin/cp", ["-c", "-R", F.root, clone]), "cloning the root")
+        try F.check(F.run("/bin/cp", ["-c", "-R", "-p", F.root, clone]), "cloning the root")
         defer { try? FileManager.default.removeItem(atPath: clone) }
         let vol = upper("vol2")
         let r = F.run(
@@ -294,7 +294,7 @@ import Testing
     @Test func mountedFourTimes() throws {
         _ = try Self.chain.get()  // (first: making the chain makes its store anew)
         let clone = "\(F.data)/layers-store/clone-\(UUID().uuidString.prefix(8))"
-        try F.check(F.run("/bin/cp", ["-c", "-R", F.root, clone]), "cloning the root")
+        try F.check(F.run("/bin/cp", ["-c", "-R", "-p", F.root, clone]), "cloning the root")
         defer { try? FileManager.default.removeItem(atPath: clone) }
         let vol = upper("vol4")
         let r = F.run(

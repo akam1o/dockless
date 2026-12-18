@@ -2,11 +2,25 @@
 // .test-data (fetched once), and the guest programs in Guest/ built for arm64, amd64 and i386 with zig.
 import CryptoKit
 import Foundation
+import Testing
 
 enum Fixture {
     static let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().path
     static let data = "\(repo)/.test-data"
-    static let root = "\(data)/rootfs"
+    // the Alpine root, as fetched and with the guest programs in its /tmp/dockless-tests
+    static let base = "\(data)/rootfs"
+    // what the tests run on: base, or in a suite with the root trait a clone of its own (an engine found
+    // by its root, for an exec, is then one of that suite's tests' only)
+    // (the clone made when a test first asks for it: none for a suite whose tests are each disabled; one that
+    // could not be made is the test's failure, and a root that is never there)
+    static var root: String {
+        guard let name = suiteRoot else { return base }
+        do { return try clone(name) } catch {
+            Issue.record(error)
+            return "\(data)/\(name): not cloned"
+        }
+    }
+    @TaskLocal static var suiteRoot: String?
     // the root as it was once ready, before any test ran in it (a clone): for a test comparing a layer read
     // in from it with it unpacked, which the tests running meanwhile on root would make differ
     static let pristine = "\(data)/rootfs-pristine"
@@ -16,9 +30,9 @@ enum Fixture {
         do {
             guard FileManager.default.isExecutableFile(atPath: binary) else { throw Failure("no dockless at \(binary): make (or set DOCKLESS)") }
             try FileManager.default.createDirectory(atPath: data, withIntermediateDirectories: true)
-            try check(run("/bin/sh", ["\(repo)/scripts/fetch-rootfs.sh", root]), "fetching the rootfs")
-            chmod("\(root)/tmp", 0o1777)  // (as the image has it: the Mac's tar left the sticky bit out; any user's files go there)
-            let out = "\(root)/tmp/dockless-tests"
+            try check(run("/bin/sh", ["\(repo)/scripts/fetch-rootfs.sh", base]), "fetching the rootfs")
+            chmod("\(base)/tmp", 0o1777)  // (as the image has it: the Mac's tar left the sticky bit out; any user's files go there)
+            let out = "\(base)/tmp/dockless-tests"
             try FileManager.default.createDirectory(atPath: out, withIntermediateDirectories: true)
             let guest = "\(repo)/Tests/IntegrationTests/Guest"
             let pie = ["cc", "-O2", "-fPIE", "-static-pie", "-target", "aarch64-linux-musl"]
@@ -65,7 +79,9 @@ enum Fixture {
                 chmod("\(out)/\(name)", 0o755)
             }
             try? FileManager.default.removeItem(atPath: pristine)
-            try check(run("/bin/cp", ["-c", "-R", root, pristine]), "cloning the root")
+            // (an old one not removed: cp would put the clone inside it, and the suites' clones would be of the old)
+            if FileManager.default.fileExists(atPath: pristine) { throw Failure("cannot remove \(pristine)") }
+            try check(run("/bin/cp", ["-c", "-R", "-p", base, pristine]), "cloning the root")
             return .success(())
         } catch {
             return .failure(error)
@@ -77,6 +93,33 @@ enum Fixture {
         let dirs = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init) + ["/opt/homebrew/bin", "/usr/local/bin"]
         return dirs.map { "\($0)/zig" }.first { FileManager.default.isExecutableFile(atPath: $0) } ?? "zig"
     }
+
+    // a clone of the root as it was ready, made once per test process for name (in data/name)
+    static func clone(_ name: String) throws -> String {
+        try ready.get()
+        return try clones.made(name) {
+            let path = "\(data)/\(name)"
+            try? FileManager.default.removeItem(atPath: path)
+            // (an old one not removed: cp would put the clone inside it)
+            if FileManager.default.fileExists(atPath: path) { throw Failure("cannot remove \(path)") }
+            try check(run("/bin/cp", ["-c", "-R", "-p", pristine, path]), "cloning the root for \(name)")
+            chmod("\(path)/tmp", 0o1777)  // (as base's: the clones' cp left the sticky bit out)
+            return path
+        }
+    }
+    final class Clones: @unchecked Sendable {
+        let lock = NSLock()
+        var paths: [String: String] = [:]
+        func made(_ name: String, _ make: () throws -> String) throws -> String {
+            lock.lock()
+            defer { lock.unlock() }
+            if let p = paths[name] { return p }
+            let p = try make()
+            paths[name] = p
+            return p
+        }
+    }
+    static let clones = Clones()
 
     // zig run with each of jobs' arguments, several at once; a job whose output is there and whose
     // arguments, source and zig are as when it was last built is left alone (its stamp, in data/guest-stamps,
@@ -285,4 +328,16 @@ enum Fixture {
 
     // words joined by single spaces, as a shell's $(echo $x) gives them
     static func words(_ s: String) -> String { s.split(whereSeparator: { $0 == " " || $0 == "\n" || $0 == "\t" }).joined(separator: " ") }
+}
+
+// @Suite(.root("rootfs-2")): the suite's tests run on a clone of the root of their own (Fixture.root)
+struct SuiteRoot: SuiteTrait, TestScoping {
+    let name: String
+    func provideScope(for test: Test, testCase: Test.Case?, performing function: @Sendable () async throws -> Void) async throws {
+        try await Fixture.$suiteRoot.withValue(name) { try await function() }
+    }
+}
+
+extension Trait where Self == SuiteRoot {
+    static func root(_ name: String) -> Self { SuiteRoot(name: name) }
 }
