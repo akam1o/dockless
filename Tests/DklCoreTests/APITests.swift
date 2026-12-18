@@ -652,7 +652,8 @@ enum Wire {
         _ = create("unit-rm", ["Cmd": ["true"], "HostConfig": ["AutoRemove": true]])
         let waiting = Thread.detached { Wire.call("POST", "/containers/unit-rm/wait?condition=removed") }  // first, as docker run --rm does
         usleep(100_000)
-        #expect(Wire.call("POST", "/containers/unit-rm/start").status == 204)
+        let started = Wire.call("POST", "/containers/unit-rm/start")
+        #expect(started.status == 204, "\(started.text)")
         #expect(waiting.wait().status == 200)
         #expect(TestEnv.eventually { Wire.call("GET", "/containers/unit-rm/json").status == 404 })
     }

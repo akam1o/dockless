@@ -127,9 +127,15 @@ extension API {
         monitorLauncher(c.specPath)
         let deadline = Date().addingTimeInterval(l.gpuDirectory == nil ? 15 : 40)
         let record = "\(dir)/containers/\(c.id).json"
-        func started() -> Bool { (MonitorState.read(c.statePath)?.generation ?? 0) > before || !Store.exists(record) }  // (an AutoRemove one may be gone already)
-        while !started() && Date() < deadline { lock.wait(until: Date().addingTimeInterval(0.02)) }
-        guard started() else { throw APIError(500, "container \(c.id) did not start") }
+        // (an AutoRemove one may be gone already: its monitor takes its directory, the state with it, before its
+        // record, so what was seen is kept, not looked at again)
+        func started() -> Bool { (MonitorState.read(c.statePath)?.generation ?? 0) > before || !Store.exists(record) }
+        var ran = started()
+        while !ran && Date() < deadline {
+            lock.wait(until: Date().addingTimeInterval(0.02))
+            ran = started()
+        }
+        guard ran else { throw APIError(500, "container \(c.id) did not start") }
         if let error = MonitorState.read(c.statePath)?.startError { throw APIError(500, error) }
         event("container", "start", id: c.id, attrs: c.attrs)
         watch(c)
