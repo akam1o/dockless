@@ -70,6 +70,11 @@ int dkl_test_gpu_fences(void);
 int dkl_test_gpu_syncobjs(void);
 int dkl_test_gpu_empty_sync_file(struct proc *p);
 uint64_t dkl_test_chunks_in_use(void);
+// ---- vm/memory.c's chunks: at most this many more never handed out yet (~0: all of guest memory)
+void dkl_test_ram_limit(uint64_t chunks);
+void dkl_test_tlb_quarantine(int on);  // freed chunks wait for a completed flush, as with vCPUs about
+uint64_t chunk_try_alloc(void);  // 0 when none is left
+void chunk_put(uint64_t pa);
 uint8_t *dkl_test_gpu_image(uint32_t r);
 uint8_t *dkl_test_gpu_buffer(uint32_t res);  // borrowed until unref
 int dkl_test_gpu_signal(uint64_t id);  // 1 if recorded

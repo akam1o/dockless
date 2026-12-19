@@ -49,6 +49,14 @@ private func munmap(_ m: OpaquePointer, _ a: UInt64, _ len: UInt64) {
     unmap_range(m, a, a + len)
 }
 
+/// a count bumped from several threads
+private final class SharedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var n = 0
+    func add() { lock.withLock { n += 1 } }
+    var value: Int { lock.withLock { n } }
+}
+
 /// a minimal ELF: one PT_LOAD of the whole file (and some bss), maybe a PT_INTERP
 private func elf(type: UInt16, vaddr: UInt64, entry: UInt64, interp: String? = nil, machine: UInt16 = 183) -> Data {
     var d = Data(count: 0x200)
@@ -111,6 +119,53 @@ private struct InitialStack {
 extension Engine {
     @Suite struct MemoryTests {
         init() { dkl_test_vm_memory() }
+
+        /// every chunk left taken (held: those body has not given back), with no fresh ones to come and freed
+        /// ones waiting for a flush; undone afterwards
+        private func withMemoryFull(_ body: (inout [UInt64]) -> Void) {
+            dkl_test_ram_limit(4)
+            dkl_test_tlb_quarantine(1)
+            var held: [UInt64] = []
+            while case let pa = chunk_try_alloc(), pa != 0 { held.append(pa) }
+            body(&held)
+            dkl_test_tlb_quarantine(0)
+            while case let pa = chunk_try_alloc(), pa != 0 { held.append(pa) }  // (the ones still waiting)
+            for pa in held { chunk_put(pa) }
+            dkl_test_ram_limit(~0)
+        }
+
+        @Test func chunksWaitingForAFlushAreTakenBackWhenMemoryRunsOut() {
+            withMemoryFull { held in
+                #expect(held.count >= 2)
+                let first = held.removeFirst()
+                chunk_put(first)
+                // no vCPU runs here: the waiting chunk goes at once rather than the allocation failing
+                let pa = chunk_try_alloc()
+                #expect(pa == first)
+                if pa != 0 { held.append(pa) }
+                #expect(chunk_try_alloc() == 0)
+            }
+        }
+
+        @Test func chunkTakenBackIsNotLostToAnotherAllocator() {
+            withMemoryFull { held in
+                // two chunks between two allocators, each holding at most one: neither may ever find none
+                chunk_put(held.removeFirst())
+                chunk_put(held.removeFirst())
+                let failures = SharedCounter()
+                DispatchQueue.concurrentPerform(iterations: 2) { _ in
+                    for _ in 0..<200_000 {
+                        let pa = chunk_try_alloc()
+                        if pa == 0 {
+                            failures.add()
+                        } else {
+                            chunk_put(pa)
+                        }
+                    }
+                }
+                #expect(failures.value == 0)
+            }
+        }
 
         @Test func anonymousMemoryThroughPageTables() {
             let m = mm_new()!

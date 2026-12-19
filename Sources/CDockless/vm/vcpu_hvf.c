@@ -164,7 +164,7 @@ static void to_el1(hv_vcpu_t c) {
 }
 
 void vcpu_flush(vcpu_t *cpu) {
-  to_el1(cpu->id);
+  to_el1(cpu->id);  // (already in FLUSH_STUB, a pending flush: it begins again, its eret to the same place)
   hv_vcpu_set_reg(cpu->id, HV_REG_PC, KERNEL_VA + FLUSH_STUB);
   cpu->flush_gen = tlb_flush_issue();
 }

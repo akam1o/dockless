@@ -66,9 +66,13 @@ once that flush has completed on every vCPU. Chunks released before it then retu
 allocator. This is Linux's order: flush, then free. A release that asks for no flush (the entries
 already invalid, a pin let go) or a flush lost with its vCPU still gets one: while chunks wait and
 no flush issued since covers them, the next vCPU to run flushes first. With all of guest memory in
-use and some of it waiting, the allocator kicks every vCPU out so each flushes going back in and
-reports it at its next exit; with none in guest code at all, the waiting chunks go at once and
-every vCPU flushes before it runs again until a later flush completes.
+use and some of it waiting, the allocator first requires every vCPU to flush before it runs again
+until a flush issued after the last of those chunks began waiting completes (an older pending
+flush, which may be past its `tlbi`, begins again), then
+checks whether any is in guest code. With none, the waiting chunks go at once. Otherwise it kicks
+every vCPU out, so each flushes going back in and reports it at its next exit, and the allocator
+takes the first chunk let go before it drops its lock. A vCPU going back in only to hand the host
+an exception it has already taken does not flush: that would return past the exception.
 
 ## Hypervisor.framework
 

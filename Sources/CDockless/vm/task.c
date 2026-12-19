@@ -352,6 +352,7 @@ static void task_done(vtask_t *t) {
 
 static void task_run(vtask_t *t) {
   self = t;
+  int retry = 0;  // the last exit was VCPU_RETRY
   for (;;) {
     dkl_mm = t->mm;
     dkl_cwd = t->proc->cwd;
@@ -369,9 +370,17 @@ static void task_run(vtask_t *t) {
     // (after counting itself in: memory.c frees waiting chunks at once only while no vCPU runs, every one
     // flushing before it runs again while some wait; a flush lost with a vCPU is asked again here too)
     __atomic_add_fetch(&vcpus_in_guest, 1, __ATOMIC_SEQ_CST);
-    uint64_t need = tlb_flush_needed(), done = tlb_flush_completed();
-    if (!t->vcpu.flush_gen && ((done < need && tlb_flush_current() < need) || done < tlb_flush_required())) vcpu_flush(&t->vcpu);
+    // Not while going back in to hand the host an exception already taken: a flush now would return past it.
+    // That runs no EL0 code, and the flush comes on the next entry.
+    if (!retry) {
+      uint64_t need = tlb_flush_needed(), must = tlb_flush_required(), done = tlb_flush_completed(), want = 0;
+      if (done < need && tlb_flush_current() < need) want = need;
+      if (done < must && must > want) want = must;
+      // (a flush still pending from before then may be past its tlbi already: it begins again)
+      if (t->vcpu.flush_gen < want) vcpu_flush(&t->vcpu);
+    }
     vcpu_exit_t ex = vcpu_run(&t->vcpu);
+    retry = ex.kind == VCPU_RETRY;
     __atomic_sub_fetch(&vcpus_in_guest, 1, __ATOMIC_SEQ_CST);
     __atomic_store_n(&t->in_guest, 0, __ATOMIC_SEQ_CST);
     __atomic_add_fetch(&t->guest_runs, 1, __ATOMIC_SEQ_CST);
