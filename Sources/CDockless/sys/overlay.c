@@ -200,6 +200,7 @@ int ov_tree_of_host(const char *host, int *ro) {
   return 0;
 }
 const char *ov_tree_host(int t, int *ro) { if (ro) *ro = ovt[t].ro; return ovt[t].host; }
+const char *ov_tree_guest(int t) { return ovt[t].guest; }
 // the store c's entries are in (root's, or a mounted one's)
 static nstore *ov_nsp(const char *c, size_t n) {
   int t = ov_ntrees ? ov_tree_of(c, n) : 0;
@@ -377,7 +378,7 @@ static int ov_dev(const char *d) {  // the devices the engine gives itself (sys/
 }
 static int ov_special(const char *g) {  // (as sys/path.c's resolve_at sees them)
   return !strcmp(g, "/proc") || !strncmp(g, "/proc/", 6) || (!strncmp(g, "/dev/", 5) && ov_dev(g + 5)) || !strncmp(g, "/sys/devices/system/cpu/", 24) || snd_path(g, NULL) || gpu_path(g, NULL) ||
-         (((net_dir[0] && !strcmp(g, "/etc/hosts")) || !strcmp(g, "/etc/resolv.conf")) && !sys_mount_point(g));
+         (((net_dir[0] && !strcmp(g, "/etc/hosts")) || !strcmp(g, "/etc/resolv.conf")) && !sys_net_file_mounted(g));
 }
 // "." components and repeated slashes out (a trailing slash kept: it asks for a directory)
 static void ov_tidy(char *p) {
@@ -389,13 +390,18 @@ static void ov_tidy(char *p) {
   if (w == p) *w++ = '/';
   *w = 0;
 }
+// canonical path c in a bind mount: the innermost mount there a bind, not a mounted store (-v dir:/app
+// with a volume on /app/node_modules: the store's below that)
 static int ov_mounted(const char *c, size_t n) {
+  size_t best = 0;
   for (int k = 0; k < sys_mount_count(); k++) {
     const char *g = sys_mount_guest(k);
     size_t gl = strlen(g);
-    if (gl <= n && !strncmp(c, g, gl) && (c[gl] == '/' || gl == n)) return 1;
+    if (gl <= n && !strncmp(c, g, gl) && (c[gl] == '/' || gl == n) && gl > best) best = gl;
   }
-  return 0;
+  if (!best) return 0;
+  int t = ov_ntrees ? ov_tree_of(c, n) : 0;
+  return !t || ovt[t].gl < best;
 }
 static void up_host(const char *c, size_t n, char *h) { memcpy(h, root, rootlen); if (n > 1) { memcpy(h + rootlen, c, n); h[rootlen + n] = 0; } else h[rootlen] = 0; }
 
@@ -691,7 +697,8 @@ restart:;
       goto restart;
     }
     if (!S_ISDIR(mode) && (!last || (trail && !create))) return -20;
-    if (inm) {
+    if (inm) {  // (a store mounted below: its own entries, none of the image's)
+      up_alive = 1; low_alive = 0;
       if (!last) continue;
       return ov_in_mount(o, cur, r, mh);
     }
@@ -1073,7 +1080,7 @@ static int ov_still(const struct ovr *h) {
 int ov_host_path(int dirfd, const char *guest, int follow, int write, char *out) {
   struct ovr o;
   int r = ov_at(dirfd, guest, follow, &o);
-  if (r == 1 && o.host[0]) { strlcpy(out, o.host, 4096); return 0; }  // (in a mount, walked already)
+  if (r == 1 && o.host[0]) { strlcpy(out, o.host, 4096); sys_lookup_note(o.canon); return 0; }  // (in a mount, walked already)
   if (r == 1 && o.canon[0] == '/') return resolve_at(root, o.canon, out, follow, 0);
   if (r) return r;
   if (o.held == 3 || (o.held && !ov_still(&o))) return -2;  // (gone: no path to write it at)  // (an image's file reopened by its descriptor, gone from its path)
@@ -1214,16 +1221,38 @@ static pthread_rwlock_t ov_names = PTHREAD_RWLOCK_INITIALIZER;
 void ov_names_lock(int write) { if (write) pthread_rwlock_wrlock(&ov_names); else pthread_rwlock_rdlock(&ov_names); }
 void ov_names_unlock(void) { pthread_rwlock_unlock(&ov_names); }
 
+// An entry ov_at found (r its answer) as sys_busy_unlink and sys_busy_rename take it: in a bind, by the host
+// path the lookup reached (a special path's resolved into sh: the engine's own file, no mount's place); in
+// the layers, by what they hold
+static void ov_busy(int r, const struct ovr *o, struct mtop *m, char sh[4096]) {
+  memset(m, 0, sizeof *m);
+  sys_place(o->canon[0] == '/' ? o->canon : NULL, m);
+  if (r == 1) {
+    if (o->host[0]) m->host = o->host;
+    else if (o->canon[0] == '/' && !resolve_at(root, o->canon, sh, 0, 0)) m->host = sh;
+    return;
+  }
+  m->known = 1;
+  m->exists = o->where != 0;
+  m->dir = m->exists && S_ISDIR(o->where == 1 ? o->ust.st_mode : idx_mode(o->e));
+}
+
 // ---- removing: rmdir and unlink of what the image has leave a whiteout
 int ov_unlink(int dirfd, const char *guest, int dir) {
   struct ovr o;
   int r = ov_at(dirfd, guest, OV_ENTRY, &o);
+  if (r < 0) return r;
+  struct mtop m;
+  char sh[4096];
+  int e;
+  ov_busy(r, &o, &m, sh);
+  if ((e = sys_busy_unlink(&m, dir))) return e;  // EBUSY: a mount's place (a bind's: checked again on the caller's lookup)
   if (r) return r;
   if (o.where == 0) return -2;
   uint32_t mode = o.where == 1 ? o.ust.st_mode : idx_mode(o.e);
   if (dir && !S_ISDIR(mode)) return -20;
   if (!dir && S_ISDIR(mode)) return -21;
-  if (o.cl == 1 || (ov_ntrees && ov_tree_point(o.canon, o.cl))) return -16;  // EBUSY: the root, a mounted store's place
+  if (o.cl == 1) return -16;  // EBUSY: the root
   if (dir) {
     struct ov_dent *l; int k;
     if ((r = ov_list(o.canon, o.cl, &l, &k))) return r;
@@ -1312,6 +1341,15 @@ int ov_rename(int fd1, const char *g1, int fd2, const char *g2, unsigned fl) {
   int r = ov_at(fd1, g1, OV_ENTRY, &a), r2 = ov_at(fd2, g2, OV_ENTRY, &b);
   if (r < 0) return r;
   if (r2 < 0) return r2;
+  {  // a mount's place (a bind's, a store's), in Linux's order of errors: EBUSY
+    struct mtop ma, mb;
+    char sa[4096], sb[4096];
+    size_t l1 = strlen(g1), l2 = strlen(g2);
+    ov_busy(r, &a, &ma, sa);
+    ov_busy(r2, &b, &mb, sb);
+    int e;
+    if ((e = sys_busy_rename(&ma, &mb, l1 && g1[l1 - 1] == '/', l2 && g2[l2 - 1] == '/', fl)) != 1) return e;
+  }
   if (r != r2) return -18;  // EXDEV: one in the layers, one in a mount (or a special place), as across Linux mounts
   if (r) return r;
   if (a.where == 0) return -2;
@@ -1330,7 +1368,6 @@ int ov_rename(int fd1, const char *g1, int fd2, const char *g2, unsigned fl) {
       if (S_ISDIR(bm)) { struct ov_dent *l; int k; if ((r = ov_list(b.canon, b.cl, &l, &k))) return r; free(l); if (k) return -39; }
     }
   }
-  if (ov_isns && ov_ntrees && (ov_tree_point(a.canon, a.cl) || ov_tree_point(b.canon, b.cl))) return -16;
   if (ov_isns) return ns_rename_ov(&a, &b, fd2, g2, fl, am);
   int b_whiteout = 0, ngone = 0;
   char **gone = NULL;
@@ -1379,30 +1416,41 @@ int ov_rename(int fd1, const char *g1, int fd2, const char *g2, unsigned fl) {
   return r;
 }
 
-// a bind mount's place: made in root, the image's directories on the way copied up
-int ov_mount_point(const char *guest, int dir) {
+// a bind mount's place: made in root, the image's directories on the way copied up; below the first from
+// bytes of guest only (a mounted store's place: made in that store, what root has above it hidden)
+int ov_mount_point(const char *guest, int dir, size_t from) {
   char g[4096];
-  strlcpy(g, guest, sizeof g);
+  if (strlcpy(g, guest, sizeof g) >= sizeof g) return -36;
   for (char *s = g + 1;; s++) {
     if (*s != '/' && *s) continue;
+    if ((size_t)(s - g) <= from) { if (!*s) break; continue; }
     char c = *s;
     *s = 0;
     size_t n = strlen(g);
-    if (idx_find(g, n)) { int r = ov_copy_up(g, n); if (r) return r; }
+    int want_dir = c || dir;
+    struct stat st;
+    const struct idx_ent *e = idx_find(g, n);
+    if (e && !ov_lower_visible(g, n)) e = NULL;  // (the image's, hidden by a whiteout or an opaque directory: none)
+    int us = up_get(g, n, &st);  // (what is there: root's, else the image's; its type must fit the place)
+    uint32_t mode = us == 1 ? st.st_mode : us == 0 && e ? idx_mode(e) : 0;
+    if (S_ISLNK(mode)) return -40;
+    if (mode && want_dir && !S_ISDIR(mode)) return -20;
+    if (mode && !want_dir && S_ISDIR(mode)) return -21;
+    if (e) { int r = ov_copy_up(g, n); if (r) return r; }
     else if (ov_isns) {
-      struct stat st;
-      if (up_get(g, n, &st) != 1) {
+      if (us != 1) {
         ov_unwhite(g, n);
-        int r = ov_ns_make(g, n, (c || dir) ? (S_IFDIR | 0755) : (S_IFREG | 0644), 0, 0, 0, 0, NULL, 0, NULL, NULL);
+        int r = ov_ns_make(g, n, want_dir ? (S_IFDIR | 0755) : (S_IFREG | 0644), 0, 0, 0, 0, NULL, 0, NULL, NULL);
         if (r && r != -17) return r;
       }
     } else {
       char h[8192];
       up_host(g, n, h);
-      struct stat st;
-      if (lstat(h, &st)) {
-        if (c || dir) mkdir(h, 0755);
-        else { int fd = open(h, O_CREAT | O_WRONLY, 0644); if (fd >= 0) close(fd); }
+      if (us != 1) {
+        ov_unwhite(g, n);
+        int fd = want_dir ? mkdir(h, 0755) : open(h, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW_ANY | O_CLOEXEC, 0644);
+        if (fd < 0 && errno != EEXIST) return -lerr(errno);
+        if (fd >= 0 && !want_dir) close(fd);
       }
     }
     if (!c) break;

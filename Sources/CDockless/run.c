@@ -6,6 +6,72 @@
 static void crash(int sig, siginfo_t *si, void *uc);
 static int mkdirs(const char *path);
 
+// A mount's place below host directory base (root's, or the source of the bind mount its parent is in):
+// rel's components, made one by one without following links, the last a directory or an empty file as
+// the mount is one. In a read-only mount (ro), nothing is made: the place must be there already, as Docker
+// cannot make one in a read-only source either. in: where base is, for the message
+static int make_place(const char *base, const char *rel, int dir, int ro, const char *spec, const char *in) {
+  char at[PATH_MAX], gp[PATH_MAX];
+  size_t bl = strlcpy(at, base, sizeof at);
+  if (bl >= sizeof at || strlcpy(gp, rel, sizeof gp) >= sizeof gp) { fprintf(stderr, "dockless: -v %s: its place's path is too long\n", spec); return -1; }
+  char *save, *c, *nextc;
+  for (c = strtok_r(gp, "/", &save); c; c = nextc) {
+    nextc = strtok_r(NULL, "/", &save);
+    if (strlcat(at, "/", sizeof at) >= sizeof at || strlcat(at, c, sizeof at) >= sizeof at) { fprintf(stderr, "dockless: -v %s: its place's path is too long\n", spec); return -1; }
+    const char *shown = at + bl;
+    int want_dir = nextc || dir;
+    struct stat ms;
+    if (!lstat(at, &ms)) {
+      if (S_ISLNK(ms.st_mode)) { fprintf(stderr, "dockless: -v %s: %s is a link in %s\n", spec, shown, in); return -1; }
+      if (want_dir && !S_ISDIR(ms.st_mode)) { fprintf(stderr, "dockless: -v %s: %s is not a directory in %s\n", spec, shown, in); return -1; }
+      if (!want_dir && S_ISDIR(ms.st_mode)) { fprintf(stderr, "dockless: -v %s: %s is a directory in %s\n", spec, shown, in); return -1; }
+      continue;
+    }
+    if (errno != ENOENT) { fprintf(stderr, "dockless: -v %s: %s: %s\n", spec, shown, strerror(errno)); return -1; }
+    if (ro) { fprintf(stderr, "dockless: -v %s: %s is not there in %s, which is read-only\n", spec, shown, in); return -1; }
+    int fd = want_dir ? mkdir(at, 0755) : open(at, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0) { fprintf(stderr, "dockless: -v %s: cannot make %s in %s: %s\n", spec, shown, in, strerror(errno)); return -1; }
+    if (!want_dir) close(fd);
+  }
+  return 0;
+}
+// a -v's GUEST as given (into buf), NULL if it has none
+static const char *spec_guest(const char *spec, char *buf, size_t n) {
+  const char *g = strchr(spec, ':');
+  if (!g) return NULL;
+  strlcpy(buf, g + 1, n);
+  char *e = strchr(buf, ':');
+  if (e) *e = 0;
+  return buf;
+}
+// The next -v to make, parent first (as Docker sorts them): the first one left whose place, as the mounts
+// made so far resolve it (links on the way followed: /var/run's before /run/sub's), is below no other's
+// left; one at the same place as another in their order. One whose place cannot be found: at once (its
+// error said there)
+static int next_mount(const char *const *specs, int n, const int *done) {
+  static char c[64][1024];
+  int ok[64];
+  for (int i = 0; i < n; i++) {
+    char b[2100];
+    const char *g = done[i] ? NULL : spec_guest(specs[i], b, sizeof b);
+    ok[i] = g && g[0] == '/' && !sys_guest_canon(g, c[i], sizeof c[i]);
+  }
+  for (int i = 0; i < n; i++) {
+    if (done[i]) continue;
+    if (!ok[i]) return i;
+    int below = 0;
+    for (int j = 0; j < n && !below; j++) {
+      size_t l = strlen(c[j]);
+      below = j != i && !done[j] && ok[j] && l < strlen(c[i]) && !strncmp(c[i], c[j], l) && (c[i][l] == '/' || l == 1);
+    }
+    if (!below) return i;
+  }
+  for (int i = 0; i < n; i++) if (!done[i]) return i;
+  return 0;
+}
+// a Linux errno's message (ov_mount_point's: the Mac's numbers differ above ERANGE)
+static const char *lerr_str(int e) { return e == 40 ? strerror(ELOOP) : e == 36 ? strerror(ENAMETOOLONG) : e <= 34 ? strerror(e) : "error"; }
+
 int dkl_debug = 0;
 static const char *exe_name = "?";
 
@@ -76,8 +142,15 @@ int dkl_exec(const dkl_options *o, const char *path, char *const argv[]) {
   sys_init(rootbuf, selfreal);
   if (o->sound && !snd_prepare()) { fprintf(stderr, "dockless: cannot initialize /dev/snd\n"); return -5; }
   if (!gpu_prepare(o->gpu)) return -5;
-  for (int k = 0; k < o->nmounts; k++) {  // bind mounts: the place in the container made, then the table
-    char spec[2100], host[PATH_MAX], at[PATH_MAX];
+  // bind mounts, parent first whatever the order of the -v's (-v vol:/app/node_modules after -v .:/app): the
+  // place in the container made, then the table. /etc/hosts and /etc/resolv.conf mounted are the guest's own
+  // from the first, so their places are found as the image has them (a link there followed)
+  int nm = o->nmounts < 64 ? o->nmounts : 64, done[64] = {0};
+  for (int k = 0; k < nm; k++) { char b[2100]; const char *g = spec_guest(o->mounts[k], b, sizeof b); if (g) sys_mount_net_file(g); }
+  for (int q = 0; q < nm; q++) {
+    int k = next_mount(o->mounts, nm, done);
+    done[k] = 1;
+    char spec[2100], host[PATH_MAX];
     strlcpy(spec, o->mounts[k], sizeof spec);
     char *g = strchr(spec, ':');
     if (!g || spec[0] != '/') { fprintf(stderr, "dockless: -v %s: HOST:GUEST with an absolute HOST\n", o->mounts[k]); return -22; }
@@ -104,28 +177,25 @@ int dkl_exec(const dkl_options *o, const char *path, char *const argv[]) {
       if (!S_ISDIR(hs.st_mode) || sys_tmpfs_add(host, g, opt + 6)) return -22;
     }
     if (!sys_ov_on() && ns_is_store(host)) { fprintf(stderr, "dockless: -v %s: a volume of names in a container whose root has none (made before dockless 0.4.0)\n", o->mounts[k]); return -22; }
-    if (sys_ov_on()) {  // with the image as a layer: made in root, the image's directories copied up
-      if (ov_mount_point(g, S_ISDIR(hs.st_mode))) { fprintf(stderr, "dockless: -v %s: cannot make its place\n", o->mounts[k]); return -22; }
-      if (ns_is_store(host)) {  // a name store (a volume): mounted in root's
-        if (ov_ns_mount(host, g, ro)) { fprintf(stderr, "dockless: -v %s: a volume of names in a container whose root has none (made before dockless 0.4.0)\n", o->mounts[k]); return -22; }
-        continue;
-      }
-      sys_mount(host, g, ro | caller << 1);
-      continue;
-    }
-    // the mount point inside root, made component by component without following links
-    strlcpy(at, rootbuf, sizeof at);
-    char gp[PATH_MAX]; strlcpy(gp, g, sizeof gp);
-    char *save, *c, *nextc;
-    for (c = strtok_r(gp, "/", &save); c; c = nextc) {
-      nextc = strtok_r(NULL, "/", &save);
-      strlcat(at, "/", sizeof at); strlcat(at, c, sizeof at);
-      struct stat ms;
-      if (!lstat(at, &ms)) { if (S_ISLNK(ms.st_mode)) { fprintf(stderr, "dockless: -v %s: %s is a link in the image\n", o->mounts[k], at + strlen(rootbuf)); return -22; } continue; }
-      if (nextc || S_ISDIR(hs.st_mode)) mkdir(at, 0755);
-      else { int fd = open(at, O_CREAT | O_WRONLY, 0644); if (fd >= 0) close(fd); }
-    }
-    sys_mount(host, g, ro | caller << 1);
+    // the mount its place is in (-v dir:/app before -v vol:/app/node_modules): there it is made, as Docker
+    // makes it in the outer bind's source (root's, which that mount hides, left as it is)
+    char par[PATH_MAX];
+    strlcpy(par, g, sizeof par);
+    { char *s = strrchr(par, '/'); s[s == par] = 0; }
+    int pro = 0, outer = strcmp(g, "/") ? sys_guest_mount(par, &pro) : -1, isdir = S_ISDIR(hs.st_mode);
+    if (outer >= 0 && outer < MNT_TREE) {
+      const char *og = sys_mount_guest(outer);
+      if (make_place(sys_mount_host(outer, NULL), g + (strcmp(og, "/") ? strlen(og) : 0), isdir, pro, o->mounts[k], "the mount outside it")) return -22;
+    } else if (sys_ov_on()) {  // with the image as a layer: made in root (or a mounted store), the image's directories copied up
+      struct ovr po;
+      int e = pro ? ov_resolve(g, 0, &po) : 0;  // (in a read-only store: there already, or none)
+      if (pro && (e || !po.where || !S_ISDIR(po.where == 1 ? po.ust.st_mode : idx_mode(po.e)) != !isdir)) { fprintf(stderr, "dockless: -v %s: its place is not there in the read-only volume outside it\n", o->mounts[k]); return -22; }
+      // (in a mounted store: from its place down)
+      if (!pro && (e = ov_mount_point(g, isdir, outer >= MNT_TREE ? strlen(ov_tree_guest(outer - MNT_TREE)) : 0))) { fprintf(stderr, "dockless: -v %s: cannot make its place: %s\n", o->mounts[k], lerr_str(-e)); return -22; }
+    } else if (make_place(rootbuf, g, isdir, 0, o->mounts[k], "the image")) return -22;
+    if (sys_ov_on() && ns_is_store(host)) {  // a name store (a volume): mounted in root's
+      if (ov_ns_mount(host, g, ro)) { fprintf(stderr, "dockless: -v %s: a volume of names in a container whose root has none (made before dockless 0.4.0)\n", o->mounts[k]); return -22; }
+    } else sys_mount(host, g, ro | caller << 1);
   }
   if (o->uid || o->gid) { char ids[96]; snprintf(ids, sizeof ids, "%d:%d:%d:%d:%d:%d", o->uid, o->uid, o->uid, o->gid, o->gid, o->gid); sys_set_ids(ids); }
   if (o->net_dir && o->ip) sys_net_config(o->net_dir, o->ip, (char **)o->publish, o->npublish);

@@ -1328,6 +1328,94 @@ import Testing
         #expect(r.stdout == "nameserver 10.9.9.9\n10.1.2.3 mine\n", "\(r.stderr.prefix(300))")
     }
 
+    // A mount inside another (-v .:/app with -v vol:/app/node_modules, a file on /etc/resolv.conf in a mounted
+    // /etc), the -v's in any order: the inner one's files at its place, ".." out of it to the outer one's, a
+    // relative walk from the outer one into it, its place made in the outer one's source (none in root, and
+    // none in a read-only source); two mounts sharing a directory (proj:/app with proj/src:/src) each by its own
+    // place. A mount's place is neither removed nor renamed, "." inside one either: EBUSY (EINVAL for rmdir of
+    // "."; EXDEV, then EBUSY for mv's unlink, from another mount; EROFS in a read-only parent), the Mac's file
+    // or directory there kept.
+    static func nestedSources() throws -> String {
+        let dir = NSTemporaryDirectory() + "dockless-nest-\(getpid())-\(UUID().uuidString.prefix(8))"
+        for d in ["outer/in", "inner", "deep", "etc", "proj/src", "ro/sub", "sub"] {
+            try FileManager.default.createDirectory(atPath: "\(dir)/\(d)", withIntermediateDirectories: true)
+        }
+        for (f, s) in [
+            ("outer/in/f", "outer"), ("outer/c", "outer-c"), ("inner/f", "inner"), ("deep/f", "deep"), ("c", "file"),
+            ("resolv", "nameserver 10.9.9.9"), ("etc/hosts", "10.1.2.3 mine"), ("proj/src/s", "src"), ("sub/f", "sub"),
+        ] {
+            try "\(s)\n".write(toFile: "\(dir)/\(f)", atomically: false, encoding: .utf8)
+        }
+        return dir
+    }
+    static func nestedMounts(_ dir: String) -> [String] {
+        [
+            "-v", "\(dir)/deep:/nest/new/deep", "-v", "\(dir)/resolv:/etc/resolv.conf:ro", "-v", "\(dir)/c:/nest/c", "-v", "\(dir)/inner:/nest/in",
+            "-v", "\(dir)/outer:/nest", "-v", "\(dir)/etc:/etc", "-v", "\(dir)/proj:/app", "-v", "\(dir)/proj/src:/src", "-v", "\(dir)/sub:/ro/sub",
+            "-v", "\(dir)/ro:/ro:ro",
+        ]
+    }
+    static let nested = """
+        cat /nest/in/f /nest/c /nest/new/deep/f /etc/resolv.conf /etc/hosts; cd /nest/in && cat ../c; cd /nest && cat in/f
+        cd /nest/new/deep/../.. && pwd && ls; cd /src && cat s ../app/src/s && cd /app/src && ls ..; cat /ro/sub/f; cd /
+        echo w > /nest/in/w; echo x > /etc/resolv.conf 2>/dev/null || echo ro
+        rm /nest/c 2>&1 | grep -c busy; rmdir /nest/new/deep 2>&1 | grep -c busy; mv /nest/in /nest/out 2>&1 | grep -c busy
+        touch /tmp/nest-t; mv /tmp/nest-t /nest/c 2>&1 | grep -c busy; rm /tmp/nest-t; rm /etc/resolv.conf 2>&1 | grep -c busy
+        rmdir /src 2>&1 | grep -c busy; rmdir /app/src 2>&1 | grep -c 'not empty'; rmdir /ro/sub 2>&1 | grep -c Read-only
+        cd /nest/in && rmdir "$PWD/." 2>&1 | grep -c Invalid; mv . x 2>&1 | grep -c busy; cd /; rmdir /nest/in/ 2>&1 | grep -c busy
+        mv /nest/in /missing/x 2>&1 | grep -c 'No such'; mv /nest/in /nest/c/x 2>&1 | grep -c 'Not a directory'
+        """
+    static let nestedWant =
+        "inner file deep nameserver 10.9.9.9 10.1.2.3 mine file inner /nest c in new src src src sub ro 1 1 1 1 1 1 1 1 1 1 1 1 1"
+    static func nestedLeft(_ dir: String) -> Bool {
+        let fm = FileManager.default
+        return fm.fileExists(atPath: "\(dir)/c") && fm.fileExists(atPath: "\(dir)/inner/w") && fm.fileExists(atPath: "\(dir)/inner/f")
+            && fm.fileExists(atPath: "\(dir)/outer/new/deep") && fm.fileExists(atPath: "\(dir)/outer/c") && fm.fileExists(atPath: "\(dir)/etc/resolv.conf")
+            && fm.fileExists(atPath: "\(dir)/proj/src/s") && (try? String(contentsOfFile: "\(dir)/resolv", encoding: .utf8)) == "nameserver 10.9.9.9\n"
+    }
+    @Test func mountsInsideMounts() throws {
+        let dir = try Self.nestedSources()
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let r = try F.dockless(["/bin/sh", "-c", Self.nested], options: Self.nestedMounts(dir))
+        #expect(F.words(r.stdout) == Self.nestedWant, "\(r.stdout) \(r.stderr.prefix(300))")
+        #expect(Self.nestedLeft(dir))
+        #expect(!FileManager.default.fileExists(atPath: "\(F.root)/nest/in") && !FileManager.default.fileExists(atPath: "\(F.root)/nest/new"))
+        // a place missing in a read-only source: not made there, the container not started
+        let ro = try F.dockless(["/bin/true"], options: ["-v", "\(dir)/ro:/ro2:ro", "-v", "\(dir)/sub:/ro2/missing"])
+        #expect(ro.status != 0 && ro.stderr.contains("read-only") && !FileManager.default.fileExists(atPath: "\(dir)/ro/missing"), "\(ro.stderr.prefix(300))")
+        // the same through a link (Alpine's /var/run is one to /run): parent first by the place it resolves to
+        let link = try F.dockless(["/bin/true"], options: ["-v", "\(dir)/sub:/run/missing", "-v", "\(dir)/ro:/var/run:ro"])
+        #expect(link.status != 0 && link.stderr.contains("read-only") && !FileManager.default.fileExists(atPath: "\(dir)/ro/missing"), "\(link.stderr.prefix(300))")
+    }
+
+    // a file mounted on /etc/hosts or /etc/resolv.conf where the image has a link there: at the link's target,
+    // which the container reads through the link (not the engine's own file)
+    @Test func mountedHostsThroughLink() throws {
+        let dir = NSTemporaryDirectory() + "dockless-hostslink-\(getpid())"
+        let clone = "\(F.data)/hostslink-\(UUID().uuidString.prefix(8))"
+        try? FileManager.default.removeItem(atPath: dir)
+        try FileManager.default.createDirectory(atPath: "\(dir)/net", withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(atPath: dir)
+            try? FileManager.default.removeItem(atPath: clone)
+        }
+        try "10.1.2.3 mine\n".write(toFile: "\(dir)/hosts", atomically: false, encoding: .utf8)
+        try "nameserver 10.9.9.9\n".write(toFile: "\(dir)/resolv", atomically: false, encoding: .utf8)
+        try "10.89.0.5 engine\n".write(toFile: "\(dir)/net/hosts.x", atomically: false, encoding: .utf8)
+        try F.check(F.run("/bin/cp", ["-c", "-R", "-p", F.root, clone]), "cloning the root")
+        for (f, t) in [("hosts", "../run/hosts"), ("resolv.conf", "../run/resolv")] {
+            try? FileManager.default.removeItem(atPath: "\(clone)/etc/\(f)")
+            try FileManager.default.createSymbolicLink(atPath: "\(clone)/etc/\(f)", withDestinationPath: t)
+        }
+        let r = F.run(
+            F.binary,
+            [
+                "run", "--net", "\(dir)/net", "--ip", "10.89.0.5", "--hosts", "hosts.x", "-v", "\(dir)/hosts:/etc/hosts", "-v", "\(dir)/resolv:/etc/resolv.conf",
+                clone, "/bin/cat", "/etc/hosts", "/run/hosts", "/etc/resolv.conf",
+            ])
+        #expect(r.stdout == "10.1.2.3 mine\n10.1.2.3 mine\nnameserver 10.9.9.9\n", "\(r.stderr.prefix(300))")
+    }
+
     // the Mac user's own files in a bind mount (:caller, the server's binds): owned by whoever asks, as Docker
     // Desktop's are to a devcontainer's vscode (uid 1000): a 0600 file read (config/master.key), a 0644 one
     // written (Gemfile.lock); root sees them as its own; a chown recorded, root's too, and then judged by

@@ -217,7 +217,7 @@ int sys_exec_open_below(int dirh, const char *name, int nofollow, int *fd, uint3
 int sys_same_file(int h, const char *guest);  // a guest path names what host fd h has open
 int sys_chdir_path(const char *g, char *out, char *gout);
 int sys_ov_on(void);
-int ov_mount_point(const char *guest, int dir);
+int ov_mount_point(const char *guest, int dir, size_t from);
 int ov_ns_mount(const char *host, const char *g, int ro);
 int ov_tree_count(void);
 const char *ov_tree_host(int t, int *ro);

@@ -188,6 +188,45 @@ import Testing
     // a program in a directory mounted twice, run from each place: its /proc/self/exe that place's
     static let execTwice = "mkdir /m/bb; cp /bin/busybox /m/bb/readlink; /tmp/n/bb/readlink /proc/self/exe; /m/bb/readlink /proc/self/exe; rm -r /m/bb"
 
+    // mounts inside mounts, and their places kept (as ContainerTests3.mountsInsideMounts, with the layers: none
+    // of the places inside a mount made in root)
+    @Test(arguments: [false, true]) func mountsInsideMounts(store: Bool) throws {
+        let dir = try ContainerTests3.nestedSources()
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let up = upper("nest", store: store)
+        let r = try layered(up, ["/bin/sh", "-c", ContainerTests3.nested], options: ContainerTests3.nestedMounts(dir))
+        #expect(F.words(r.stdout) == ContainerTests3.nestedWant, "\(r.stdout) \(r.stderr.prefix(300))")
+        #expect(ContainerTests3.nestedLeft(dir))
+        #expect(has(up, "/nest") && !has(up, "/nest/in") && !has(up, "/nest/new"))
+    }
+
+    // a volume (a name store) inside a bind mount, and a bind mount inside a volume: each the innermost one's at
+    // its place (the volume's place made in the bind's source), and kept there (EBUSY)
+    @Test func volumesInsideMounts() throws {
+        let dir = try ContainerTests3.nestedSources()
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let vol = upper("nestvol", store: true)
+        let vol2 = upper("nestvol2", store: true)
+        let r = try layered(
+            upper("nestv", store: true),
+            [
+                "/bin/sh", "-c",
+                """
+                echo v > /app/node_modules/v; cat /app/node_modules/v; ls /app; cd /app/node_modules && cat ../src/s; cd /
+                cat /data/sub/f; echo d > /data/d; ls /data; cd /data/sub && ls ../; cd /
+                rmdir /app/node_modules 2>&1 | grep -c busy; mv /data/sub /data/sub2 2>&1 | grep -c busy; rmdir /data 2>&1 | grep -c busy
+                """,
+            ], options: ["-v", "\(vol2):/data", "-v", "\(dir)/sub:/data/sub", "-v", "\(vol):/app/node_modules", "-v", "\(dir)/proj:/app"])
+        #expect(F.words(r.stdout) == "v node_modules src src sub d sub d sub 1 1 1", "\(r.stdout) \(r.stderr.prefix(300))")
+        let fm = FileManager.default
+        #expect(fm.fileExists(atPath: "\(dir)/proj/node_modules") && (try? fm.contentsOfDirectory(atPath: "\(dir)/proj/node_modules")) == [])
+        #expect(has(vol, "/v") && has(vol2, "/sub") && fm.fileExists(atPath: "\(dir)/sub/f"))
+        // a mount on a volume's own link: at its target, which the volume has
+        let l = try layered(upper("nestl", store: true), ["/bin/sh", "-c", "mkdir /data/real; ln -s real /data/link"], options: ["-v", "\(vol2):/data"])
+        let m = try layered(upper("nestl", store: true), ["/bin/cat", "/data/link/f", "/data/real/f"], options: ["-v", "\(dir)/sub:/data/link", "-v", "\(vol2):/data"])
+        #expect(l.status == 0 && m.stdout == "sub\nsub\n", "\(l.stderr.prefix(200)) \(m.stderr.prefix(300))")
+    }
+
     @Test func outOfAMount() throws {
         let vol = upper("vol")
         let r = try layered(

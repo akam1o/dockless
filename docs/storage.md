@@ -207,6 +207,16 @@ write the project, as the devcontainer CLI expects on a Mac, where it does not c
 A `chown` records the owner, root's included, and permission checks use that recorded owner from then on.
 A file made there is recorded as its creator's. Mounts without `caller` (a build's, `--init`'s, tmpfs) show
 the Mac user's files as root's.
+Mounts may nest (`-v .:/app` with `-v vol:/app/node_modules`, or a file on `/etc/resolv.conf` inside
+a mounted `/etc`), whatever the order of the `-v` flags: the engine sets them up parent first. A path
+belongs to the innermost mount at its place, whether bind or volume. Without the layers, the lookup
+keeps the guest path it has reached, so it enters a mount by its place, not by a host path. Two mounts
+of one directory thus stay apart. As in Docker, an inner mount point is created in the outer mount's
+source, not in the root it hides. In a read-only source, the mount point must already exist. A mount
+point cannot be removed or renamed. As on Linux, `unlink`, `rmdir` and `rename` give `EBUSY` after
+their own errors (`EXDEV`, `EROFS` from a read-only parent, `ENOENT`, `ENOTDIR`, `EISDIR`), and the
+Mac's file stays. A file mounted on `/etc/hosts` or `/etc/resolv.conf` replaces the engine's own. If
+the image has a link there, the mount sits at the link's target.
 A volume or cache mount has its own database and host objects and no lower layer. Each engine
 opens it as it opens the root. The root's connection routes requests by mount point.
 

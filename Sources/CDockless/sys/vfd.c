@@ -741,7 +741,7 @@ int sys_exec_open_below(int dirh, const char *name, int nofollow, int *fd, uint3
     if (!n || !strcmp(comp, ".") || !strcmp(comp, "..")) DROP(1);
     size_t gl = strlen(g);
     if (snprintf(g + gl, sizeof g - gl, "%s%s", gl > 1 ? "/" : "", comp) >= (int)(sizeof g - gl)) DROP(-36);
-    if (sys_mount_point(g) || !sys_path_plain(g)) DROP(1);  // (a mount's, a special path: what the guest sees there, by path)
+    if (sys_mount_top(g) || !sys_path_plain(g)) DROP(1);  // (a mount's, a volume's too, a special path: what the guest sees there, by path)
     struct stat st;
     if (fstatat(cur, comp, &st, AT_SYMLINK_NOFOLLOW)) DROP(1);  // (not here: by path, which sees the image's too)
     if (S_ISLNK(st.st_mode)) DROP(last && nofollow ? -40 : 1);

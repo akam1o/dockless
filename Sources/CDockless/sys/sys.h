@@ -145,6 +145,21 @@ int resolve_at(const char *base_host, const char *guest, char *out, int follow, 
 int sys_mount_path(const char *g, char *out);
 int sys_path_plain(const char *g);  // no special path of resolve_at's
 int sys_mount_point(const char *g);  // a mount's place, g itself
+int sys_mount_top(const char *g);  // a bind's or a mounted store's place, g itself
+#define MNT_TREE 1024  // (sys_guest_mount: a mounted name store's number above it, a bind's index below)
+int sys_guest_mount(const char *g, int *ro);  // the innermost mount g is in (-1: root)
+void sys_mount_net_file(const char *given);  // a -v's GUEST as given: /etc/hosts or /etc/resolv.conf the mount's
+int sys_net_file_mounted(const char *g);
+// an entry a call removes or renames: whether it is a mount's place (top; tid that mount), the mount its
+// parent is in (pm, sys_guest_mount's) and its read-only (pro); exists and dir, from host when not known
+struct mtop { int top, tid, pm, pro, known, exists, dir, err; const char *host; };  // (err: the walk to it failed)
+void sys_lookup_note(const char *canon);  // (sys/overlay.c's lookup for at_path_w: in a bind, at canon)
+void sys_lookup_place(const char *host, struct mtop *m);
+void sys_place(const char *g, struct mtop *m);
+int sys_busy_unlink(struct mtop *m, int dir);
+int sys_busy_rename(struct mtop *a, struct mtop *b, int ta, int tb, unsigned fl);
+int sys_last_dot(int dirfd, const char *guest);
+int sys_parent_err(int dirfd, const char *guest);
 int sys_slash_entry(int dirfd, const char *guest);
 int sys_create_slash(int dirfd, const char *guest);
 int sys_resolve(const char *guest, char *out, int follow);
@@ -300,7 +315,7 @@ int ov_lower_visible(const char *c, size_t n);
 void ov_merged_stat(const char *c, size_t n, const struct stat *ust, struct lstat *l);
 int ov_unlink(int dirfd, const char *guest, int dir);
 int ov_rename(int fd1, const char *g1, int fd2, const char *g2, unsigned fl);
-int ov_mount_point(const char *guest, int dir);
+int ov_mount_point(const char *guest, int dir, size_t from);
 // the upper layer as a name store (root holds names.db: sys/store.c); its stats' st_ino the store's inode
 #include <dockless_store.h>
 int sys_ns_on(void);
@@ -325,6 +340,7 @@ int ov_tree_ro(const char *c, size_t n);
 int ov_tree_of_host(const char *host, int *ro);
 int ov_tree_count(void);
 const char *ov_tree_host(int t, int *ro);
+const char *ov_tree_guest(int t);
 extern mode_t ov_umask;  // the guest's umask (the store's entries are made with it)
 int ov_ns_create_at(struct ovr *o, uint32_t mode, uint64_t rdev, const char *target, char *hp, uint64_t *ino);
 int ov_ns_create(int dirfd, const char *guest, uint32_t mode, uint64_t rdev, const char *target, char *hp);

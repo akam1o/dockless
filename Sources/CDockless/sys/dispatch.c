@@ -484,11 +484,18 @@ void sys_dispatch(ctx_t *c) {
     }
     case 34: if (sys_ns_on() && (r = ov_ns_create((int)A0, c->args->path[1], S_IFDIR | ((mode_t)A2 & 07777), 0, NULL, NULL)) != 1) break;
       if (!(r = at_path_w((int)A0, c->args->path[1], p1, OV_CREATE)) && !(r = R(mkdir_nfa(p1, (mode_t)A2 & 07777 & ~__atomic_load_n(&ov_umask, __ATOMIC_RELAXED))))) { guest_made_mode(p1, -1, (mode_t)A2); owned_by_creator(p1, -1); if (sys_ov_on()) ov_made_dir(p1); } break;
-    case 35: if ((r = sys_slash_entry((int)A0, c->args->path[1]))) break;  // ("link/": ENOTDIR, the link's target left as it is)
-      if (sys_ov_on() && (r = ov_unlink((int)A0, c->args->path[1], (A2 & 0x200) != 0)) != 1) break;
-      if (!(r = at_path_w((int)A0, c->args->path[1], p1, OV_ENTRY))) r = R(unlinkat(AT_FDCWD, p1, ((A2 & 0x200) ? AT_REMOVEDIR : 0) | NFA));
-      if (!r && (A2 & 0x200)) sys_dc_invalidate();  // a directory gone: its name may be a symlink next (after, never before)
+    case 35: {
+      int dir = (A2 & 0x200) != 0;
+      // "x/." and "x/..": no name to remove, as Linux's: EINVAL and ENOTEMPTY for rmdir, EISDIR for unlink (and the root: EBUSY)
+      if ((r = sys_last_dot((int)A0, c->args->path[1]))) { if (r > 0) r = !dir ? -21 : r == 1 ? -22 : r == 2 ? -39 : -16; break; }
+      if ((r = sys_slash_entry((int)A0, c->args->path[1]))) break;  // ("link/": ENOTDIR, the link's target left as it is)
+      if (sys_ov_on() && (r = ov_unlink((int)A0, c->args->path[1], dir)) != 1) break;
+      if ((r = at_path_w((int)A0, c->args->path[1], p1, OV_ENTRY)) && r != -30) break;
+      { struct mtop m; int e; sys_lookup_place(p1, &m); if ((e = sys_busy_unlink(&m, dir))) { r = e; break; } }  // (a mount's place: EBUSY, before its own EROFS)
+      if (!r) r = R(unlinkat(AT_FDCWD, p1, (dir ? AT_REMOVEDIR : 0) | NFA));
+      if (!r && dir) sys_dc_invalidate();  // a directory gone: its name may be a symlink next (after, never before)
       break;
+    }
     case 36: if (sys_ns_on() && (r = ov_ns_create((int)A1, c->args->path[2], S_IFLNK | 0777, 0, c->args->path[0], NULL)) != 1) break;
       if (!(r = at_path_w((int)A1, c->args->path[2], p1, OV_CREATE)) && !(r = R(symlink_nfa(c->args->path[0], p1)))) owned_by_creator(p1, -1); break;
     case 37: if (sys_ns_on()) {
@@ -515,9 +522,27 @@ void sys_dispatch(ctx_t *c) {
     case 38: case 276: {
       unsigned fl = nr == 276 ? (unsigned)A4 : 0;
       if (fl & ~3u) { r = -22; break; }
+      // "." or ".." (or the root) as either name: EBUSY, as Linux's (EEXIST for a new name not to be replaced)
+      { int d1 = sys_last_dot((int)A0, c->args->path[1]), d2 = d1 < 0 ? 0 : sys_last_dot((int)A2, c->args->path[3]);
+        if (d1 < 0 || d2 < 0) { r = d1 < 0 ? d1 : d2; break; }
+        if (d1 || d2) {  // (the other name's walk to its parent first)
+          if ((r = !d1 ? sys_parent_err((int)A0, c->args->path[1]) : !d2 ? sys_parent_err((int)A2, c->args->path[3]) : 0)) break;
+          r = !d1 && (fl & 1) ? -17 : -16;
+          break;
+        } }
       if ((r = sys_slash_entry((int)A0, c->args->path[1])) || (r = sys_slash_entry((int)A2, c->args->path[3]))) break;  // ("link/": ENOTDIR)
       if (sys_ov_on() && (r = ov_rename((int)A0, c->args->path[1], (int)A2, c->args->path[3], fl)) != 1) break;
-      if ((r = at_path_w((int)A0, c->args->path[1], p1, OV_ENTRY)) || (r = at_path_w((int)A2, c->args->path[3], p2, OV_ENTRY))) break;
+      {  // a mount's place (its lookup's own): EBUSY, in Linux's order of errors, before EROFS
+        struct mtop m1, m2;
+        int ro1, ro2;
+        if ((ro1 = r = at_path_w((int)A0, c->args->path[1], p1, OV_ENTRY)) && r != -30) break;
+        sys_lookup_place(p1, &m1);
+        if ((ro2 = r = at_path_w((int)A2, c->args->path[3], p2, OV_ENTRY)) && r != -30) break;
+        sys_lookup_place(p2, &m2);
+        size_t l1 = strlen(c->args->path[1]), l2 = strlen(c->args->path[3]);
+        if ((r = sys_busy_rename(&m1, &m2, l1 && c->args->path[1][l1 - 1] == '/', l2 && c->args->path[3][l2 - 1] == '/', fl)) != 1) break;
+        if ((r = ro1 ? ro1 : ro2)) break;
+      }
       { const char *d = c->args->path[3]; size_t dl = strlen(d); struct stat ss;  // "x/" as a non-directory's new name: ENOTDIR
         if (!(fl & 2) && dl && d[dl - 1] == '/' && !fstatat(AT_FDCWD, p1, &ss, NFA) && !S_ISDIR(ss.st_mode)) { r = -20; break; } }  // (an exchange's: x itself)
       r = R(renameatx_np(AT_FDCWD, p1, AT_FDCWD, p2, (fl ? ((fl & 1) ? RENAME_EXCL : RENAME_SWAP) : 0) | RENAME_NOFOLLOW_ANY));

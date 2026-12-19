@@ -17,7 +17,7 @@ const char *sys_root_path(void) { return root; }
 size_t rootlen = 0;
 char self_exe[1024] = {0};
 uint64_t dkl_brk_start = 0;
-static struct { char guest[1024], host[1024], inroot[2048]; int ro, caller; } mnts[MAXMNT];
+static struct { char guest[1024], host[1024]; int ro, caller; } mnts[MAXMNT];
 static int nmnt;
 static int mount_alias_any;  // (below)
 static void place_mark(int h, const char *host, const char *g);
@@ -28,7 +28,6 @@ int sys_mount(const char *host, const char *guest, int flags) {
   strlcpy(mnts[nmnt].host, host, sizeof mnts[nmnt].host);
   strlcpy(mnts[nmnt].guest, guest, sizeof mnts[nmnt].guest);
   while (strlen(mnts[nmnt].guest) > 1 && mnts[nmnt].guest[strlen(mnts[nmnt].guest) - 1] == '/') mnts[nmnt].guest[strlen(mnts[nmnt].guest) - 1] = 0;
-  snprintf(mnts[nmnt].inroot, sizeof mnts[nmnt].inroot, "%s%s", root, mnts[nmnt].guest);
   mnts[nmnt].ro = flags & 1;
   mnts[nmnt].caller = (flags >> 1) & 1;
   for (int k = 0; k < nmnt; k++) if (under(mnts[k].host, host) || under(host, mnts[k].host)) mount_alias_any = 1;
@@ -47,6 +46,44 @@ static int under(const char *path, const char *dir) {
 int read_only(const char *host) {
   for (int i = 0; i < nmnt; i++) if (mnts[i].ro && under(host, mnts[i].host)) return 1;
   return 0;
+}
+
+// The innermost mount canonical guest path g is in, across the bind mounts and the mounted name stores
+// (sys/overlay.c's trees): a bind's index, MNT_TREE + a store's number, -1 for root's own; *ro whether it
+// is read-only (root's: no)
+int sys_guest_mount(const char *g, int *ro) {
+  int b = -1;
+  size_t bl = 0;
+  for (int k = 0; k < nmnt; k++) {
+    size_t gl = strlen(mnts[k].guest);
+    if (under(g, mnts[k].guest) && (b < 0 || gl > bl)) { b = k; bl = gl; }
+  }
+  int t = sys_ov_on() && ov_tree_count() ? ov_tree_of(g, strlen(g)) : 0;
+  if (t && (b < 0 || strlen(ov_tree_guest(t)) > bl)) { if (ro) ov_tree_host(t, ro); return MNT_TREE + t; }
+  if (ro) *ro = b >= 0 && mnts[b].ro;
+  return b;
+}
+
+// a mount's place, canonical guest path g itself: a bind's or a mounted store's
+int sys_mount_top(const char *g) {
+  return sys_mount_point(g) || (sys_ov_on() && ov_tree_count() && ov_tree_point(g, strlen(g)));
+}
+
+// /etc/hosts and /etc/resolv.conf mounted by the container's own -v (as given, before an image's link on
+// the way is followed; or a mount's place canonically, however given): then the mount's, not the engine's
+// own file, as Docker leaves its own out
+static int net_files_mounted;  // 1 /etc/hosts, 2 /etc/resolv.conf
+void sys_mount_net_file(const char *given) {
+  char g[1024];
+  size_t n = 0;
+  for (const char *s = given; *s && n + 1 < sizeof g; s++) if (*s != '/' || !n || g[n - 1] != '/') g[n++] = *s;
+  while (n > 1 && g[n - 1] == '/') n--;
+  g[n] = 0;
+  if (!strcmp(g, "/etc/hosts")) net_files_mounted |= 1;
+  if (!strcmp(g, "/etc/resolv.conf")) net_files_mounted |= 2;
+}
+int sys_net_file_mounted(const char *g) {
+  return ((net_files_mounted & 1) && !strcmp(g, "/etc/hosts")) || ((net_files_mounted & 2) && !strcmp(g, "/etc/resolv.conf")) || sys_mount_point(g);
 }
 
 // Directories resolution has found to be no symlink, so the readlink each path component costs is
@@ -140,6 +177,7 @@ void sys_perm_changed(void) { __atomic_add_fetch(dcg == &dc_gen_local ? &perm_ge
 // generation a cache mapped stays mapped; dkl_test_dc_unlink removes its name)
 void dkl_test_path_reset(void) {
   nmnt = 0;
+  net_files_mounted = 0;
   dc_on = dc_wanted = 0;
   dcg = &dc_gen_local;
   memset(dcache, 0, sizeof dcache);
@@ -171,9 +209,66 @@ __attribute__((noinline)) static int resolve_fd_dir(const char *base_host, const
   return resolve_at(base_host, below, out, follow, depth + 1);
 }
 
-// the mount the last resolve_at's walk ended in (-1: none), for sys_resolved_place
+// the mount the last resolve_at's walk ended in (-1: none), for sys_resolved_place; the one a relative walk
+// starts in (-1: root), set by its caller
 static __thread int ra_entered = -1, ra_enter_in = -1;
+// what the last lookup for a host call found its entry at (sys_lookup_place): 1 resolve_at's walk, ended in
+// ra_entered; 2 the layers', at canonical guest path lk_guest (in a bind mount)
+static __thread int lk_kind;
+static __thread char lk_guest[4096];
+void sys_lookup_note(const char *canon) { strlcpy(lk_guest, canon, sizeof lk_guest); lk_kind = 2; }
+
+// the guest path host path h is at, a walk being in mount k (-1: root): 0, or -1 when h is outside it
+static int walk_guest(const char *h, int k, char *g, size_t n) {
+  const char *base = k >= 0 ? mnts[k].host : root;
+  if (!under(h, base)) return -1;
+  const char *pre = k >= 0 && strcmp(mnts[k].guest, "/") ? mnts[k].guest : "", *rest = h + strlen(base);
+  if (!*pre && !*rest) rest = "/";
+  return snprintf(g, n, "%s%s", pre, rest) < (int)n ? 0 : -1;
+}
+// the mount whose place host path cur is at, the walk being in mount k (-1: root): its index, -1 for none
+// (its buffer in a frame of its own: resolve_at recurses up to 40 deep, on a task's stack too)
+__attribute__((noinline)) static int mount_entered(const char *cur, int k) {
+  char g[4096];
+  if (walk_guest(cur, k, g, sizeof g)) return -1;
+  for (int m = 0; m < nmnt; m++) if (m != k && !strcmp(g, mnts[m].guest)) return m;
+  return -1;
+}
+// canonical guest path g's host path (no link in it): the innermost mount's, else root's; that mount (-1: root)
+static int mount_place(const char *g, char *out, size_t n) {
+  int b = -1;
+  for (int k = 0; k < nmnt; k++) if (under(g, mnts[k].guest) && (b < 0 || strlen(mnts[k].guest) > strlen(mnts[b].guest))) b = k;
+  if (b >= 0) snprintf(out, n, "%s%s", mnts[b].host, g + strlen(mnts[b].guest));
+  else snprintf(out, n, "%s%s", root, strcmp(g, "/") ? g : "");
+  return b;
+}
+// out of mount k by "..": the parent of its place, its host path in cur (root's, or an outer mount's); that mount
+__attribute__((noinline)) static int mount_out(int k, char *cur, size_t n) {
+  char g[1024];
+  strlcpy(g, mnts[k].guest, sizeof g);
+  char *s = strrchr(g, '/');
+  if (s) s[s == g] = 0;
+  return mount_place(g, cur, n);
+}
+// The mount a relative walk from host directory base starts in (-1: root). By gb, the guest path base is at
+// (the working directory's, a descriptor's place), when given: the innermost mount that has base at gb, as
+// two mounts may share a host directory (project:/app with project/src:/src). Without it, or when none
+// does, the mount with the longest host path holding base. Root's own directories stay root's when a mount's
+// source holds the whole root (-v ~:/home/me with the root under ~).
+static int base_mount(const char *base, const char *gb) {
+  int b = -1, inroot = under(base, root);
+  for (int k = 0; k < nmnt; k++) {
+    if (!under(base, mnts[k].host) || (inroot && strlen(mnts[k].host) <= rootlen)) continue;
+    char g[4096];
+    if (gb && (walk_guest(base, k, g, sizeof g) || strcmp(g, gb))) continue;
+    if (b < 0 || (gb ? strlen(mnts[k].guest) > strlen(mnts[b].guest) : strlen(mnts[k].host) > strlen(mnts[b].host))) b = k;
+  }
+  return b < 0 && gb && !inroot ? base_mount(base, NULL) : b;
+}
+
 int resolve_at(const char *base_host, const char *guest, char *out, int follow, int depth) {
+  int start_in = ra_enter_in;
+  ra_enter_in = ra_entered = -1;
   if (depth > 40) return -40;
   if (follow < 0) follow = 0;  // (OV_ENTRY: the last link not followed, as here a trailing slash never follows one)
   if (!guest[0]) return -2;  // ENOENT: an empty path names nothing (AT_EMPTY_PATH is the caller's to handle)
@@ -195,8 +290,8 @@ int resolve_at(const char *base_host, const char *guest, char *out, int follow, 
   else strlcpy(cur, base_host, sizeof cur);
   // special host passthroughs
   // (as Docker provides them, unless a mount is put on the file itself: then the mount's, as Docker leaves it)
-  if (net_dir[0] && !strcmp(guest, "/etc/hosts") && !sys_mount_point(guest)) { snprintf(out, 4096, "%s/%s", net_dir, net_hosts); return 0; }
-  if (!strcmp(guest, "/etc/resolv.conf") && !sys_mount_point(guest)) return resolv_path(out);
+  if (net_dir[0] && !strcmp(guest, "/etc/hosts") && !sys_net_file_mounted(guest)) { snprintf(out, 4096, "%s/%s", net_dir, net_hosts); return 0; }
+  if (!strcmp(guest, "/etc/resolv.conf") && !sys_net_file_mounted(guest)) return resolv_path(out);
   if (snd_path(guest, out)) return 0;
   if (guest[0] == '/' && (!strncmp(guest, "/proc/", 6) || !strcmp(guest, "/proc"))) return proc_path(guest, out, follow);
   if (!strncmp(guest, "/sys/devices/system/cpu/", 24)) return sys_cpu_path(guest + 24, out);
@@ -221,10 +316,10 @@ int resolve_at(const char *base_host, const char *guest, char *out, int follow, 
   }
   if (guest != buf) strlcpy(buf, guest, sizeof buf);
   char *save, *p = strtok_r(buf, "/", &save);
-  // the mount the walk went into (a directory mounted twice: its own place to leave by, and the place it
-  // ends at); a relative link's walk goes on in the one its walk was in
-  int entered = ra_enter_in;
-  ra_enter_in = -1;
+  // the mount the walk is in (-1: root): the guest path it is at, so a mount inside another is entered by
+  // its place, and its own place to leave by (a directory mounted twice: the place it ends at too); a
+  // relative walk starts in its caller's (a relative link's: the one its walk was in)
+  int entered = guest[0] == '/' ? -1 : start_in >= 0 || under(base_host, root) ? start_in : base_mount(base_host, NULL);
   int gone = 0;  // a component on the way is missing: nothing below it can be a symlink to follow
   uint64_t pend_h = 0;  // a component that answered as no symlink, until the next one proves it a directory
   uint32_t pend_gen = 0;
@@ -239,18 +334,13 @@ int resolve_at(const char *base_host, const char *guest, char *out, int follow, 
     if (!strcmp(p, ".")) { p = next; continue; }
     if (!strcmp(p, "..")) {
       if (gone) return -2;  // ENOENT: a missing directory has no parent to go back to, as Linux sees it
-      int k;
-      if (entered >= 0 && !strcmp(cur, mnts[entered].host)) k = entered;
-      else for (k = 0; k < nmnt; k++) if (!strcmp(cur, mnts[k].host)) break;
-      if (k < nmnt) {  // out of a mount: to the parent of its place in the container
-        strlcpy(cur, mnts[k].inroot, sizeof cur);
-        char *s = strrchr(cur, '/'); if (s && s - cur >= (long)rootlen) *s = 0; if (strlen(cur) < rootlen) cur[rootlen] = 0;
-      } else if (!under(cur, root) && !({ int in = 0; for (int q = 0; q < nmnt; q++) in |= under(cur, mnts[q].host); in; })) {
+      if (entered >= 0 && !strcmp(cur, mnts[entered].host)) {  // out of a mount: to the parent of its place (root's, or an outer mount's)
+        entered = mount_out(entered, cur, sizeof cur);
+      } else if (entered < 0 && !under(cur, root)) {
         strcpy(cur, root);  // a base outside both (a synthetic /proc directory): its parent is not the host's
-      } else {
-        int in_mount = 0;
-        for (k = 0; k < nmnt; k++) if (under(cur, mnts[k].host)) in_mount = 1;
-        if (in_mount || strlen(cur) > rootlen) { char *s = strrchr(cur, '/'); if (s && (in_mount || s - cur >= (long)rootlen)) *s = 0; if (!in_mount && strlen(cur) < rootlen) cur[rootlen] = 0; }
+      } else {  // (not above the mount's directory or root)
+        char *s = strrchr(cur, '/');
+        if (s && (size_t)(s - cur) >= (entered >= 0 ? strlen(mnts[entered].host) : rootlen)) *s = 0;
       }
       if (cur[0] == 0) strcpy(cur, root);
       p = next;
@@ -261,7 +351,8 @@ int resolve_at(const char *base_host, const char *guest, char *out, int follow, 
     if (cur[l - 1] != '/') cur[l++] = '/';
     strcpy(cur + l, p);
     named = 1;
-    for (int k = 0; k < nmnt; k++) if (!strcmp(cur, mnts[k].inroot)) { strlcpy(cur, mnts[k].host, sizeof cur); l = 0; entered = k; break; }  // into a mount
+    int into = nmnt ? mount_entered(cur, entered) : -1;  // into a mount: one whose place is the guest path the walk is at
+    if (into >= 0) { strlcpy(cur, mnts[into].host, sizeof cur); l = 0; entered = into; }
     uint64_t dh = 0;
     if (gone && l) { p = next; continue; }  // (".." still walks back above, by name, as before)
     if (next && l && dc_on && !(nmnt && in_any_mount(cur))) {  // a directory on the way: known to be none? (not
@@ -282,7 +373,7 @@ int resolve_at(const char *base_host, const char *guest, char *out, int follow, 
       if (n >= 0) {
         link[n] = 0;
         cur[l ? l - 1 : 0] = 0;  // parent
-        if (l - 1 < rootlen && !in_any_mount(cur)) strcpy(cur, root);  // (a link at a mount's top: the mount, its path shorter than root's or not)
+        if (l - 1 < rootlen && entered < 0) strcpy(cur, root);  // (a link at a mount's top: the mount, its path shorter than root's or not)
         char rest[4096];
         strlcpy(rest, link, sizeof rest);
         // append the remaining components
@@ -296,6 +387,7 @@ int resolve_at(const char *base_host, const char *guest, char *out, int follow, 
   }
   strlcpy(out, cur, 4096);
   ra_entered = entered;  // (the mount the walk ended in, for sys_resolved_place)
+  lk_kind = 1;
   return 0;
 }
 
@@ -588,7 +680,7 @@ int sys_fd_guest(int h, char *out, size_t n) {
 // /sys, the network's files): root's file there, or a mount's, is what the guest sees
 int sys_path_plain(const char *g) {
   return strcmp(g, "/proc") && strncmp(g, "/proc/", 6) && strcmp(g, "/dev") && strncmp(g, "/dev/", 5) && strcmp(g, "/sys") &&
-         strncmp(g, "/sys/", 5) && ((strcmp(g, "/etc/hosts") && strcmp(g, "/etc/resolv.conf")) || sys_mount_point(g));
+         strncmp(g, "/sys/", 5) && ((strcmp(g, "/etc/hosts") && strcmp(g, "/etc/resolv.conf")) || sys_net_file_mounted(g));
 }
 
 // whether a host path is the container's: under its root or in a mount (not dockless's /proc, a host device)
@@ -601,6 +693,125 @@ int sys_host_ours(const char *host) {
 int sys_mount_point(const char *g) {
   for (int k = 0; k < nmnt; k++) if (!strcmp(mnts[k].guest, g)) return 1;
   return 0;
+}
+
+// Where the entry the last at_path_w found at host path host is (its lookup's own: no second one), for a
+// call that removes or renames it: whether it is a mount's place (its guest path), the mount its parent is
+// in, and whether that one is read-only. A path neither walk saw (the engine's own files): root's, no place.
+void sys_lookup_place(const char *host, struct mtop *m) {
+  char g[4096];
+  int ok = lk_kind == 2 ? (strlcpy(g, lk_guest, sizeof g), 1) : lk_kind == 1 && !walk_guest(host, ra_entered >= 0 && under(host, mnts[ra_entered].host) ? ra_entered : -1, g, sizeof g);
+  memset(m, 0, sizeof *m);
+  m->host = host;
+  sys_place(ok ? g : NULL, m);
+}
+// the same from a canonical guest path g (a trailing slash or not; NULL: none): whether it is a mount's
+// place, the mount its parent is in (the entry's own for any other) and that one's read-only
+void sys_place(const char *g, struct mtop *m) {
+  m->pm = -1;
+  if (!g) return;
+  char c[4096];
+  size_t n = strlcpy(c, g, sizeof c);
+  if (n >= sizeof c) return;
+  while (n > 1 && c[n - 1] == '/') c[--n] = 0;
+  m->top = n > 1 && sys_mount_top(c);
+  if (m->top) {
+    m->tid = sys_guest_mount(c, NULL);
+    char *s = strrchr(c, '/');
+    s[s == c] = 0;
+  }
+  m->pm = sys_guest_mount(c, &m->pro);
+}
+// an entry at host path h that is not there: whether its parent is a directory (0), or the error the walk to
+// it gives (a missing directory on the way, a file as one)
+static int host_parent_err(const char *h) {
+  char d[4096];
+  struct stat st;
+  if (strlcpy(d, h, sizeof d) >= sizeof d) return -36;
+  char *s = strrchr(d, '/');
+  if (!s) return 0;
+  s[s == d] = 0;
+  return stat(d, &st) ? -lerr(errno) : S_ISDIR(st.st_mode) ? 0 : -20;
+}
+static void mtop_fill(struct mtop *m) {
+  struct stat st;
+  if (m->known || !m->host) return;
+  m->exists = !fstatat(AT_FDCWD, m->host, &st, NFA);
+  m->dir = m->exists && S_ISDIR(st.st_mode);
+  if (!m->exists) m->err = errno == ENOENT ? host_parent_err(m->host) : -lerr(errno);
+  m->known = 1;
+}
+// a name a call acts on (dirfd, guest): 0 when the walk to its parent finds directories all the way (the
+// name itself there or not), else that walk's error
+int sys_parent_err(int dirfd, const char *guest) {
+  char h[4096];
+  struct stat st;
+  if (sys_ov_on()) {
+    struct ovr o;
+    int r = ov_at(dirfd, guest, OV_ENTRY, &o);
+    if (r <= 0) return r;
+    if (!o.host[0]) return 0;
+    strlcpy(h, o.host, sizeof h);
+  } else {
+    int r = at_path(dirfd, guest, h, 0);
+    if (r) return r;
+  }
+  return !fstatat(AT_FDCWD, h, &st, NFA) ? 0 : errno == ENOENT ? host_parent_err(h) : -lerr(errno);
+}
+// unlink (dir: rmdir) of a mount's place, as Linux refuses it: EROFS in a read-only parent, ENOTDIR or
+// EISDIR by its type, else EBUSY (the Mac's file or directory there left as it is); 0: no mount's place
+int sys_busy_unlink(struct mtop *m, int dir) {
+  if (!m->top) return 0;
+  mtop_fill(m);
+  if (m->err) return m->err;
+  if (m->pro) return -30;
+  if (!m->exists) return -2;
+  if (dir && !m->dir) return -20;
+  if (!dir && m->dir) return -21;
+  return -16;
+}
+// rename (fl: RENAME_NOREPLACE 1, RENAME_EXCHANGE 2) when either name is a mount's place, in Linux's order:
+// EXDEV across mounts, EROFS, the names' own errors (a missing one, an existing one not to be replaced, a
+// trailing slash on what is no directory: ta, tb), nothing for the same entry, a type that does not fit,
+// then EBUSY. 1: neither is a mount's place
+int sys_busy_rename(struct mtop *a, struct mtop *b, int ta, int tb, unsigned fl) {
+  if (!a->top && !b->top) return 1;
+  mtop_fill(a);
+  mtop_fill(b);
+  if (a->err || b->err) return a->err ? a->err : b->err;  // (a walk's own error first: a missing directory on the way)
+  if (a->pm != b->pm) return -18;
+  if (a->pro) return -30;
+  if (!a->exists) return -2;
+  if ((fl & 2) && !b->exists) return -2;
+  if ((fl & 1) && b->exists) return -17;
+  if (!a->dir && (ta || (!(fl & 2) && tb))) return -20;
+  if (a->top && b->top && a->tid == b->tid) return 0;
+  if (!(fl & 2) && b->exists && a->dir != b->dir) return a->dir ? -20 : -21;
+  return -16;
+}
+
+// The last component of a path a call removes or renames, when it is no name: 1 ".", 2 "..", 3 the root
+// (only slashes), after the lookup of what it names (an error there first, as Linux's walk to the parent
+// gives it); 0 for a name
+int sys_last_dot(int dirfd, const char *guest) {
+  size_t n = strlen(guest);
+  while (n > 1 && guest[n - 1] == '/') n--;
+  size_t s = n;
+  while (s && guest[s - 1] != '/') s--;
+  int k = guest[0] == '/' && n == 1 ? 3 : n - s == 1 && guest[s] == '.' ? 1 : n - s == 2 && guest[s] == '.' && guest[s + 1] == '.' ? 2 : 0;
+  if (k == 0 || k == 3) return k;
+  struct stat st;
+  if (sys_ov_on()) {
+    struct ovr o;
+    int r = ov_at(dirfd, guest, 1, &o);
+    if (r < 0) return r;
+    if (r == 0) return o.where ? k : -2;
+    if (!o.host[0]) return k;
+    return stat(o.host, &st) ? -lerr(errno) : k;
+  }
+  char h[4096];
+  int r = at_path(dirfd, guest, h, 1);
+  return r ? r : stat(h, &st) ? -lerr(errno) : k;
 }
 
 // a guest path in a mount (canonical: no link, "." or ".." in it): its host path, the innermost mount's
@@ -660,6 +871,20 @@ int sys_create_slash(int dirfd, const char *guest) {
 __thread const char *dkl_cwd;  // in a VM: the host path of the current process's working directory
 __thread const char *dkl_gcwd;  // and its guest path (a directory mounted twice: the place the process is in)
 
+// the mount a relative walk from the working directory (host path cwd) or a descriptor's directory starts in
+// (their buffers in frames of their own, not below resolve_at's)
+__attribute__((noinline)) static int cwd_mount(const char *cwd) {
+  char gb[4096];
+  if (dkl_gcwd && dkl_gcwd[0] == '/') strlcpy(gb, dkl_gcwd, sizeof gb);
+  else host_to_guest(cwd, gb, sizeof gb);
+  return base_mount(cwd, gb[0] == '/' ? gb : NULL);
+}
+__attribute__((noinline)) static int fd_mount(int dirfd, const char *base) {
+  char b[4096];
+  sys_fd_place(dirfd, base, b, sizeof b);
+  return base_mount(base, b[0] == '/' ? b : NULL);
+}
+
 int sys_resolve(const char *guest, char *out, int follow) {
   if (sys_ov_on()) { int r = ov_host_path(-100, guest, follow, 0, out); if (r != 1) return r; }
   char cwd[4096];
@@ -670,6 +895,7 @@ int sys_resolve(const char *guest, char *out, int follow) {
     if (snprintf(g, sizeof g, "%s/%s", strcmp(dkl_gcwd, "/") ? dkl_gcwd : "", guest) >= (int)sizeof g) return -36;
     return resolve_at(cwd, g, out, follow, 0);
   }
+  if (guest[0] != '/' && nmnt) ra_enter_in = cwd_mount(cwd);  // (the mount the working directory is in, by its place)
   return resolve_at(cwd, guest, out, follow, 0);
 }
 
@@ -704,6 +930,7 @@ int at_path(int dirfd, const char *guest, char *out, int follow) {
     sys_fd_place(dirfd, base, b, sizeof b);
     if (b[0] == '/' && snprintf(g, sizeof g, "%s/%s", strcmp(b, "/") ? b : "", guest) < (int)sizeof g) return resolve_at(base, g, out, follow, 0);
   }
+  if (nmnt) ra_enter_in = fd_mount(dirfd, base);  // (the mount the descriptor's directory is in, by the place it was opened through)
   return resolve_at(base, guest, out, follow, 0);
 }
 // The resolved path is checked once and used later by the host call: a guest thread could swap a
@@ -761,6 +988,7 @@ int fd_read_only(int fd) {
 }
 // the same, for a call that changes what it names: EROFS inside a read-only mount
 int at_path_w(int dirfd, const char *guest, char *out, int follow) {
+  lk_kind = 0;
   int r = sys_ov_on() ? at_path_ov(dirfd, guest, out, follow, 1) : 2;
   if (r == 2) r = at_path(dirfd, guest, out, follow);
   int tro = 0;
@@ -806,6 +1034,10 @@ int64_t sys_guest_readlink(const char *guest, char *out, size_t n) {
     if (ir < 0) return ir;
     if (ir == 1 && o.host[0]) { strlcpy(host, o.host, sizeof host); walked = 1; }
     if (ir == 0 && o.where == 0) return -2;
+    if (ir == 0 && o.where == 1 && sys_ns_on()) {  // (a name store's link: in the store, no host object)
+      if (!S_ISLNK(o.ust.st_mode)) return -22;
+      return ns_readlink(ov_ns(), o.ust.st_ino, out, n);
+    }
     if (ir == 0 && o.where == 2) {
       if (!S_ISLNK(idx_mode(o.e))) return -22;
       size_t k;
