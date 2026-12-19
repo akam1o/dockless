@@ -1,0 +1,319 @@
+name: Linux conformance
+
+# gVisor's syscall tests (arm64, amd64) and LTP's syscalls tests (arm64, amd64, i386), each run on Linux, as the
+# baseline, and on dockless under the translator on a hosted macOS runner; the report counts the cases
+# that pass on Linux and not on dockless (scripts/conformance). A report, not a gate: the run fails only
+# when a suite cannot be built or run.
+#
+# Caches: each suite per architecture under a key of its pinned version (scripts/conformance/versions.sh)
+# and its build script, so it is built once until one of them changes; dockless under a key of its
+# sources. The jobs that use them restore them by the same keys; the suites' at a path relative to the
+# workspace and across OSes, so the macOS jobs find what the Linux ones saved.
+on:
+  push:
+    paths:
+      - .github/workflows/conformance.yml
+      - scripts/conformance/**
+  schedule:
+    - cron: '0 18 * * *'  # 03:00 in Japan
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: conformance-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # the shards per suite: the linux and dockless jobs' matrices list 0 to LINUX_SHARDS-1 and DOCKLESS_SHARDS-1
+  # (Linux runners run 20 at a time, macOS ones 5; on Linux some 8 tests a container: more of them in one
+  # leave something behind that in time takes the runner's agent down, though none does alone)
+  LINUX_SHARDS: 32
+  DOCKLESS_SHARDS: 4
+
+jobs:
+  suite:
+    name: Build ${{ matrix.suite }} ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { suite: gvisor, arch: arm64, runner: ubuntu-24.04-arm }
+          - { suite: gvisor, arch: amd64, runner: ubuntu-24.04 }
+          - { suite: ltp, arch: arm64, runner: ubuntu-24.04-arm }
+          - { suite: ltp, arch: amd64, runner: ubuntu-24.04 }
+          - { suite: ltp, arch: '386', runner: ubuntu-24.04 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: The built suite, from an earlier run
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: suite.tar.zst
+          enableCrossOsArchive: true
+          key: conformance-${{ matrix.suite }}-${{ matrix.arch }}-${{ hashFiles('scripts/conformance/versions.sh', format('scripts/conformance/build-{0}.sh', matrix.suite)) }}
+
+      - name: Room to build
+        # Bazel's output for every test is more than the root filesystem has free; /mnt has more.
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          if sudo mkdir -p /mnt/conformance 2>/dev/null; then
+            sudo chown "$(id -u):$(id -g)" /mnt/conformance
+            echo "WORK=/mnt/conformance" >> "$GITHUB_ENV"
+          fi
+          df -h / /mnt 2>/dev/null || true
+
+      - name: Build
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          scripts/conformance/build-${{ matrix.suite }}.sh "$RUNNER_TEMP/suite" ${{ matrix.arch }}
+          tar -C "$RUNNER_TEMP/suite" -cf - . | zstd -q -T0 -10 -o suite.tar.zst
+          ls -lh suite.tar.zst
+
+      - name: Keep the built suite
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: suite.tar.zst
+          enableCrossOsArchive: true
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+  linux:
+    name: Linux ${{ matrix.target.suite }} ${{ matrix.target.arch }} ${{ matrix.shard }}
+    needs: suite
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - { suite: gvisor, arch: arm64, runner: ubuntu-24.04-arm }
+          - { suite: gvisor, arch: amd64, runner: ubuntu-24.04 }
+          - { suite: ltp, arch: arm64, runner: ubuntu-24.04-arm }
+          - { suite: ltp, arch: amd64, runner: ubuntu-24.04 }
+          - { suite: ltp, arch: '386', runner: ubuntu-24.04 }
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]
+    runs-on: ${{ matrix.target.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: This week
+        id: week
+        run: echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+
+      - name: The baseline, from an earlier run
+        # Linux's results change with the suite, the way it is run, and the runner's kernel: run again when one
+        # of the first two changes, and once a week for the third
+        id: baseline
+        uses: actions/cache/restore@v4
+        with:
+          path: results
+          key: conformance-linux-${{ matrix.target.suite }}-${{ matrix.target.arch }}-${{ matrix.shard }}-${{ steps.week.outputs.week }}-${{ hashFiles('scripts/conformance/versions.sh', format('scripts/conformance/build-{0}.sh', matrix.target.suite), 'scripts/conformance/run.sh', 'scripts/conformance/run-in-container.sh', '.github/workflows/conformance.yml') }}
+
+      - name: The built suite
+        if: steps.baseline.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: suite.tar.zst
+          enableCrossOsArchive: true
+          key: conformance-${{ matrix.target.suite }}-${{ matrix.target.arch }}-${{ hashFiles('scripts/conformance/versions.sh', format('scripts/conformance/build-{0}.sh', matrix.target.suite)) }}
+          fail-on-cache-miss: true
+
+      - name: Run
+        # (one that goes on is stopped while the runner can still upload what it has)
+        if: steps.baseline.outputs.cache-hit != 'true'
+        timeout-minutes: 40
+        run: |
+          mkdir -p "$RUNNER_TEMP/suite" results
+          echo "kernel $(uname -r)" > results/host.txt
+          zstd -dc suite.tar.zst | tar -C "$RUNNER_TEMP/suite" -xf -
+          scripts/conformance/run.sh ${{ matrix.target.suite }} ${{ matrix.target.arch }} "$RUNNER_TEMP/suite" results ${{ matrix.shard }} "$LINUX_SHARDS"
+        env:
+          # a gVisor test is hung once it prints nothing for IDLE seconds: its case is noted and the rest run
+          # (a case that hangs on Linux is left out of the baseline, and on dockless is not run)
+          TIMEOUT: '900'
+          IDLE: '30'
+          # the runner has 4 CPUs and 16 GB: its agent keeps the rest. No core dumps: the host's handler (a
+          # pipe to apport) takes them outside the container's limits, and the tests crash processes on purpose.
+          LIMITS: --memory=6g --memory-swap=6g --pids-limit=4096 --cpus=3 --ulimit core=0
+          WATCH: '1'
+
+      - name: The results, readable
+        # (the container's root wrote them)
+        if: always() && steps.baseline.outputs.cache-hit != 'true'
+        run: sudo chown -R "$(id -u):$(id -g)" results 2>/dev/null; chmod -R a+rX results 2>/dev/null || true
+
+      - name: Keep the baseline
+        # (only a shard that ran to its end)
+        if: success() && steps.baseline.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: results
+          key: ${{ steps.baseline.outputs.cache-primary-key }}
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results-${{ matrix.target.suite }}-${{ matrix.target.arch }}-linux-${{ matrix.shard }}
+          path: results
+
+  dockless-build:
+    name: Build dockless
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: dockless, from an earlier run
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: bin/dockless
+          key: conformance-dockless-${{ hashFiles('Sources/**', 'Package.swift', 'Package.resolved', 'Makefile', 'signing/**') }}
+
+      - name: Build
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: make release
+
+      - name: Keep dockless
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: bin/dockless
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+  dockless:
+    name: dockless ${{ matrix.target.suite }} ${{ matrix.target.arch }} ${{ matrix.shard }}
+    # after Linux: only what passed there runs here (what fails on Linux says nothing about dockless, and
+    # what hangs there would cost each shard minutes a case)
+    needs: [suite, linux, dockless-build]
+    if: ${{ !cancelled() && needs.dockless-build.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - { suite: gvisor, arch: arm64 }
+          - { suite: gvisor, arch: amd64 }
+          - { suite: ltp, arch: arm64 }
+          - { suite: ltp, arch: amd64 }
+          - { suite: ltp, arch: '386' }
+        shard: [0, 1, 2, 3]
+    runs-on: xcode-27
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: dockless
+        uses: actions/cache/restore@v4
+        with:
+          path: bin/dockless
+          key: conformance-dockless-${{ hashFiles('Sources/**', 'Package.swift', 'Package.resolved', 'Makefile', 'signing/**') }}
+          fail-on-cache-miss: true
+
+      - name: The built suite
+        uses: actions/cache/restore@v4
+        with:
+          path: suite.tar.zst
+          enableCrossOsArchive: true
+          key: conformance-${{ matrix.target.suite }}-${{ matrix.target.arch }}-${{ hashFiles('scripts/conformance/versions.sh', format('scripts/conformance/build-{0}.sh', matrix.target.suite)) }}
+          fail-on-cache-miss: true
+
+      - name: What passed on Linux
+        uses: actions/download-artifact@v4
+        with:
+          pattern: results-${{ matrix.target.suite }}-${{ matrix.target.arch }}-linux-*
+          path: linux-results
+
+      - name: dockless serve, under the translator
+        # A hosted runner is a VM without nested virtualization: no Hypervisor.framework.
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/suite"
+          zstd -dc suite.tar.zst | tar -C "$RUNNER_TEMP/suite" -xf -
+          sh scripts/fetch-docker-tools.sh "$RUNNER_TEMP/tools"
+          export DOCKLESS_HOME="$RUNNER_TEMP/dockless-home" DOCKLESS_TRANSLATE=1
+          mkdir -p "$DOCKLESS_HOME"
+          nohup bin/dockless serve --socket "$RUNNER_TEMP/d.sock" --idle 36000 > "$RUNNER_TEMP/serve.log" 2>&1 &
+          for _ in $(seq 100); do [ -S "$RUNNER_TEMP/d.sock" ] && break; sleep 0.1; done
+          [ -S "$RUNNER_TEMP/d.sock" ] || { cat "$RUNNER_TEMP/serve.log"; exit 1; }
+          echo "DOCKER_HOST=unix://$RUNNER_TEMP/d.sock" >> "$GITHUB_ENV"
+          echo "DOCKER_CONFIG=$RUNNER_TEMP/tools/config" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+          mkdir -p "$RUNNER_TEMP/passing"
+          python3 scripts/conformance/report.py --passing ${{ matrix.target.suite }} linux-results "$RUNNER_TEMP/passing/passing.txt"
+          echo "PASSING=$RUNNER_TEMP/passing/passing.txt" >> "$GITHUB_ENV"
+
+      - name: Run
+        env:
+          # the translator is several times slower than a VM; x86 on FEX more so
+          TIMEOUT: '1800'
+          IDLE: '300'
+          LTP_TIMEOUT_MUL: '10'
+        run: |
+          scripts/conformance/run.sh ${{ matrix.target.suite }} ${{ matrix.target.arch }} "$RUNNER_TEMP/suite" results ${{ matrix.shard }} "$DOCKLESS_SHARDS"
+          bin/dockless version > results/host.txt
+
+      - name: The server's log
+        if: always()
+        run: cp "$RUNNER_TEMP/serve.log" results/serve.log 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results-${{ matrix.target.suite }}-${{ matrix.target.arch }}-dockless-${{ matrix.shard }}
+          path: results
+
+  report:
+    name: Report
+    needs: [linux, dockless]
+    if: always()
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: results-*
+          path: results
+
+      - name: Compare
+        run: |
+          python3 scripts/conformance/report.py results report
+          cat report/report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: report
+          path: report
+
+      - name: The report, on its issue
+        # (the nightly run's, on the default branch: one open issue labelled conformance-report, its
+        # description replaced each night, for those who read the repository and not the runs' artifacts,
+        # as an agent that picks a failure to fix; AGENTS.md)
+        if: github.event_name != 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - "$RUN" > body.md <<'PY'
+          import sys
+          md = open("report/report.md").read()
+          head = f"The nightly run's report, {sys.argv[1]} (every case in its report artifact's report.json).\n\n"
+          limit = 65000 - len(head) - 200  # an issue's description holds 65536 characters
+          if len(md) > limit:
+              md = md[:md.rfind("\n", 0, limit)] + "\n\n… cut here: the rest is in the run's report artifact.\n"
+          print(head + md)
+          PY
+          gh label create conformance-report --color ededed --description "The nightly conformance report" 2>/dev/null || true
+          n=$(gh issue list --label conformance-report --state open --json number --jq '.[0].number')
+          if [ -n "$n" ]; then
+            gh issue edit "$n" --body-file body.md
+          else
+            gh issue create --title "Linux conformance: the nightly report" --label conformance-report --body-file body.md
+          fi
