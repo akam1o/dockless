@@ -1221,6 +1221,13 @@ import Testing
 @Suite(.serialized, .root("rootfs-3")) struct ContainerTests3 {
     typealias F = Fixture
 
+    // clone's flag combinations Linux refuses (CLONE_THREAD without CLONE_SIGHAND, CLONE_SIGHAND without
+    // CLONE_VM): EINVAL, more times than there are ASIDs, none leaving an address space behind
+    @Test func cloneRefusesBadFlags() throws {
+        let r = try F.dockless(["/tmp/dockless-tests/cloneflags"], timeout: 60)
+        #expect(r.status == 0 && r.stdout == "cloneflags einval\n", "\(r.stderr)")
+    }
+
     // a misaligned exclusive load: SIGBUS, BUS_ADRALN (1), at that address
     @Test func misalignedExclusiveIsSIGBUS() throws {
         let r = try F.dockless(["/tmp/dockless-tests/unaligned"], timeout: 30)
