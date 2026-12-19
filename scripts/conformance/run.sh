@@ -28,7 +28,7 @@ done
 # The container's end is not waited for: once its script has written /r/.done, what a test left behind
 # (a process stuck in the kernel keeps a container from going) is left to the runner's end.
 name=conformance-$suite-$arch-$shard-$$
-rm -f "$results/.done"
+rm -f "$results/.done" "$results/complete"
 # shellcheck disable=SC2086
 # /tmp, where each test makes its directory, a tmpfs of 2 GB: a test that writes without end fills that, not
 # the runner's disk. No network but loopback: the packet and raw socket tests' packets otherwise reach the

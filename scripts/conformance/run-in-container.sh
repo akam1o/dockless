@@ -13,6 +13,7 @@
 set -u
 suite=$1 shard=$2 shards=$3
 tmo=${TIMEOUT:-900} idle_max=${IDLE:-120}
+rm -f /r/complete /r/.done  # (a results directory used before: its markers are not this run's)
 : > /r/status.txt
 
 # COMMAND... in a directory of its own (as gVisor's runner and LTP's give each test), its output to LOG;
@@ -50,7 +51,7 @@ supervised() {
 # cases that passed on Linux, a line per test: the test, then its cases joined by colons), only those.
 gvisor_test() {
   local t=$1 bin=/c/runfiles/_main/test/syscalls/linux/$1
-  local n=0 hangs=0 rc start=$(date +%s) part=/tmp/part.log hung base done filter todo=""
+  local n=0 hangs=0 rc itself start=$(date +%s) part=/tmp/part.log hung base done filter todo=""
   if [ -f /p/passing.txt ]; then
     todo=$(awk -v t="$t" '$1 == t { print $2 }' /p/passing.txt | tr ':' '\n' | grep -v '^$')
     [ -n "$todo" ] || return 0  # nothing of it passed on Linux
@@ -69,18 +70,26 @@ gvisor_test() {
     hung=$(grep -aE '^\[ RUN      \] ' "$part" | tail -1 | sed 's/^\[ RUN      \] //')
     [ -n "$hung" ] || break  # died before its first case
     # (a case that had finished hung or died after its result: between cases; the run goes on past it)
-    grep -aE '^\[ +(OK|FAILED|SKIPPED) +\] ' "$part" | grep -aqE "\] ${hung//./\\.}(,| \()" ||
+    if grep -aE '^\[ +(OK|FAILED|SKIPPED) +\] ' "$part" | grep -aqE "\] ${hung//./\\.}(,| \()"; then
+      itself=""
+    else
+      itself=1
       echo "$hung $rc" >> "/r/$t.died"
+    fi
     # (a parameterized case's line has ", where GetParam() = ..." between its name and its time)
     done=$( (grep -aE '^\[ +(OK|FAILED|SKIPPED) +\] [^ ,]+(, where .*)? \([0-9]+ ms\)$' "$part" | sed -E 's/^\[[^]]*\] ([^ ,]+).*/\1/'; echo "$hung"))
-    # (a parameterized case that hung: its other parameters are taken to hang alike, and not run; the
-    # report counts them with it. Its name has its parameter's after a slash past the test's name, a
-    # number or a name: Prefix/Suite.Test/3, Prefix/Suite.Test/ListenV4Any_ConnectV4Any)
+    # (a parameterized case that itself hung or died: its other parameters are taken to do alike, and not
+    # run; the report counts them with it. Its name has its parameter's after a slash past the test's name,
+    # a number or a name: Prefix/Suite.Test/3, Prefix/Suite.Test/ListenV4Any_ConnectV4Any)
     base=$hung
-    case "$hung" in *.*/*) case "${hung#*.}" in */*) base=${hung%/*} ;; esac ;; esac
+    if [ -n "$itself" ]; then
+      case "$hung" in *.*/*) case "${hung#*.}" in */*) base=${hung%/*} ;; esac ;; esac
+    fi
     if [ -n "$todo" ]; then
       printf '%s\n' "$done" > /tmp/done.txt
-      todo=$(printf '%s\n' "$todo" | grep -avxF -f /tmp/done.txt | { [ "$base" = "$hung" ] && cat || grep -avF "$base/"; } || true)
+      # (its siblings: the cases that start with its name and a slash, not those that merely contain it)
+      todo=$(printf '%s\n' "$todo" | grep -avxF -f /tmp/done.txt |
+        { [ "$base" = "$hung" ] && cat || awk -v b="$base/" 'index($0, b) != 1'; } || true)
       [ -n "$todo" ] || break
       filter=--gtest_filter=$(printf '%s\n' "$todo" | paste -sd:)
     else

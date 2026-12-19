@@ -110,7 +110,7 @@ def compare(base, dcases, dtests):
 def passing(suite, arch, root, out):
     """What passed on Linux, for run-in-container.sh's /p/passing.txt: gVisor's a line per test (the test,
     then its cases joined by colons), LTP's a name a line."""
-    dirs = [os.path.join(root, e) for e in sorted(os.listdir(root))
+    dirs = [os.path.join(root, e) for e in (sorted(os.listdir(root)) if os.path.isdir(root) else [])
             if re.fullmatch(rf"results-{suite}-{arch}-linux(?:-\d+)?", e)]
     cases, _ = load(dirs, suite)
     by_test = defaultdict(list)
@@ -133,7 +133,8 @@ def main():
     os.makedirs(out, exist_ok=True)
     runs = defaultdict(lambda: {"linux": [], "dockless": []})
     shards = defaultdict(set)  # (suite, arch, side): the shards that ran to their end
-    for entry in sorted(os.listdir(root)):
+    # (no results at all, as when no shard uploaded any: an empty directory, all of it missing)
+    for entry in sorted(os.listdir(root)) if os.path.isdir(root) else []:
         m = re.fullmatch(r"results-(\w+)-(\w+)-(linux|dockless)(?:-(\d+))?", entry)
         if m:
             runs[(m.group(1), m.group(2))][m.group(3)].append(os.path.join(root, entry))
@@ -191,7 +192,9 @@ def main():
         }
         details.append(f"## {suite} {arch}")
         details.append("")
-        if not lost:
+        if not base:
+            details.append("No baseline: nothing of it passed on Linux in this run, so nothing was measured.")
+        elif not lost:
             details.append("Everything that passes on Linux passes on dockless.")
         else:
             details.append("| test | cases lost | why (first cases) |")
