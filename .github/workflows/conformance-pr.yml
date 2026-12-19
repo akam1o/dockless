@@ -8,7 +8,8 @@ name: Conformance claims
 #
 # Those tests alone run on Linux, then the claimed cases that pass there run on dockless built from the
 # pull request (macOS runner, the translator), and the check fails unless each of them passes. The result
-# is the job's summary and a comment on the pull request. Without a claim, nothing runs.
+# is the job's summary and a comment on the pull request. Without a claim, nothing runs (a comment from
+# claims since removed says so).
 #
 # The suites come from the nightly workflow's cache (conformance.yml); built here when it has none yet.
 on:
@@ -152,7 +153,9 @@ jobs:
   dockless:
     name: dockless ${{ matrix.target.suite }} ${{ matrix.target.arch }}
     needs: [plan, linux, dockless-build]
-    if: needs.plan.outputs.any == 'true'
+    # (each target on its own: one whose Linux job failed has no results, which claims.py says, and does
+    # not keep the others from running)
+    if: always() && needs.plan.outputs.any == 'true' && needs.dockless-build.result == 'success'
     strategy:
       fail-fast: false
       matrix:
@@ -177,6 +180,7 @@ jobs:
 
       - name: What passed on Linux
         uses: actions/download-artifact@v4
+        continue-on-error: true
         with:
           name: results-${{ matrix.target.suite }}-${{ matrix.target.arch }}-linux
           path: linux-results/results-${{ matrix.target.suite }}-${{ matrix.target.arch }}-linux
@@ -196,7 +200,7 @@ jobs:
           echo "DOCKER_HOST=unix://$RUNNER_TEMP/d.sock" >> "$GITHUB_ENV"
           echo "DOCKER_CONFIG=$RUNNER_TEMP/tools/config" >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
-          mkdir -p "$RUNNER_TEMP/passing"
+          mkdir -p "$RUNNER_TEMP/passing" linux-results
           python3 scripts/conformance/claims.py passing claims.txt ${{ matrix.target.suite }} ${{ matrix.target.arch }} linux-results "$RUNNER_TEMP/passing/passing.txt"
           echo "PASSING=$RUNNER_TEMP/passing/passing.txt" >> "$GITHUB_ENV"
 
@@ -223,7 +227,7 @@ jobs:
   check:
     name: Check the claims
     needs: [plan, linux, dockless]
-    if: always() && needs.plan.outputs.any == 'true'
+    if: always()
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -232,20 +236,35 @@ jobs:
       - uses: actions/checkout@v7
 
       - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.any == 'true'
         with:
           name: claims
 
       - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.any == 'true'
         with:
           pattern: results-*
           path: results
 
       - name: Check
         id: check
+        env:
+          ANY: ${{ needs.plan.outputs.any }}
+          PLAN: ${{ needs.plan.result }}
         run: |
           set +e
-          python3 scripts/conformance/claims.py check claims.txt results claims.md
-          rc=$?
+          if [ "$PLAN" != success ]; then
+            printf '## Conformance claims\n\nThe `Conformance:` lines could not be read: the Claims job says which.\n' > claims.md
+            rc=1
+          elif [ "$ANY" != true ]; then
+            # (no claims: a comment left from claims since removed says so, and no comment is made otherwise)
+            printf '## Conformance claims\n\nThis pull request claims nothing now.\n' > claims.md
+            echo "update-only=true" >> "$GITHUB_OUTPUT"
+            rc=0
+          else
+            python3 scripts/conformance/claims.py check claims.txt results claims.md
+            rc=$?
+          fi
           cat claims.md >> "$GITHUB_STEP_SUMMARY"
           exit $rc
 
@@ -257,12 +276,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          UPDATE_ONLY: ${{ steps.check.outputs.update-only }}
         run: |
           { echo '<!-- conformance-claims -->'; cat claims.md; echo; echo "[The run]($RUN)"; } > comment.md
           id=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate \
             --jq '.[] | select(.body | startswith("<!-- conformance-claims -->")) | .id' | head -1)
           if [ -n "$id" ]; then
             gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F body=@comment.md > /dev/null
-          else
+          elif [ "$UPDATE_ONLY" != true ]; then
             gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body-file comment.md
           fi

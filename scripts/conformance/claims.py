@@ -9,7 +9,7 @@ SUITE is gvisor or ltp, ARCH arm64, amd64 or 386 (386: LTP's only), TEST a test 
 binary, as socket_ip_udp_loopback_test; LTP's name in runtest/syscalls, as accept01), CASES (gVisor's
 only) googletest's patterns joined by colons, as AllUDPSockets/*:AllUDPSockets/AllSocketPairTest.Foo/0;
 none is every case. A claim covers the cases it names that pass on Linux; it holds when each of them
-passes on dockless.
+passes on dockless. A line that starts with "Conformance:" and is not a claim is an error.
 
     claims.py parse BODY_FILE CLAIMS_FILE      the claims to CLAIMS_FILE; to stdout, the workflow's outputs
                                                (targets: a JSON list of {suite, arch, runner, only})
@@ -17,6 +17,8 @@ passes on dockless.
                                                run-in-container.sh's /p/passing.txt for the claimed cases
     claims.py check CLAIMS_FILE RESULTS_DIR OUT_FILE
                                                whether they hold, in Markdown; exits 1 when one does not
+                                               (or a side's results are missing or cut short: an
+                                               infrastructure failure, not a verdict on the claim)
 """
 import fnmatch
 import importlib.util
@@ -33,6 +35,12 @@ spec.loader.exec_module(report)
 RUNNERS = {"arm64": "ubuntu-24.04-arm", "amd64": "ubuntu-24.04", "386": "ubuntu-24.04"}
 SUITE_ARCHS = {"gvisor": {"arm64", "amd64"}, "ltp": {"arm64", "amd64", "386"}}
 CLAIM = re.compile(r"^\s*Conformance:\s*(\S+)\s+(\S+)\s+(\S+)(?:\s+(\S+))?\s*$", re.IGNORECASE)
+CLAIMISH = re.compile(r"^\s*Conformance:", re.IGNORECASE)
+COMMENT_BUDGET = 60000  # a comment holds 65536 characters; the rest of it, the workflow's
+
+
+class Missing(Exception):
+    """A side's results that are not there, or a run cut short."""
 
 
 def read(path):
@@ -48,8 +56,11 @@ def read(path):
 def parse(body, out):
     claims, errors = [], []
     for line in open(body, errors="replace"):
-        m = CLAIM.match(line.strip().strip("`"))
+        text = line.strip().strip("`")
+        m = CLAIM.match(text)
         if not m:
+            if CLAIMISH.match(text):
+                errors.append(f"{text}: not SUITE ARCH TEST [CASES]")
             continue
         suite, arch, test, cases = m.group(1).lower(), m.group(2), m.group(3), m.group(4)
         if arch not in SUITE_ARCHS.get(suite, ()):
@@ -83,15 +94,28 @@ def covers(claims, suite, arch, test, case):
     return False
 
 
+def side_dirs(root, suite, arch, side):
+    """SIDE's results for SUITE on ARCH, each run to its end (run-in-container.sh's complete), or Missing."""
+    dirs = [os.path.join(root, e) for e in sorted(os.listdir(root)) if os.path.isdir(os.path.join(root, e))
+            and re.fullmatch(rf"results-{suite}-{arch}-{side}(?:-\d+)?", e)] if os.path.isdir(root) else []
+    if not dirs:
+        raise Missing(f"no {side} results for {suite} {arch}")
+    short = [d for d in dirs if not os.path.exists(os.path.join(d, "complete"))]
+    if short:
+        raise Missing(f"the {side} run of {suite} {arch} was cut short")
+    return dirs
+
+
 def linux_passes(claims, suite, arch, root):
-    dirs = [os.path.join(root, e) for e in sorted(os.listdir(root))
-            if re.fullmatch(rf"results-{suite}-{arch}-linux(?:-\d+)?", e)]
-    cases, _ = report.load(dirs, suite)
+    cases, _ = report.load(side_dirs(root, suite, arch, "linux"), suite)
     return sorted(k for k, s in cases.items() if s == "pass" and covers(claims, suite, arch, k[0], k[1] or "*"))
 
 
 def passing(claims_file, suite, arch, root, out):
-    base = linux_passes(read(claims_file), suite, arch, root)
+    try:
+        base = linux_passes(read(claims_file), suite, arch, root)
+    except Missing as e:
+        sys.exit(f"claims.py: {e}")
     by_test = defaultdict(list)
     for test, case in base:
         by_test[test].append(case)
@@ -107,14 +131,21 @@ def check(claims_file, root, out):
           "The cases this pull request says now pass on dockless (its `Conformance:` lines) that pass on Linux, "
           "run on dockless built from it (macOS runner, the translator).", "",
           "| claim | pass on Linux | pass on dockless | |", "|---|---:|---:|---|"]
-    failed, notes = False, []
+    failed, notes, infra = False, [], []
     for suite, arch in sorted({(c[0], c[1]) for c in claims}):
-        base = linux_passes(claims, suite, arch, root)
-        dirs = [os.path.join(root, e) for e in sorted(os.listdir(root))
-                if re.fullmatch(rf"results-{suite}-{arch}-dockless(?:-\d+)?", e)]
-        dcases, dtests = report.load(dirs, suite)
+        mine_claims = [c for c in claims if (c[0], c[1]) == (suite, arch)]
+        try:
+            base = linux_passes(claims, suite, arch, root)
+            dcases, dtests = report.load(side_dirs(root, suite, arch, "dockless"), suite)
+        except Missing as e:
+            failed = True
+            infra.append(str(e))
+            for c in mine_claims:
+                label = f"`{suite} {arch} {c[2]}" + ("" if c[3] == ["*"] else " " + ":".join(c[3])) + "`"
+                md.append(f"| {label} | | | not checked: {e} |")
+            continue
         results = list(report.compare(base, dcases, dtests))
-        for c in [c for c in claims if (c[0], c[1]) == (suite, arch)]:
+        for c in mine_claims:
             mine = [(k, s) for k, s in results if covers([c], suite, arch, k[0], k[1] or "*")]
             ok = sum(1 for _, s in mine if s == "pass")
             label = f"`{suite} {arch} {c[2]}" + ("" if c[3] == ["*"] else " " + ":".join(c[3])) + "`"
@@ -127,12 +158,25 @@ def check(claims_file, root, out):
                 notes.append((label, [(k[1] or k[0], s) for k, s in mine if s != "pass"]))
             failed |= verdict != "holds"
             md.append(f"| {label} | {len(mine)} | {ok} | {verdict} |")
+    if infra:
+        end = ("A side's results are missing or cut short (" + "; ".join(infra) + "): an infrastructure failure, "
+               "not a verdict on the claims. The check fails; run it again.")
+    else:
+        end = "Every claim holds." if not failed else "A claim does not hold: the check fails."
+    # (the cases each claim lost, as many as the comment holds)
+    budget = COMMENT_BUDGET - len("\n".join(md)) - len(end) - 200
     for label, lost in notes:
-        md += ["", f"### {label}", "", "| case | on dockless |", "|---|---|"]
-        md += [f"| {case} | {s} |" for case, s in lost[:50]]
+        part = ["", f"### {label}", "", "| case | on dockless |", "|---|---|"]
+        part += [f"| {case} | {s} |" for case, s in lost[:50]]
         if len(lost) > 50:
-            md.append(f"| … {len(lost) - 50} more | |")
-    md += ["", "Every claim holds." if not failed else "A claim does not hold: the check fails."]
+            part.append(f"| … {len(lost) - 50} more | |")
+        text = "\n".join(part)
+        if len(text) > budget:
+            md += ["", "… the other claims' cases are in the run's results."]
+            break
+        md += part
+        budget -= len(text) + 1
+    md += ["", end]
     open(out, "w").write("\n".join(md) + "\n")
     print("\n".join(md))
     sys.exit(1 if failed else 0)
