@@ -30,6 +30,8 @@ jobs:
     outputs:
       targets: ${{ steps.parse.outputs.targets }}
       any: ${{ steps.parse.outputs.any }}
+      # (true: a Conformance: line is not a claim; the job's other failures are the infrastructure's)
+      unreadable: ${{ steps.parse.outputs.unreadable }}
     steps:
       - uses: actions/checkout@v7
 
@@ -39,13 +41,22 @@ jobs:
           BODY: ${{ github.event.pull_request.body }}
         run: |
           printf '%s\n' "$BODY" > body.md
-          python3 scripts/conformance/claims.py parse body.md claims.txt >> "$GITHUB_OUTPUT"
+          : > errors.txt
+          if ! python3 scripts/conformance/claims.py parse body.md claims.txt >> "$GITHUB_OUTPUT" 2> errors.txt; then
+            cat errors.txt >&2
+            echo "unreadable=true" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
           cat claims.txt
 
       - uses: actions/upload-artifact@v4
+        if: always() && steps.parse.outcome != 'skipped'
         with:
           name: claims
-          path: claims.txt
+          path: |
+            claims.txt
+            errors.txt
+          if-no-files-found: ignore
 
   linux:
     name: Linux ${{ matrix.target.suite }} ${{ matrix.target.arch }}
@@ -153,9 +164,9 @@ jobs:
   dockless:
     name: dockless ${{ matrix.target.suite }} ${{ matrix.target.arch }}
     needs: [plan, linux, dockless-build]
-    # (each target on its own: one whose Linux job failed has no results, which claims.py says, and does
-    # not keep the others from running)
-    if: always() && needs.plan.outputs.any == 'true' && needs.dockless-build.result == 'success'
+    # (each target on its own: one whose Linux job failed does not keep the others from running; not once
+    # the run is cancelled, as when a newer push supersedes it)
+    if: ${{ !cancelled() && needs.plan.outputs.any == 'true' && needs.dockless-build.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -179,8 +190,8 @@ jobs:
           name: claims
 
       - name: What passed on Linux
+        # (a target whose Linux results did not come stops here; the check calls that the infrastructure's)
         uses: actions/download-artifact@v4
-        continue-on-error: true
         with:
           name: results-${{ matrix.target.suite }}-${{ matrix.target.arch }}-linux
           path: linux-results/results-${{ matrix.target.suite }}-${{ matrix.target.arch }}-linux
@@ -227,7 +238,7 @@ jobs:
   check:
     name: Check the claims
     needs: [plan, linux, dockless]
-    if: always()
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -236,7 +247,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - uses: actions/download-artifact@v4
-        if: needs.plan.outputs.any == 'true'
+        if: needs.plan.outputs.any == 'true' || needs.plan.outputs.unreadable == 'true'
         with:
           name: claims
 
@@ -251,11 +262,17 @@ jobs:
         env:
           ANY: ${{ needs.plan.outputs.any }}
           PLAN: ${{ needs.plan.result }}
+          UNREADABLE: ${{ needs.plan.outputs.unreadable }}
         run: |
           set +e
-          if [ "$PLAN" != success ]; then
-            printf '## Conformance claims\n\nThe `Conformance:` lines could not be read: the Claims job says which.\n' > claims.md
+          if [ "$UNREADABLE" = true ]; then
+            { printf '## Conformance claims\n\nThese `Conformance:` lines are not claims (`SUITE ARCH TEST [CASES]`):\n\n'
+              sed -e 's/^::error:://' -e 's/^/- /' errors.txt; } > claims.md
             rc=1
+          elif [ "$PLAN" != success ]; then
+            # (the Claims job failed on its own, as a checkout that did not come: nothing to say on the claims)
+            echo "::error::the Claims job failed; run it again"
+            exit 1
           elif [ "$ANY" != true ]; then
             # (no claims: a comment left from claims since removed says so, and no comment is made otherwise)
             printf '## Conformance claims\n\nThis pull request claims nothing now.\n' > claims.md

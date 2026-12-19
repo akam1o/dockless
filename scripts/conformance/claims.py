@@ -100,7 +100,8 @@ def side_dirs(root, suite, arch, side):
             and re.fullmatch(rf"results-{suite}-{arch}-{side}(?:-\d+)?", e)] if os.path.isdir(root) else []
     if not dirs:
         raise Missing(f"no {side} results for {suite} {arch}")
-    short = [d for d in dirs if not os.path.exists(os.path.join(d, "complete"))]
+    short = [d for d in dirs if not (os.path.exists(os.path.join(d, "complete"))
+                                     and os.path.exists(os.path.join(d, "status.txt")))]
     if short:
         raise Missing(f"the {side} run of {suite} {arch} was cut short")
     return dirs
@@ -131,7 +132,7 @@ def check(claims_file, root, out):
           "The cases this pull request says now pass on dockless (its `Conformance:` lines) that pass on Linux, "
           "run on dockless built from it (macOS runner, the translator).", "",
           "| claim | pass on Linux | pass on dockless | |", "|---|---:|---:|---|"]
-    failed, notes, infra = False, [], []
+    failed, refuted, notes, infra = False, False, [], []
     for suite, arch in sorted({(c[0], c[1]) for c in claims}):
         mine_claims = [c for c in claims if (c[0], c[1]) == (suite, arch)]
         try:
@@ -157,12 +158,29 @@ def check(claims_file, root, out):
                 verdict = "does not hold"
                 notes.append((label, [(k[1] or k[0], s) for k, s in mine if s != "pass"]))
             failed |= verdict != "holds"
+            refuted |= verdict != "holds"
             md.append(f"| {label} | {len(mine)} | {ok} | {verdict} |")
+    ends = []
+    if refuted:
+        ends.append("A claim does not hold: the check fails.")
     if infra:
-        end = ("A side's results are missing or cut short (" + "; ".join(infra) + "): an infrastructure failure, "
-               "not a verdict on the claims. The check fails; run it again.")
-    else:
-        end = "Every claim holds." if not failed else "A claim does not hold: the check fails."
+        ends.append("A side's results are missing or cut short (" + "; ".join(infra) + "): an infrastructure "
+                    "failure, not a verdict on those claims" + ("" if refuted else ". The check fails; run it again")
+                    + ".")
+    end = " ".join(ends) or "Every claim holds."
+    full = md + ["", end]
+    # (the table, as many rows as the comment holds: a description may claim hundreds; the log has it all)
+    head = md[:6]
+    rows = md[6:]
+    room = COMMENT_BUDGET // 2 - len("\n".join(head))
+    kept = []
+    for r in rows:
+        if room - len(r) - 1 < 0:
+            kept.append(f"| … {len(rows) - len(kept)} more claims: the Check job's log has them all | | | |")
+            break
+        kept.append(r)
+        room -= len(r) + 1
+    md = head + kept
     # (the cases each claim lost, as many as the comment holds)
     budget = COMMENT_BUDGET - len("\n".join(md)) - len(end) - 200
     for label, lost in notes:
@@ -178,7 +196,7 @@ def check(claims_file, root, out):
         budget -= len(text) + 1
     md += ["", end]
     open(out, "w").write("\n".join(md) + "\n")
-    print("\n".join(md))
+    print("\n".join(full))
     sys.exit(1 if failed else 0)
 
 
