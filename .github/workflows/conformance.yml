@@ -127,6 +127,9 @@ jobs:
         if: steps.baseline.outputs.cache-hit != 'true'
         timeout-minutes: 40
         run: |
+          # (the runner's core_pattern pipes to apport, and a piped core dump is not held to RLIMIT_CORE: a
+          # plain file name is, so --ulimit core=0 stops them)
+          echo core | sudo tee /proc/sys/kernel/core_pattern > /dev/null
           mkdir -p "$RUNNER_TEMP/suite" results
           echo "kernel $(uname -r)" > results/host.txt
           zstd -dc suite.tar.zst | tar -C "$RUNNER_TEMP/suite" -xf -
@@ -136,8 +139,8 @@ jobs:
           # (a case that hangs on Linux is left out of the baseline, and on dockless is not run)
           TIMEOUT: '900'
           IDLE: '30'
-          # the runner has 4 CPUs and 16 GB: its agent keeps the rest. No core dumps: the host's handler (a
-          # pipe to apport) takes them outside the container's limits, and the tests crash processes on purpose.
+          # the runner has 4 CPUs and 16 GB: its agent keeps the rest. No core dumps (the core_pattern above):
+          # the tests crash processes on purpose.
           LIMITS: --memory=6g --memory-swap=6g --pids-limit=4096 --cpus=3 --ulimit core=0
           WATCH: '1'
 
@@ -243,7 +246,7 @@ jobs:
           echo "DOCKER_CONFIG=$RUNNER_TEMP/tools/config" >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
           mkdir -p "$RUNNER_TEMP/passing"
-          python3 scripts/conformance/report.py --passing ${{ matrix.target.suite }} linux-results "$RUNNER_TEMP/passing/passing.txt"
+          python3 scripts/conformance/report.py --passing ${{ matrix.target.suite }} ${{ matrix.target.arch }} linux-results "$RUNNER_TEMP/passing/passing.txt"
           echo "PASSING=$RUNNER_TEMP/passing/passing.txt" >> "$GITHUB_ENV"
 
       - name: Run
@@ -283,8 +286,11 @@ jobs:
           path: results
 
       - name: Compare
+        # (with the shards each side should have: one missing or cut short is listed, and a dockless one keeps
+        # the report from its issue)
         run: |
-          python3 scripts/conformance/report.py results report
+          python3 scripts/conformance/report.py results report --expect "$LINUX_SHARDS" "$DOCKLESS_SHARDS" \
+            gvisor-arm64 gvisor-amd64 ltp-arm64 ltp-amd64 ltp-386
           cat report/report.md >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
@@ -295,12 +301,17 @@ jobs:
       - name: The report, on its issue
         # (the nightly run's, on the default branch: one open issue labelled conformance-report, its
         # description replaced each night, for those who read the repository and not the runs' artifacts,
-        # as an agent that picks a failure to fix; AGENTS.md)
+        # as an agent that picks a failure to fix; AGENTS.md. Only a complete report: when a dockless shard
+        # failed, the issue keeps the last one)
         if: github.event_name != 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
         env:
           GH_TOKEN: ${{ github.token }}
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
+          if [ "$(cat report/complete)" != true ]; then
+            echo "::warning::a dockless shard is missing or was cut short: the issue keeps its last report"
+            exit 0
+          fi
           python3 - "$RUN" > body.md <<'PY'
           import sys
           md = open("report/report.md").read()

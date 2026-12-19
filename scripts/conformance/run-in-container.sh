@@ -3,6 +3,8 @@
 #   /r/status.txt   a line per test: name, exit status (124: timed out or hung), seconds
 #   /r/NAME.log     the test's output (gVisor's: googletest's lines, every run of it one after another)
 #   /r/NAME.died    gVisor's: the cases that hung or killed the test, a line each: case, exit status
+#   /r/complete     written last, when every test of the shard has run (the report counts a shard
+#                   without it as incomplete; /r/.done, the same, is what run.sh waits for)
 #
 #   run-in-container.sh gvisor|ltp SHARD SHARDS     (/p/passing.txt, if there: only what passed on Linux)
 # ONLY: test names, space-separated, to run those alone (any shard).
@@ -19,6 +21,8 @@ supervised() {
   local log=$1 idle=$2; shift 2
   local tmp pid size last=-1 quiet=0
   tmp=$(mktemp -d /tmp/t.XXXXXX)
+  # (open to every user, as /tmp is: a test that drops to nobody still writes in its TMPDIR)
+  chmod 1777 "$tmp"
   (cd "$tmp" && TEST_TMPDIR=$tmp TMPDIR=$tmp exec timeout -k 10 "$tmo" "$@" </dev/null >"$log" 2>&1) &
   pid=$!
   if [ "$idle" -gt 0 ]; then
@@ -55,6 +59,7 @@ gvisor_test() {
     filter=""
   fi
   : > "/r/$t.log"
+  rm -f "/r/$t.died"
   while :; do
     supervised "$part" "$idle_max" "$bin" ${filter:+"$filter"}
     rc=$?
@@ -69,9 +74,10 @@ gvisor_test() {
     # (a parameterized case's line has ", where GetParam() = ..." between its name and its time)
     done=$( (grep -aE '^\[ +(OK|FAILED|SKIPPED) +\] [^ ,]+(, where .*)? \([0-9]+ ms\)$' "$part" | sed -E 's/^\[[^]]*\] ([^ ,]+).*/\1/'; echo "$hung"))
     # (a parameterized case that hung: its other parameters are taken to hang alike, and not run; the
-    # report counts them with it)
+    # report counts them with it. Its name has its parameter's after a slash past the test's name, a
+    # number or a name: Prefix/Suite.Test/3, Prefix/Suite.Test/ListenV4Any_ConnectV4Any)
     base=$hung
-    case "$hung" in */[0-9]*) [ "${hung##*/}" -eq "${hung##*/}" ] 2>/dev/null && base=${hung%/*} ;; esac
+    case "$hung" in *.*/*) case "${hung#*.}" in */*) base=${hung%/*} ;; esac ;; esac
     if [ -n "$todo" ]; then
       printf '%s\n' "$done" > /tmp/done.txt
       todo=$(printf '%s\n' "$todo" | grep -avxF -f /tmp/done.txt | { [ "$base" = "$hung" ] && cat || grep -avF "$base/"; } || true)
@@ -112,14 +118,26 @@ picked() {
   [ $((i % shards)) -eq "$shard" ]
 }
 
+# (the suite's list of tests missing is a broken suite, not a shard without tests: no results, no
+# complete, and the job fails rather than keep an empty baseline)
+case "$suite" in
+  gvisor) list=/c/tests.txt ;;
+  ltp) list=/c/runtest/syscalls ;;
+  *) echo "run-in-container: $suite is not a suite" >&2; exit 2 ;;
+esac
+[ -s "$list" ] || { echo "run-in-container: no $list" >&2; exit 2; }
+
 i=0
 case "$suite" in
   gvisor)
     export TEST_SRCDIR=/c/runfiles
+    # what the platform offers, as gVisor's runner tells its tests (test/util/platform_util.cc, which
+    # aborts a test that asks without it): on Linux, everything, as gVisor's "native" platform says
+    export GVISOR_PLATFORM_SUPPORT=32BIT:TRUE,ALIGNMENT_CHECK:TRUE,INT3:TRUE,MULTIPROCESS:TRUE,POINTER_AUTH:TRUE,VSYSCALL:TRUE
     while read -r t; do
       picked "$t" && gvisor_test "$t"
       i=$((i + 1))
-    done < /c/tests.txt
+    done < "$list"
     ;;
   ltp)
     export LTPROOT=/c PATH=/c/testcases/bin:$PATH
@@ -129,11 +147,11 @@ case "$suite" in
         ltp_test "$name" "$cmd"
       fi
       i=$((i + 1))
-    done < /c/runtest/syscalls
+    done < "$list"
     ;;
-  *) echo "run-in-container: $suite is not a suite" >&2; exit 2 ;;
 esac
 # (a test may change its umask or its files' modes: the runner, not root, uploads the results)
 chmod -R a+rX /r 2>/dev/null
+: > /r/complete
 : > /r/.done
 exit 0

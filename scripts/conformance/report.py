@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
 """Compares the conformance run's results on dockless with Linux's, case by case.
 
-    scripts/conformance/report.py RESULTS_DIR OUT_DIR
-    scripts/conformance/report.py --passing SUITE LINUX_RESULTS_DIR OUT_FILE   (what passed on Linux)
+    scripts/conformance/report.py RESULTS_DIR OUT_DIR [--expect LINUX_SHARDS DOCKLESS_SHARDS SUITE-ARCH...]
+    scripts/conformance/report.py --passing SUITE ARCH LINUX_RESULTS_DIR OUT_FILE   (what passed on Linux)
 
 RESULTS_DIR holds a directory per run (the workflow's artifacts): results-SUITE-ARCH-linux-SHARD and
 results-SUITE-ARCH-dockless-SHARD, each with run-in-container.sh's status.txt and the tests' output.
 What passes on Linux is what dockless is measured against: a case Linux fails or skips (in the same
 container, on the runner's kernel) says nothing about dockless. OUT_DIR gets report.md (also the job's
 summary) and report.json, every case that passed on Linux and not on dockless with why.
+
+With --expect, each SUITE-ARCH is to have LINUX_SHARDS shards on Linux and DOCKLESS_SHARDS on dockless, each
+run to its end (run-in-container.sh's `complete`). A dockless shard missing or cut short would count what
+it did not run as lost; a Linux one shrinks the baseline (what did not run there is not run on dockless
+either). Both are listed in the report, and OUT_DIR/complete says "true" only when every dockless shard is
+there: the report to publish.
 """
 import json
 import os
@@ -82,22 +88,30 @@ def why_missing(tests, name):
     return f"not reached ({died(tests[name][0])})"
 
 
+def param_base(case):
+    """A parameterized case's name without its parameter's (Prefix/Suite.Test/3, Prefix/Suite.Test/Name:
+    after a slash past the test's name), or None."""
+    _, dot, rest = case.partition(".")
+    return case.rsplit("/", 1)[0] if dot and "/" in rest else None
+
+
 def compare(base, dcases, dtests):
     """(case, status on dockless) for each case of BASE, the (test, case) pairs that passed on Linux."""
     # (a parameterized case that hung or died stands for its test's other parameters, not run after it)
     died_like = {}
     for (t, c), st in dcases.items():
-        if (st == "hung" or st.startswith("killed")) and re.search(r"/\d+$", c):
-            died_like.setdefault((t, c.rsplit("/", 1)[0]), f"{st} (as {c.rsplit('/', 1)[1]})")
+        if (st == "hung" or st.startswith("killed")) and param_base(c):
+            died_like.setdefault((t, param_base(c)), f"{st} (as {c.rsplit('/', 1)[1]})")
     for k in base:
-        like = died_like.get((k[0], k[1].rsplit("/", 1)[0])) if re.search(r"/\d+$", k[1]) else None
+        like = died_like.get((k[0], param_base(k[1]))) if param_base(k[1]) else None
         yield k, dcases.get(k) or like or why_missing(dtests, k[0])
 
 
-def passing(suite, root, out):
+def passing(suite, arch, root, out):
     """What passed on Linux, for run-in-container.sh's /p/passing.txt: gVisor's a line per test (the test,
     then its cases joined by colons), LTP's a name a line."""
-    dirs = [os.path.join(root, e) for e in sorted(os.listdir(root)) if re.fullmatch(r"results-\w+-\w+-linux(?:-\d+)?", e)]
+    dirs = [os.path.join(root, e) for e in sorted(os.listdir(root))
+            if re.fullmatch(rf"results-{suite}-{arch}-linux(?:-\d+)?", e)]
     cases, _ = load(dirs, suite)
     by_test = defaultdict(list)
     for (test, case), status in sorted(cases.items()):
@@ -111,16 +125,43 @@ def passing(suite, root, out):
 
 def main():
     if sys.argv[1] == "--passing":
-        return passing(sys.argv[2], sys.argv[3], sys.argv[4])
+        return passing(*sys.argv[2:6])
     root, out = sys.argv[1], sys.argv[2]
+    expect = None
+    if len(sys.argv) > 3 and sys.argv[3] == "--expect":
+        expect = {"linux": int(sys.argv[4]), "dockless": int(sys.argv[5]), "targets": sys.argv[6:]}
     os.makedirs(out, exist_ok=True)
     runs = defaultdict(lambda: {"linux": [], "dockless": []})
+    shards = defaultdict(set)  # (suite, arch, side): the shards that ran to their end
     for entry in sorted(os.listdir(root)):
-        m = re.fullmatch(r"results-(\w+)-(\w+)-(linux|dockless)(?:-\d+)?", entry)
+        m = re.fullmatch(r"results-(\w+)-(\w+)-(linux|dockless)(?:-(\d+))?", entry)
         if m:
             runs[(m.group(1), m.group(2))][m.group(3)].append(os.path.join(root, entry))
+            if os.path.exists(os.path.join(root, entry, "complete")):
+                shards[(m.group(1), m.group(2), m.group(3))].add(int(m.group(4) or 0))
+
+    missing = {}  # "suite-arch": {"linux": [shards], "dockless": [shards]}
+    if expect:
+        for target in expect["targets"]:
+            suite, arch = target.split("-", 1)
+            runs[(suite, arch)]  # (a target with no results at all is still one)
+            lacks = {side: [n for n in range(expect[side]) if n not in shards[(suite, arch, side)]]
+                     for side in ("linux", "dockless")}
+            if lacks["linux"] or lacks["dockless"]:
+                missing[target] = lacks
+    complete = not any(v["dockless"] for v in missing.values())
 
     md = ["# Linux conformance", ""]
+    if missing:
+        md.append("**Incomplete run.** Shards missing or cut short (a job that failed, or lost its runner):")
+        md.append("")
+        for target, lacks in sorted(missing.items()):
+            parts = [f"{side} {', '.join(map(str, v))}" for side, v in lacks.items() if v]
+            md.append(f"- {target}: {'; '.join(parts)}")
+        md.append("")
+        md.append("A dockless shard missing counts its tests as lost; a Linux one leaves its tests out of both "
+                  "columns." + ("" if complete else " This report is not published."))
+        md.append("")
     md.append("Cases that pass on Linux (Docker on a GitHub runner, the same image) and how many of them pass on "
               "dockless (macOS runner, the translator), which runs only those.")
     md.append("")
@@ -139,9 +180,12 @@ def main():
             else:
                 lost[k[0]].append((k[1], s))
         pct = f"{100 * passed / len(base):.1f}" if base else "-"
+        if missing.get(f"{suite}-{arch}", {}).get("dockless"):
+            pct += " (incomplete)"
         md.append(f"| {suite} | {arch} | {len(base)} | {passed} | {pct} |")
         summary[f"{suite}-{arch}"] = {
             "linux_pass": len(base), "dockless_pass": passed,
+            "missing_shards": missing.get(f"{suite}-{arch}", {"linux": [], "dockless": []}),
             "lost": {t: [{"case": c, "status": s} for c, s in v] for t, v in sorted(lost.items())},
             "dockless_seconds": {t: v[1] for t, v in sorted(dtests.items())},
         }
@@ -163,7 +207,8 @@ def main():
     md += [""] + details
     open(os.path.join(out, "report.md"), "w").write("\n".join(md) + "\n")
     json.dump(summary, open(os.path.join(out, "report.json"), "w"), indent=1)
-    print("\n".join(md[:8 + len(runs)]))
+    open(os.path.join(out, "complete"), "w").write("true\n" if complete else "false\n")
+    print("\n".join(md[: md.index("|---|---|---:|---:|---:|") + 1 + len(runs)]))
 
 
 if __name__ == "__main__":

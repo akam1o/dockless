@@ -71,13 +71,17 @@ missing=()
 while read -r t; do
   rf=$bin/test/syscalls/linux/$t.runfiles/_main
   if [ -x "$bin/test/syscalls/linux/$t" ] && [ -d "$rf" ]; then
-    cp -RL --no-preserve=mode,ownership "$rf/." "$out/runfiles/_main/"
+    # (modes kept: a helper script a test runs needs its exec bit. A file another test's runfiles share
+    # may have come read-only, in a directory that did too: -f, and once more after making them writable)
+    cp -RLf --preserve=mode --no-preserve=ownership "$rf/." "$out/runfiles/_main/" 2>/dev/null ||
+      { chmod -R u+w "$out/runfiles"; cp -RLf --preserve=mode --no-preserve=ownership "$rf/." "$out/runfiles/_main/"; }
     echo "$t" >> "$out/tests.txt"
   else
     missing+=("$t")
   fi
 done < "$work/tests.txt"
-find "$out/runfiles" -type f -exec chmod a+r {} + -exec sh -c 'for f; do
+chmod -R u+w,a+rX "$out/runfiles"
+find "$out/runfiles" -type f -exec sh -c 'for f; do
   if head -c 4 "$f" | grep -q "ELF"; then chmod a+x "$f"; strip --strip-unneeded "$f" 2>/dev/null || true; fi
 done' sh {} +
 built=$(wc -l < "$out/tests.txt") total=$(wc -l < "$work/tests.txt")

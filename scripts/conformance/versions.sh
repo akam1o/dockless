@@ -11,7 +11,9 @@ BAZELISK_SHA256_arm64=202bd85dfd6b427187ffa0cf4892dbae7796ddd37a66f69c7551926049
 LTP_VERSION=20260930
 LTP_SHA256=b9837481134fa6eabce91c2fba57d96695f81360468f83e11e6982584ad4d29d
 
-# the images the suites run in: the libraries they were built against
-GVISOR_IMAGE=public.ecr.aws/docker/library/ubuntu:24.04
-LTP_IMAGE=public.ecr.aws/docker/library/debian:bookworm-slim
-LTP_BUILD_IMAGE=public.ecr.aws/docker/library/debian:bookworm
+# the images the suites run in: the libraries they were built against. By digest (each a multi-platform
+# index; its tag in the comment): Linux's results are kept for a week under a key of this file, and a tag
+# that moved would change them under the same key
+GVISOR_IMAGE=public.ecr.aws/docker/library/ubuntu@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18  # 24.04
+LTP_IMAGE=public.ecr.aws/docker/library/debian@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c  # bookworm-slim
+LTP_BUILD_IMAGE=public.ecr.aws/docker/library/debian@sha256:b67460dbc208490b4a9bc304fbf64bdbba683ac535343686e2fe5639eeffd9e6  # bookworm
